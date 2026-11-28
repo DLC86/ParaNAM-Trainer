@@ -150,6 +150,8 @@ class _CallbackTimingGuard:
                 old_time, old_position = previous
                 delta = current - old_time
                 expected = (position - old_position) / self.sample_rate
+                # Keep the last trusted anchor until a later callback confirms
+                # the jump or returns to the original sample timeline.
                 pending = self.suspect.get(field)
                 if pending is not None:
                     suspect_time, suspect_position = pending
