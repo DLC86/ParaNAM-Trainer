@@ -10,6 +10,7 @@ user action, and the GUI must be able to start even if PortAudio is unhappy.
 from __future__ import annotations
 
 import contextlib as _contextlib
+import math as _math
 import os as _os
 import sys as _sys
 import time as _time
@@ -129,6 +130,7 @@ class _CallbackTimingGuard:
         self.sample_rate = float(sample_rate)
         self.position = 0
         self.previous = {}
+        self.suspect = {}
 
     def check(self, frames: int, timing) -> None:
         if frames <= 0:
@@ -140,26 +142,41 @@ class _CallbackTimingGuard:
             if value is None:
                 continue
             current = float(value)
-            if not _np.isfinite(current):
-                raise AudioDropoutError(
-                    f"The audio driver returned an invalid {field} timestamp."
-                )
-            # Some host APIs report zero when a hardware timestamp is unavailable.
-            if current == 0:
+            # Zero, missing and repeated values can be stale driver metadata.
+            if current == 0 or not _math.isfinite(current):
                 continue
             previous = self.previous.get(field)
             if previous is not None:
                 old_time, old_position = previous
                 delta = current - old_time
-                # Count the frames in callbacks with missing timestamps as well.
                 expected = (position - old_position) / self.sample_rate
-                # Allow scheduling jitter and reject clock resets and large gaps.
-                tolerance = max(0.02, expected * 2.0)
-                if delta <= 0 or delta > expected + tolerance:
-                    raise AudioDropoutError(
-                        f"The audio driver's {field} timestamp jumped by {delta:.6f} "
-                        f"seconds (expected about {expected:.6f}). The capture was not saved."
-                    )
+                pending = self.suspect.get(field)
+                if pending is not None:
+                    suspect_time, suspect_position = pending
+                    hop = current - suspect_time
+                    if hop == 0:
+                        continue
+                    hop_expected = (position - suspect_position) / self.sample_rate
+                    hop_error = abs(hop - hop_expected)
+                    if (
+                        hop > 0
+                        and hop_error <= max(0.002, hop_expected * 0.25)
+                        and hop_error < abs(delta - expected)
+                    ):
+                        jump = suspect_time - old_time
+                        jump_expected = (suspect_position - old_position) / self.sample_rate
+                        raise AudioDropoutError(
+                            f"Consecutive callbacks confirmed that the audio driver's "
+                            f"{field} timestamp jumped by {jump:.6f} seconds "
+                            f"(expected about {jump_expected:.6f}). "
+                            "The capture was not saved."
+                        )
+                if delta == 0:
+                    continue
+                if delta < 0 or delta > expected + max(0.02, expected * 2.0):
+                    self.suspect[field] = (current, position)
+                    continue
+                self.suspect.pop(field, None)
             self.previous[field] = (current, position)
 
 
@@ -716,38 +733,41 @@ class SounddeviceRecorder:
 
         def callback(incoming, outgoing, frames, timing, status):
             nonlocal position, dropout
-            outgoing.fill(0)
-            if status.input_overflow or status.output_underflow:
-                dropout = status
-                raise sd.CallbackAbort
             try:
+                outgoing.fill(0)
+                if status.input_overflow or status.output_underflow:
+                    dropout = status
+                    raise sd.CallbackAbort
                 timing_guard.check(frames, timing)
-            except AudioDropoutError as exc:
-                dropout = exc
-                raise sd.CallbackAbort
-            if incoming.shape[0] < frames or outgoing.shape[0] < frames:
-                dropout = AudioDropoutError(
-                    "The audio driver supplied an incomplete callback block. The capture was not saved."
+                if incoming.shape[0] < frames or outgoing.shape[0] < frames:
+                    raise AudioDropoutError(
+                        "The audio driver supplied an incomplete callback block. The capture was not saved."
+                    )
+                count = min(frames, len(playback) - position)
+                end = position + count
+                outgoing[:count] = playback_frame[position:end]
+                monitoring = (
+                    monitor_return_enabled() if callable(monitor_return_enabled)
+                    else monitor_return_enabled
                 )
-                raise sd.CallbackAbort
-            count = min(frames, len(playback) - position)
-            end = position + count
-            outgoing[:count] = playback_frame[position:end]
-            monitoring = (
-                monitor_return_enabled() if callable(monitor_return_enabled)
-                else monitor_return_enabled
-            )
-            if monitoring:
-                # CoreAudio/non-ASIO uses this callback, not AsioRecorder.
-                # Monitor the live Return directly on the chosen physical
-                # outputs, never on Send or the clean loopback.
-                returned = incoming[:count, input_channel - 1]
-                if monitor_output_left is not None:
-                    outgoing[:count, monitor_output_left - 1] = returned
-                if monitor_output_right is not None:
-                    outgoing[:count, monitor_output_right - 1] = returned
-            recording[position:end] = incoming[:count]
-            position = end
+                if monitoring:
+                    # CoreAudio/non-ASIO uses this callback, not AsioRecorder.
+                    # Monitor the live Return directly on the chosen physical
+                    # outputs, never on Send or the clean loopback.
+                    returned = incoming[:count, input_channel - 1]
+                    if monitor_output_left is not None:
+                        outgoing[:count, monitor_output_left - 1] = returned
+                    if monitor_output_right is not None:
+                        outgoing[:count, monitor_output_right - 1] = returned
+                recording[position:end] = incoming[:count]
+                position = end
+            except sd.CallbackAbort:
+                raise
+            except Exception as exc:
+                dropout = exc if isinstance(exc, AudioDeviceError) else AudioDropoutError(
+                    f"Capture callback failed ({type(exc).__name__}): {exc}"
+                )
+                raise sd.CallbackAbort from exc
             if position == len(playback):
                 raise sd.CallbackStop
 
@@ -771,10 +791,11 @@ class SounddeviceRecorder:
                         previous = end
                         last_frame = _time.monotonic()
                     elif end < len(playback) and _time.monotonic() - last_frame > 2:
-                        raise AudioDropoutError(
-                            "The audio stream stopped delivering samples. Increase the buffer "
-                            "or reconnect the interface, then record again."
-                        )
+                        if position == end and stream.active:
+                            raise AudioDropoutError(
+                                f"The audio stream is active but recording did not advance "
+                                f"for 2 seconds ({end}/{len(playback)} samples recorded)."
+                            )
                     if progress is not None:
                         progress(end / len(playback))
                     if meter is not None and end > metered:
@@ -787,13 +808,13 @@ class SounddeviceRecorder:
                         )
                         metered = end
                     sd.sleep(self._POLL_MS)
-                if isinstance(dropout, AudioDropoutError):
+                if isinstance(dropout, AudioDeviceError):
                     raise dropout
                 _raise_on_dropout(dropout, latency=latency, blocksize=blocksize)
                 if position != len(playback):
                     raise AudioDropoutError(
-                        "The audio stream stopped before recording completed. "
-                        "Increase the interface buffer and record again."
+                        f"The audio stream became inactive before recording completed "
+                        f"({position}/{len(playback)} samples recorded)."
                     )
             except BaseException:
                 stream.abort()

@@ -87,3 +87,36 @@ def test_real_fractional_end_marker_drift_is_rejected(tmp_path, drift):
         )
     assert abs(entry.qa.clock_drift_samples) >= 0.1
     assert entry.status == "pending"
+
+
+def test_noisy_bandlimited_markers_do_not_mimic_clock_drift(tmp_path):
+    from scipy.signal import firwin
+    from nam.capture.latency import BlipPreamble
+
+    class NoisyMarkers(_FakeRecorder):
+        def playrec(self, playback, sample_rate, **kwargs):
+            main, loopback = super().playrec(playback, sample_rate, **kwargs)
+            preamble = BlipPreamble(sample_rate)
+            marks = np.zeros(preamble.n_samples)
+            kernel = firwin(129, 0.25)
+            kernel *= 0.05 / kernel.max()
+            for location in preamble.blip_locations:
+                start = location + 480 - 64
+                marks[start : start + len(kernel)] = kernel
+            rng = np.random.default_rng(5)
+            for offset in (0, preamble.n_samples + sample_rate):
+                loopback[offset : offset + len(marks)] = marks + rng.normal(
+                    0, 0.0005, len(marks)
+                )
+            return main, loopback
+
+    root = _make_project_dir(tmp_path)
+    project = load_project(root)
+    _enable_loopback(project)
+    entry = project.entries[0]
+    qa = module.CaptureSession(project, root, recorder=NoisyMarkers(480)).capture_entry(
+        entry
+    )
+    assert entry.status == "captured"
+    assert abs(qa.clock_drift_samples) >= 0.1
+    assert any("uncertainty" in message for message in qa.messages)

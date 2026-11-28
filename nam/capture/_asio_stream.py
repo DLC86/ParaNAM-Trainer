@@ -280,18 +280,23 @@ class AsioRecorder:
         self.stream.start()
 
     def _callback(self, incoming, outgoing, frames, timing, status):
-        outgoing.fill(0)
-        self.actual_blocksize = frames
         job = self.job
-        if job is None:
-            return
-        if status.input_overflow or status.output_underflow:
-            self.last_status = str(status)
-        if job.cancelled:
-            self.job = None
-            job.done.set()
-            return
         try:
+            outgoing.fill(0)
+            self.actual_blocksize = frames
+            if job is None:
+                return
+            if job.cancelled:
+                self.job = None
+                job.done.set()
+                return
+            if status.input_overflow or status.output_underflow:
+                self.last_status = str(status)
+            if self.last_status:
+                backend = "ASIO" if getattr(self, "native_asio", True) else "Capture"
+                raise AudioDropoutError(
+                    f"{backend} lost audio: {self.last_status}. Increase the buffer and record again."
+                )
             requested = self.settings["blocksize"]
             if job.timing_guard is not None:
                 job.timing_guard.check(frames, timing)
@@ -302,11 +307,6 @@ class AsioRecorder:
             if getattr(self, "native_asio", True) and requested and frames != requested:
                 raise AudioDeviceError(
                     f"ASIO requested {requested} samples but the driver uses {frames}. Choose a supported native buffer size."
-                )
-            if self.last_status:
-                backend = "ASIO" if getattr(self, "native_asio", True) else "Capture"
-                raise AudioDropoutError(
-                    f"{backend} lost audio: {self.last_status}. Increase the buffer and record again."
                 )
             start = job.position
             n = min(frames, len(job.main) - start)
@@ -335,11 +335,15 @@ class AsioRecorder:
             if stop == len(job.main):
                 self.job = None
                 job.done.set()
-        except BaseException as exc:
-            outgoing.fill(0)
-            job.error = exc
+        except Exception as exc:
+            if job is None:
+                raise
+            job.error = exc if isinstance(exc, AudioDeviceError) else AudioDropoutError(
+                f"Capture callback failed ({type(exc).__name__}): {exc}"
+            )
             self.job = None
             job.done.set()
+            outgoing.fill(0)
 
     def _exchange(self, main, loop, cancel, progress=None, meter=None):
         settings = getattr(self, "settings", None) or {}
@@ -388,13 +392,22 @@ class AsioRecorder:
             if position != previous:
                 previous = position
                 last_frame = time.monotonic()
-            if not self.stream.active or time.monotonic() - last_frame > 2:
-                job.cancelled = True
-                self.job = None
-                raise AudioDropoutError(
-                    "ASIO stopped delivering audio. Increase the interface buffer "
-                    "or reconnect the device, then record again."
-                )
+            active = self.stream.active
+            if not active or time.monotonic() - last_frame > 2:
+                if job.done.is_set():
+                    break
+                # A callback could have advanced while the worker was checking.
+                if not active or job.position == position:
+                    job.cancelled = True
+                    self.job = None
+                    backend = "ASIO" if getattr(self, "native_asio", True) else "Audio"
+                    detail = (
+                        "stream is active but recording did not advance for 2 seconds"
+                        if active else "stream became inactive before recording completed"
+                    )
+                    raise AudioDropoutError(
+                        f"{backend} {detail} ({job.position}/{len(main)} samples recorded)."
+                    )
             if progress is not None:
                 progress(position / len(main))
         if job.error is not None:

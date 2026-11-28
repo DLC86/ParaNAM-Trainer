@@ -77,8 +77,8 @@ CLIPPING_THRESHOLD = 0.999
 # Matches the ensemble-disagreement threshold inside the wrapped NAM calibration.
 DELAY_DISAGREEMENT_SAMPLES = 10
 # A fixed per-capture offset can be corrected; changing latency during a capture
-# cannot. The peak estimator resolves about 0.008 samples, so this allows a small
-# measurement-noise margin while rejecting relevant sub-sample clock drift.
+# cannot. Keep sub-sample sensitivity for clean timing marks and allow for the
+# estimated measurement error when their peaks are harder to locate.
 MAX_CAPTURE_DRIFT_SAMPLES = 0.1
 # When a clean loopback is used to measure the delay, the amp-return blip is still
 # detected as a cross-check. On a correctly patched rig the two travel the same route and
@@ -1278,6 +1278,9 @@ class CaptureSession:
         timing_recording = loopback if loopback_used else main
         end_latency = _measure_delay(timing_recording[ending_offset:], ending_preamble)
 
+        # Allow for imprecise fractional timing, but never waive a whole-sample shift.
+        marker_error = _math.hypot(latency.peak_delay_error, end_latency.peak_delay_error)
+        drift_limit = min(1.0, max(MAX_CAPTURE_DRIFT_SAMPLES, 3 * marker_error))
         qa = self._qa(
             entry,
             y,
@@ -1288,6 +1291,7 @@ class CaptureSession:
             alignment_shift=shift,
             delay=delay,
             end_latency=end_latency,
+            drift_limit=drift_limit,
         )
 
         # Test-signal absence is determined from the amp return's timing blips,
@@ -1314,7 +1318,7 @@ class CaptureSession:
             not latency.ok
             or not end_latency.ok
             or qa.clock_drift_samples is None
-            or abs(qa.clock_drift_samples) >= MAX_CAPTURE_DRIFT_SAMPLES - 1e-9
+            or abs(qa.clock_drift_samples) >= drift_limit - 1e-9
         ):
             self._write_raw_recordings(
                 entry,
@@ -1353,7 +1357,7 @@ class CaptureSession:
             )
             raise CaptureSessionError(
                 f"Capture discarded: timing {drift} between the beginning and end "
-                f"(allowed variation is below {MAX_CAPTURE_DRIFT_SAMPLES:g} sample). "
+                f"(allowed variation is below {drift_limit:.3f} samples). "
                 "Increase the audio-interface buffer and record this capture again."
             )
 
@@ -1622,6 +1626,7 @@ class CaptureSession:
         alignment_shift: float = 0.0,
         delay: _Optional[int] = None,
         end_latency: _Optional[_LatencyResult] = None,
+        drift_limit: float = MAX_CAPTURE_DRIFT_SAMPLES,
     ) -> _QAModel:
         messages: list[str] = []
         if self.project.audio.host_api == "ASIO" and not loopback_used:
@@ -1724,9 +1729,14 @@ class CaptureSession:
                 )
                 if start_delay is not None and end_delay is not None:
                     clock_drift = end_delay - start_delay
-                    if abs(clock_drift) >= MAX_CAPTURE_DRIFT_SAMPLES - 1e-9:
+                    if abs(clock_drift) >= drift_limit - 1e-9:
                         messages.append(
                             f"Timing changed by {clock_drift:+.2f} samples between the beginning and end of this recording. Check the audio clock/dropouts and record this capture again."
+                        )
+                    elif abs(clock_drift) >= MAX_CAPTURE_DRIFT_SAMPLES - 1e-9:
+                        messages.append(
+                            f"Estimated timing change of {clock_drift:+.2f} samples "
+                            f"is within the timing marks' uncertainty ({drift_limit:.2f} samples)."
                         )
 
         return _QAModel(

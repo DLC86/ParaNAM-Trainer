@@ -97,9 +97,9 @@ def test_asio_callback_rejects_a_large_hardware_timestamp_gap():
     obj.native_asio = False
     obj.settings = dict(settings(), blocksize=0, monitor_return_enabled=False)
     job = _BlockJob(
-        np.ones(128),
+        np.ones(192),
         None,
-        np.zeros(128),
+        np.zeros(192),
         None,
         timing_guard=_CallbackTimingGuard(48000),
     )
@@ -115,6 +115,11 @@ def test_asio_callback_rejects_a_large_hardware_timestamp_gap():
     obj._callback(
         incoming, outgoing, 64,
         SimpleNamespace(inputBufferAdcTime=1.1), status,
+    )
+    assert job.position == 128
+    obj._callback(
+        incoming, outgoing, 64,
+        SimpleNamespace(inputBufferAdcTime=1.1 + 64 / 48000), status,
     )
     assert isinstance(job.error, AudioDropoutError)
     assert "timestamp jumped" in str(job.error)
@@ -336,3 +341,35 @@ def test_audit_does_not_report_training_safe_for_an_unstable_stream():
     assert not any(
         "Training on them as they are is fine" in message for message in problems
     )
+
+
+@pytest.mark.parametrize(
+    "active, expected",
+    [(False, "became inactive"), (True, "did not advance for 2 seconds")],
+)
+def test_watchdog_distinguishes_inactive_stream_from_stall(monkeypatch, active, expected):
+    from nam.capture import _asio_stream
+
+    times = iter((0.0, 2.1))
+    monkeypatch.setattr(_asio_stream, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    obj = engine()
+    obj.native_asio = False
+    obj.stream = SimpleNamespace(active=active)
+    with pytest.raises(AudioDropoutError, match=f"Audio stream .*{expected}"):
+        obj._exchange(np.ones(32), None, None)
+
+
+def test_callback_forwards_an_error_before_copying_samples():
+    class InvalidStatus:
+        @property
+        def input_overflow(self):
+            raise RuntimeError("broken status")
+
+    obj = engine()
+    job = _BlockJob(np.ones(100), None, np.zeros(100), None)
+    obj.job = job
+    audio = np.zeros((64, 8))
+    obj._callback(audio, audio, 64, None, InvalidStatus())
+    assert job.done.is_set()
+    assert isinstance(job.error, AudioDropoutError)
+    assert "RuntimeError): broken status" in str(job.error)
