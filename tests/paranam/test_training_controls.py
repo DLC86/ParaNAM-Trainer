@@ -426,12 +426,17 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
 ):
     window._attach(workspace)
     fields = window.advanced_fields
-    assert not fields["hypernetwork_rank"].isEnabled()
+    rank = fields["hypernetwork_rank"]
+    form = window.advanced_panel.layout()
+    assert form.labelForField(rank).text() == "Rank"
+    assert not form.isRowVisible(rank)
+    assert not rank.isEnabled()
     fields["hypernetwork_mode"].setCurrentIndex(
         fields["hypernetwork_mode"].findData("low_rank")
     )
-    assert fields["hypernetwork_rank"].isEnabled()
-    fields["hypernetwork_rank"].setValue(3)
+    assert form.isRowVisible(rank)
+    assert rank.isEnabled()
+    rank.setValue(3)
     fields["condition_dilated_convolutions"].setChecked(False)
     fields["branch_loss_reduction"].setCurrentIndex(
         fields["branch_loss_reduction"].findData("mean")
@@ -445,9 +450,13 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
     fields["hypernetwork_mode"].setCurrentIndex(
         fields["hypernetwork_mode"].findData("full")
     )
-    assert not fields["hypernetwork_rank"].isEnabled()
+    assert not form.isRowVisible(rank)
+    assert not rank.isEnabled()
     assert not fields["condition_dilated_convolutions"].isChecked()
     assert fields["branch_loss_reduction"].currentData() == "mean"
+    fields["hypernetwork_mode"].setCurrentIndex(fields["hypernetwork_mode"].findData("low_rank"))
+    assert form.isRowVisible(rank)
+    assert rank.value() == 3
     for preset in ("HyperWaveNet", "HyperA2"):
         fields["hypernetwork_recipe"].setCurrentIndex(
             fields["hypernetwork_recipe"].findData(preset)

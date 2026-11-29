@@ -1510,7 +1510,8 @@ class WizardWindow(
             "Rank of generated matrix deltas, from 1 to 8. Effective rank is also limited by each matrix's dimensions."
         )
         self.advanced_fields["hypernetwork_rank"] = rank
-        advanced_form.addRow("Rank (low-rank mode)", rank)
+        advanced_form.addRow("Rank", rank)
+        advanced_form.setRowVisible(rank, False)
         dilated = QCheckBox("Condition dilated convolution kernels on knobs")
         dilated.setToolTip(
             "When disabled, dilated convolution kernel weights remain trainable and shared across settings. Their biases may still be conditioned."
@@ -1921,7 +1922,6 @@ class WizardWindow(
             "hypernetwork_rate_preset",
             "hypernetwork_lr_decay",
             "hypernetwork_mode",
-            "hypernetwork_rank",
             "condition_dilated_convolutions",
             "branch_loss_reduction",
         ):
@@ -1941,9 +1941,12 @@ class WizardWindow(
         self.advanced_fields["branch_loss_reduction"].setEnabled(parametric)
         self.preset_description.setVisible(parametric)
         low_rank = self.advanced_fields["hypernetwork_mode"].currentData() == "low_rank"
-        self.advanced_fields["hypernetwork_rank"].setEnabled(parametric and low_rank and film is None)
+        rank = self.advanced_fields["hypernetwork_rank"]
+        show_rank = parametric and low_rank and film is None
+        self.advanced_panel.layout().setRowVisible(rank, show_rank)
+        rank.setEnabled(show_rank)
         mode = (
-            f"low rank (rank {self.advanced_fields['hypernetwork_rank'].value()})"
+            f"low rank (rank {rank.value()})"
             if low_rank
             else "full"
         )
