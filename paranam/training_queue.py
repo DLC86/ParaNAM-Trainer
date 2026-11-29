@@ -11,6 +11,7 @@ import shutil
 from pathlib import Path
 import time
 import uuid
+from contextlib import contextmanager
 
 from filelock import FileLock, Timeout
 
@@ -207,6 +208,86 @@ def _retained_exports(job, spec):
     return [p for p in roots if not any(parent in roots for parent in p.parents)]
 
 
+def _instance_files(job):
+    """List files in the generated instance without following links or junctions."""
+    for directory, folders, files in os.walk(job):
+        parent = Path(directory)
+        folders[:] = [name for name in folders if (parent / name).resolve() == parent / name]
+        for name in files:
+            yield parent / name
+
+
+def _unused_instance_cleanup(job):
+    progress = training.job_progress(job)
+    exports = [progress.get("export"), *(progress.get("exports") or ())]
+    published = {(job / name).resolve() for name in exports if name}
+    retained = []
+    removed = 0
+    for path in _instance_files(job):
+        relative = path.relative_to(job)
+        worker_model = (
+            len(relative.parts) == 2
+            and re.fullmatch(r"member-\d+", relative.parts[0])
+            and path.name in {"model.nam", "model_parametric.pnam"}
+        )
+        if path.resolve() == path and (
+            path in published or (path.suffix.lower() in {".nam", ".pnam"} and not worker_model)
+        ):
+            retained.append(relative)
+        else:
+            removed += 1
+    return retained, removed
+
+
+def _queue_instance_references(entries, instances):
+    protected = set()
+    for entry in entries:
+        job = Path(entry["job"]).resolve()
+        paths = {job, Path(entry["project"])}
+        spec = read_json(job / "spec.json", {}, tolerate_corrupt=True)
+        if spec.get("project"):
+            workspace = job / spec["project"]
+            paths.add(workspace)
+            dataset = spec.get("data") or {}
+            paths.update(
+                workspace / row[key]
+                for split in ("train", "validation")
+                for row in dataset.get(split, ())
+                for key in ("x_path", "y_path")
+                if row.get(key)
+            )
+        for path in paths:
+            candidate = path.resolve()
+            if candidate != instances and candidate.is_relative_to(instances):
+                protected.add(candidate.relative_to(instances).parts[0])
+    return protected
+
+
+@contextmanager
+def _discard_instance_files(job, retained):
+    staged = job.with_name(".queue-delete-" + uuid.uuid4().hex)
+    restored = []
+    job.rename(staged)
+    try:
+        for relative in retained:
+            path = job / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            (staged / relative).rename(path)
+            restored.append(relative)
+        yield
+    except BaseException:
+        for relative in reversed(restored):
+            (job / relative).rename(staged / relative)
+        if job.exists():
+            # Only empty parent directories created for retained exports remain.
+            for path in sorted(job.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                path.rmdir()
+            job.rmdir()
+        staged.rename(job)
+        raise
+    shutil.rmtree(staged)
+
+
 def freeze_snr_noise(source, snapshot, source_project=None):
     """Bind raw pre-blip noise to the frozen training WAVs in a queue instance."""
     import soundfile as sf
@@ -274,7 +355,40 @@ class TrainingQueue:
         return read_json(self.path, {"entries": []})["entries"]
 
     def clear_cache(self, project):
-        return _prune_audio_cache(Path(project).resolve() / "training" / "queue-data")
+        from .recovery import require_resolved
+
+        project = Path(project).resolve()
+        root = project / "training" / "queue-data"
+        instances = root / "instances"
+        if not root.is_dir() or root.resolve() != root:
+            return 0
+        removed = 0
+        with self.lock:
+            entries = self.entries()
+            require_resolved(self.path)
+            if instances.is_dir() and instances.resolve() == instances:
+                protected = _queue_instance_references(entries, instances)
+                with FileLock(str(root / "cache-usage.lock")):
+                    for job in instances.iterdir():
+                        if (
+                            job.name in protected
+                            or not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{8}", job.name)
+                            or not job.is_dir()
+                            or job.resolve() != job
+                        ):
+                            continue
+                        guard = job / "project" / "training" / "worker.lock"
+                        if guard.is_file():
+                            try:
+                                with FileLock(str(guard), timeout=0):
+                                    pass
+                            except Timeout:
+                                continue
+                        retained, count = _unused_instance_cleanup(job)
+                        if count or not retained:
+                            with _discard_instance_files(job, retained):
+                                removed += count
+            return removed + _prune_audio_cache(root)
 
     @staticmethod
     def snapshot_root(workspace):
@@ -296,6 +410,11 @@ class TrainingQueue:
             return result
 
     def add(self, workspace):
+        # Clear cache must see either a fully published job or no new snapshot.
+        with self.lock:
+            return self._add(workspace)
+
+    def _add(self, workspace):
         if not workspace.training_ready():
             raise ValueError(workspace.capture_setup_problem() or "Complete every planned capture before adding training.")
         frozen = snapshot_workspace(workspace, self.snapshot_root(workspace))
@@ -369,6 +488,10 @@ class TrainingQueue:
         regenerate it using newer LHS/Sobol settings. Frozen audio belongs to
         the old instance; a fresh editable copy keeps it immutable.
         """
+        with self.lock:
+            return self._retrain(identifier)
+
+    def _retrain(self, identifier):
         entry = self.get(identifier)
         if not entry or entry["state"] not in FINISHED:
             raise ValueError(
@@ -672,29 +795,10 @@ class TrainingQueue:
             except Timeout as error:
                 raise ValueError("Wait for the training worker to stop before deleting data.") from error
 
-        staged = job.with_name(".queue-delete-" + uuid.uuid4().hex)
-        restored = []
-        job.rename(staged)
-        try:
-            for relative in retained:
-                path = job / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                (staged / relative).rename(path)
-                restored.append(relative)
+        with _discard_instance_files(job, retained):
             data["entries"].remove(entry)
             data.setdefault("removed", []).append(entry["job"])
             atomic_write_json(self.path, data)
-        except BaseException:
-            for relative in reversed(restored):
-                (job / relative).rename(staged / relative)
-            if job.exists():
-                # Only empty parent directories created for retained exports remain.
-                for path in sorted(job.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-                    path.rmdir()
-                job.rmdir()
-            staged.rename(job)
-            raise
-        shutil.rmtree(staged)
 
     def set_total_epochs(self, identifier, epochs):
         """Change a dormant instance's epoch target without touching checkpoints.

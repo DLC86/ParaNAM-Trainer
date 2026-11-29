@@ -264,18 +264,53 @@ def test_delete_training_data_preserves_models_and_prunes_only_unused_audio(work
     assert original.read_bytes() == payload
 
 
-def test_clear_cache_preserves_removed_job_snapshot(workspace, tmp_path):
+def test_clear_cache_removes_unused_retrain_and_removed_jobs(workspace, tmp_path):
     small_ready(workspace)
     queue = TrainingQueue(tmp_path / "queue")
-    entry = queue.add(workspace)
-    queue.remove(entry["id"])
+    keep = queue.add(workspace)
+    queue.update(keep["id"], state="completed")
+    removed = queue.add(workspace)
+    removed_job = Path(removed["job"])
+    export = removed_job / "final" / "model.pnam"
+    export.parent.mkdir()
+    export.write_bytes(b"exported model")
+    intermediate = removed_job / "member-0" / "model_parametric.pnam"
+    intermediate.parent.mkdir()
+    intermediate.write_bytes(b"temporary model")
+    (removed_job / "resume-0.ckpt").write_bytes(b"checkpoint")
+    queue.remove(removed["id"])
+    assert intermediate.is_file()
+
+    retrain = queue.retrain(keep["id"])
+    duplicate = retrain.directory / "input_custom.wav"
+    duplicate.write_bytes(b"legacy retrain copy")
+    referenced = queue.retrain(keep["id"])
+    referenced_audio = referenced.directory / "input_custom.wav"
+    referenced_audio.write_bytes(b"referenced by a queued job")
+    keep_job = Path(keep["job"])
+    spec = read_json(keep_job / "spec.json")
+    spec["data"]["train"][0]["x_path"] = str(referenced_audio)
+    atomic_write_json(keep_job / "spec.json", spec)
+
     cache = queue.snapshot_root(workspace) / "audio"
-    wavs = set(cache.glob("*.wav"))
+    cache_wavs = set(cache.glob("*.wav"))
     unused = cache / ("0" * 64 + ".wav")
     unused.write_bytes(b"unused")
-    assert queue.clear_cache(workspace.directory) == 1
-    assert set(cache.glob("*.wav")) == wavs
-    assert (Path(entry["job"]) / "project").is_dir()
+    original = workspace.directory / workspace.project.train_input
+    original_bytes = original.read_bytes()
+    count = queue.clear_cache(workspace.directory)
+    assert count > 2
+    assert not retrain.directory.parent.exists()
+    assert not (removed_job / "project").exists()
+    assert not (removed_job / "resume-0.ckpt").exists()
+    assert not intermediate.exists()
+    assert export.read_bytes() == b"exported model"
+    assert queue.get(keep["id"]) is not None
+    assert (keep_job / "project" / "capture_project.json").is_file()
+    assert referenced_audio.is_file()
+    assert set(cache.glob("*.wav")) == cache_wavs
+    assert original.read_bytes() == original_bytes
+    assert queue.clear_cache(workspace.directory) == 0
 
 
 def test_queue_view_and_project_editing_are_independent(

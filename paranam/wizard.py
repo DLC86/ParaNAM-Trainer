@@ -484,10 +484,23 @@ class WizardWindow(
         item = self.recent.currentItem()
         if item is None:
             return
+        if self.busy() or self.queue_controller.preparing or getattr(self, "export_worker", None):
+            self.notify_error("Wait for the current capture, job preparation or export to finish.")
+            return
         try:
-            project = Path(item.data(Qt.ItemDataRole.UserRole))
-            removed = self.queue_controller.store.clear_cache(project)
-            QMessageBox.information(self, "Clear cache", f"Removed {removed} unused audio cache files.")
+            project = Path(item.data(Qt.ItemDataRole.UserRole)).resolve()
+            store = self.queue_controller.store
+            removed = run_calculation(self, lambda: store.clear_cache(project))
+            instances = project / "training" / "queue-data" / "instances"
+            if (
+                self.workspace
+                and self.workspace.directory.is_relative_to(instances)
+                and not (self.workspace.directory / "capture_project.json").is_file()
+            ):
+                self._attach(run_calculation(self, lambda: Workspace(project)))
+            QMessageBox.information(
+                self, "Clear cache", f"Removed {removed} unused files. Exported models were kept."
+            )
         except Exception as error:
             self.notify_error(error)
 
