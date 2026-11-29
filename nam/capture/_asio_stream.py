@@ -298,8 +298,8 @@ class AsioRecorder:
                             if tone is not None or idle is None:
                                 self.native.idle_levels(0)
                             else:
-                                noise, meter = idle
-                                levels = self.native.idle_levels(noise())
+                                amplitude, meter = idle
+                                levels = self.native.idle_levels(amplitude())
                                 if self.native_idle is idle:
                                     try:
                                         meter(*levels)

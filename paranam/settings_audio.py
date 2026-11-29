@@ -1,4 +1,4 @@
-"""One duplex stream for passive Settings meters and optional white-noise output."""
+"""One duplex stream for passive Settings meters and an optional test tone."""
 
 import threading
 
@@ -6,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import QAbstractNativeEventFilter, QThread, Signal
 
 from nam.capture.audio import asio_com_apartment
+from nam.capture._native_duplex import TEST_CONNECTION_HZ
 from .calibration import gain_from_dbfs
 
 
@@ -79,14 +80,14 @@ class SettingsAudioWorker(QThread):
         super().__init__(parent)
         self.device, self.audio, self.rate = device, audio.model_copy(deep=True), rate
         self.stopping = threading.Event()
-        self.noise = (False, 0.0)
+        self.test_signal = (False, 0.0)
 
-    def set_noise(self, enabled, level):
+    def set_test_signal(self, enabled, level):
         # Replace the pair atomically; the callback never reads Qt widgets.
-        self.noise = (bool(enabled), gain_from_dbfs(level))
+        self.test_signal = (bool(enabled), gain_from_dbfs(level))
 
     def stop(self):
-        self.noise = (False, 0.0)
+        self.test_signal = (False, 0.0)
         self.stopping.set()
 
     def idle_callback(self):
@@ -102,30 +103,30 @@ class SettingsAudioWorker(QThread):
                 raise ValueError(
                     "A selected Settings audio channel is unavailable."
                 )
-        rng = np.random.default_rng()
         peaks = np.zeros(4)
         count = 0
+        phase = 0.0
+        phase_step = 2 * np.pi * TEST_CONNECTION_HZ / rate
         callback_error = []
 
         def callback(incoming, outgoing, frames, timing, status):
-            nonlocal count
+            nonlocal count, phase
             outgoing.fill(0)
             if self.stopping.is_set():
                 return
             try:
-                enabled, amplitude = self.noise
+                enabled, amplitude = self.test_signal
                 if enabled and amplitude and not self.stopping.is_set():
-                    # Uniform white noise is bounded by the configured dBFS PEAK,
-                    # unlike Gaussian noise with an unbounded crest factor.
-                    noise = rng.uniform(-amplitude, amplitude, frames).astype(
-                        np.float32
-                    )
+                    tone = amplitude * np.sin(phase + np.arange(frames) * phase_step)
+                    phase = (phase + frames * phase_step) % (2 * np.pi)
                     for channel in {
                         audio.output_channel,
                         audio.loopback_output_channel,
                     }:
                         if channel is not None:
-                            outgoing[:, channel - 1] = noise
+                            outgoing[:, channel - 1] = tone
+                else:
+                    phase = 0.0
                 values = (
                     (
                         np.max(np.abs(outgoing[:, audio.output_channel - 1]))
@@ -249,7 +250,7 @@ class SettingsAudioActions:
         worker.failed.connect(lambda error: self._settings_audio_failed(worker, error))
         worker.finished.connect(lambda: self._settings_audio_finished(worker))
         self.route_status.setText(
-            "Live input meters · Test connection sends white noise to Send and Loopback output."
+            "Live input peak meters · Test connection sends a 1 kHz sine to Send and Loopback."
         )
         callback, errors = worker.idle_callback()
 
@@ -261,7 +262,7 @@ class SettingsAudioActions:
                 worker.finished.emit()
 
         self._capture_recorder.set_idle_callback(
-            process, noise=lambda: worker.noise[1] if worker.noise[0] else 0.0,
+            process, amplitude=lambda: worker.test_signal[1] if worker.test_signal[0] else 0.0,
             meter=worker.metered.emit,
         )
 
@@ -296,12 +297,12 @@ class SettingsAudioActions:
             worker = getattr(self, "settings_audio_worker", None)
             if worker is None:
                 return
-            enabled = not worker.noise[0]
+            enabled = not worker.test_signal[0]
             level = self.capture_level.level()
-            worker.set_noise(enabled, level)
+            worker.set_test_signal(enabled, level)
             self.route_button.setText("Stop test" if enabled else "Test connection")
             self.route_status.setText(
-                "White noise → Send and Loopback output · Uses Output level."
+                "1 kHz sine → Send and Loopback output · Uses Output level."
                 if enabled
                 else "Test stopped · Live input meters."
             )

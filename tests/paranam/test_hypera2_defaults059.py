@@ -23,6 +23,7 @@ def requested_settings():
         "hypernetwork_rate_preset": "a2_updates",
         "hypernetwork_learning_rate": 0.001,
         "hypernetwork_lr_decay": 0.998496613,
+        "hypernetwork_rank": 4,
         "branch_loss_reduction": "sum",
         "snr_weighted_loss_normalization": False,
         "gradient_clipping": True,
@@ -39,7 +40,7 @@ def requested_settings():
     }
 
 
-def test_hypera2_preset_preserves_historical_fields_except_new_normalization_defaults():
+def test_hypera2_preset_uses_current_defaults():
     assert training_preset("HyperA2") == requested_settings()
 
 
@@ -79,6 +80,9 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     }
     workspace.save()
     assert Workspace(workspace.directory).training_options() == legacy
+    workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2
+    workspace.save()
+    assert Workspace(workspace.directory).training_options()["hypernetwork_rank"] == 2
 
 
 def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspace):

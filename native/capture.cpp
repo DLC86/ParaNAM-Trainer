@@ -41,10 +41,11 @@ struct Capture {
     std::atomic<std::size_t> position{0};
     std::atomic<unsigned long> last_block{0};
     std::atomic<bool> monitor{false};
-    std::atomic<float> noise{0};
+    std::atomic<float> test_amplitude{0};
+    std::atomic<double> test_phase_step{0};
     std::atomic<int> channels[4]{{-1}, {-1}, {-1}, {-1}};
     std::atomic<float> peaks[4]{};
-    uint32_t random = 918;
+    double test_phase = 0; // callback-owned
 
     // One writer (stream owner), one reader (callback). Odd generations mark a
     // configuration update in progress; even generations identify PCM packets.
@@ -72,6 +73,7 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 static_assert(std::atomic<unsigned long>::is_always_lock_free);
 static_assert(std::atomic<std::size_t>::is_always_lock_free);
 static_assert(std::atomic<float>::is_always_lock_free);
+static_assert(std::atomic<double>::is_always_lock_free);
 
 void peak(std::atomic<float>& target, float value) {
     float previous = target.load(std::memory_order_relaxed);
@@ -121,7 +123,10 @@ bool process_tone(Capture& c, const float* input, float* output,
 }
 
 void process_idle(Capture& capture, const float* input, float* output, unsigned long frames) {
-    float amplitude = capture.noise.load(std::memory_order_relaxed);
+    float amplitude = capture.test_amplitude.load(std::memory_order_relaxed);
+    const double phase_step = capture.test_phase_step.load(std::memory_order_relaxed);
+    constexpr double tau = 6.2831853071795864769;
+    if (amplitude == 0) capture.test_phase = 0;
     int channels[4];
     for (int i = 0; i < 4; ++i)
         channels[i] = capture.channels[i].load(std::memory_order_relaxed);
@@ -129,13 +134,9 @@ void process_idle(Capture& capture, const float* input, float* output, unsigned 
     float values[4]{};
     for (unsigned long frame = 0; frame < frames; ++frame) {
         if (amplitude != 0) {
-            // Xorshift32 has no state allocation and maps to bounded white noise.
-            auto x = capture.random;
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            capture.random = x;
-            float sample = amplitude * (static_cast<float>(x >> 8) / 8388608.0f - 1.0f);
+            float sample = float(amplitude * std::sin(capture.test_phase));
+            capture.test_phase += phase_step;
+            if (capture.test_phase >= tau) capture.test_phase -= tau;
             for (int i = 2; i < 4; ++i) {
                 if (channels[i] >= 0) {
                     output[channels[i]] = sample;
@@ -158,13 +159,15 @@ PN_EXPORT void* pn_capture_new(int inputs, int outputs, unsigned long block) {
 
 PN_EXPORT void pn_capture_free(Capture* capture) { delete capture; }
 
-PN_EXPORT void pn_capture_idle(Capture* capture, int in, int loop_in, int out, int loop_out) {
+PN_EXPORT void pn_capture_idle(Capture* capture, int in, int loop_in, int out, int loop_out,
+                              double phase_step) {
     int channels[] = {in, loop_in, out, loop_out};
     for (int i = 0; i < 4; ++i) capture->channels[i].store(channels[i], std::memory_order_relaxed);
+    capture->test_phase_step.store(phase_step, std::memory_order_relaxed);
 }
 
-PN_EXPORT void pn_capture_noise(Capture* capture, float amplitude, float* peaks) {
-    capture->noise.store(amplitude, std::memory_order_relaxed);
+PN_EXPORT void pn_capture_idle_levels(Capture* capture, float amplitude, float* peaks) {
+    capture->test_amplitude.store(amplitude, std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i) peaks[i] = capture->peaks[i].exchange(0, std::memory_order_relaxed);
 }
 

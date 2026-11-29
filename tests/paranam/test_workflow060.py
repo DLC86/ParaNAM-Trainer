@@ -166,7 +166,7 @@ def test_settings_callback_handles_unassigned_channels(
 
         def __enter__(self):
             outgoing = np.full((4800, 2), np.nan, np.float32)
-            worker.set_noise(True, -12)
+            worker.set_test_signal(True, -12)
             self.callback(
                 np.full((4800, 2), 0.25, np.float32), outgoing, 4800, None, None
             )

@@ -604,6 +604,12 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     # The initial visit auto-fits after the rows are populated, exactly once.
     window.navigate(4)
     assert window._queue_columns_autosized
+    widths = [table.columnWidth(column) for column in range(table.columnCount())]
+    table.resizeColumnsToContents()
+    padding = table.fontMetrics().horizontalAdvance("    ")
+    assert widths == [
+        table.columnWidth(column) + padding for column in range(table.columnCount())
+    ]
     table.setColumnWidth(0, 237)
     for _ in range(5):
         window.refresh_training()
@@ -621,6 +627,121 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     window.navigate(4)
     assert table.columnWidth(1) == 181
 
+
+def _queue_entries(window, tmp_path, states):
+    entries = [dict(
+        id=str(index), job=str(tmp_path / f"job-{index}"), project=str(tmp_path),
+        name=f"Job {index}", kind="parametric", created_at=0.0, state=state,
+    ) for index, state in enumerate(states)]
+    window.queue_controller.store._edit(lambda saved: saved.extend(entries))
+    return entries
+
+
+def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypatch, request):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    import paranam.queue_ui as ui
+
+    entries = _queue_entries(window, tmp_path, ("queued", "paused", "completed", "running", "failed"))
+    for index, entry in enumerate(entries):
+        path = Path(entry["job"])
+        atomic_write_json(path / "spec.json", {"members": 1, "preferences": {"epochs": 10}})
+        atomic_write_json(path / "resume-0.json", {"completed_epoch": (0, 3, 10, 11, 4)[index]})
+    controller = window.queue_controller
+    controller.active_id = "3"
+    request.addfinalizer(lambda: setattr(controller, "active_id", None))
+    monkeypatch.setattr(controller, "tick", lambda: None)
+    window.show()
+    window.navigate(4)
+    table = window.queue_table
+
+    def click(row, modifier=Qt.KeyboardModifier.NoModifier):
+        table.scrollToItem(table.item(row, 0))
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, modifier,
+                         table.visualItemRect(table.item(row, 0)).center())
+
+    click(0)
+    assert window.export_best_button.isEnabled()
+    click(2, Qt.KeyboardModifier.ShiftModifier)
+    assert window._selected_queue_ids() == ("0", "1", "2")
+    click(4, Qt.KeyboardModifier.ControlModifier)
+    assert window._selected_queue_ids() == ("0", "1", "2", "4")
+    assert window.training_status.isHidden() and window.training_tabs.isHidden()
+    assert all(card.isHidden() for card in window.queue_metric_cards)
+    assert window.train_progress.isHidden() and window.export_status.isHidden()
+    assert not any(button.isEnabled() for button in (
+        window.stop_button, window.retrain_button, window.export_best_button,
+        window.models_button, window.job_up, window.job_down,
+    ))
+    assert all(button.isEnabled() for button in (
+        window.queue_start_button, window.pause_button, window.resume_button, window.remove_job_button,
+    ))
+
+    paused, resumed, started, epochs = [], [], [], []
+    monkeypatch.setattr(controller, "pause", paused.append)
+    monkeypatch.setattr(controller.store, "prepare_resume", resumed.append)
+    monkeypatch.setattr(controller, "start", lambda **options: started.append(options))
+    monkeypatch.setattr(controller.store, "set_total_epochs", lambda *args: epochs.append(args))
+    window.pause_training()
+    window.resume_training()
+    assert paused == ["0"]
+    assert resumed == ["1", "4"]
+    assert started == [{"resume_paused": False}]
+
+    class Menu:
+        def __init__(self, parent):
+            self.actions = []
+
+        def addAction(self, label):
+            action = type("Action", (), {"label": label, "setEnabled": lambda *args: None})()
+            self.actions.append(action)
+            return action
+
+        def exec(self, point):
+            assert [action.label for action in self.actions] == ["Change total epochs…"]
+            return self.actions[0]
+
+    monkeypatch.setattr(ui, "QMenu", Menu)
+    monkeypatch.setattr(ui.QInputDialog, "getInt", lambda *args: (4, True))
+    window.show_queue_context_menu(table.visualItemRect(table.item(4, 0)).center())
+    assert epochs == [("0", 4), ("1", 4), ("4", 4)]
+    assert window._selected_queue_ids() == ("0", "1", "2", "4")
+
+
+@pytest.mark.parametrize("rows", [(32,), (32, 33)])
+def test_queue_removal_keeps_scroll_position(window, tmp_path, monkeypatch, rows, request):
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtWidgets import QMessageBox
+    import paranam.queue_ui as ui
+
+    _queue_entries(window, tmp_path, ["running", *(["queued"] * 49)])
+    controller = window.queue_controller
+    controller.active_id = "0"
+    request.addfinalizer(lambda: setattr(controller, "active_id", None))
+    monkeypatch.setattr(controller, "tick", lambda: None)
+    window.show()
+    window.navigate(4)
+    table = window.queue_table
+    table.clearSelection()
+    for row in rows:
+        table.selectionModel().select(table.model().index(row, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    table.scrollToItem(table.item(rows[0], 0))
+    before = table.verticalScrollBar().value()
+    assert before > 0
+
+    class Confirm(QMessageBox):
+        def exec(self):
+            self._choose = next(b for b in self.buttons() if b.text() == "Remove from queue only")
+
+        def clickedButton(self):
+            return self._choose
+
+    monkeypatch.setattr(ui, "QMessageBox", Confirm)
+    window.remove_job()
+    assert all(controller.store.get(str(row)) is None for row in rows)
+    assert controller.store.get("0")["state"] == "running"
+    assert table.verticalScrollBar().value() == before
 
 
 def test_completed_training_can_extend_epoch_target_without_new_instance(workspace, tmp_path):

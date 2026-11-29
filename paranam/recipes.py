@@ -9,6 +9,7 @@ from nam.models.losses import DEFAULT_RMS_LEVEL_WEIGHT, DEFAULT_SEGMENT_ESR_MIN_
 PRESET_SOURCE = "https://github.com/phillipmself/neural-amp-modeler-parametric/tree/a3684411076be69dab53505df14922487697f2cf"
 
 FILM_PRESETS = {"FiLMA2 Neural": "neural", "FiLMA2 Linear": "linear"}
+DEFAULT_HYPERNETWORK_RANK = 4
 
 DATASET_RATE_PRESETS = ("a2_dataset", "a2_dataset_sqrt")
 CONTROL_RATE_PRESETS = ("a2_updates", "a2_controls", "a2_slow")
@@ -48,7 +49,7 @@ def training_preset(name):
         hypernetwork_lr_decay=0.95 if film else (0.998496613 if hyper_a2 else 0.994),
         hypernetwork_recipe=name,
         hypernetwork_mode="low_rank",
-        hypernetwork_rank=2,
+        hypernetwork_rank=DEFAULT_HYPERNETWORK_RANK,
         condition_dilated_convolutions=False,
         branch_loss_reduction="sum" if hyper_a2 else "mean",
         optimizer="Adam" if hyper_a2 else "AdamW",

@@ -1511,7 +1511,9 @@ class WizardWindow(
         advanced_form.addRow("Hypernetwork weight mode", weight_mode)
         rank = QSpinBox()
         rank.setRange(1, 8)
-        rank.setValue(2)
+        from .recipes import DEFAULT_HYPERNETWORK_RANK
+
+        rank.setValue(DEFAULT_HYPERNETWORK_RANK)
         rank.setMinimumWidth(100)
         rank.setToolTip(
             "Rank of generated matrix deltas, from 1 to 8. Effective rank is also limited by each matrix's dimensions."
@@ -1618,7 +1620,7 @@ class WizardWindow(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.queue_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
+            QAbstractItemView.SelectionMode.ExtendedSelection
         )
         self.queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.queue_table.setItemDelegate(PreserveSelectionTextDelegate(self.queue_table))
@@ -1671,6 +1673,7 @@ class WizardWindow(
         layout.addWidget(self.training_status)
         grid = QGridLayout()
         self.metrics = {}
+        self.queue_metric_cards = []
         for index, (name, text) in enumerate(
             (
                 ("epoch", "EPOCH"),
@@ -1687,6 +1690,7 @@ class WizardWindow(
             metric.setStyleSheet("font-size: 22px;")
             metric_layout.addWidget(metric)
             self.metrics[name] = metric
+            self.queue_metric_cards.append(frame)
             grid.addWidget(frame, 0, index)
         layout.addLayout(grid)
         self.train_progress = QProgressBar()
@@ -2041,6 +2045,11 @@ class WizardWindow(
             self._queue_columns_autosized = True
             self.refresh_queue()
             self.queue_table.resizeColumnsToContents()
+            padding = self.queue_table.fontMetrics().horizontalAdvance("    ")
+            for column in range(self.queue_table.columnCount()):
+                self.queue_table.setColumnWidth(
+                    column, self.queue_table.columnWidth(column) + padding
+                )
         if index == 6:
             self._sync_settings_audio(retry=True)
         self.project_label.setVisible(index not in (6, 7))
@@ -2511,7 +2520,7 @@ class WizardWindow(
             self._refresh_play_calibration()
             worker = getattr(self, "settings_audio_worker", None)
             if worker is not None:
-                worker.set_noise(worker.noise[0], level)
+                worker.set_test_signal(worker.test_signal[0], level)
         except ValueError as error:
             self.notify_error(error)
 
@@ -4242,14 +4251,22 @@ class WizardWindow(
             self.gpu_setup_button.setVisible(not ready())
 
     def export_best_model(self):
+        entry = self.queue_controller.store.get(self.selected_job_id) if self.selected_job_id else None
         if (
             not self.job
-            or not self.selected_job_id
+            or entry is None
+            or len(self._selected_queue_ids()) > 1
             or getattr(self, "export_worker", None)
         ):
             return
         spec = read_json(self.job / "spec.json")
         extension = training.intermediate_export_extension(spec)
+        if extension == ".pnam" and entry["state"] == "queued":
+            progress = training.job_progress(self.job)
+            member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
+            if not (self.job / f"resume-{member}.ckpt").is_file():
+                self.notify_error("No completed validation epoch is available to export yet.")
+                return
         title = "Export best PNAM" if extension == ".pnam" else "Export best NAM"
         file_filter = (
             "Parametric NAM model (*.pnam)"

@@ -2,12 +2,15 @@
 
 import ctypes as ct
 import functools
+import math
 from pathlib import Path
 import sys
 
 import numpy as np
 
 from .audio import AudioDeviceError, AudioDropoutError
+
+TEST_CONNECTION_HZ = 1000.0
 
 
 class BlockTime(ct.Structure):
@@ -37,8 +40,8 @@ def capture_runtime():
     for name, result, args in (
         ("new", handle, (integer, integer, block)),
         ("free", None, (handle,)),
-        ("idle", None, (handle, integer, integer, integer, integer)),
-        ("noise", None, (handle, ct.c_float, ct.POINTER(ct.c_float))),
+        ("idle", None, (handle, integer, integer, integer, integer, ct.c_double)),
+        ("idle_levels", None, (handle, ct.c_float, ct.POINTER(ct.c_float))),
         ("tone", ct.c_uint, (handle, integer, integer, ct.c_float, ct.c_float, ct.c_float)),
         ("tone_read", count, (handle, ct.c_uint, ct.POINTER(ct.c_float), count,
                               ct.POINTER(integer), ct.POINTER(integer))),
@@ -105,14 +108,16 @@ class NativeDuplex:
         self.buffers = None
 
     def configure_idle(self, settings):
-        self.runtime.pn_capture_idle(self.handle, *(
+        channels = tuple(
             _channel(settings, key) for key in (
                 "input_channel", "loopback_input_channel", "output_channel", "loopback_output_channel",
             )
-        ))
+        )
+        phase_step = math.tau * TEST_CONNECTION_HZ / settings["sample_rate"]
+        self.runtime.pn_capture_idle(self.handle, *channels, phase_step)
 
     def idle_levels(self, amplitude):
-        self.runtime.pn_capture_noise(self.handle, amplitude, self._peaks)
+        self.runtime.pn_capture_idle_levels(self.handle, amplitude, self._peaks)
         main, loop, send, loop_send = self._peaks
         return send, main, loop_send, loop
 

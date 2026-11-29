@@ -98,13 +98,13 @@ class QueueController(QObject):
         self.changed.emit()
         self.tick()
 
-    def start(self):
+    def start(self, *, resume_paused=True):
         from .recovery import require_resolved
 
         require_resolved(self.store.path)
         if self.paused_queue_id:
             entry = self.store.get(self.paused_queue_id)
-            if entry and entry["state"] in ("paused", "interrupted", "failed"):
+            if resume_paused and entry and entry["state"] in ("paused", "interrupted", "failed"):
                 self.store.prepare_resume(entry["id"])
                 self.store.prioritize(entry["id"])
             self.paused_queue_id = None

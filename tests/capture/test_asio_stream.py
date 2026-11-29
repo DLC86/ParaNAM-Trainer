@@ -124,6 +124,7 @@ def test_native_callback_transfers_and_monitors_samples_without_a_python_callbac
         native.configure_idle(options)
         assert native.idle_levels(0.1) == (0.0, 0.0, 0.0, 0.0)
         assert callback() == 0
+        np.testing.assert_allclose(outputs[:, 6], 0.1 * np.sin(np.arange(4) * np.pi / 24))
         levels = native.idle_levels(0)
         assert levels[1] == 6 and levels[3] == 7
         assert 0 < levels[0] == levels[2] <= 0.1

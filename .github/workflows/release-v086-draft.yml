@@ -127,6 +127,8 @@ jobs:
           python tests/run_pytest_isolated.py tests/paranam/test_calibration.py::test_calibration_dialog_prefills_and_scales_the_last_measured_voltage -q -o addopts= --basetemp .test-temp
           python tests/run_pytest_isolated.py tests/paranam/test_workflow056.py::test_interface_routes_survive_disconnect_other_device_and_new_indices -q -o addopts= --basetemp .test-temp
           python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_retrain_restores_original_job_plan_into_independent_editable_copy -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_multiselection_actions_and_epoch_menu -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_removal_keeps_scroll_position -q -o addopts= --basetemp .test-temp
           python -m pytest -q -o addopts= --basetemp .test-temp tests/paranam/test_queue.py::test_delete_training_data_preserves_models_and_prunes_only_unused_audio tests/paranam/test_queue.py::test_clear_cache_removes_unused_retrain_and_removed_jobs
       - name: Freeze application and package installer
         run: python packaging/build.py --flavor ${{ matrix.flavor }}

@@ -52,7 +52,7 @@ def window(qapp, monkeypatch, tmp_path):
         def __init__(self, device, audio, rate, parent):
             super().__init__(parent)
             self.device, self.audio, self.rate = device, audio, rate
-            self.noise = (False, 0.0)
+            self.test_signal = (False, 0.0)
             self.stopped = False
 
         def start(self):
@@ -61,12 +61,12 @@ def window(qapp, monkeypatch, tmp_path):
         def idle_callback(self):
             return (lambda *_: None), []
 
-        def set_noise(self, enabled, level):
-            self.noise = (enabled, level)
+        def set_test_signal(self, enabled, level):
+            self.test_signal = (enabled, level)
 
         def stop(self):
             self.stopped = True
-            self.noise = (False, 0.0)
+            self.test_signal = (False, 0.0)
 
         def wait(self, timeout):
             return True
