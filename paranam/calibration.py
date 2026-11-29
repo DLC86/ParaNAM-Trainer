@@ -8,14 +8,14 @@ from collections import deque
 import numpy as np
 from .numeric import DecimalSpinBox as QDoubleSpinBox
 
-from PySide6.QtCore import QSignalBlocker, QThread, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, Signal
+from PySide6.QtGui import QValidator
 from PySide6.QtWidgets import (
     QDialog,
     QVBoxLayout,
     QFormLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QPushButton,
     QCheckBox,
     QComboBox,
@@ -82,35 +82,49 @@ def measure_sine(samples, rate, frequency):
     )
 
 
-class OutputLevelEdit(QLineEdit):
+class OutputLevelEdit(QDoubleSpinBox):
+    _MUTE = -1000.0  # Below the representable gain of the float32 audio path.
+
     def __init__(self, level=0.0, parent=None):
         super().__init__(parent)
-        unit = QLabel("dBFS", self)
-        unit.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 8, 0)
-        layout.addStretch()
-        layout.addWidget(unit)
-        self.setTextMargins(0, 0, unit.sizeHint().width() + 4, 0)
+        self.setDecimals(3)
+        self.setRange(self._MUTE, 0.0)
+        self.setSingleStep(1.0)
+        self.setSuffix(" dBFS")
+        self.setSpecialValueText("-inf dBFS")
+        self.setKeyboardTracking(False)
         self.set_level(level)
+        self.valueChanged.connect(self._commit_level)
         self.setToolTip(
             "Peak output level in dBFS: 0 or a negative value; -inf mutes the output."
         )
 
     def set_level(self, level):
-        self.setText("-inf" if level is None else f"{level:g}")
+        gain_from_dbfs(level)
+        # Loading older settings can have more precision than the displayed value.
+        self._level = level
+        with QSignalBlocker(self):
+            self.setValue(self._MUTE if level is None else level)
 
     def level(self):
-        text = self.text().strip().lower().removesuffix("dbfs").strip()
-        text = text.replace(",", ".").replace("−", "-")
-        if text in ("-inf", "-infinity", "-∞"):
-            return None
-        try:
-            level = float(text)
-        except ValueError:
-            raise ValueError("Enter an output level such as 0, -12.5 or -inf.")
-        gain_from_dbfs(level)
-        return level
+        return self._level
+
+    def _commit_level(self, value):
+        self._level = None if value == self._MUTE else value
+
+    def validate(self, text, position):
+        value = text.strip().lower().removesuffix("dbfs").strip().replace("−", "-")
+        if value in ("-inf", "-infinity", "-∞"):
+            return QValidator.State.Acceptable, text, position
+        if value.startswith("-i") and "-infinity".startswith(value):
+            return QValidator.State.Intermediate, text, position
+        return super().validate(text.replace("−", "-"), position)
+
+    def valueFromText(self, text):
+        value = text.strip().lower().removesuffix("dbfs").strip().replace("−", "-")
+        if value in ("-inf", "-infinity", "-∞"):
+            return self._MUTE
+        return super().valueFromText(text.replace("−", "-"))
 
 
 class ToneWorker(QThread):
@@ -345,7 +359,7 @@ class LevelCalibrationDialog(QDialog):
         close.clicked.connect(self.reject)
         outer.addWidget(close)
         self.frequency.valueChanged.connect(self.update_tone)
-        self.level.editingFinished.connect(self.update_tone)
+        self.level.valueChanged.connect(self.update_tone)
         self.volts.valueChanged.connect(self.invalidate_voltage)
         self.direct.toggled.connect(self.update_return)
         self.measure_input.currentIndexChanged.connect(self.change_measurement_input)

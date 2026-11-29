@@ -421,6 +421,30 @@ def test_weight_generation_and_loss_controls_are_independent(
         )
 
 
+@pytest.mark.parametrize("kind", ["static", "parametric"])
+def test_reset_advanced_settings_matches_a_new_project(window, workspace, tmp_path, kind):
+    fresh = Workspace.create(tmp_path / "Fresh defaults", "Fresh defaults")
+    window._attach(workspace)
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData(kind))
+    window.batch_size.setValue(3)
+    window.epochs.setValue(42)
+    window.advanced_fields["ny"].setValue(570)
+    window.advanced_fields["weight_decay"].setValue(0.023)
+    other = "parametric" if kind == "static" else "static"
+    previous_other = workspace.training_options(other)
+    assert workspace.training_options(kind) != fresh.training_options(kind)
+
+    window.reset_advanced_button.click()
+
+    restored = Workspace(workspace.directory)
+    assert restored.training_options(kind) == fresh.training_options(kind)
+    assert restored.training_options(other) == previous_other
+    batch_key = "static_batch_size" if kind == "static" else "batch_size"
+    assert restored.preferences[batch_key] == window.batch_size.value() == fresh.preferences[batch_key]
+    assert window.epochs.value() == restored.preferences["epochs"] == 42
+    assert window.advanced_fields["ny"].value() == 8192
+
+
 def test_generation_controls_persist_and_presets_reset_visible_values(
     window, workspace
 ):

@@ -77,19 +77,29 @@ def test_tone_send_and_return_share_capture_attenuation(qapp):
 
 
 def test_level_edit_supports_silence_and_rejects_amplification(qapp):
-    from PySide6.QtWidgets import QLabel
+    from PySide6.QtCore import QLocale
+    from PySide6.QtGui import QValidator
 
     edit = OutputLevelEdit()
-    assert [label.text() for label in edit.findChildren(QLabel)] == ["dBFS"]
+    edit.setLocale(QLocale("it_IT"))
     assert edit.level() == 0.0
-    edit.setText("-12,345 dBFS")
+    assert edit.text() == "0,000 dBFS"
+    edit.set_level(-6.0001)
+    assert edit.text() == "-6,000 dBFS"
+    assert edit.level() == -6.0001
+    for text in ("-12,345 dBFS", "-12.345 dBFS"):
+        edit.lineEdit().setText(text)
+        edit.interpretText()
+        assert edit.level() == -12.345
+    edit.stepUp()
+    assert edit.text() == "-11,345 dBFS"
+    edit.stepDown()
     assert edit.level() == -12.345
-    edit.setText("-inf")
+    edit.lineEdit().setText("-inf")
+    edit.interpretText()
     assert edit.level() is None and gain_from_dbfs(edit.level()) == 0.0
     for invalid in ("1", "nan", "inf", "abc"):
-        edit.setText(invalid)
-        with pytest.raises(ValueError):
-            edit.level()
+        assert edit.validate(invalid, len(invalid))[0] != QValidator.State.Acceptable
 
 
 def test_capture_level_scales_send_and_preserves_last_voltage(window, workspace):
@@ -99,6 +109,10 @@ def test_capture_level_scales_send_and_preserves_last_voltage(window, workspace)
     window._apply_level_calibration(window.output_calibration, window.output_dbu, 6)
     window.apply_instrument_calibration(3)
     window._set_capture_level(-6.0)
+    window.capture_level.stepDown()
+    assert window.input_dbu.value() == 8.0
+    assert window.last_setup()["send_voltage_rms"] == pytest.approx(voltage * 10 ** (-7 / 20))
+    window.capture_level.stepUp()
 
     assert window.input_calibration.isChecked()
     assert window.input_dbu.value() == 9.0

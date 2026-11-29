@@ -546,6 +546,26 @@ def test_pause_queue_prevents_successors_and_resumes_current_first(
     ] == [e["id"] for e in entries]
 
 
+def test_new_project_defaults_timing_off_after_opening_a_project_with_it_on(
+    window, workspace, tmp_path, monkeypatch
+):
+    from paranam import wizard
+    from nam.capture.project import load_project
+
+    workspace.project.audio.verify_asio_timing = True
+    workspace.save()
+    window._attach(workspace)
+    assert window.verify_asio_timing.isChecked()
+    monkeypatch.setattr(wizard.QInputDialog, "getText", lambda *args: ("Fresh capture", True))
+    monkeypatch.setattr(window, "choose_directory", lambda *args: str(tmp_path))
+
+    window.new_project()
+
+    assert not window.verify_asio_timing.isChecked()
+    assert not load_project(tmp_path / "Fresh capture").audio.verify_asio_timing
+    assert load_project(workspace.directory).audio.verify_asio_timing
+
+
 def test_capture_options_update_the_reserved_session_without_navigation(window, workspace):
     from nam.capture.project import load_project
 

@@ -60,6 +60,21 @@ def recommended_epochs(kind: str, input_mode: str) -> int:
     return 100
 
 
+def new_project_training_defaults(kind):
+    """Return the batch size and advanced settings for a fresh project."""
+    if kind == "static":
+        return DEFAULTS["static_batch_size"], {"cudnn_benchmark": False, "ny": 8192}
+    from .recipes import preset_batch_size, training_preset
+
+    return preset_batch_size("HyperA2"), dict(
+        training_preset("HyperA2"),
+        waveform_loss="dual_file_esr",
+        dual_pre_emphasis=0.0,
+        dual_floor_db=40.0,
+        weight_decay=0.0,
+    )
+
+
 def read_json(path: Path, default=None, *, tolerate_corrupt=False):
     path = Path(path)
     for attempt in range(10):
@@ -293,14 +308,14 @@ class Workspace:
         project.train_input = "input_trunc.wav"
         save_project(project, directory)
         workspace = cls(directory)
-        from .recipes import training_preset, preset_batch_size
-
         from nam.capture.params import capture_recommendations
 
         suggested_train, suggested_val, _ = capture_recommendations(
             controls, include_default_as_additional_capture=True,
             lhs_method="sobol",
         )
+        batch_size, advanced_parametric = new_project_training_defaults("parametric")
+        static_batch_size, advanced_static = new_project_training_defaults("static")
         workspace.preferences.update(
             n_train=suggested_train,
             n_validation=suggested_val,
@@ -308,15 +323,10 @@ class Workspace:
             epochs=100,
             parametric_epochs=100,
             static_epochs=recommended_epochs("static", "standard"),
-            batch_size=preset_batch_size("HyperA2"),
-            advanced_static={"cudnn_benchmark": False},
-            advanced_parametric=dict(
-                training_preset("HyperA2"),
-                waveform_loss="dual_file_esr",
-                dual_pre_emphasis=0.0,
-                dual_floor_db=40.0,
-                weight_decay=0.0,
-            ),
+            batch_size=batch_size,
+            static_batch_size=static_batch_size,
+            advanced_static=advanced_static,
+            advanced_parametric=advanced_parametric,
         )
         workspace.save()
         return workspace

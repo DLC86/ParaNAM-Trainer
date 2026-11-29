@@ -764,7 +764,7 @@ class WizardWindow(
         form.addRow(self.instrument_calibration, self.instrument_dbu)
         self.instrument_calibration.toggled.connect(self.save_instrument_calibration)
         self.instrument_dbu.valueChanged.connect(self.save_instrument_calibration)
-        self.capture_level.editingFinished.connect(self.save_capture_level)
+        self.capture_level.valueChanged.connect(self.save_capture_level)
         form.addRow("Output level", self.capture_level)
         box.addWidget(button("Calibrate send and return…", self.calibrate_levels))
         box.addWidget(
@@ -1559,6 +1559,8 @@ class WizardWindow(
             if isinstance(field, (QSpinBox, QDoubleSpinBox)):
                 field.valueChanged.connect(self.save_training_numeric_preferences)
         rank.valueChanged.connect(lambda *_: self.refresh_hypernetwork_controls())
+        self.reset_advanced_button = button("Reset to default", self.reset_advanced_options)
+        advanced_form.addRow(self.reset_advanced_button)
         box.addWidget(self.advanced_panel)
         self.advanced_panel.hide()
         self.advanced_toggle.toggled.connect(self.advanced_panel.setVisible)
@@ -1990,6 +1992,21 @@ class WizardWindow(
         self.load_advanced_options("parametric")
         self.save_preferences()
 
+    def reset_advanced_options(self):
+        if not self.workspace or self.busy():
+            return
+        from .workspace import new_project_training_defaults
+
+        prefs = self.workspace.preferences
+        kind = prefs["capture_type"]
+        batch_size, options = new_project_training_defaults(kind)
+        prefs["advanced_" + kind] = options
+        prefs["static_batch_size" if kind == "static" else "batch_size"] = batch_size
+        with QSignalBlocker(self.batch_size):
+            self.batch_size.setValue(batch_size)
+        self.load_advanced_options(kind)
+        self.workspace.save()
+
     def busy(self):
         return self.worker is not None or getattr(
             self, "play_worker", None
@@ -2101,7 +2118,9 @@ class WizardWindow(
         safe_name = re.sub(r"[^\w .-]", "_", name).strip(" .") or "ParaNAM Project"
         try:
             directory = Path(parent) / safe_name
-            workspace = Workspace.create(directory, name.strip(), self.audio_settings())
+            audio = self.audio_settings()
+            audio.verify_asio_timing = AudioSettingsModel().verify_asio_timing
+            workspace = Workspace.create(directory, name.strip(), audio)
             self._attach(workspace, use_last_setup=True)
             self.navigate(1)
         except Exception as error:
