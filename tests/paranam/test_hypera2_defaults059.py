@@ -106,7 +106,7 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
         activation="LeakyReLU",
         selector={"exclude_suffixes": ["_conv.weight"]},
         mode="low_rank",
-        rank=2,
+        rank=4,
     )
     assert spec["model"]["optimizer"] == {
         "class": "Adam",
