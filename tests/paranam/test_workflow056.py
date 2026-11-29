@@ -70,8 +70,8 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     window.refresh_devices()
     assert window.device.currentData() is None
     window.device.setCurrentIndex(
-        0
-    )  # Selecting the fallback is an explicit user choice.
+        1
+    )  # Selecting Interface B, after None, is an explicit user choice.
     window.input_channel.setCurrentIndex(window.input_channel.findData(3))
     window.buffer.setCurrentIndex(window.buffer.findData(128))
     available.clear()
@@ -93,7 +93,7 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     assert window.buffer.currentData() == 512
     assert window._playback_blocksize == 64
     assert not window.loop_enabled.isChecked()
-    window.device.setCurrentIndex(1)
+    window.device.setCurrentIndex(2)
     assert window.input_channel.currentData() == 3
     assert window.buffer.currentData() == 128
     window.settings.sync()
