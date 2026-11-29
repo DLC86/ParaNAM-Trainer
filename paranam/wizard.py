@@ -102,6 +102,8 @@ from .ui_widgets import (
     CaptureTable, PreserveSelectionTextDelegate, RecentProjectDelegate, navigation_icon
 )
 
+RECENT_PROJECT_LIMIT = 100
+
 
 def label(text, style=None):
     widget = QLabel(text)
@@ -549,7 +551,7 @@ class WizardWindow(
                 paths = [paths] if isinstance(paths, str) else paths
                 if not duplicate:
                     paths = [p for p in paths if Path(p).resolve() != source]
-                self.settings.setValue("recent", [str(target), *paths][:12])
+                self.settings.setValue("recent", [str(target), *paths][:RECENT_PROJECT_LIMIT])
                 if current and not duplicate:
                     self._attach(run_calculation(self, lambda: Workspace(target)))
                 else:
@@ -2086,7 +2088,7 @@ class WizardWindow(
         paths = self.settings.value("recent", [])
         if isinstance(paths, str):
             paths = [paths]
-        for value in paths:
+        for value in paths[:RECENT_PROJECT_LIMIT]:
             path = Path(value)
             metadata = (
                 read_json(path / "capture_project.json", {}, tolerate_corrupt=True)
@@ -2165,11 +2167,9 @@ class WizardWindow(
             paths = self.settings.value("recent", [])
             if isinstance(paths, str):
                 paths = [paths]
-            self.settings.setValue(
-                "recent",
-                [str(workspace.directory)]
-                + [p for p in paths if p != str(workspace.directory)][:11],
-            )
+            current = str(workspace.directory)
+            recent = [current, *(path for path in paths if path != current)]
+            self.settings.setValue("recent", recent[:RECENT_PROJECT_LIMIT])
             self._refresh_recent()
         self._loading = True
         try:
