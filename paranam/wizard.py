@@ -191,6 +191,7 @@ class WizardWindow(
         self.session = None
         self._capture_recorder = SounddeviceRecorder()
         self._audio_hold_key = None
+        self._audio_disabled = False
         self.worker = None
         self._pending_capture_metadata = None
         self._capture_monitor_dirty = False
@@ -2290,9 +2291,11 @@ class WizardWindow(
         except Exception:
             pass  # A temporary driver error must not replace the saved interface.
 
-    def _device_changed(self, *_):
+    def _device_changed(self, *selection):
         if self._loading:
             return
+        if selection:
+            self._audio_disabled = bool(self.device.currentData(Qt.ItemDataRole.UserRole + 1))
         self.close_audio()
         info = self.device.currentData()
         self._play_model_options_loaded = False
@@ -2301,7 +2304,7 @@ class WizardWindow(
         self.asio_settings_button.setVisible(info is not None and info.host_api == "ASIO")
 
     def audio_interface_disabled(self):
-        return bool(self.device.currentData(Qt.ItemDataRole.UserRole + 1))
+        return self._audio_disabled
 
     def _populate_audio_controls(self, info):
         if info:

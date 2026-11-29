@@ -222,7 +222,8 @@ class UIPreferences:
         try:
             audio = AudioSettingsModel(**setup["audio"])
             matched = False
-            if setup.get("audio_disabled"):
+            self._audio_disabled = setup.get("audio_disabled", False)
+            if self._audio_disabled:
                 self.device.setCurrentIndex(0)
                 matched = True
             for index in range(self.device.count()):

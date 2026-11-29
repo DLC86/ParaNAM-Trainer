@@ -82,7 +82,7 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     window.refresh_devices()
     assert window.device.currentData().name == "Interface B"
     assert window.input_channel.currentData() == 3
-    window.device.setCurrentIndex(0)
+    window.device.setCurrentIndex(1)
     assert window.input_channel.currentData() == 5
     assert window.output_channel.currentData() == 6
     assert window.loop_input.currentData() == 7
@@ -101,7 +101,7 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     try:
         assert restarted.input_channel.currentData() == 3
         assert restarted.buffer.currentData() == 128
-        restarted.device.setCurrentIndex(0)
+        restarted.device.setCurrentIndex(1)
         assert restarted.input_channel.currentData() == 5
         assert restarted.output_channel.currentData() == 6
         assert restarted.buffer.currentData() == 512
