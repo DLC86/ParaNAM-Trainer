@@ -92,6 +92,27 @@ def test_settings_driver_error_is_not_retried_by_timer(window, monkeypatch, qapp
     assert window.settings_audio_worker is not None
 
 
+def test_device_is_held_across_pages_and_none_is_remembered(window, monkeypatch, qapp):
+    select_device(window, monkeypatch)
+    recorder = window._capture_recorder
+    calls = []
+    monkeypatch.setattr(recorder, "reserve", lambda **kwargs: calls.append("open"))
+    monkeypatch.setattr(recorder, "close", lambda: calls.append("close"))
+    window.show()
+    qapp.processEvents()
+    assert calls == ["open"]
+    window.navigate(6)
+    window.navigate(0)
+    window.navigate(4)
+    assert "close" not in calls
+    window.device.setCurrentIndex(0)
+    assert window.device.currentText() == "None"
+    assert calls[-1] == "close"
+    window.refresh_devices()
+    assert window.audio_interface_disabled()
+    assert window.last_setup()["audio_disabled"]
+
+
 def test_route_changes_close_old_stream_and_ignore_retired_signals(
     window, monkeypatch, qapp
 ):

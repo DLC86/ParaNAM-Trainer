@@ -1734,15 +1734,17 @@ def test_clipped_loopback_is_rejected_before_capture_is_saved(tmp_path):
     assert not (project_dir / entry.y_path).exists()
 
 
-def test_coreaudio_parametric_rejects_mid_program_shift_with_stable_ends(tmp_path):
+@_pytest.mark.parametrize("capture_type", ["static", "parametric"])
+def test_coreaudio_rejects_mid_program_shift_with_stable_ends(tmp_path, capture_type):
     from nam.capture.audio import AudioDeviceError
 
     project_dir = _make_project_dir(tmp_path)
     x = _np.random.default_rng(42).normal(0, 0.04, 5 * _RATE).astype(_np.float32)
     _np_to_wav(x, project_dir / "input_train.wav", rate=_RATE)
     project = _load_project(project_dir)
-    project.capture_type = "parametric"
+    project.capture_type = capture_type
     project.audio.host_api = "Core Audio"
+    project.audio.verify_asio_timing = False
     _enable_loopback(project)
 
     class ShiftedLoopback(_FakeRecorder):

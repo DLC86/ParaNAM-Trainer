@@ -748,7 +748,7 @@ class CaptureSession:
             monitor_output_right=right,
         )
 
-    def reserve_audio(self, on_error):
+    def reserve_audio(self, on_error, *, device_index=None):
         """Keep the capture recorder open and silent between takes."""
         audio = self.project.audio
         self._recorder.reserve(
@@ -766,7 +766,10 @@ class CaptureSession:
             **self._monitor_settings(),
             blocksize=audio.blocksize,
             latency=audio.latency,
-            **self._resolve_devices(),
+            **(
+                self._resolve_devices() if device_index is None
+                else dict(input_device=device_index, output_device=device_index)
+            ),
         )
 
     def load_inputs(self) -> int:
@@ -1320,6 +1323,7 @@ class CaptureSession:
             or qa.clock_drift_samples is None
             or abs(qa.clock_drift_samples) >= drift_limit - 1e-9
         ):
+            self._use_local_capture_path(entry)
             self._write_raw_recordings(
                 entry,
                 main,
@@ -1363,20 +1367,19 @@ class CaptureSession:
 
         audio = self.project.audio
         if (
-            self.project.capture_type == "parametric"
-            and audio.host_api is not None
+            audio.host_api is not None
             and loopback is not None
             and loopback_playback is not None
             and latency.peak_delay is not None
-            and (audio.host_api != "ASIO" or not audio.verify_asio_timing)
+            and not audio.verify_asio_timing
         ):
-            # ASIO verification already checks the program against a broadband probe.
-            # Other drivers can use the preamble from this take as their reference.
+            # With extra probes disabled, use this take's preamble as the reference.
             _check_loopback_program(
                 loopback_playback, loopback, sample_rate,
                 preamble.n_samples, latency.peak_delay, cancel,
             )
 
+        self._use_local_capture_path(entry)
         self._write_raw_recordings(
             entry,
             main,
@@ -1455,6 +1458,7 @@ class CaptureSession:
         backup = root / "history" / ("wav-import-" + str(_time.time_ns()))
         stale = []
         for entry in group.values():
+            self._use_local_capture_path(entry)
             target = root / entry.y_path
             if not target.resolve().is_relative_to(root):
                 raise CaptureSessionError("Capture path is outside the project")
@@ -1831,6 +1835,25 @@ class CaptureSession:
         self, entry: _CaptureEntryModel, y: _np.ndarray, sample_rate: int
     ) -> None:
         self._write_wav(self.project_dir / entry.y_path, y, sample_rate)
+
+    def _use_local_capture_path(self, entry):
+        """Record over project-owned paths only; Retrain may reference frozen audio."""
+        stored = _Path(entry.y_path)
+        root = self.project_dir.resolve()
+        if not stored.is_absolute():
+            if not (root / stored).resolve().is_relative_to(root):
+                raise CaptureSessionError("Capture path is outside the project")
+            return
+        path = _Path("captures") / stored.name
+        stem = path.stem
+        suffix = 1
+        occupied = {row.y_path for row in self.project.entries if row is not entry}
+        while path.as_posix() in occupied or (root / path).exists():
+            path = path.with_stem(f"{stem}-take{suffix}")
+            suffix += 1
+        if not (root / path).resolve().is_relative_to(root):
+            raise CaptureSessionError("Capture path is outside the project")
+        entry.y_path = path.as_posix()
 
     @staticmethod
     def _write_wav(path: _Path, y: _np.ndarray, sample_rate: int) -> None:

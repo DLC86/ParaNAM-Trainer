@@ -22,7 +22,7 @@ def test_stable_loopback_is_accepted_despite_level_changes(signal):
     assert check_timing(signal, recorded, rate, delay, reference) >= 3
 
 
-@pytest.mark.parametrize("jump", [7, 8, -7])
+@pytest.mark.parametrize("jump", [7, 8, -7, 144, -144])
 def test_mid_capture_timing_change_is_refused(signal, jump):
     rate, delay = 48000, 450
     original = np.concatenate((np.zeros(delay), signal))[: len(signal)]
@@ -31,8 +31,17 @@ def test_mid_capture_timing_change_is_refused(signal, jump):
     start = 2 * rate
     indices = np.arange(start, len(signal)) + jump
     recorded[start:] = original[np.clip(indices, 0, len(signal) - 1)]
-    with pytest.raises(AudioDeviceError, match="timing changed"):
+    with pytest.raises(AudioDeviceError, match="timing (changed|could not be verified)"):
         check_timing(signal, recorded, rate, delay, reference)
+
+
+def test_mid_capture_jump_detected_even_when_markers_agree(signal):
+    rate = 48000
+    reference = transfer(signal[:rate], signal[:rate], rate)
+    recorded = signal.copy()
+    recorded[rate:3 * rate] = signal[rate + 144:3 * rate + 144]
+    with pytest.raises(AudioDeviceError, match="timing (changed|could not be verified)"):
+        check_timing(signal, recorded, rate, 0, reference)
 
 
 def test_missing_loopback_is_not_silently_accepted(signal):
@@ -299,7 +308,7 @@ def test_initially_stable_measurements_do_not_skip_startup_observation(
 
     monkeypatch.setattr(obj, "_probe", probe)
     obj._stabilize(None)
-    assert count[0] == 9
+    assert count[0] == 14
     assert obj.reference[0] == 443
 
 
@@ -326,6 +335,51 @@ def test_program_timing_check_can_be_cancelled(signal):
     reference = transfer(signal[:48000], signal[:48000], 48000)
     with pytest.raises(CaptureCancelled):
         check_timing(signal, signal, 48000, 0, reference, cancel=lambda: True)
+
+
+@pytest.mark.parametrize("host_api", ["ASIO", "Core Audio", "Windows WASAPI"])
+@pytest.mark.parametrize("end_shift", [0, 144])
+def test_verified_loopback_brackets_capture_on_any_backend(
+    monkeypatch, signal, host_api, end_shift
+):
+    def open_stream(self, options):
+        self.opened = 0
+        self.settings = options
+
+    reference = transfer(signal[:48000], signal[:48000], 48000)
+    events = []
+
+    def stabilize(self, cancel):
+        assert self.native_asio == (host_api == "ASIO")
+        self.reference = (0, reference)
+        events.append("before")
+
+    def exchange(self, main, loop, cancel, progress, meter):
+        events.append("take")
+        return main, loop
+
+    def probe(self, cancel):
+        events.append("after")
+        return end_shift, reference
+
+    monkeypatch.setattr(AsioRecorder, "_open", open_stream)
+    monkeypatch.setattr(AsioRecorder, "_stabilize", stabilize)
+    monkeypatch.setattr(AsioRecorder, "_exchange", exchange)
+    monkeypatch.setattr(AsioRecorder, "_probe", probe)
+    recorder = SounddeviceRecorder()
+    options = dict(host_api=host_api, loopback_input_channel=2,
+                   loopback_output_channel=2, loopback_playback=signal)
+    try:
+        if end_shift:
+            with pytest.raises(AudioDeviceError, match="changed by the end"):
+                recorder.playrec(signal, 48000, **options)
+        else:
+            main, loop = recorder.playrec(signal, 48000, **options)
+            np.testing.assert_array_equal(main, signal)
+            np.testing.assert_array_equal(loop, signal)
+    finally:
+        recorder.close()
+    assert events == ["before", "take", "after"]
 
 
 def test_audit_does_not_report_training_safe_for_an_unstable_stream():

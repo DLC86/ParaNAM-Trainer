@@ -89,80 +89,87 @@ class SettingsAudioWorker(QThread):
         self.noise = (False, 0.0)
         self.stopping.set()
 
+    def idle_callback(self):
+        """Build the meter and tone processor for the shared duplex stream."""
+        device, audio, rate = self.device, self.audio, self.rate
+        for channel, maximum in (
+            (audio.input_channel, device.max_input_channels),
+            (audio.loopback_input_channel, device.max_input_channels),
+            (audio.output_channel, device.max_output_channels),
+            (audio.loopback_output_channel, device.max_output_channels),
+        ):
+            if channel is not None and not 1 <= channel <= maximum:
+                raise ValueError(
+                    "A selected Settings audio channel is unavailable."
+                )
+        rng = np.random.default_rng()
+        peaks = np.zeros(4)
+        count = 0
+        callback_error = []
+
+        def callback(incoming, outgoing, frames, timing, status):
+            nonlocal count
+            outgoing.fill(0)
+            if self.stopping.is_set():
+                return
+            try:
+                enabled, amplitude = self.noise
+                if enabled and amplitude and not self.stopping.is_set():
+                    # Uniform white noise is bounded by the configured dBFS PEAK,
+                    # unlike Gaussian noise with an unbounded crest factor.
+                    noise = rng.uniform(-amplitude, amplitude, frames).astype(
+                        np.float32
+                    )
+                    for channel in {
+                        audio.output_channel,
+                        audio.loopback_output_channel,
+                    }:
+                        if channel is not None:
+                            outgoing[:, channel - 1] = noise
+                values = (
+                    (
+                        np.max(np.abs(outgoing[:, audio.output_channel - 1]))
+                        if audio.output_channel is not None
+                        else 0.0
+                    ),
+                    (
+                        np.max(np.abs(incoming[:, audio.input_channel - 1]))
+                        if audio.input_channel is not None
+                        else 0.0
+                    ),
+                    (
+                        np.max(
+                            np.abs(outgoing[:, audio.loopback_output_channel - 1])
+                        )
+                        if audio.loopback_output_channel is not None
+                        else 0.0
+                    ),
+                    (
+                        np.max(
+                            np.abs(incoming[:, audio.loopback_input_channel - 1])
+                        )
+                        if audio.loopback_input_channel is not None
+                        else 0.0
+                    ),
+                )
+                np.maximum(peaks, values, out=peaks)
+                count += frames
+                if count >= rate / 20:
+                    self.metered.emit(*(float(value) for value in peaks))
+                    peaks.fill(0)
+                    count = 0
+            except Exception as error:
+                outgoing.fill(0)
+                callback_error.append(str(error))
+                self.stopping.set()
+        return callback, callback_error
+
     def run(self):
         import sounddevice as sd
 
         try:
             device, audio, rate = self.device, self.audio, self.rate
-            for channel, maximum in (
-                (audio.input_channel, device.max_input_channels),
-                (audio.loopback_input_channel, device.max_input_channels),
-                (audio.output_channel, device.max_output_channels),
-                (audio.loopback_output_channel, device.max_output_channels),
-            ):
-                if channel is not None and not 1 <= channel <= maximum:
-                    raise ValueError(
-                        "A selected Settings audio channel is unavailable."
-                    )
-            rng = np.random.default_rng()
-            peaks = np.zeros(4)
-            count = 0
-            callback_error = []
-
-            def callback(incoming, outgoing, frames, timing, status):
-                nonlocal count
-                outgoing.fill(0)
-                try:
-                    enabled, amplitude = self.noise
-                    if enabled and amplitude and not self.stopping.is_set():
-                        # Uniform white noise is bounded by the configured dBFS PEAK,
-                        # unlike Gaussian noise with an unbounded crest factor.
-                        noise = rng.uniform(-amplitude, amplitude, frames).astype(
-                            np.float32
-                        )
-                        for channel in {
-                            audio.output_channel,
-                            audio.loopback_output_channel,
-                        }:
-                            if channel is not None:
-                                outgoing[:, channel - 1] = noise
-                    values = (
-                        (
-                            np.max(np.abs(outgoing[:, audio.output_channel - 1]))
-                            if audio.output_channel is not None
-                            else 0.0
-                        ),
-                        (
-                            np.max(np.abs(incoming[:, audio.input_channel - 1]))
-                            if audio.input_channel is not None
-                            else 0.0
-                        ),
-                        (
-                            np.max(
-                                np.abs(outgoing[:, audio.loopback_output_channel - 1])
-                            )
-                            if audio.loopback_output_channel is not None
-                            else 0.0
-                        ),
-                        (
-                            np.max(
-                                np.abs(incoming[:, audio.loopback_input_channel - 1])
-                            )
-                            if audio.loopback_input_channel is not None
-                            else 0.0
-                        ),
-                    )
-                    np.maximum(peaks, values, out=peaks)
-                    count += frames
-                    if count >= rate / 20:
-                        self.metered.emit(*(float(value) for value in peaks))
-                        peaks.fill(0)
-                        count = 0
-                except Exception as error:
-                    outgoing.fill(0)
-                    callback_error.append(str(error))
-                    self.stopping.set()
-
+            callback, callback_error = self.idle_callback()
             block = audio.blocksize or 2048
             with asio_com_apartment():
                 with sd.Stream(
@@ -193,6 +200,7 @@ class SettingsAudioActions:
         worker = getattr(self, "settings_audio_worker", None)
         if worker is None:
             return
+        self._capture_recorder.set_idle_callback(None)
         worker.stop()
         if not worker.wait(5000):
             raise RuntimeError(
@@ -230,7 +238,9 @@ class SettingsAudioActions:
         self._stop_settings_audio()
         if getattr(self, "_settings_audio_error_key", None) == key:
             return  # A failed driver is retried only after an explicit action/change.
-        self.close_audio()
+        if retry:
+            self._audio_hold_key = None
+        self._sync_capture_audio_hold()
         self._settings_audio_key = key
         worker = SettingsAudioWorker(device, audio, rate, self)
         self.settings_audio_worker = worker
@@ -240,7 +250,16 @@ class SettingsAudioActions:
         self.route_status.setText(
             "Live input meters · Test connection sends white noise to Send and Loopback output."
         )
-        worker.start()
+        callback, errors = worker.idle_callback()
+
+        def process(*args):
+            callback(*args)
+            if errors:
+                self._capture_recorder.set_idle_callback(None)
+                worker.failed.emit(errors[0])
+                worker.finished.emit()
+
+        self._capture_recorder.set_idle_callback(process)
 
     def _settings_metered(self, worker, *values):
         if getattr(self, "settings_audio_worker", None) is worker:

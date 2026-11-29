@@ -1278,7 +1278,6 @@ class PlayActions:
             validate_route(
                 device, self.audio_settings(), require_instrument=not recorded
             )
-            self.close_audio()
             project = self.playback_project()
             if self.ir_loader:
                 self.play_status.setText("Wait for the IR to finish loading.")
@@ -1291,6 +1290,7 @@ class PlayActions:
                     )
                     return
                 self._ir_processor = IRProcessor(self._ir_kernel)
+            self.close_audio()
             self._playback_blocksize = project.audio.blocksize
             self.remember_setup()
             self.play_worker = PlayWorker(

@@ -6,12 +6,13 @@ import copy
 import filecmp
 import hashlib
 import os
+import re
 import shutil
 from pathlib import Path
 import time
 import uuid
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from nam.capture.project import atomic_write_json, load_project, save_project
 from .workspace import Workspace, read_json
@@ -49,13 +50,21 @@ def immutable_audio(source, cache):
 
 
 def snapshot_workspace(workspace, root, *, editable=False):
-    """Copy a project; retrain editors receive *private* writable audio files.
+    """Freeze audio when queueing and use read references while editing Retrain.
 
     Queue jobs use content-addressed hardlinked immutable audio for storage
-    efficiency. An editable Retrain copy must never share those inodes: even
-    a plain WAV overwrite must not modify the original job or audio cache.
+    efficiency. Retrain keeps project metadata only until a new job is queued.
     """
     root = Path(root).resolve()
+    if editable:
+        return _snapshot_workspace(workspace, root, editable=True)
+    root.mkdir(parents=True, exist_ok=True)
+    # A published cache object must remain reachable until the snapshot links it.
+    with FileLock(str(root / "cache-usage.lock")):
+        return _snapshot_workspace(workspace, root, editable=False)
+
+
+def _snapshot_workspace(workspace, root, *, editable):
     identifier = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
     destination = root / "instances" / identifier / "project"
     destination.mkdir(parents=True)
@@ -73,19 +82,16 @@ def snapshot_workspace(workspace, root, *, editable=False):
 
     def freeze(path, relative):
         original = (workspace.directory / path).resolve()
+        if editable:
+            return str(original)
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        if editable:
-            # Never hardlink a mutable Retrain file to an existing frozen
-            # job or the immutable cache. Users may overwrite any WAV.
+        if original not in paths:
+            paths[original] = immutable_audio(original, root / "audio")
+        try:
+            os.link(paths[original], target)
+        except OSError:
             shutil.copy2(original, target)
-        else:
-            if original not in paths:
-                paths[original] = immutable_audio(original, root / "audio")
-            try:
-                os.link(paths[original], target)
-            except OSError:
-                shutil.copy2(paths[original], target)
         return relative
 
     project.train_input = freeze(
@@ -126,9 +132,14 @@ def snapshot_workspace(workspace, root, *, editable=False):
                 )
     save_project(project, destination)
     atomic_write_json(destination / "paranam.json", preferences)
+    if paths:
+        atomic_write_json(destination / ".audio-cache.json", {
+            "wavs": sorted({Path(value).name for value in paths.values()})
+        })
     previous = training.current_job(workspace.directory)
     if (
-        preferences["mode"] == "active_learning"
+        not editable
+        and preferences["mode"] == "active_learning"
         and previous
         and training.job_progress(previous).get("status") == "needs_captures"
     ):
@@ -137,6 +148,63 @@ def snapshot_workspace(workspace, root, *, editable=False):
             destination / "training" / "current.json", {"directory": str(previous)}
         )
     return Workspace(destination)
+
+
+def _prune_audio_cache(root):
+    """Remove cache-only inodes, including after a previous queue-only removal."""
+    cache = root / "audio"
+    if not cache.is_dir() or cache.resolve() != cache:
+        return 0
+    with FileLock(str(root / "cache-usage.lock")):
+        retained = {
+            name
+            for manifest in (root / "instances").glob("*/project/.audio-cache.json")
+            if not manifest.parent.parent.name.startswith(".queue-delete-")
+            for name in read_json(manifest, {"wavs": []}).get("wavs", [])
+        }
+        removed = 0
+        for wav in cache.glob("*.wav"):
+            if (wav.name in retained or wav.is_symlink()
+                    or not re.fullmatch(r"[0-9a-f]{64}\.wav", wav.name)):
+                continue
+            try:
+                if wav.is_file() and wav.stat().st_nlink == 1:
+                    wav.unlink()
+                    removed += 1
+            except FileNotFoundError:
+                pass
+        return removed
+
+
+def _managed_job(entry):
+    project = Path(entry["project"]).resolve()
+    job = Path(entry["job"])
+    training_root = project / "training"
+    instances = training_root / "queue-data" / "instances"
+    if (job.parent not in (training_root, instances)
+            or job == training_root / "queue-data" or job.resolve() != job):
+        raise ValueError("Training data is outside the project's managed job folders.")
+    return project, job, job.parent == instances
+
+
+def _retained_exports(job, spec):
+    progress = training.job_progress(job)
+    candidates = [spec.get("models_directory"), progress.get("export"),
+                  *(progress.get("exports") or ())]
+    if spec.get("project"):
+        candidates.append(Path(spec["project"]) / "models")
+    retained = []
+    for name in candidates:
+        if name:
+            path = Path(name)
+            if not path.is_absolute():
+                path = job / path
+            if path.exists() and path.resolve().is_relative_to(job):
+                retained.append(path.resolve().relative_to(job))
+    roots = sorted(set(retained), key=lambda p: (len(p.parts), str(p)))
+    if Path(".") in roots:
+        raise ValueError("The export folder and training job share the same directory.")
+    return [p for p in roots if not any(parent in roots for parent in p.parents)]
 
 
 def freeze_snr_noise(source, snapshot, source_project=None):
@@ -204,6 +272,9 @@ class TrainingQueue:
 
     def entries(self):
         return read_json(self.path, {"entries": []})["entries"]
+
+    def clear_cache(self, project):
+        return _prune_audio_cache(Path(project).resolve() / "training" / "queue-data")
 
     @staticmethod
     def snapshot_root(workspace):
@@ -330,6 +401,8 @@ class TrainingQueue:
         # The source project's plan may have been changed after this job was
         # queued; never import that plan or its current recording paths.
         workspace.preferences["custom_input"] = source_input
+        if workspace.preferences["input_mode"] == "faverooo":
+            workspace.preferences["faverooo_input"] = source_input
         workspace.preferences["_queue_source_project"] = entry["project"]
         workspace.preferences["_retrain_source_job"] = str(Path(entry["job"]).resolve())
         # Start the editor from the plan that supplied the frozen recordings.
@@ -395,7 +468,8 @@ class TrainingQueue:
         ]
         for specfile in sorted(specfiles):
             job = specfile.parent.resolve()
-            if str(job) in known or (job / "queue-removed.json").exists():
+            if (job.name.startswith(".queue-delete-") or str(job) in known
+                    or (job / "queue-removed.json").exists()):
                 continue
             progress = training.job_progress(job)
             state = progress.get("status", "interrupted")
@@ -424,6 +498,7 @@ class TrainingQueue:
                     else None
                 )
             )
+        _prune_audio_cache(self.snapshot_root(workspace).resolve())
 
     def get(self, identifier):
         return next((e for e in self.entries() if e["id"] == identifier), None)
@@ -544,16 +619,30 @@ class TrainingQueue:
 
         self._edit(edit)
 
-    def remove(self, identifier):
+    def remove(self, identifier, *, delete_training_data=False):
         from .recovery import require_resolved
 
         with self.lock:
             data = read_json(self.path, {"version": 1, "entries": []})
             require_resolved(self.path)
             entries = data["entries"]
-            entry = next(e for e in entries if e["id"] == identifier)
+            entry = next((e for e in entries if e["id"] == identifier), None)
+            if entry is None:
+                raise ValueError("The selected training job no longer exists.")
             if entry["state"] in ACTIVE:
                 raise ValueError("Stop or pause this training before removing it.")
+            project = Path(entry["project"]).resolve()
+            if delete_training_data:
+                project, job, snapshot = _managed_job(entry)
+                if any(e is not entry and Path(e["job"]).resolve() == job for e in entries):
+                    raise ValueError("Another queue entry still uses this training job.")
+                if job.is_dir():
+                    self._discard_job_data(job, snapshot, data, entry)
+                else:
+                    entries.remove(entry)
+                    atomic_write_json(self.path, data)
+                _prune_audio_cache(project / "training" / "queue-data")
+                return
             if Path(entry["job"]).is_dir():
                 try:
                     atomic_write_json(
@@ -565,6 +654,47 @@ class TrainingQueue:
             entries.remove(entry)  # Keep models, captures and checkpoints on disk.
             data.setdefault("removed", []).append(entry["job"])
             atomic_write_json(self.path, data)
+            _prune_audio_cache(project / "training" / "queue-data")
+
+    def _discard_job_data(self, job, snapshot, data, entry):
+        spec = read_json(job / "spec.json")
+        if not isinstance(spec, dict) or not spec:
+            raise ValueError("The training specifications are unavailable.")
+        expected_project = job / "project" if snapshot else job.parent.parent
+        if Path(spec.get("project", "")).resolve() != expected_project:
+            raise ValueError("The training job belongs to a different project.")
+        retained = _retained_exports(job, spec)
+        guard = expected_project / "training" / "worker.lock"
+        if guard.parent.is_dir():
+            try:
+                with FileLock(str(guard), timeout=0):
+                    pass
+            except Timeout as error:
+                raise ValueError("Wait for the training worker to stop before deleting data.") from error
+
+        staged = job.with_name(".queue-delete-" + uuid.uuid4().hex)
+        restored = []
+        job.rename(staged)
+        try:
+            for relative in retained:
+                path = job / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                (staged / relative).rename(path)
+                restored.append(relative)
+            data["entries"].remove(entry)
+            data.setdefault("removed", []).append(entry["job"])
+            atomic_write_json(self.path, data)
+        except BaseException:
+            for relative in reversed(restored):
+                (job / relative).rename(staged / relative)
+            if job.exists():
+                # Only empty parent directories created for retained exports remain.
+                for path in sorted(job.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                    path.rmdir()
+                job.rmdir()
+            staged.rename(job)
+            raise
+        shutil.rmtree(staged)
 
     def set_total_epochs(self, identifier, epochs):
         """Change a dormant instance's epoch target without touching checkpoints.

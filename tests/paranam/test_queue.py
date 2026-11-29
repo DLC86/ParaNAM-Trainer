@@ -192,12 +192,13 @@ def test_retrain_restores_original_job_plan_into_independent_editable_copy(
     assert training.current_job(editable.directory) is None
     assert len(queue.entries()) == 1
     window.epochs.setValue(5)
-    (editable.directory / editable.project.entries[0].y_path).write_bytes(
-        b"new capture"
-    )
+    assert not list(editable.directory.rglob("*.wav"))
+    assert Path(editable.project.entries[0].y_path) == old_audio.resolve()
     assert old_audio.read_bytes() == audio_before
     new = queue.add(editable)
     new_spec = read_json(Path(new["job"]) / "spec.json")
+    new_snapshot = Workspace(Path(new_spec["project"]))
+    assert (new_snapshot.directory / new_snapshot.project.entries[0].y_path).is_file()
     assert new_spec["preferences"]["epochs"] == 5
     assert new_spec["round"] == 0
     assert (
@@ -232,6 +233,49 @@ def test_retrain_uses_original_captures_after_source_plan_changes(
     assert not editable.plan_changed()
     assert workspace.project.n_train_lhs == 2
     assert [(e.split, dict(e.params)) for e in frozen.project.entries] == original_plan
+
+
+def test_delete_training_data_preserves_models_and_prunes_only_unused_audio(workspace, tmp_path):
+    small_ready(workspace)
+    queue = TrainingQueue(tmp_path / "queue")
+    first = queue.add(workspace)
+    second = queue.add(workspace)
+    job = Path(first["job"])
+    spec = read_json(job / "spec.json")
+    model = Path(spec["models_directory"]) / "export.pnam"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"external model")
+    nested_export = job / "final" / "legacy.nam"
+    nested_export.parent.mkdir()
+    nested_export.write_bytes(b"embedded export")
+    atomic_write_json(job / "progress.json", {"exports": [str(nested_export)]})
+    (job / "resume-0.ckpt").write_bytes(b"checkpoint")
+    cache = queue.snapshot_root(workspace) / "audio"
+    original = workspace.directory / workspace.project.entries[0].y_path
+    payload = original.read_bytes()
+    queue.remove(first["id"], delete_training_data=True)
+    assert not (job / "project").exists()
+    assert not (job / "resume-0.ckpt").exists()
+    assert nested_export.read_bytes() == b"embedded export"
+    assert model.read_bytes() == b"external model"
+    assert list(cache.glob("*.wav"))
+    queue.remove(second["id"], delete_training_data=True)
+    assert not list(cache.glob("*.wav"))
+    assert original.read_bytes() == payload
+
+
+def test_clear_cache_preserves_removed_job_snapshot(workspace, tmp_path):
+    small_ready(workspace)
+    queue = TrainingQueue(tmp_path / "queue")
+    entry = queue.add(workspace)
+    queue.remove(entry["id"])
+    cache = queue.snapshot_root(workspace) / "audio"
+    wavs = set(cache.glob("*.wav"))
+    unused = cache / ("0" * 64 + ".wav")
+    unused.write_bytes(b"unused")
+    assert queue.clear_cache(workspace.directory) == 1
+    assert set(cache.glob("*.wav")) == wavs
+    assert (Path(entry["job"]) / "project").is_dir()
 
 
 def test_queue_view_and_project_editing_are_independent(

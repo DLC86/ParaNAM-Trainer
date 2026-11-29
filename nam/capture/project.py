@@ -273,7 +273,7 @@ class AudioSettingsModel(_BaseModel):
     monitor_output_right: _Optional[int] = None
     monitor_return_enabled: bool = True
     verify_asio_timing: bool = _Field(
-        default=False,
+        default=True,
         validation_alias=_AliasChoices("verify_asio_timing", "prewarm_enabled"),
     )
     # Optional second I/O pair (on the same devices) wired as a direct loopback: a copy
@@ -1028,7 +1028,8 @@ def clear_captures(project: CaptureProject, project_dir: _Path) -> list[str]:
     for entry in find_clearable_entries(project, project_dir):
         wav_path = project_dir / entry.y_path
         try:
-            wav_path.unlink(missing_ok=True)
+            if wav_path.resolve().is_relative_to(project_dir.resolve()):
+                wav_path.unlink(missing_ok=True)
         except OSError as exc:
             notes.append(f"{entry.y_path}: could not delete ({exc}); left as is.")
             continue

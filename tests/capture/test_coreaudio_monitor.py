@@ -83,6 +83,7 @@ def test_coreaudio_return_monitor_routes_only_selected_physical_outputs(
         input_channel=2, output_channel=1,
         loopback_input_channel=3, loopback_output_channel=2,
         loopback_playback=loop,
+        verify_asio_timing=False,
         monitor_return_enabled=enabled,
         monitor_output_left=3, monitor_output_right=4,
     )

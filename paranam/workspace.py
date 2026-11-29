@@ -600,6 +600,11 @@ class Workspace:
         self.save()
 
     def desired_train_input(self):
+        referenced = Path(self.project.train_input)
+        stock = {"standard": "input_standard.wav", "tts": "input_tts_v11.wav",
+                 "trunc": "input_trunc.wav"}
+        if referenced.is_absolute() and referenced.name == stock.get(self.preferences["input_mode"]):
+            return str(referenced)
         if self.preferences["input_mode"] == "standard":
             return "input_standard.wav"
         if self.preferences["input_mode"] == "tts":
@@ -788,7 +793,7 @@ class Workspace:
                 capture_level_dbfs=prefs["capture_level_dbfs"],
                 user_metadata=dict(self.project.user_metadata),
                 train_input=self.desired_train_input(),
-                validation_input="input_validation.wav",
+                validation_input=self._planned_validation_input(),
                 sample_rate=self.project.sample_rate,
                 audio=self.project.audio.model_copy(deep=True),
                 input_level_dbu=calibration.get(
@@ -838,7 +843,7 @@ class Workspace:
             validation_method=prefs["validation_method"],
             name=self.project.name,
             train_input=self.desired_train_input(),
-            validation_input="input_validation.wav",
+            validation_input=self._planned_validation_input(),
             plan_rules=planning_rules,
             include_default_as_additional_capture=(
                 prefs["include_default_as_additional_capture"]
@@ -1013,11 +1018,14 @@ class Workspace:
 
         path = self.directory / self.project.validation_input
         return (
-            self.project.validation_input == "input_validation.wav"
+            Path(self.project.validation_input).name == "input_validation.wav"
             and path.is_file()
             and hashlib.sha256(path.read_bytes()).digest()
             == hashlib.sha256(asset_path("validation.wav").read_bytes()).digest()
         )
+
+    def _planned_validation_input(self):
+        return self.project.validation_input if self.validation_matches() else "input_validation.wav"
 
     def training_capture_entries(self):
         entries = self.project.entries

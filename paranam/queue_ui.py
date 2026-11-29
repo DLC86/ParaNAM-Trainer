@@ -5,7 +5,7 @@ import time
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QColor
-from PySide6.QtWidgets import QTableWidgetItem, QInputDialog, QMenu
+from PySide6.QtWidgets import QTableWidgetItem, QInputDialog, QMenu, QMessageBox
 
 from . import training
 from .training_queue import ACTIVE, FINISHED
@@ -78,13 +78,38 @@ class QueueActions:
             self.refresh_training()
 
     def remove_job(self):
-        if self.selected_job_id:
-            try:
-                self.queue_controller.store.remove(self.selected_job_id)
+        identifier = self.selected_job_id
+        store = self.queue_controller.store
+        entry = store.get(identifier) if identifier else None
+        if entry is None or self.queue_controller.preparing:
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Remove training job")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"Remove {entry['name']} from the queue?")
+        dialog.setInformativeText(
+            "Deleting training data removes the job snapshot, checkpoints and "
+            "intermediate files. Original recordings and exported models are kept."
+        )
+        only = dialog.addButton("Remove from queue only", QMessageBox.ButtonRole.AcceptRole)
+        delete = dialog.addButton(
+            "Remove from queue and delete training data", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        selected = dialog.clickedButton()
+        if selected not in (only, delete):
+            return
+        try:
+            store.remove(identifier, delete_training_data=selected is delete)
+        except Exception as error:
+            self.notify_error(error)
+        finally:
+            if store.get(identifier) is None and self.selected_job_id == identifier:
                 self.selected_job_id = None
-                self.refresh_training()
-            except Exception as error:
-                self.notify_error(error)
+            self.refresh_training()
 
     def open_capture_round(self):
         try:
@@ -392,6 +417,7 @@ class QueueActions:
         if not hasattr(self, "queue_table"):
             return
         self.refresh_recovery_notice()
+        self._sync_capture_audio_hold()
         self._sync_settings_audio()
         self.export_status.setVisible(bool(self.export_status.text()))
         active, present = self.busy(), self.workspace is not None
@@ -568,7 +594,9 @@ class QueueActions:
         self.resume_batch_size.setEnabled(resumable)
         self.resume_device.setEnabled(resumable)
         self.resume_options_widget.hide()
-        self.remove_job_button.setEnabled(bool(entry) and state not in ACTIVE)
+        self.remove_job_button.setEnabled(
+            bool(entry) and state not in ACTIVE and not self.queue_controller.preparing
+        )
         self.job_up.setEnabled(bool(entry))
         self.job_down.setEnabled(bool(entry))
         self.capture_round_button.setEnabled(state == "needs_captures" and not active)

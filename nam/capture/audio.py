@@ -583,6 +583,10 @@ class SounddeviceRecorder:
             self._persistent_host = host_api
         self._asio.reserve(on_error, **settings)
 
+    def set_idle_callback(self, callback):
+        if self._asio is not None:
+            self._asio.idle_callback = callback
+
     _POLL_MS = 50
 
     def playrec(
@@ -615,13 +619,21 @@ class SounddeviceRecorder:
                 "Select a Send output and Return input before capturing audio."
             )
         playback = _np.asarray(playback, dtype=_np.float32)
-        if host_api == "ASIO" or (
+        use_verified_loopback = (
+            verify_asio_timing
+            and loopback_playback is not None
+            and loopback_input_channel is not None
+            and loopback_output_channel is not None
+        )
+        if host_api == "ASIO" or use_verified_loopback or (
             self._asio is not None and self._persistent_host == host_api
         ):
             from ._asio_stream import AsioRecorder
 
-            if self._asio is None:
-                self._asio = AsioRecorder()
+            if self._asio is None or self._persistent_host != host_api:
+                self.close()
+                self._asio = AsioRecorder(native_asio=host_api == "ASIO")
+                self._persistent_host = host_api
             main, loopback = self._asio.playrec(
                 playback=playback,
                 sample_rate=sample_rate,

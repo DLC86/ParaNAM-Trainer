@@ -60,7 +60,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 
-from nam.capture.audio import list_devices
+from nam.capture.audio import SounddeviceRecorder, list_devices
 from nam.capture.export import update_data_json
 from nam.capture.gui.workers import CancelToken, SessionWorker
 from nam.capture.params import (
@@ -189,6 +189,8 @@ class WizardWindow(
         self.selected_job_id = None
         self.workspace = None
         self.session = None
+        self._capture_recorder = SounddeviceRecorder()
+        self._audio_hold_key = None
         self.worker = None
         self._pending_capture_metadata = None
         self._capture_monitor_dirty = False
@@ -455,6 +457,9 @@ class WizardWindow(
         self.delete_project_button = button("Delete", self.delete_selected_project)
         self.delete_project_button.setEnabled(False)
         row.addWidget(self.delete_project_button)
+        self.clear_project_cache_button = button("Clear cache", self.clear_selected_project_cache)
+        self.clear_project_cache_button.setEnabled(False)
+        row.addWidget(self.clear_project_cache_button)
         box.addLayout(row)
         self.recent = QListWidget()
         self.recent.setItemDelegate(RecentProjectDelegate(self.recent))
@@ -472,6 +477,18 @@ class WizardWindow(
         self.delete_project_button.setEnabled(selected)
         self.rename_project_button.setEnabled(selected)
         self.duplicate_project_button.setEnabled(selected)
+        self.clear_project_cache_button.setEnabled(selected)
+
+    def clear_selected_project_cache(self):
+        item = self.recent.currentItem()
+        if item is None:
+            return
+        try:
+            project = Path(item.data(Qt.ItemDataRole.UserRole))
+            removed = self.queue_controller.store.clear_cache(project)
+            QMessageBox.information(self, "Clear cache", f"Removed {removed} unused audio cache files.")
+        except Exception as error:
+            self.notify_error(error)
 
     def rename_selected_project(self):
         self._change_selected_project(duplicate=False)
@@ -509,8 +526,6 @@ class WizardWindow(
         try:
             with foreground_operation(self):
                 current = self.workspace and self.workspace.directory == source
-                if current and not duplicate:
-                    self.close_audio()
                 store = self.queue_controller.store
                 target = run_calculation(
                     self, lambda: change_project(path, name, duplicate=duplicate, queue_store=store)
@@ -1055,8 +1070,9 @@ class WizardWindow(
         self.monitor_return.setChecked(defaults.monitor_return_enabled)
         self.verify_asio_timing.setChecked(defaults.verify_asio_timing)
         self.verify_asio_timing.setToolTip(
-            "Check ASIO loopback timing stability before each capture. Turn off to "
-            "skip the additional probes; captured timing markers are still used for alignment."
+            "With a clean loopback, wait for stable timing and check for changes during "
+            "each take on any audio backend. The first check can take a few minutes. "
+            "Turning this off skips the extra probes."
         )
         self.monitor_return.toggled.connect(
             lambda checked: self._save_capture_audio_option("monitor_return_enabled", checked)
@@ -1976,8 +1992,6 @@ class WizardWindow(
             self._editor_return_page = self.pages.currentIndex()
         if index != 6:
             self._stop_settings_audio()
-        if index != 2 and self.session and self.worker is None:
-            self.close_audio()
         self.pages.setCurrentIndex(index)
         if index == 4 and not self._queue_columns_autosized:
             # Queue is populated even when its polling timer has not fired yet.
@@ -1999,7 +2013,7 @@ class WizardWindow(
             self.refresh_play_models()
         if index == 2:
             self._update_capture_blink()
-            self._sync_capture_audio_hold()
+        self._sync_capture_audio_hold()
         for i, step in enumerate(self.steps):
             step.setChecked(i == index)
         self.back_button.setEnabled(index > 0)
@@ -2088,7 +2102,8 @@ class WizardWindow(
             self.notify_error(error)
 
     def _attach(self, workspace, use_last_setup=False, *, register_recent=True):
-        self.close_audio()
+        self.session = None
+        self._audio_hold_key = None
         self._play_model_options_loaded = False
         self.scene.stop_blink()
         self._last_recorded_params = None
@@ -2210,10 +2225,11 @@ class WizardWindow(
             return
         self._audio_devices_dirty = False
         self._settings_audio_error_key = None
-        self.remember_setup()
         self.close_audio()
         selected = self.device.currentData()
-        wanted = (self.last_setup() or {}).get("audio", {})
+        setup = self.last_setup() or {}
+        wanted = setup.get("audio", {})
+        disabled = setup.get("audio_disabled", False)
         identity = (
             (selected.host_api, selected.name)
             if selected
@@ -2222,6 +2238,8 @@ class WizardWindow(
         self._loading = True
         try:
             self.device.clear()
+            self.device.addItem("None", None)
+            self.device.setItemData(0, True, Qt.ItemDataRole.UserRole + 1)
             self._devices = [
                 d
                 for d in list_devices(refresh=True)
@@ -2229,11 +2247,13 @@ class WizardWindow(
             ]
             for info in self._devices:
                 self.device.addItem(f"{info.name}  ·  {info.host_api}", info)
-            if identity[1]:
+            if disabled:
+                self.device.setCurrentIndex(0)
+            elif identity[1]:
                 index = next(
                     (
                         i
-                        for i, info in enumerate(self._devices)
+                        for i, info in enumerate(self._devices, start=1)
                         if (info.host_api, info.name) == identity
                     ),
                     None,
@@ -2242,6 +2262,8 @@ class WizardWindow(
                     self.device.addItem(f"Unavailable: {identity[1]}", None)
                     index = self.device.count() - 1
                 self.device.setCurrentIndex(index)
+            elif self._devices:
+                self.device.setCurrentIndex(1)
         except Exception as error:
             self.route_status.setText(str(error))
         finally:
@@ -2260,7 +2282,8 @@ class WizardWindow(
         # Refresh only after a hardware notification or an explicit click.
         # Reinitializing PortAudio on a timer repeatedly unloads ASIO drivers.
         if not self._audio_devices_dirty:
-            if sys.platform == "win32" or self.device.currentData() is not None:
+            if (sys.platform == "win32" or self.device.currentData() is not None
+                    or self.audio_interface_disabled()):
                 return
         try:
             self.refresh_devices()
@@ -2276,6 +2299,9 @@ class WizardWindow(
         self._populate_audio_controls(info)
         self.save_audio()
         self.asio_settings_button.setVisible(info is not None and info.host_api == "ASIO")
+
+    def audio_interface_disabled(self):
+        return bool(self.device.currentData(Qt.ItemDataRole.UserRole + 1))
 
     def _populate_audio_controls(self, info):
         if info:
@@ -2402,14 +2428,11 @@ class WizardWindow(
     def save_audio(self, *_):
         if self._loading or self.busy():
             return
-        if self.pages.currentIndex() == 2:
-            self._stop_settings_audio()
-        else:
-            self.close_audio()
         self._diagram()
         self.remember_setup()
         self._refresh_play_calibration()
         self._sync_capture_audio_hold()
+        self._sync_settings_audio()
 
     def save_calibration(self, *_):
         if self._loading or self.busy():
@@ -2500,6 +2523,9 @@ class WizardWindow(
             self.remember_setup()
         except ValueError as error:
             self.notify_error(error)
+        finally:
+            self._sync_capture_audio_hold()
+            self._sync_settings_audio()
 
     def import_inputs(self):
         if not self.workspace or self.busy():
@@ -2541,37 +2567,48 @@ class WizardWindow(
 
     def close_audio(self):
         self._stop_settings_audio()
-        if self.session:
-            self.session.close_audio()
-            self.session = None
+        self._capture_recorder.close()
+        self.session = None
+        self._audio_hold_key = None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._sync_capture_audio_hold)
 
     def _sync_capture_audio_hold(self):
-        """Reserve the selected interface for the entire Capture page."""
+        """Keep the selected duplex stream available across pages and projects."""
         if (
-            self.pages.currentIndex() != 2
-            or self.worker is not None
+            self.worker is not None
             or self.busy()
-            or self.workspace is None
             or not self.isVisible()
             or self._close_after_pause
+            or getattr(self, "_restoring_setup", False)
+            or getattr(self, "_closing_settings_audio", False)
+            or getattr(self, "play_worker", None) is not None
         ):
+            return
+        device = self.device.currentData()
+        if device is None:
             return
         audio = self.audio_settings()
-        if self.device.currentData() is None or None in (
-            audio.input_channel, audio.output_channel
-        ):
+        rate = (self.workspace.project.sample_rate if self.workspace else None) or 48000
+        key = (device.index, audio.model_dump_json(), rate)
+        if self._audio_hold_key == key:
             return
         session = self._get_session()
+        self._audio_hold_key = key
         try:
             session.reserve_audio(
-                lambda error: self.capture_stream_failed.emit(session, error)
+                lambda error: self.capture_stream_failed.emit(session, error),
+                device_index=device.index,
             )
         except Exception as error:
             self._capture_audio_hold_failed(session, error)
 
     def _capture_audio_hold_failed(self, session, error):
-        if self.session is session and self.pages.currentIndex() == 2 and self.worker is None:
-            self.capture_status.setText(f"Audio interface unavailable: {error}")
+        if self.session is session and self.worker is None:
+            status = self.route_status if self.pages.currentIndex() == 6 else self.capture_status
+            status.setText(f"Audio interface unavailable: {error}")
 
     def _get_session(self):
         if self.session is None:
@@ -2581,6 +2618,7 @@ class WizardWindow(
                         update={"audio": self.audio_settings()}
                     ),
                     self.workspace.directory,
+                    recorder=self._capture_recorder,
                 )
             else:
                 project = CaptureProject(
@@ -2591,13 +2629,14 @@ class WizardWindow(
                         QStandardPaths.StandardLocation.CacheLocation
                     )
                 )
-                cache.mkdir(parents=True, exist_ok=True)
-                self.session = CaptureSession(project, cache)
+                self.session = CaptureSession(project, cache, recorder=self._capture_recorder)
         elif self.workspace and self.session.project is not self.workspace.project:
             # An idle reservation may predate edits made before Record was pressed.
             self.session.project = self.workspace.project.model_copy(
                 update={"audio": self.audio_settings()}
             )
+        elif self.workspace is None:
+            self.session.project.audio = self.audio_settings()
         return self.session
 
     def run_audio(self, operation, success):
@@ -2638,10 +2677,8 @@ class WizardWindow(
             self.save_metadata(metadata)
         self.refresh_captures()
         self.update_enabled()
-        if self.pages.currentIndex() == 2:
-            self._sync_capture_audio_hold()
-        elif self.session:
-            self.close_audio()
+        self._audio_hold_key = None
+        self._sync_capture_audio_hold()
         if self._close_after_pause:
             self.close()
 
@@ -2934,7 +2971,8 @@ class WizardWindow(
             validate_knobs([control_from_dict(data) for data in candidate])
             if previous["name"] != after["name"]:
                 self.workspace.rename_control(previous["name"], after["name"])
-                self.close_audio()
+                self.session = None
+                self._audio_hold_key = None
             self.workspace.draft_controls[index] = after
             if isinstance(control, SwitchSpec):
                 self.workspace.update_switch_display_order(control)
@@ -3376,7 +3414,8 @@ class WizardWindow(
                                 self.workspace.preferences[key] = value
                         self.workspace.save()
                         return False
-                self.close_audio()
+                self.session = None
+                self._audio_hold_key = None
                 workspace = self.workspace
                 pending = copy(workspace)
                 pending.preferences = deepcopy(workspace.preferences)
@@ -3979,7 +4018,7 @@ class WizardWindow(
                 )
                 for relative in (e.y_path for e in captures):
                     source = self.workspace.directory / relative
-                    if source.exists():
+                    if not Path(relative).is_absolute() and source.exists():
                         target = backup / relative
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(source, target)
@@ -4019,6 +4058,8 @@ class WizardWindow(
                             cancel=cancel,
                         )
                     )
+                    if capture is entry:
+                        self._recorded_capture_path = entry.y_path
                     if progress:
                         progress(1.0)
                 return results if static else results[0]

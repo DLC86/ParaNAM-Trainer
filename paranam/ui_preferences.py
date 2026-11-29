@@ -71,10 +71,12 @@ class UIPreferences:
         if self._loading or getattr(self, "_restoring_setup", False):
             return
         audio = self.audio_settings().model_dump()
-        if self.device.currentData() is None:
+        disabled = self.audio_interface_disabled()
+        if self.device.currentData() is None and not disabled:
             audio = (self.last_setup() or {}).get("audio", audio)
         setup = dict(
             audio=audio,
+            audio_disabled=disabled,
             capture_level_dbfs=self.capture_level.level(),
             input_level_dbu=(
                 self.input_dbu.value() if self.input_calibration.isChecked() else None
@@ -220,9 +222,12 @@ class UIPreferences:
         try:
             audio = AudioSettingsModel(**setup["audio"])
             matched = False
+            if setup.get("audio_disabled"):
+                self.device.setCurrentIndex(0)
+                matched = True
             for index in range(self.device.count()):
                 device = self.device.itemData(index)
-                if device and (device.name, device.host_api) == (
+                if not matched and device and (device.name, device.host_api) == (
                     audio.input_device,
                     audio.host_api,
                 ):
