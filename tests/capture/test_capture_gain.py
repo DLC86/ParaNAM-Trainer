@@ -26,8 +26,6 @@ def test_capture_applies_calibrated_send_gain_and_preserves_training_reference(
     session = CaptureSession(project, root, recorder=recorder)
     entry = project.entries_for_split(split)[0]
     session.capture_entry(entry)
-    main, loop = recorder.returns[0]
-    np.testing.assert_allclose(main, loop * 0.5, atol=1e-7)
     assert (root / project.input_for_split(split)).read_bytes() == original
     manifest = json.loads((root / "captures_raw/manifest.json").read_text())
     record = manifest["captures"][0]
@@ -40,7 +38,11 @@ def test_capture_applies_calibrated_send_gain_and_preserves_training_reference(
     ).squeeze()
     dry, _ = build_playback(wav_to_np(root / project.input_for_split(split)), 48000)
     np.testing.assert_allclose(reference, dry * 10 ** (-12 / 20), atol=2e-7)
-    np.testing.assert_array_equal(reference, clock_reference)
+    start = record["preamble_samples"]
+    end = start + record["input_samples"]
+    np.testing.assert_array_equal(reference[:start], clock_reference[:start])
+    np.testing.assert_array_equal(reference[end:], clock_reference[end:])
+    assert not np.array_equal(reference[start:end], clock_reference[start:end])
     assert entry.status == "captured"
 
 
@@ -65,11 +67,10 @@ def test_equal_length_input_replacement_preserves_each_capture_send(tmp_path):
 
     records = json.loads((root / "captures_raw/manifest.json").read_text())["captures"]
     assert len({record["main_playback"] for record in records}) == 2
-    assert len({record["playback"] for record in records}) == 2
+    assert len({record["playback"] for record in records}) == 1
     for record, send in zip(records, expected):
-        for key in ("playback", "main_playback"):
-            archived = wav_to_np(root / "captures_raw" / record[key])
-            np.testing.assert_allclose(archived, send, atol=2e-7)
+        archived = wav_to_np(root / "captures_raw" / record["main_playback"])
+        np.testing.assert_allclose(archived, send, atol=2e-7)
 
 
 def test_route_test_attenuates_both_sends(tmp_path):

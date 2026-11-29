@@ -259,7 +259,10 @@ class SettingsAudioActions:
                 worker.failed.emit(errors[0])
                 worker.finished.emit()
 
-        self._capture_recorder.set_idle_callback(process)
+        self._capture_recorder.set_idle_callback(
+            process, noise=lambda: worker.noise[1] if worker.noise[0] else 0.0,
+            meter=worker.metered.emit,
+        )
 
     def _settings_metered(self, worker, *values):
         if getattr(self, "settings_audio_worker", None) is worker:

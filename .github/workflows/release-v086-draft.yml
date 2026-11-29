@@ -96,11 +96,14 @@ jobs:
       - name: Model Editor UI regression tests
         run: python tests/run_pytest_isolated.py tests/paranam/test_model_editor_ui.py -q -o addopts= --basetemp .test-temp
       - name: Capture stream integrity regression tests
+        env:
+          PARANAM_REQUIRE_NATIVE_CAPTURE: '1'
         run: python -m pytest tests/capture/test_audio.py tests/capture/test_asio_stream.py -q -o addopts= --basetemp .test-temp
       - name: Verify static pairing, capture levels, and loopback timing
         run: >-
           python -m pytest -q -o addopts= --basetemp .test-temp
           tests/capture/test_capture_gain.py
+          tests/capture/test_session.py::test_the_loopback_carries_an_independent_timing_pilot
           tests/capture/test_session.py::test_clipped_loopback_is_rejected_before_capture_is_saved
           tests/capture/test_session.py::test_coreaudio_rejects_mid_program_shift_with_stable_ends
           tests/paranam/test_static.py::test_static_plan_keeps_validation_only_with_the_active_train_take

@@ -16,6 +16,7 @@ from .audio import (
     _device_channels,
     asio_com_apartment,
 )
+from ._native_duplex import NativeDuplex, capture_runtime
 
 
 class _UnstableReference(AudioDeviceError):
@@ -251,6 +252,8 @@ class AsioRecorder:
         self.config = None
         self.job = None
         self.idle_callback = None
+        self.native_idle = None
+        self.native = None
         self.reference = None
         self.actual_blocksize = None
         self.last_status = None
@@ -283,7 +286,25 @@ class AsioRecorder:
         with asio_com_apartment():
             try:
                 while True:
-                    command = self.commands.get()
+                    try:
+                        command = self.commands.get(timeout=0.05)
+                    except queue.Empty:
+                        if self.native is not None:
+                            self.actual_blocksize = self.native.poll()[2] or None
+                            idle = self.native_idle
+                            if idle is None:
+                                self.native.idle_levels(0)
+                            else:
+                                noise, meter = idle
+                                levels = self.native.idle_levels(noise())
+                                if self.native_idle is idle:
+                                    try:
+                                        meter(*levels)
+                                    except RuntimeError:
+                                        # The Qt receiver can be destroyed while leaving Settings.
+                                        if self.native_idle is idle:
+                                            self.native_idle = None
+                        continue
                     if command is None:
                         return
                     settings, done, result = command
@@ -319,7 +340,12 @@ class AsioRecorder:
             try:
                 self.stream.stop()
             finally:
-                self.stream.close()
+                native = getattr(self, "native", None)
+                if native is None:
+                    self.stream.close()
+                else:
+                    native.close()
+                    self.native = None
                 self.stream = None
         self.config = None
         self.reference = None
@@ -393,6 +419,8 @@ class AsioRecorder:
             if any(self.settings[key] != configured[key] for key in loopback_keys):
                 self.reference = None
             self.settings = configured
+            if getattr(self, "native", None) is not None:
+                self.native.configure_idle(configured)
             return
         self._close_stream()
         self.settings = configured
@@ -401,7 +429,7 @@ class AsioRecorder:
         # With ASIO and no software block adapter, callback frames expose the native
         # host buffer. The explicit latency requests the selected native size, even
         # if PortAudio's cached default latency predates a control-panel change.
-        self.stream = sd.Stream(
+        options = dict(
             samplerate=rate,
             device=(settings["input_device"], settings["output_device"]),
             channels=(ins, outs),
@@ -412,11 +440,28 @@ class AsioRecorder:
                 if native_asio
                 else settings.get("latency", "low")
             ),
-            callback=self._callback,
         )
+        runtime = (
+            capture_runtime()
+            if isinstance(sd.Stream, type) and issubclass(sd.Stream, sd._StreamBase)
+            else None
+        )
+        if runtime is None:
+            self.stream = sd.Stream(**options, callback=self._callback)
+        else:
+            self.native = NativeDuplex(runtime, ins, outs, (requested or 0) if native_asio else 0, options)
+            self.native.configure_idle(configured)
+            self.stream = self.native.stream
         self.config = config
         self.opened = time.monotonic()
-        self.stream.start()
+        try:
+            self.stream.start()
+        except BaseException:
+            try:
+                self._close_stream()
+            except Exception:
+                pass
+            raise
 
     def _callback(self, incoming, outgoing, frames, timing, status):
         job = self.job
@@ -497,6 +542,8 @@ class AsioRecorder:
     ):
         if cancel is not None and cancel():
             raise CaptureCancelled()
+        if getattr(self, "native", None) is not None:
+            return self._exchange_native(main, loop, cancel, progress, meter, timestamp_jumps)
         settings = getattr(self, "settings", None) or {}
         sample_rate = settings.get("sample_rate")
         first_signal = 0
@@ -575,6 +622,60 @@ class AsioRecorder:
             raise job.error
         report_meter()
         return job.recorded, job.loop_recorded
+
+    def _exchange_native(self, main, loop, cancel, progress, meter, timestamp_jumps):
+        native = self.native
+        settings = self.settings
+        monitoring = settings["monitor_return_enabled"]
+        expected = settings["blocksize"] if self.native_asio else 0
+        native.idle_levels(0)
+        native.monitor(monitoring() if callable(monitoring) else monitoring)
+        returned, recorded = native.start(main, loop, settings)
+        previous = 0
+        last_frame = time.monotonic()
+        try:
+            while True:
+                done, position, self.actual_blocksize = native.poll()
+                if position > previous:
+                    if meter is not None:
+                        meter(*(float(np.max(np.abs(signal[previous:position])))
+                                if signal is not None else 0.0
+                                for signal in (main, returned, loop, recorded)))
+                    if progress is not None:
+                        progress(position / len(main))
+                    previous = position
+                    last_frame = time.monotonic()
+                if done:
+                    break
+                if cancel is not None and cancel():
+                    raise CaptureCancelled()
+                if not self.stream.active or time.monotonic() - last_frame > 2:
+                    raise AudioDropoutError(f"The stream stopped delivering samples ({position}/{len(main)} recorded).")
+                if callable(monitoring):
+                    native.monitor(monitoring())
+                time.sleep(0.025)
+        except BaseException:
+            native.cancel()
+            deadline = time.monotonic() + 0.25
+            while self.stream.active and time.monotonic() < deadline:
+                if native.poll()[0]:
+                    native.finish(expected)
+                    raise
+                time.sleep(0.005)
+            self._close_stream()
+            raise
+
+        guard = _CallbackTimingGuard(settings["sample_rate"])
+        for block in native.finish(expected):
+            try:
+                guard.check(block.frames, block)
+            except _CallbackTimestampJump as exc:
+                if timestamp_jumps is None:
+                    # The full buffer has already played in the native callback.
+                    exc.frames_played = position
+                    raise
+                timestamp_jumps.append(exc)
+        return returned, recorded
 
     def _probe(self, cancel):
         from scipy.signal import correlate

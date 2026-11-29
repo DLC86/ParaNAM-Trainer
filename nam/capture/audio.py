@@ -604,9 +604,10 @@ class SounddeviceRecorder:
             self._persistent_host = host_api
         self._asio.reserve(on_error, **settings)
 
-    def set_idle_callback(self, callback):
+    def set_idle_callback(self, callback, *, noise=None, meter=None):
         if self._asio is not None:
             self._asio.idle_callback = callback
+            self._asio.native_idle = (noise, meter) if noise is not None and meter is not None else None
 
     _POLL_MS = 50
 

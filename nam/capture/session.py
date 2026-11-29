@@ -598,6 +598,19 @@ def build_playback(
     return playback, preamble
 
 
+def _build_timing_loopback(main_playback, preamble_samples, input_samples):
+    """Keep the timing blips and send a broadband reference on the clean cable."""
+    playback = main_playback.copy()
+    program = playback[preamble_samples:preamble_samples + input_samples]
+    # Uniquely identify short blocks even across silences or periodic passages in
+    # the amp's stimulus. Bounded, with the same RMS as the standalone timing probe.
+    rng = _np.random.default_rng(918)
+    program[:] = rng.random(len(program), dtype=_np.float32)
+    program -= 0.5
+    program *= 0.04 * _math.sqrt(12)
+    return playback
+
+
 def playback_input_path(
     project_dir: _Path, x_path: str, level_dbfs: float = 0.0
 ) -> _Path:
@@ -1241,7 +1254,10 @@ class CaptureSession:
         )
         playback, preamble = build_playback(played_input, sample_rate)
         main_playback = playback * self._send_gain()
-        loopback_playback = main_playback if self.project.audio.loopback_enabled else None
+        loopback_playback = (
+            _build_timing_loopback(main_playback, preamble.n_samples, len(played_input))
+            if self.project.audio.loopback_enabled else None
+        )
         main, loopback = self._playrec(
             main_playback,
             sample_rate,

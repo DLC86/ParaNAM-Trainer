@@ -83,6 +83,80 @@ def settings():
     )
 
 
+def test_native_callback_transfers_and_monitors_samples_without_a_python_callback(monkeypatch):
+    import os
+    import sounddevice as sd
+
+    from nam.capture._native_duplex import NativeDuplex, capture_runtime
+
+    runtime = capture_runtime()
+    if runtime is None:
+        assert not os.environ.get("PARANAM_REQUIRE_NATIVE_CAPTURE")
+        pytest.skip("Native capture library is built on the release runners")
+
+    class Stream:
+        def __init__(self, **options):
+            self.callback = options["callback"]
+            self.context = options["userdata"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sd, "_StreamBase", Stream)
+    native = NativeDuplex(runtime, 2, 8, 4, {})
+    try:
+        options = dict(settings(), monitor_output_left=3, monitor_output_right=4)
+        send = np.arange(6, dtype=np.float32)
+        pilot = send + 20
+        inputs = np.arange(8, dtype=np.float32).reshape(4, 2)
+        outputs = np.full((4, 8), np.nan, dtype=np.float32)
+        time_info = sd._ffi.new("PaStreamCallbackTimeInfo *", {
+            "inputBufferAdcTime": 1.0, "outputBufferDacTime": 1.01,
+        })
+
+        def callback(flags=0):
+            return native.stream.callback(
+                sd._ffi.cast("const void *", inputs.ctypes.data),
+                sd._ffi.cast("void *", outputs.ctypes.data),
+                4, time_info, flags, native.stream.context,
+            )
+
+        native.configure_idle(options)
+        assert native.idle_levels(0.1) == (0.0, 0.0, 0.0, 0.0)
+        assert callback() == 0
+        levels = native.idle_levels(0)
+        assert levels[1] == 6 and levels[3] == 7
+        assert 0 < levels[0] == levels[2] <= 0.1
+        native.monitor(True)
+        returned, loop = native.start(send, pilot, options)
+        assert callback() == 0
+        assert native.poll() == (False, 4, 4)
+        np.testing.assert_array_equal(outputs[:, 6], send[:4])
+        np.testing.assert_array_equal(outputs[:, 7], pilot[:4])
+        np.testing.assert_array_equal(outputs[:, 2], inputs[:, 0])
+        np.testing.assert_array_equal(outputs[:, 3], inputs[:, 0])
+        assert callback() == 0
+        assert native.poll() == (True, 6, 4)
+        assert not np.any(outputs[2:])
+        np.testing.assert_array_equal(returned, [0, 2, 4, 6, 0, 2])
+        np.testing.assert_array_equal(loop, [1, 3, 5, 7, 1, 3])
+        times = list(native.finish(4))
+        assert [(time.frames, time.inputBufferAdcTime) for time in times] == [(4, 1.0)] * 2
+
+        native.start(send, None, options)
+        callback(0x02)
+        assert native.poll() == (True, 0, 4)
+        with pytest.raises(AudioDropoutError, match="input overflow"):
+            native.finish(4)
+        native.start(send, None, options)
+        native.cancel()
+        callback()
+        assert native.poll() == (True, 0, 4)
+        assert not list(native.finish(4))
+    finally:
+        native.close()
+
+
 def test_requested_native_buffer_is_verified_before_playback():
     obj = engine()
     obj.settings = settings()

@@ -276,8 +276,8 @@ class AudioSettingsModel(_BaseModel):
         default=True,
         validation_alias=_AliasChoices("verify_asio_timing", "prewarm_enabled"),
     )
-    # Optional second I/O pair (on the same devices) wired as a direct loopback: a copy
-    # of the capture playback (timing blips and input audio alike) goes out
+    # Optional second I/O pair (on the same devices) wired as a direct loopback: a timing
+    # reference (the original timing blips and a broadband pilot) goes out
     # ``loopback_output_channel`` and is patched straight back into
     # ``loopback_input_channel``. It stays undistorted no
     # matter how hard the amp is driven, so the delay is measured from it instead of the
