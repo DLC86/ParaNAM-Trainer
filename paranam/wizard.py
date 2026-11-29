@@ -196,7 +196,6 @@ class WizardWindow(
         self._send_voltage_reference = None
         self.worker = None
         self._pending_capture_metadata = None
-        self._capture_monitor_dirty = False
         self.cancel_token = None
         self.process = None
         self.job = None
@@ -2118,9 +2117,7 @@ class WizardWindow(
         safe_name = re.sub(r"[^\w .-]", "_", name).strip(" .") or "ParaNAM Project"
         try:
             directory = Path(parent) / safe_name
-            audio = self.audio_settings()
-            audio.verify_asio_timing = AudioSettingsModel().verify_asio_timing
-            workspace = Workspace.create(directory, name.strip(), audio)
+            workspace = Workspace.create(directory, name.strip(), self.audio_settings())
             self._attach(workspace, use_last_setup=True)
             self.navigate(1)
         except Exception as error:
@@ -2164,10 +2161,6 @@ class WizardWindow(
             f'{escape(workspace.project.name or workspace.directory.name)}'
             '</span>  ·  Automatically saved'
         )
-        audio = workspace.project.audio
-        with QSignalBlocker(self.monitor_return), QSignalBlocker(self.verify_asio_timing):
-            self.monitor_return.setChecked(audio.monitor_return_enabled)
-            self.verify_asio_timing.setChecked(audio.verify_asio_timing)
         if register_recent:
             paths = self.settings.value("recent", [])
             if isinstance(paths, str):
@@ -2454,20 +2447,16 @@ class WizardWindow(
         self.loop_output.setEnabled(self.loop_enabled.isChecked())
 
     def _save_capture_audio_option(self, name, checked):
-        if self._loading or self.workspace is None:
+        if self._loading:
             return
         if name == "verify_asio_timing" and self.worker is not None:
+            audio = AudioSettingsModel.model_validate((self.last_setup() or {}).get("audio", {}))
             with QSignalBlocker(self.verify_asio_timing):
-                self.verify_asio_timing.setChecked(self.workspace.project.audio.verify_asio_timing)
+                self.verify_asio_timing.setChecked(audio.verify_asio_timing)
             return
-        setattr(self.workspace.project.audio, name, checked)
         if self.session is not None:
             setattr(self.session.project.audio, name, checked)
-        if self.worker is None:
-            save_project(self.workspace.project, self.workspace.directory)
-            self.remember_setup()
-        else:
-            self._capture_monitor_dirty = True
+        self.remember_setup()
 
     def save_audio(self, *_):
         if self._loading or self.busy():
@@ -2733,11 +2722,6 @@ class WizardWindow(
         self.worker = None
         self.cancel_token = None
         self.verify_asio_timing.setEnabled(True)
-        if self._capture_monitor_dirty:
-            self._capture_monitor_dirty = False
-            if self.workspace is not None:
-                save_project(self.workspace.project, self.workspace.directory)
-                self.remember_setup()
         if self._pending_capture_metadata is not None:
             metadata = self._pending_capture_metadata
             self._pending_capture_metadata = None

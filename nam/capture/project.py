@@ -28,6 +28,7 @@ import numpy as _np
 from pydantic import BaseModel as _BaseModel
 from pydantic import AliasChoices as _AliasChoices
 from pydantic import Field as _Field
+from pydantic import PrivateAttr as _PrivateAttr
 
 from . import CAPTURE_APP_VERSION as _CAPTURE_APP_VERSION
 from .params import DEFAULT_KNOB_STEP
@@ -40,6 +41,7 @@ from .planner import plan_captures as _plan_captures
 from .planner import plan_corner_captures as _plan_corner_captures
 
 PROJECT_FILENAME = "capture_project.json"
+CAPTURE_AUDIO_OPTION_FIELDS = {"monitor_return_enabled", "verify_asio_timing"}
 DATA_FILENAME = "data.json"
 MODEL_CONFIG_FILENAME = "model.json"
 LEARNING_CONFIG_FILENAME = "learning.json"
@@ -404,6 +406,8 @@ class CaptureEntryModel(_BaseModel):
 
 
 class CaptureProject(_BaseModel):
+    # Trainer workspaces use the user's profile for these two switches.
+    _global_capture_audio_options: bool = _PrivateAttr(default=False)
     version: int = _PROJECT_VERSION
     name: str = ""
     capture_type: Literal["parametric", "static"] = "parametric"
@@ -898,7 +902,10 @@ def classify_capture(
 
 def save_project(project: CaptureProject, project_dir: _Path) -> _Path:
     path = _Path(project_dir) / PROJECT_FILENAME
-    atomic_write_json(path, project.model_dump(mode="json"))
+    exclude = (
+        {"audio": CAPTURE_AUDIO_OPTION_FIELDS} if project._global_capture_audio_options else None
+    )
+    atomic_write_json(path, project.model_dump(mode="json", exclude=exclude))
     return path
 
 

@@ -7,7 +7,7 @@ from contextlib import nullcontext
 import numpy as np
 import pytest
 import soundfile as sf
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt
 from PySide6.QtTest import QTest
 
 from nam.capture.audio import DeviceInfo
@@ -546,37 +546,57 @@ def test_pause_queue_prevents_successors_and_resumes_current_first(
     ] == [e["id"] for e in entries]
 
 
-def test_new_project_defaults_timing_off_after_opening_a_project_with_it_on(
-    window, workspace, tmp_path, monkeypatch
+@pytest.mark.parametrize("legacy_key", ["verify_asio_timing", "prewarm_enabled"])
+def test_capture_audio_options_are_global_across_legacy_and_new_projects(
+    window, workspace, tmp_path, monkeypatch, legacy_key
 ):
     from paranam import wizard
-    from nam.capture.project import load_project
+    from paranam.workspace import Workspace, read_json
+    from nam.capture.project import atomic_write_json, load_project
 
-    workspace.project.audio.verify_asio_timing = True
-    workspace.save()
-    window._attach(workspace)
-    assert window.verify_asio_timing.isChecked()
+    path = workspace.directory / "capture_project.json"
+    original = read_json(path)
+    legacy = dict(original, audio=dict(original["audio"], **{
+        legacy_key: True, "monitor_return_enabled": False,
+    }))
+    atomic_write_json(path, legacy)
+    legacy_project = load_project(workspace.directory)
+    assert legacy_project.audio.verify_asio_timing
+    assert not legacy_project.audio.monitor_return_enabled
+    window._attach(Workspace(workspace.directory))
+    assert not window.verify_asio_timing.isChecked()
+    assert window.monitor_return.isChecked()
+    saved = read_json(path)
+    assert saved["audio"] == original["audio"]
+    assert saved["entries"] == original["entries"]
+
+    window.verify_asio_timing.setChecked(True)
+    window.monitor_return.setChecked(False)
     monkeypatch.setattr(wizard.QInputDialog, "getText", lambda *args: ("Fresh capture", True))
     monkeypatch.setattr(window, "choose_directory", lambda *args: str(tmp_path))
 
     window.new_project()
 
-    assert not window.verify_asio_timing.isChecked()
-    assert not load_project(tmp_path / "Fresh capture").audio.verify_asio_timing
-    assert load_project(workspace.directory).audio.verify_asio_timing
+    assert window.verify_asio_timing.isChecked()
+    assert not window.monitor_return.isChecked()
+    audio = read_json(tmp_path / "Fresh capture" / "capture_project.json")["audio"]
+    assert not (audio.keys() & {"verify_asio_timing", "monitor_return_enabled"})
 
 
 def test_capture_options_update_the_reserved_session_without_navigation(window, workspace):
-    from nam.capture.project import load_project
+    from nam.capture.project import save_project
+    from paranam.workspace import read_json
+
+    window.verify_asio_timing.setChecked(True)
+    assert window.last_setup()["audio"]["verify_asio_timing"]
 
     window._attach(workspace)
     session = window._get_session()
     assert window.monitor_return.isChecked()
-    assert not window.verify_asio_timing.isChecked()
-
-    window.verify_asio_timing.setChecked(True)
+    assert window.verify_asio_timing.isChecked()
     assert session.project.audio.verify_asio_timing
-    assert load_project(workspace.directory).audio.verify_asio_timing
+    project_file = workspace.directory / "capture_project.json"
+    before = project_file.read_bytes()
 
     window.worker = object()
     try:
@@ -586,6 +606,17 @@ def test_capture_options_update_the_reserved_session_without_navigation(window, 
 
         window.monitor_return.setChecked(False)
         assert not session.project.audio.monitor_return_enabled
-        assert load_project(workspace.directory).audio.monitor_return_enabled
+        assert not window.last_setup()["audio"]["monitor_return_enabled"]
+        assert project_file.read_bytes() == before
     finally:
         window.worker = None
+
+    save_project(session.project, session.project_dir)
+    audio = read_json(project_file)["audio"]
+    assert not (audio.keys() & {"verify_asio_timing", "monitor_return_enabled"})
+    with QSignalBlocker(window.monitor_return), QSignalBlocker(window.verify_asio_timing):
+        window.monitor_return.setChecked(True)
+        window.verify_asio_timing.setChecked(False)
+    window.restore_startup_setup()
+    assert not window.monitor_return.isChecked()
+    assert window.verify_asio_timing.isChecked()

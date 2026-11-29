@@ -164,6 +164,7 @@ class Workspace:
         self.directory = Path(directory).resolve()
         read_json(self.directory / "capture_project.json")
         self.project = load_project(self.directory)
+        self.project._global_capture_audio_options = True
         stored = read_json(self.directory / "paranam.json", {})
         self.preferences = {**DEFAULTS, **stored}
         if ("include_default_as_additional_capture" not in stored
@@ -306,6 +307,7 @@ class Workspace:
 
         install_signals(directory, include_trunc=True)
         project.train_input = "input_trunc.wav"
+        project._global_capture_audio_options = True
         save_project(project, directory)
         workspace = cls(directory)
         from nam.capture.params import capture_recommendations
@@ -334,6 +336,7 @@ class Workspace:
     def save(self):
         self.preferences["draft_controls"] = self.draft_controls
         atomic_write_json(self.directory / "paranam.json", self.preferences)
+        self.project._global_capture_audio_options = True
         save_project(self.project, self.directory)
 
     def capture_calibration(self):

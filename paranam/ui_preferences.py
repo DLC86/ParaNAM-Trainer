@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QFileDialog
 
-from nam.capture.project import AudioSettingsModel
+from nam.capture.project import AudioSettingsModel, CAPTURE_AUDIO_OPTION_FIELDS
 from .calibration import voltage_at_output
 
 
@@ -74,7 +74,10 @@ class UIPreferences:
         audio = self.audio_settings().model_dump()
         disabled = self.audio_interface_disabled()
         if self.device.currentData() is None and not disabled:
-            audio = (self.last_setup() or {}).get("audio", audio)
+            audio = {
+                **(self.last_setup() or {}).get("audio", audio),
+                **{key: audio[key] for key in CAPTURE_AUDIO_OPTION_FIELDS},
+            }
         setup = dict(
             audio=audio,
             audio_disabled=disabled,
@@ -135,7 +138,7 @@ class UIPreferences:
                 workspace = Workspace(Path(recent[0]))
                 pending = workspace.preferences.get("pending_calibration", {})
                 return dict(
-                    audio=workspace.project.audio.model_dump(),
+                    audio=workspace.project.audio.model_dump(exclude=CAPTURE_AUDIO_OPTION_FIELDS),
                     capture_level_dbfs=workspace.preferences["capture_level_dbfs"],
                     input_level_dbu=pending.get(
                         "input_level_dbu", workspace.project.input_level_dbu
@@ -160,7 +163,7 @@ class UIPreferences:
             return
         pending = workspace.preferences.get("pending_calibration", {})
         setup = dict(
-            audio=workspace.project.audio.model_dump(),
+            audio=workspace.project.audio.model_dump(exclude=CAPTURE_AUDIO_OPTION_FIELDS),
             input_level_dbu=pending.get(
                 "input_level_dbu", workspace.project.input_level_dbu
             ),
@@ -227,6 +230,8 @@ class UIPreferences:
         self._loading = True
         try:
             audio = AudioSettingsModel(**setup["audio"])
+            self.monitor_return.setChecked(audio.monitor_return_enabled)
+            self.verify_asio_timing.setChecked(audio.verify_asio_timing)
             matched = False
             self._audio_disabled = setup.get("audio_disabled", False)
             if self._audio_disabled:
