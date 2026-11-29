@@ -219,6 +219,7 @@ class SettingsAudioActions:
             or self.pages.currentIndex() != 6
             or self.busy()
             or QApplication.activeModalWidget()
+            or getattr(self, "_calibrating", False)
             or getattr(self, "_closing_settings_audio", False)
         ):
             self._stop_settings_audio()

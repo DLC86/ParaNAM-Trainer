@@ -127,6 +127,33 @@ def test_native_callback_transfers_and_monitors_samples_without_a_python_callbac
         levels = native.idle_levels(0)
         assert levels[1] == 6 and levels[3] == 7
         assert 0 < levels[0] == levels[2] <= 0.1
+        # The same callback can switch to a calibration sine, receive the
+        # selected PCM channel, reject a flagged block and ramp back to zero.
+        packets = []
+        tone = SimpleNamespace(
+            input_channel=2, output_channel=7, rate=48000,
+            parameters=(1000.0, -6.0), stopping=threading.Event(),
+            audio_stopped=threading.Event(),
+            receive=lambda x, bad, frequency, level: packets.append((x.copy(), bad)),
+        )
+        native.calibration_tick(tone)
+        for _ in range(250):
+            callback()
+            assert not outputs[:, :6].any() and not outputs[:, 7].any()
+        native.calibration_tick(tone)
+        np.testing.assert_array_equal(packets[-1][0], np.tile(inputs[:, 1], 250))
+        assert not packets[-1][1]
+        callback(0x02)
+        native.calibration_tick(tone)
+        assert packets[-1][1]
+        tone.stopping.set()
+        native.calibration_tick(tone)
+        for _ in range(250):
+            callback()
+        native.calibration_tick(tone)
+        assert tone.audio_stopped.is_set()
+        assert not outputs.any()
+        native.calibration_tick(None)
         native.monitor(True)
         returned, loop = native.start(send, pilot, options)
         assert callback() == 0

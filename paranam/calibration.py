@@ -132,108 +132,113 @@ class ToneWorker(QThread):
     failed = Signal(str)
 
     def __init__(
-        self,
-        device,
-        input_channel,
-        output_channel,
-        blocksize,
-        frequency,
-        level,
-        parent=None,
+        self, device, input_channel, output_channel, blocksize, frequency, level,
+        parent=None, *, recorder=None, rate=48000,
     ):
         super().__init__(parent)
-        self.device, self.input_channel, self.output_channel = (
-            device,
-            input_channel,
-            output_channel,
-        )
+        self.device = device
+        self.input_channel, self.output_channel = input_channel, output_channel
         self.blocksize = blocksize
         self.parameters = (frequency, level)
+        self.recorder, self.rate = recorder, rate
         self.stopping = threading.Event()
+        self.audio_stopped = threading.Event()
+        self.audio_failed = threading.Event()
+        self.packets = queue.Queue(maxsize=64)
+        self.lost_packets = threading.Event()
+        self.phase, self.current_gain = 0.0, 0.0
+
+    def receive(self, samples, bad, frequency, level):
+        # Native polling and the Python fallback both deliver owned PCM chunks.
+        try:
+            self.packets.put_nowait((samples.copy(), bad, frequency, level))
+        except queue.Full:
+            self.lost_packets.set()
+
+    def process(self, incoming, outgoing, frames, status):
+        """Python fallback on the already-open duplex callback."""
+        frequency, level = self.parameters
+        stopping = self.stopping.is_set()
+        target = 0.0 if stopping else gain_from_dbfs(level)
+        if not frames:
+            return
+        step = 1 / (self.rate * 0.02)
+        ramp = step * np.arange(1, frames + 1)
+        gains = self.current_gain + np.clip(
+            target - self.current_gain, -ramp, ramp
+        )
+        self.current_gain = float(gains[-1])
+        angles = self.phase + 2 * np.pi * frequency / self.rate * np.arange(frames)
+        self.phase = (self.phase + 2 * np.pi * frequency / self.rate * frames) % (2 * np.pi)
+        outgoing.fill(0)
+        outgoing[:, self.output_channel - 1] = gains * np.sin(angles)
+        if stopping:
+            if self.current_gain == 0:
+                self.audio_stopped.set()
+        else:
+            self.receive(incoming[:, self.input_channel - 1], bool(status),
+                         frequency, level)
 
     def run(self):
-        import sounddevice as sd
-        from nam.capture.audio import asio_com_apartment
-
-        rate, phase, current_gain = 48000, 0.0, 0.0
-        packets = queue.Queue(maxsize=64)
-
-        def callback(incoming, outgoing, frames, timing, status):
-            nonlocal phase, current_gain
-            frequency, level = self.parameters
-            target = 0.0 if self.stopping.is_set() else gain_from_dbfs(level)
-            # A 20 ms ramp avoids clicks, including when the user stops the tone.
-            step = 1 / (rate * 0.02)
-            gains = current_gain + np.clip(
-                target - current_gain,
-                -step * np.arange(1, frames + 1),
-                step * np.arange(1, frames + 1),
-            )
-            current_gain = float(gains[-1])
-            angles = phase + 2 * np.pi * frequency / rate * np.arange(frames)
-            phase = (phase + 2 * np.pi * frequency / rate * frames) % (2 * np.pi)
-            outgoing.fill(0)
-            outgoing[:, self.output_channel - 1] = gains * np.sin(angles)
-            try:
-                packets.put_nowait(
-                    (
-                        incoming[:, self.input_channel - 1].copy(),
-                        bool(status),
-                        frequency,
-                        level,
-                    )
-                )
-            except queue.Full:
-                pass
-
+        attached = False
         try:
-            with asio_com_apartment():
-                with sd.Stream(
-                    samplerate=rate,
-                    device=(self.device.index, self.device.index),
-                    channels=(
-                        self.device.max_input_channels,
-                        self.device.max_output_channels,
-                    ),
-                    dtype="float32",
-                    blocksize=0 if self.device.host_api == "ASIO" else self.blocksize,
-                    latency=self.blocksize / rate if self.blocksize else "high",
-                    callback=callback,
-                ):
-                    chunks, count, previous = deque(), 0, None
-                    while not self.stopping.is_set():
+            if self.recorder is None:
+                raise RuntimeError("Calibration requires the persistent audio stream.")
+            self.recorder.set_calibration(self)
+            attached = True
+            chunks, count, previous = deque(), 0, None
+            settle = 0
+            while not self.stopping.is_set():
+                if self.audio_failed.is_set():
+                    raise RuntimeError("The persistent calibration stream is unavailable.")
+                try:
+                    block, bad, frequency, level = self.packets.get(timeout=0.5)
+                except queue.Empty:
+                    if self.stopping.is_set():
+                        break
+                    raise RuntimeError("No audio received from the calibration stream.")
+                if self.lost_packets.is_set():
+                    self.lost_packets.clear()
+                    bad = True
+                    # Do not fit a sine across an unknown PCM discontinuity.
+                    while True:
                         try:
-                            block, bad, frequency, level = packets.get(timeout=0.1)
+                            self.packets.get_nowait()
                         except queue.Empty:
-                            continue
-                        if (frequency, level) != previous or bad:
-                            chunks.clear()
-                            count = 0
-                            previous = (frequency, level)
-                        if bad:
-                            self.measured.emit(
-                                dict(
-                                    valid=False,
-                                    clipping=False,
-                                    dbfs=-240.0,
-                                    stream_error=True,
-                                )
-                            )
-                            continue
-                        chunks.append(block)
-                        count += len(block)
-                        if count >= rate // 2:
-                            result = measure_sine(
-                                np.concatenate(chunks), rate, frequency
-                            )
-                            result.update(frequency=frequency, level=level)
-                            self.measured.emit(result)
-                            chunks.clear()
-                            count = 0
-                    # Let the callback write the final ramp before closing the stream.
-                    self.msleep(int(1000 * max(self.blocksize, 2048) / rate) + 40)
+                            break
+                if (frequency, level) != previous or bad:
+                    chunks.clear()
+                    count = 0
+                    previous = (frequency, level)
+                    settle = self.rate // 10
+                if bad:
+                    self.measured.emit(dict(valid=False, clipping=False,
+                                            dbfs=-240.0, stream_error=True))
+                    continue
+                if settle:
+                    skip = min(settle, len(block))
+                    settle -= skip
+                    block = block[skip:]
+                if not len(block):
+                    continue
+                chunks.append(block)
+                count += len(block)
+                if count >= self.rate // 2:
+                    result = measure_sine(np.concatenate(chunks), self.rate, frequency)
+                    result.update(frequency=frequency, level=level)
+                    self.measured.emit(result)
+                    chunks.clear()
+                    count = 0
         except Exception as error:
             self.failed.emit(str(error))
+        finally:
+            self.stopping.set()
+            if attached:
+                # The stream stays open. Release the calibration mode only
+                # after its output ramp has actually reached zero.
+                if not self.audio_stopped.wait(1.0) and not self.audio_failed.is_set():
+                    self.failed.emit("Calibration stream did not acknowledge the stop ramp.")
+                self.recorder.set_calibration(None)
 
 
 class LevelCalibrationDialog(QDialog):
@@ -255,6 +260,8 @@ class LevelCalibrationDialog(QDialog):
         instrument_channel=None,
         instrument_name=None,
         send_voltage_reference=None,
+        recorder=None,
+        rate=48000,
     ):
         super().__init__(parent)
         self.setWindowTitle("Send, return and instrument level calibration")
@@ -265,6 +272,7 @@ class LevelCalibrationDialog(QDialog):
             (input_channel, output_channel),
             blocksize,
         )
+        self.recorder, self.rate = recorder, rate
         self.worker, self.send_measurement, self.last_measurement = None, None, None
         self.send_voltage_reference = send_voltage_reference
         self._closing = False
@@ -409,6 +417,8 @@ class LevelCalibrationDialog(QDialog):
                 self.frequency.value(),
                 level,
                 self,
+                recorder=self.recorder,
+                rate=self.rate,
             )
             self.worker.measured.connect(self.measured)
             self.worker.failed.connect(self.status.setText)
@@ -416,6 +426,7 @@ class LevelCalibrationDialog(QDialog):
             self.start.setEnabled(False)
             self.stop.setEnabled(True)
             self.measure_input.setEnabled(False)
+            self.meter.setText("Starting sine…")
             self.worker.start()
         except ValueError as error:
             self.status.setText(str(error))

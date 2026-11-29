@@ -39,6 +39,9 @@ def capture_runtime():
         ("free", None, (handle,)),
         ("idle", None, (handle, integer, integer, integer, integer)),
         ("noise", None, (handle, ct.c_float, ct.POINTER(ct.c_float))),
+        ("tone", ct.c_uint, (handle, integer, integer, ct.c_float, ct.c_float, ct.c_float)),
+        ("tone_read", count, (handle, ct.c_uint, ct.POINTER(ct.c_float), count,
+                              ct.POINTER(integer), ct.POINTER(integer))),
         ("monitor", None, (handle, integer)),
         ("start", integer, (handle, handle, handle, handle, handle, count,
                             ct.POINTER(BlockTime), count) + (integer,) * 6),
@@ -73,6 +76,11 @@ class NativeDuplex:
         self._position = ct.c_size_t()
         self._block = ct.c_ulong()
         self._peaks = (ct.c_float * 4)()
+        self._tone_key = None
+        self._tone_generation = 0
+        self._tone_samples = np.empty(65536, dtype=np.float32)
+        self._tone_bad = ct.c_int()
+        self._tone_silent = ct.c_int()
         try:
             self.stream = sd._StreamBase(
                 kind="duplex", **options,
@@ -107,6 +115,45 @@ class NativeDuplex:
         self.runtime.pn_capture_noise(self.handle, amplitude, self._peaks)
         main, loop, send, loop_send = self._peaks
         return send, main, loop_send, loop
+
+    def calibration_tick(self, worker):
+        # All native control calls are serialized on the stream-owning thread.
+        if worker is None:
+            if self._tone_key is not None:
+                self._tone_generation = self.runtime.pn_capture_tone(
+                    self.handle, -1, -1, 48000, 1000, 0
+                )
+                self._tone_key = None
+            # Drain stale PCM, including the last callback of a stopped tone.
+            self.runtime.pn_capture_tone_read(
+                self.handle, self._tone_generation,
+                self._tone_samples.ctypes.data_as(ct.POINTER(ct.c_float)),
+                len(self._tone_samples), ct.byref(self._tone_bad),
+                ct.byref(self._tone_silent),
+            )
+            return
+        frequency, level = worker.parameters
+        stopping = worker.stopping.is_set()
+        amplitude = 0.0 if stopping or level is None else 10 ** (level / 20)
+        key = (worker, frequency, level, stopping)
+        if key != self._tone_key:
+            self._tone_generation = self.runtime.pn_capture_tone(
+                self.handle, worker.input_channel - 1, worker.output_channel - 1,
+                worker.rate, frequency, amplitude,
+            )
+            self._tone_key = key
+        size = self.runtime.pn_capture_tone_read(
+            self.handle, self._tone_generation,
+            self._tone_samples.ctypes.data_as(ct.POINTER(ct.c_float)),
+            len(self._tone_samples), ct.byref(self._tone_bad),
+            ct.byref(self._tone_silent),
+        )
+        if stopping:
+            if self._tone_silent.value:
+                worker.audio_stopped.set()
+        elif size or self._tone_bad.value:
+            worker.receive(self._tone_samples[:size], bool(self._tone_bad.value),
+                           frequency, level)
 
     def monitor(self, enabled):
         self.runtime.pn_capture_monitor(self.handle, bool(enabled))

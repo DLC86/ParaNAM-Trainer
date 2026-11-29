@@ -2547,7 +2547,11 @@ class WizardWindow(
                 raise ValueError(
                     "Select a Send output and Return input before calibrating."
                 )
-            self.close_audio()
+            # Calibration owns the existing duplex stream until the modal
+            # closes. Suspend Settings noise, not the actual audio device.
+            self._stop_settings_audio()
+            self._sync_capture_audio_hold()
+            self._calibrating = True
             dialog = LevelCalibrationDialog(
                 self.device.currentData(),
                 self.input_channel.currentData(),
@@ -2563,6 +2567,8 @@ class WizardWindow(
                 instrument_channel=self.instrument_input.currentData(),
                 instrument_name=self.instrument_input.currentText(),
                 send_voltage_reference=self._send_voltage_reference,
+                recorder=self._capture_recorder,
+                rate=(self.workspace.project.sample_rate if self.workspace else None) or 48000,
             )
             dialog.level_changed.connect(self._set_capture_level)
             dialog.send_calibrated.connect(
@@ -2580,6 +2586,7 @@ class WizardWindow(
         except ValueError as error:
             self.notify_error(error)
         finally:
+            self._calibrating = False
             self._sync_capture_audio_hold()
             self._sync_settings_audio()
 
@@ -2639,6 +2646,7 @@ class WizardWindow(
             or not self.isVisible()
             or self._close_after_pause
             or getattr(self, "_restoring_setup", False)
+            or getattr(self, "_calibrating", False)
             or getattr(self, "_closing_settings_audio", False)
             or getattr(self, "play_worker", None) is not None
         ):

@@ -193,37 +193,58 @@ def test_level_change_requires_new_plan_and_keeps_old_calibration_history(
         workspace.generate_plan()
 
 
-def test_calibration_tone_routes_only_selected_output_with_peak_amplitude(
-    qapp, monkeypatch
-):
+def test_calibration_tone_routes_only_selected_output_with_peak_amplitude(qapp, monkeypatch):
     import sounddevice as sd
 
+    monkeypatch.setattr(sd, "Stream", lambda **kwargs: pytest.fail("Must reuse stream"))
     worker = ToneWorker(DEVICE, 1, 2, 2048, 1000.0, -6.0)
     output = []
-
-    class Stream:
-        def __init__(self, **kwargs):
-            self.callback = kwargs["callback"]
-            assert kwargs["device"] == (3, 3)
-
-        def __enter__(self):
-            for _ in range(8):
-                block = np.zeros((2048, 2), np.float32)
-                self.callback(np.zeros_like(block), block, 2048, None, False)
-                output.append(block.copy())
-            worker.stopping.set()
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    monkeypatch.setattr(sd, "Stream", Stream)
-    worker.run()
+    for _ in range(8):
+        block = np.zeros((2048, 2), np.float32)
+        worker.process(np.zeros_like(block), block, len(block), False)
+        output.append(block.copy())
     samples = np.concatenate(output)
     assert not samples[:, 0].any()
     assert np.max(np.abs(samples[:, 1])) == pytest.approx(
         gain_from_dbfs(-6.0), abs=1e-6
     )
+    worker.stopping.set()
+    block = np.ones((2048, 2), np.float32)
+    worker.process(np.zeros_like(block), block, len(block), False)
+    assert worker.audio_stopped.is_set()
+    assert not block[-100:].any()
+
+
+def test_calibration_uses_recorder_and_waits_for_stop_ramp(qapp, monkeypatch):
+    import sounddevice as sd
+
+    monkeypatch.setattr(sd, "Stream", lambda **kwargs: pytest.fail("Must reuse stream"))
+    calls = []
+
+    class Recorder:
+        def set_calibration(self, tone):
+            calls.append(tone)
+            if tone is not None:
+                tone.stopping.set()
+                tone.audio_stopped.set()
+
+    worker = ToneWorker(DEVICE, 1, 2, 2048, 1000.0, -6.0, recorder=Recorder())
+    worker.run()
+    assert calls == [worker, None]
+
+
+
+def test_calibration_modal_blocks_capture_stream_reopen(window, monkeypatch):
+    window._audio_hold_key = None
+    monkeypatch.setattr(window, "isVisible", lambda: True)
+    monkeypatch.setattr(window.device, "currentData", lambda: DEVICE)
+    monkeypatch.setattr(window, "audio_settings",
+                        lambda: pytest.fail("Calibration owns the stream"))
+    window._calibrating = True
+    try:
+        window._sync_capture_audio_hold()
+    finally:
+        window._calibrating = False
 
 
 def test_asio_metadata_uses_driver_labels_and_buffer_granularity(monkeypatch):

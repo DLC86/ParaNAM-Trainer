@@ -609,6 +609,13 @@ class SounddeviceRecorder:
             self._asio.idle_callback = callback
             self._asio.native_idle = (noise, meter) if noise is not None and meter is not None else None
 
+    def set_calibration(self, worker):
+        if self._asio is None or not self._asio.thread.is_alive():
+            if worker is not None:
+                raise AudioDeviceError("The persistent audio stream is unavailable.")
+            return
+        self._asio.calibration = worker
+
     _POLL_MS = 50
 
     def playrec(

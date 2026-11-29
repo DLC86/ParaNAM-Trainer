@@ -253,6 +253,7 @@ class AsioRecorder:
         self.job = None
         self.idle_callback = None
         self.native_idle = None
+        self.calibration = None
         self.native = None
         self.reference = None
         self.actual_blocksize = None
@@ -291,8 +292,10 @@ class AsioRecorder:
                     except queue.Empty:
                         if self.native is not None:
                             self.actual_blocksize = self.native.poll()[2] or None
+                            tone = self.calibration
+                            self.native.calibration_tick(tone)
                             idle = self.native_idle
-                            if idle is None:
+                            if tone is not None or idle is None:
                                 self.native.idle_levels(0)
                             else:
                                 noise, meter = idle
@@ -304,6 +307,11 @@ class AsioRecorder:
                                         # The Qt receiver can be destroyed while leaving Settings.
                                         if self.native_idle is idle:
                                             self.native_idle = None
+                        tone = self.calibration
+                        if tone is not None and (
+                            self.stream is None or not self.stream.active
+                        ):
+                            tone.audio_failed.set()
                         continue
                     if command is None:
                         return
@@ -312,6 +320,10 @@ class AsioRecorder:
                         if done is None:
                             self._open(settings)
                         else:
+                            if self.calibration is not None:
+                                raise AudioDeviceError("Stop calibration before capturing.")
+                            if self.native is not None:
+                                self.native.calibration_tick(None)
                             result.append(self._capture(**settings))
                     except BaseException as exc:
                         self.reference = None
@@ -469,6 +481,10 @@ class AsioRecorder:
             outgoing.fill(0)
             self.actual_blocksize = frames
             if job is None:
+                calibration = getattr(self, "calibration", None)
+                if calibration is not None:
+                    calibration.process(incoming, outgoing, frames, status)
+                    return
                 idle = getattr(self, "idle_callback", None)
                 if idle is not None:
                     idle(incoming, outgoing, frames, timing, status)

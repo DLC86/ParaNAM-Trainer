@@ -26,6 +26,11 @@ struct BlockTime {
 enum State { idle, running, cancel_requested, done };
 enum Error { none, wrong_size, incomplete, timing_buffer_full, dropout };
 
+// Single-producer/single-consumer calibration PCM queue. The audio callback
+// never allocates, locks or calls Python; only the stream owner drains it.
+constexpr std::size_t tone_capacity = 65536;
+struct ToneSample { float value; unsigned generation; };
+
 struct Capture {
     Capture(int inputs, int outputs, unsigned long block)
         : inputs(inputs), outputs(outputs), block(block) {}
@@ -41,6 +46,17 @@ struct Capture {
     std::atomic<float> peaks[4]{};
     uint32_t random = 918;
 
+    // One writer (stream owner), one reader (callback). Odd generations mark a
+    // configuration update in progress; even generations identify PCM packets.
+    std::atomic<unsigned> tone_generation{0}, tone_ack{0};
+    std::atomic<int> tone_in{-1}, tone_out{-1};
+    std::atomic<float> tone_rate{48000}, tone_frequency{1000}, tone_target{0};
+    std::atomic<std::size_t> tone_read{0}, tone_write{0};
+    std::atomic<bool> tone_bad{false};
+    ToneSample tone_samples[tone_capacity];
+    double tone_phase = 0, tone_gain = 0;  // callback-owned
+
+
     const float *send = nullptr, *pilot = nullptr;
     float *returned = nullptr, *loopback = nullptr;
     std::size_t length = 0, time_count = 0, time_capacity = 0;
@@ -51,6 +67,7 @@ struct Capture {
 };
 
 static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<unsigned>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 static_assert(std::atomic<unsigned long>::is_always_lock_free);
 static_assert(std::atomic<std::size_t>::is_always_lock_free);
@@ -60,6 +77,47 @@ void peak(std::atomic<float>& target, float value) {
     float previous = target.load(std::memory_order_relaxed);
     while (value > previous && !target.compare_exchange_weak(
         previous, value, std::memory_order_relaxed)) {}
+}
+
+bool process_tone(Capture& c, const float* input, float* output,
+                  unsigned long frames, unsigned long flags) {
+    unsigned generation = c.tone_generation.load(std::memory_order_acquire);
+    if (generation & 1u) return true;
+    int out = c.tone_out.load(std::memory_order_relaxed);
+    int in = c.tone_in.load(std::memory_order_relaxed);
+    float rate = c.tone_rate.load(std::memory_order_relaxed);
+    float frequency = c.tone_frequency.load(std::memory_order_relaxed);
+    float target = c.tone_target.load(std::memory_order_relaxed);
+    if (generation != c.tone_generation.load(std::memory_order_acquire)) return true;
+    if (out < 0) {
+        c.tone_gain = c.tone_phase = 0;
+        return false;
+    }
+    if (out >= c.outputs || in < 0 || in >= c.inputs || !output || rate <= 0) {
+        c.tone_bad.store(true, std::memory_order_release);
+        return true;
+    }
+    auto write = c.tone_write.load(std::memory_order_relaxed);
+    const auto read = c.tone_read.load(std::memory_order_acquire);
+    bool good = input && !flags && frames && frames <= tone_capacity - (write - read);
+    if (!good) c.tone_bad.store(true, std::memory_order_release);
+    constexpr double tau = 6.2831853071795864769;
+    const double step = 1.0 / (rate * 0.02);
+    const double phase_step = tau * frequency / rate;
+    for (unsigned long frame = 0; frame < frames; ++frame) {
+        c.tone_gain += std::clamp(double(target) - c.tone_gain, -step, step);
+        output[frame * c.outputs + out] = float(c.tone_gain * std::sin(c.tone_phase));
+        c.tone_phase += phase_step;
+        if (c.tone_phase >= tau) c.tone_phase -= tau;
+        if (good) {
+            c.tone_samples[write % tone_capacity] = {input[frame * c.inputs + in], generation};
+            ++write;
+        }
+    }
+    if (good) c.tone_write.store(write, std::memory_order_release);
+    if (target == 0 && c.tone_gain == 0)
+        c.tone_ack.store(generation, std::memory_order_release);
+    return true;
 }
 
 void process_idle(Capture& capture, const float* input, float* output, unsigned long frames) {
@@ -108,6 +166,33 @@ PN_EXPORT void pn_capture_idle(Capture* capture, int in, int loop_in, int out, i
 PN_EXPORT void pn_capture_noise(Capture* capture, float amplitude, float* peaks) {
     capture->noise.store(amplitude, std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i) peaks[i] = capture->peaks[i].exchange(0, std::memory_order_relaxed);
+}
+
+PN_EXPORT unsigned pn_capture_tone(Capture* c, int in, int out, float rate,
+                                    float frequency, float amplitude) {
+    c->tone_generation.fetch_add(1, std::memory_order_acq_rel);
+    c->tone_in.store(in, std::memory_order_relaxed);
+    c->tone_out.store(out, std::memory_order_relaxed);
+    c->tone_rate.store(rate, std::memory_order_relaxed);
+    c->tone_frequency.store(frequency, std::memory_order_relaxed);
+    c->tone_target.store(amplitude, std::memory_order_relaxed);
+    return c->tone_generation.fetch_add(1, std::memory_order_release) + 1;
+}
+
+PN_EXPORT std::size_t pn_capture_tone_read(Capture* c, unsigned generation,
+    float* samples, std::size_t capacity, int* bad, int* silent) {
+    auto read = c->tone_read.load(std::memory_order_relaxed);
+    const auto write = c->tone_write.load(std::memory_order_acquire);
+    std::size_t count = 0;
+    while (read != write && count < capacity) {
+        const auto sample = c->tone_samples[read % tone_capacity];
+        if (sample.generation == generation) samples[count++] = sample.value;
+        ++read;
+    }
+    c->tone_read.store(read, std::memory_order_release);
+    *bad = c->tone_bad.exchange(false, std::memory_order_acq_rel);
+    *silent = c->tone_ack.load(std::memory_order_acquire) == generation;
+    return count;
 }
 
 PN_EXPORT void pn_capture_monitor(Capture* capture, int enabled) {
@@ -174,7 +259,8 @@ PN_EXPORT int pn_capture_callback(
     int state = capture.state.load(std::memory_order_acquire);
     if (state != running) {
         if (state == cancel_requested) capture.state.store(done, std::memory_order_release);
-        if (state == idle && output) process_idle(capture, input, output, frames);
+        if (state == idle && !process_tone(capture, input, output, frames, flags) && output)
+            process_idle(capture, input, output, frames);
         return 0;  // paContinue
     }
 
