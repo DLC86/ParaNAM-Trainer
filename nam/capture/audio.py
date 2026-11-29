@@ -137,6 +137,7 @@ class _CallbackTimingGuard:
             raise AudioDropoutError("The audio driver delivered an empty callback block.")
         position = self.position
         self.position += frames
+        discontinuity = None
         for field in self._FIELDS:
             value = getattr(timing, field, None)
             if value is None:
@@ -167,12 +168,16 @@ class _CallbackTimingGuard:
                     ):
                         jump = suspect_time - old_time
                         jump_expected = (suspect_position - old_position) / self.sample_rate
-                        raise AudioDropoutError(
-                            f"Consecutive callbacks confirmed that the audio driver's "
-                            f"{field} timestamp jumped by {jump:.6f} seconds "
-                            f"(expected about {jump_expected:.6f}). "
-                            "The capture was not saved."
-                        )
+                        if discontinuity is None or suspect_position < discontinuity.frame:
+                            discontinuity = _CallbackTimestampJump(
+                                f"Consecutive callbacks confirmed that the audio driver's "
+                                f"{field} timestamp jumped by {jump:.6f} seconds "
+                                f"(expected about {jump_expected:.6f}).",
+                                position, suspect_position, frames, self.sample_rate,
+                            )
+                        self.suspect.pop(field, None)
+                        self.previous[field] = (current, position)
+                        continue
                 if delta == 0:
                     continue
                 if delta < 0 or delta > expected + max(0.02, expected * 2.0):
@@ -180,6 +185,8 @@ class _CallbackTimingGuard:
                     continue
                 self.suspect.pop(field, None)
             self.previous[field] = (current, position)
+        if discontinuity is not None:
+            raise discontinuity
 
 
 def validate_recording(recording, expected_shape, *, label="recording"):
@@ -223,6 +230,20 @@ class AudioDropoutError(AudioDeviceError):
     """
 
     pass
+
+
+class _CallbackTimestampJump(AudioDropoutError):
+    """A discontinuity in callback metadata, with no dropout flag required."""
+
+    def __init__(
+        self, message: str, frames_played: int, frame: int, blocksize: int, rate: float
+    ):
+        super().__init__(f"{message} The capture was not saved.")
+        self.detail = message
+        self.frames_played = frames_played
+        self.frame = frame
+        self.blocksize = blocksize
+        self.seconds = frame / rate
 
 
 # A dB value low enough to stand in for silence without producing -inf, which would

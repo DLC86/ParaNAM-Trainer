@@ -6,7 +6,8 @@ import pytest
 
 from nam.capture._asio_stream import AsioRecorder, _BlockJob, check_timing, transfer
 from nam.capture.audio import AudioDeviceError, SounddeviceRecorder
-from nam.capture.audio import AudioDropoutError, _CallbackTimingGuard
+from nam.capture.audio import AudioDropoutError, _CallbackTimestampJump, _CallbackTimingGuard
+from nam.capture.latency import BlipPreamble
 
 
 @pytest.fixture
@@ -133,6 +134,96 @@ def test_asio_callback_rejects_a_large_hardware_timestamp_gap():
     assert isinstance(job.error, AudioDropoutError)
     assert "timestamp jumped" in str(job.error)
     assert job.done.is_set()
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_loopback_callback_defers_timestamp_jump_but_rejects_overflow(overflow):
+    obj = engine()
+    obj.settings = dict(
+        settings(), blocksize=512, monitor_return_enabled=False,
+    )
+    samples = np.ones(3 * 512)
+    job = _BlockJob(
+        samples, samples, np.zeros_like(samples), np.zeros_like(samples),
+        timing_guard=_CallbackTimingGuard(48000), timestamp_jumps=[],
+    )
+    obj.job = job
+    incoming = np.ones((512, 8))
+    outgoing = np.zeros_like(incoming)
+    for i, timestamp in enumerate((1.0, 1.123020, 1.123020 + 512 / 48000)):
+        status = SimpleNamespace(input_overflow=overflow and i == 2, output_underflow=False)
+        timing = SimpleNamespace(
+            inputBufferAdcTime=timestamp, outputBufferDacTime=timestamp + 0.03,
+        )
+        obj._callback(incoming, outgoing, 512, timing, status)
+    assert job.done.is_set()
+    if overflow:
+        assert isinstance(job.error, AudioDropoutError)
+        assert not job.timestamp_jumps
+        assert job.position == 1024
+    else:
+        assert job.error is None
+        assert [jump.frame for jump in job.timestamp_jumps] == [512]
+        np.testing.assert_array_equal(job.loop_recorded, samples)
+
+
+@pytest.mark.parametrize("verify_timing", [False, True])
+@pytest.mark.parametrize("gap", [0.123020, 0.128971])
+@pytest.mark.parametrize("fault", ["none", "shift", "short shift", "silence"])
+def test_timestamp_jump_requires_local_sample_continuity(
+    monkeypatch, signal, verify_timing, gap, fault
+):
+    from scipy.signal import fftconvolve
+
+    rate = 48000
+    blocksize = 512
+    preamble = BlipPreamble(rate).render()
+    playback = np.concatenate((preamble, signal))
+    frame = 333 * blocksize
+    if fault == "silence":
+        playback[frame - 5000:frame + 5000] = 0
+    impulse = np.r_[np.zeros(369), 0.1, 0.5, 0.3, -0.1]
+    recorded = fftconvolve(playback, impulse)[:len(playback)].astype(np.float32)
+    if fault == "shift":
+        recorded[frame:-144] = recorded[frame + 144:]
+    if fault == "short shift":
+        recorded[frame:frame + 512] = recorded[frame + 144:frame + 656]
+    guard = _CallbackTimingGuard(rate)
+    for i in range(frame // blocksize):
+        guard.check(blocksize, SimpleNamespace(inputBufferAdcTime=1 + i * blocksize / rate))
+    gap_time = 1 + (frame - blocksize) / rate + gap
+    guard.check(blocksize, SimpleNamespace(inputBufferAdcTime=gap_time))
+    with pytest.raises(_CallbackTimestampJump) as jump:
+        guard.check(blocksize, SimpleNamespace(inputBufferAdcTime=gap_time + blocksize / rate))
+    guard.check(blocksize, SimpleNamespace(inputBufferAdcTime=gap_time + 2 * blocksize / rate))
+
+    obj = engine()
+    obj.settings = settings()
+    monkeypatch.setattr(obj, "_open", lambda options: None)
+
+    def exchange(main, loop, cancel, progress, meter, *, timestamp_jumps):
+        timestamp_jumps.append(jump.value)
+        return playback, recorded
+
+    monkeypatch.setattr(obj, "_exchange", exchange)
+    if verify_timing:
+        import nam.capture._asio_stream as module
+
+        reference = (370, object())
+        monkeypatch.setattr(obj, "_stabilize", lambda cancel: setattr(obj, "reference", reference))
+        monkeypatch.setattr(obj, "_probe", lambda cancel: reference)
+        monkeypatch.setattr(obj, "_probe_delta", lambda *args: 0)
+        monkeypatch.setattr(module, "check_timing", lambda *args, **kwargs: None)
+    options = dict(
+        settings(), playback=playback, loopback_playback=playback, cancel=None,
+        progress=None, verify_asio_timing=verify_timing,
+    )
+    if fault == "none":
+        _, result = obj._capture(**options)
+        np.testing.assert_array_equal(result, recorded)
+    else:
+        with pytest.raises(AudioDeviceError, match=r"3\.552 seconds into the recording"):
+            obj._capture(**options)
 
 
 def test_cancelled_job_is_acknowledged_without_playing_audio():
@@ -312,6 +403,31 @@ def test_initially_stable_measurements_do_not_skip_startup_observation(
     assert obj.reference[0] == 443
 
 
+def test_initial_timestamp_jump_restarts_stability_observation(monkeypatch):
+    import nam.capture._asio_stream as module
+
+    obj = engine()
+    obj.settings = settings()
+    clock = 0.0
+    probe_times = []
+    anchor = (370, object())
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(obj, "_probe_delta", lambda *args: 0.0)
+
+    def probe(cancel):
+        nonlocal clock
+        clock += 2.5
+        probe_times.append(clock)
+        if clock == 17.5:
+            raise _CallbackTimestampJump("ADC", 1024, 512, 512, 48000)
+        return anchor
+
+    monkeypatch.setattr(obj, "_probe", probe)
+    obj._stabilize(None)
+    assert probe_times[-1] == 40.0
+    assert obj.reference == anchor
+
+
 def test_probe_accepts_clean_fractional_filtered_response(monkeypatch):
     from scipy.signal import fftconvolve
     from nam.capture.resample import fractional_delay_kernel
@@ -354,7 +470,7 @@ def test_verified_loopback_brackets_capture_on_any_backend(
         self.reference = (0, reference)
         events.append("before")
 
-    def exchange(self, main, loop, cancel, progress, meter):
+    def exchange(self, main, loop, cancel, progress, meter, *, timestamp_jumps):
         events.append("take")
         return main, loop
 
