@@ -8,6 +8,7 @@ from html import escape
 import math
 import re
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -69,7 +70,7 @@ from nam.capture.params import (
 )
 from nam.capture.planner import corner_capture_count, rule_capture_limits
 from nam.capture.project import (
-    AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
+    PROJECT_FILENAME, AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
 )
 from nam.capture.session import CaptureSession, timebase_problem
 from .workspace import Workspace, control_from_dict, read_json
@@ -587,15 +588,26 @@ class WizardWindow(
             return
 
         if delete_files.isChecked():
-            # Never follow a project-directory symlink or delete unrelated files
-            # accidentally included in the recent-projects list.
-            if (
-                project_path.is_symlink()
-                or not (project_path / "capture_project.json").is_file()
-            ):
-                self.notify_error("Cannot safely delete this project folder.")
+            manifest = project_path / PROJECT_FILENAME
+            try:
+                # lstat distinguishes a missing file from denied access and
+                # keeps a symlink from identifying an unrelated folder as a project.
+                if not stat.S_ISDIR(project_path.lstat().st_mode):
+                    self.notify_error(f"The project path is not a regular folder: {project_path}")
+                    return
+                if not stat.S_ISREG(manifest.lstat().st_mode):
+                    self.notify_error(f"The project file is not a regular file: {manifest}")
+                    return
+                target = project_path.resolve()
+            except FileNotFoundError:
+                self.notify_error(
+                    f"The folder or {PROJECT_FILENAME} is missing: {project_path}\n\n"
+                    "To remove the entry only, leave the deletion checkbox unchecked."
+                )
                 return
-            target = project_path.resolve()
+            except OSError as error:
+                self.notify_error(f"Could not inspect the project folder: {error}")
+                return
             if self.workspace and self.workspace.directory.resolve() == target:
                 self.notify_error(
                     "Open another project before deleting the currently open folder."
@@ -2099,11 +2111,11 @@ class WizardWindow(
             paths = [paths]
         for value in paths[:RECENT_PROJECT_LIMIT]:
             path = Path(value)
-            metadata = (
-                read_json(path / "capture_project.json", {}, tolerate_corrupt=True)
-                if path.exists()
-                else {}
-            )
+            try:
+                metadata = read_json(path / PROJECT_FILENAME, {}, tolerate_corrupt=True)
+            except OSError:
+                # macOS may deny access to a previously opened location.
+                metadata = {}
             if metadata:
                 try:
                     self.queue_controller.store.register_legacy(Workspace(path))
