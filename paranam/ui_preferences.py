@@ -7,6 +7,7 @@ from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QFileDialog
 
 from nam.capture.project import AudioSettingsModel
+from .calibration import voltage_at_output
 
 
 class UIPreferences:
@@ -89,6 +90,11 @@ class UIPreferences:
                 if self.instrument_calibration.isChecked()
                 else None
             ),
+        )
+        setup["send_dbu_reference"] = self._send_dbu_reference
+        setup["send_voltage_reference"] = self._send_voltage_reference
+        setup["send_voltage_rms"] = voltage_at_output(
+            self._send_voltage_reference, setup["capture_level_dbfs"]
         )
         setup["instrument_dbu_value"] = self.instrument_dbu.value()
         setup["calibration_frequency"] = getattr(self, "_calibration_frequency", 1000.0)
@@ -271,5 +277,7 @@ class UIPreferences:
             self._loading = False
         self._calibration_frequency = setup.get("calibration_frequency", 1000.0)
         self._playback_blocksize = setup.get("playback_blocksize", 128)
+        self._send_dbu_reference = setup.get("send_dbu_reference")
+        self._send_voltage_reference = setup.get("send_voltage_reference")
         self.settings.setValue("last_audio_setup", json.dumps(setup))
         self._diagram()

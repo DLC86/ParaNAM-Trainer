@@ -300,7 +300,7 @@ class SettingsAudioActions:
             worker.set_noise(enabled, level)
             self.route_button.setText("Stop test" if enabled else "Test connection")
             self.route_status.setText(
-                "White noise → Send and Loopback output · Capture / validation output level."
+                "White noise → Send and Loopback output · Uses Output level."
                 if enabled
                 else "Test stopped · Live input meters."
             )

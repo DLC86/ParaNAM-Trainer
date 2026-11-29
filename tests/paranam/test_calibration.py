@@ -77,9 +77,12 @@ def test_tone_send_and_return_share_capture_attenuation(qapp):
 
 
 def test_level_edit_supports_silence_and_rejects_amplification(qapp):
+    from PySide6.QtWidgets import QLabel
+
     edit = OutputLevelEdit()
+    assert [label.text() for label in edit.findChildren(QLabel)] == ["dBFS"]
     assert edit.level() == 0.0
-    edit.setText("-12,345")
+    edit.setText("-12,345 dBFS")
     assert edit.level() == -12.345
     edit.setText("-inf")
     assert edit.level() is None and gain_from_dbfs(edit.level()) == 0.0
@@ -87,6 +90,46 @@ def test_level_edit_supports_silence_and_rejects_amplification(qapp):
         edit.setText(invalid)
         with pytest.raises(ValueError):
             edit.level()
+
+
+def test_capture_level_scales_send_and_preserves_last_voltage(window, workspace):
+    window._attach(workspace)
+    voltage = round(0.775 * 10 ** (15 / 20), 6)
+    window._apply_send_calibration(15, voltage)
+    window._apply_level_calibration(window.output_calibration, window.output_dbu, 6)
+    window.apply_instrument_calibration(3)
+    window._set_capture_level(-6.0)
+
+    assert window.input_calibration.isChecked()
+    assert window.input_dbu.value() == 9.0
+    assert window.output_dbu.value() == 6.0
+    assert window.instrument_dbu.value() == 3.0
+    setup = window.last_setup()
+    assert setup["send_voltage_reference"] == [0.0, voltage]
+    assert setup["send_voltage_rms"] == pytest.approx(voltage * 10 ** (-6 / 20))
+
+    # The original measurement remains available after a restart, even if muted.
+    window._set_capture_level(None)
+    assert window.last_setup()["send_voltage_rms"] == 0.0
+    window._send_voltage_reference = window._send_dbu_reference = None
+    window.restore_startup_setup()
+    window._set_capture_level(0.0)
+    assert window.input_calibration.isChecked()
+    assert window.input_dbu.value() == 15.0
+    assert window.last_setup()["send_voltage_rms"] == pytest.approx(voltage)
+
+
+def test_calibration_dialog_prefills_and_scales_the_last_measured_voltage(qapp):
+    dialog = LevelCalibrationDialog(DEVICE, 1, 2, 512, -6.0, send_voltage_reference=(0, 2.0))
+    assert dialog.volts.value() == pytest.approx(2.0 * 10 ** (-6 / 20), abs=5e-7)
+    dialog.level.set_level(-12.0)
+    dialog.update_tone()
+    assert dialog.volts.value() == pytest.approx(2.0 * 10 ** (-12 / 20), abs=5e-7)
+    dialog.apply_send()
+    dialog.level.set_level(0)
+    dialog.update_tone()
+    assert dialog.volts.value() == pytest.approx(2.0, abs=2e-6)
+    dialog.reject()
 
 
 def test_driver_controls_show_names_supported_buffers_and_defaults(window, monkeypatch):

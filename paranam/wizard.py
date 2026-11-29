@@ -192,6 +192,8 @@ class WizardWindow(
         self._capture_recorder = SounddeviceRecorder()
         self._audio_hold_key = None
         self._audio_disabled = False
+        self._send_dbu_reference = None
+        self._send_voltage_reference = None
         self.worker = None
         self._pending_capture_metadata = None
         self._capture_monitor_dirty = False
@@ -745,8 +747,12 @@ class WizardWindow(
             spin.setValue(12)
             spin.setSuffix(" dBu")
             form.addRow(checkbox, spin)
-            checkbox.toggled.connect(self.save_calibration)
-            spin.valueChanged.connect(self.save_calibration)
+            save = (
+                self.save_send_calibration
+                if checkbox is self.input_calibration else self.save_calibration
+            )
+            checkbox.toggled.connect(save)
+            spin.valueChanged.connect(save)
         box.addLayout(form)
         self.capture_level = OutputLevelEdit(0.0)
         self.capture_level.setMaximumWidth(260)
@@ -759,7 +765,7 @@ class WizardWindow(
         self.instrument_calibration.toggled.connect(self.save_instrument_calibration)
         self.instrument_dbu.valueChanged.connect(self.save_instrument_calibration)
         self.capture_level.editingFinished.connect(self.save_capture_level)
-        form.addRow("Capture / validation output (dBFS peak)", self.capture_level)
+        form.addRow("Output level", self.capture_level)
         box.addWidget(button("Calibrate send and return…", self.calibrate_levels))
         box.addWidget(
             label(
@@ -2462,6 +2468,17 @@ class WizardWindow(
     def save_instrument_calibration(self, *_):
         self.save_calibration()
 
+    def save_send_calibration(self, *_):
+        if self._loading or self.busy():
+            return
+        try:
+            level = self.capture_level.level()
+            if level is not None and self.input_calibration.isChecked():
+                self._send_dbu_reference = (level, self.input_dbu.value())
+            self.save_calibration()
+        except ValueError as error:
+            self.notify_error(error)
+
     def apply_instrument_calibration(self, value):
         self._apply_level_calibration(
             self.instrument_calibration, self.instrument_dbu, value
@@ -2472,12 +2489,18 @@ class WizardWindow(
             return
         try:
             level = self.capture_level.level()
-            previous = (self.last_setup() or {}).get("capture_level_dbfs", level)
-            if level != previous:
-                self.input_calibration.blockSignals(True)
-                self.input_calibration.setChecked(False)
-                self.input_calibration.blockSignals(False)
+            if level is not None and self.input_calibration.isChecked():
+                reference = self._send_dbu_reference
+                if reference is None:
+                    previous = (self.last_setup() or {}).get("capture_level_dbfs", level)
+                    if previous is not None:
+                        reference = self._send_dbu_reference = (previous, self.input_dbu.value())
+                if reference is not None:
+                    measured_level, dbu = reference
+                    with QSignalBlocker(self.input_dbu):
+                        self.input_dbu.setValue(dbu + (level - measured_level))
             self.remember_setup()
+            self._refresh_play_calibration()
             worker = getattr(self, "settings_audio_worker", None)
             if worker is not None:
                 worker.set_noise(worker.noise[0], level)
@@ -2495,7 +2518,14 @@ class WizardWindow(
             check.setChecked(True)
         finally:
             self._loading = False
-        self.save_calibration()
+        if check is self.input_calibration:
+            self.save_send_calibration()
+        else:
+            self.save_calibration()
+
+    def _apply_send_calibration(self, dbu, volts):
+        self._send_voltage_reference = (self.capture_level.level(), volts)
+        self._apply_level_calibration(self.input_calibration, self.input_dbu, dbu)
 
     def calibrate_levels(self):
         if not self.device.currentData():
@@ -2524,12 +2554,11 @@ class WizardWindow(
                 ),
                 instrument_channel=self.instrument_input.currentData(),
                 instrument_name=self.instrument_input.currentText(),
+                send_voltage_reference=self._send_voltage_reference,
             )
             dialog.level_changed.connect(self._set_capture_level)
             dialog.send_calibrated.connect(
-                lambda value: self._apply_level_calibration(
-                    self.input_calibration, self.input_dbu, value
-                )
+                lambda value: self._apply_send_calibration(value, dialog.volts.value())
             )
             dialog.return_calibrated.connect(
                 lambda value: self._apply_level_calibration(

@@ -8,7 +8,7 @@ from collections import deque
 import numpy as np
 from .numeric import DecimalSpinBox as QDoubleSpinBox
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -38,6 +38,19 @@ def volts_to_dbu(volts):
     if not math.isfinite(volts) or volts <= 0:
         raise ValueError("Enter a measured RMS voltage greater than zero.")
     return 20 * math.log10(volts / 0.775)
+
+
+def voltage_at_output(reference, level):
+    if reference is None:
+        return None
+    if level is None:
+        return 0.0
+    measured_level, volts = reference
+    try:
+        voltage = volts * 10 ** ((level - measured_level) / 20)
+    except OverflowError:
+        return None
+    return voltage if math.isfinite(voltage) else None
 
 
 def measure_sine(samples, rate, frequency):
@@ -72,6 +85,13 @@ def measure_sine(samples, rate, frequency):
 class OutputLevelEdit(QLineEdit):
     def __init__(self, level=0.0, parent=None):
         super().__init__(parent)
+        unit = QLabel("dBFS", self)
+        unit.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 8, 0)
+        layout.addStretch()
+        layout.addWidget(unit)
+        self.setTextMargins(0, 0, unit.sizeHint().width() + 4, 0)
         self.set_level(level)
         self.setToolTip(
             "Peak output level in dBFS: 0 or a negative value; -inf mutes the output."
@@ -81,7 +101,8 @@ class OutputLevelEdit(QLineEdit):
         self.setText("-inf" if level is None else f"{level:g}")
 
     def level(self):
-        text = self.text().strip().lower().replace(",", ".").replace("−", "-")
+        text = self.text().strip().lower().removesuffix("dbfs").strip()
+        text = text.replace(",", ".").replace("−", "-")
         if text in ("-inf", "-infinity", "-∞"):
             return None
         try:
@@ -219,6 +240,7 @@ class LevelCalibrationDialog(QDialog):
         channel_names=None,
         instrument_channel=None,
         instrument_name=None,
+        send_voltage_reference=None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Send, return and instrument level calibration")
@@ -230,6 +252,7 @@ class LevelCalibrationDialog(QDialog):
             blocksize,
         )
         self.worker, self.send_measurement, self.last_measurement = None, None, None
+        self.send_voltage_reference = send_voltage_reference
         self._closing = False
         outer = QVBoxLayout(self)
         scroll = QScrollArea()
@@ -261,8 +284,9 @@ class LevelCalibrationDialog(QDialog):
         self.volts.setDecimals(6)
         self.volts.setRange(0, 1000)
         self.volts.setSuffix(" V RMS")
+        self.volts.setValue(voltage_at_output(self.send_voltage_reference, level) or 0.0)
         form.addRow("Sine frequency", self.frequency)
-        form.addRow("Output / capture level (dBFS peak)", self.level)
+        form.addRow("Output level", self.level)
         form.addRow("Measured voltage", self.volts)
         layout.addLayout(form)
         row = QHBoxLayout()
@@ -335,6 +359,10 @@ class LevelCalibrationDialog(QDialog):
         try:
             level = self.level.level()
             self.level_changed.emit(level)
+            scaled = voltage_at_output(self.send_voltage_reference, level)
+            if scaled is not None:
+                with QSignalBlocker(self.volts):
+                    self.volts.setValue(scaled)
             self.last_measurement = None
             if self.worker:
                 self.worker.parameters = (self.frequency.value(), level)
@@ -344,6 +372,7 @@ class LevelCalibrationDialog(QDialog):
 
     def invalidate_voltage(self, *_):
         self.send_measurement = None
+        self.send_voltage_reference = None
         self.update_return()
 
     def start_tone(self):
@@ -421,6 +450,7 @@ class LevelCalibrationDialog(QDialog):
             dbu = volts_to_dbu(self.volts.value())
             self.level_changed.emit(level)
             self.send_measurement = (dbu, self.frequency.value(), level)
+            self.send_voltage_reference = (level, self.volts.value())
             self.last_measurement = None
             self.send_calibrated.emit(dbu)
             self.status.setText(
@@ -465,6 +495,7 @@ class LevelCalibrationDialog(QDialog):
             self.status.setText(
                 f"Instrument calibrated: {reference:.3f} dBu at 0 dBFS. Used by Play."
             )
+
 
     def reject(self):
         if self.worker:
