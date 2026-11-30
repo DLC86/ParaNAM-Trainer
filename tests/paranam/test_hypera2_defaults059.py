@@ -24,6 +24,8 @@ def requested_settings():
         "hypernetwork_learning_rate": 0.001,
         "hypernetwork_lr_decay": 0.998496613,
         "hypernetwork_rank": 4,
+        "hypernetwork_hidden_size": 16,
+        "hypernetwork_hidden_layers": 1,
         "branch_loss_reduction": "sum",
         "snr_weighted_loss_normalization": False,
         "gradient_clipping": True,

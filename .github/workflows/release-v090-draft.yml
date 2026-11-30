@@ -8,6 +8,7 @@ on:
       - pyproject.toml
       - nam/**
       - tests/capture/**
+      - tests/paranam/**
       - tests/parametric/test_film_a2.py
       - native/**
       - external/playback-runtime
