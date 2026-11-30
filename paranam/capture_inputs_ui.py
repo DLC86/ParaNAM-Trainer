@@ -16,7 +16,8 @@ class ReturnCalibrationField(QWidget):
         self.window = parent
         self.value = QLineEdit("" if value is None else f"{value:g}")
         self.value.setPlaceholderText("Same as primary")
-        self.value.setAccessibleName("Return calibration at 0 dBFS in dBu; blank inherits primary")
+        self.value.setAccessibleName("Return calibration at 0 dBFS in dBu; blank uses the model type default")
+        self.value.setToolTip("Blank inherits primary for parametric models; static secondary models omit output calibration metadata.")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.value)
@@ -30,7 +31,9 @@ class ReturnCalibrationField(QWidget):
     def update_channel(self):
         primary = self.channel_combo.currentData() == self.window.input_channel.currentData()
         self.value.setReadOnly(self.readonly or primary)
-        self.value.setPlaceholderText("Primary return calibration" if primary else "Same as primary")
+        self.value.setPlaceholderText("Primary return calibration" if primary else
+                                      "No output calibration" if self.readonly else
+                                      "Primary (parametric) / unset (static)")
         self.calibrate.setVisible(not self.readonly and not primary)
 
     def measure(self):
@@ -63,7 +66,9 @@ class CaptureInputsDialog(QDialog):
             "Select inputs for this take. Each selected input creates a separate model."
             if select else "Name the return inputs on this interface (for example Direct, SM57, Ribbon)."
         ))
-        layout.addWidget(QLabel("Return calibration is dBu at 0 dBFS. Blank secondary values inherit the primary Return calibration."))
+        hint = QLabel("Return calibration is dBu at 0 dBFS. Blank secondary values inherit primary for parametric models; static models leave the metadata unset.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         self.table = QTableWidget(0, 4 if select else 3)
         self.table.setHorizontalHeaderLabels(["Use", "Input", "Name suffix", "Return calibration (dBu)"] if select else ["Input", "Name", "Return calibration (dBu)"])
         if select:

@@ -215,6 +215,8 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
                 child["model"]["metadata"].update(
                     capture.get("metadata", {}), name=model_name
                 )
+        from nam.capture.input_calibration import clear_unset_output_calibration
+        clear_unset_output_calibration(model)
         annotate_validation_metadata(
             model,
             callback.best_metrics,

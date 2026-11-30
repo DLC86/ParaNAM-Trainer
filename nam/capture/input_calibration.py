@@ -8,7 +8,9 @@ def channel_reference(project, channel):
     if channel == project.audio.input_channel:
         return primary
     source = next((s for s in project.audio.capture_inputs if s.channel == channel), None)
-    return primary if source is None or source.output_level_dbu is None else source.output_level_dbu
+    if source is None or source.output_level_dbu is None:
+        return None if project.capture_type == "static" else primary
+    return source.output_level_dbu
 
 
 def entry_reference(project, entry):
@@ -37,3 +39,13 @@ def dataset_gain(project, entry, reference):
     if source is None or reference is None or entry.synthetic_mute:
         return 1.0
     return 10.0 ** ((source - reference) / 20.0)
+
+
+def clear_unset_output_calibration(model):
+    """An explicitly uncalibrated static member must not inherit a batch value."""
+    metadata = model.get("metadata", {})
+    if metadata.get("output_level_dbu") is None:
+        metadata.pop("output_level_dbu", None)
+    for branch in model.get("config", {}).get("submodels", []):
+        if isinstance(branch.get("model"), dict):
+            clear_unset_output_calibration(branch["model"])

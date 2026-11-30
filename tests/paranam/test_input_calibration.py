@@ -61,6 +61,13 @@ def test_unset_primary_calibration_and_legacy_single_input_keep_original_gain():
     assert all(dataset_gain(project, e, 15) == 1 for e in project.entries)
 
 
+def test_static_blank_secondary_stays_uncalibrated_without_level_offsets():
+    project = calibrated_project()
+    project.capture_type = "static"
+    assert [entry_reference(project, e) for e in project.entries] == [15, 17, None]
+    assert all(row.get("y_scale", 1) == 1 for row in build_data_config(project)["train"])
+
+
 def test_calibration_dataset_keeps_original_files_and_clipping_checks(tmp_path):
     from nam.data import Dataset, np_to_wav
     from nam.models.parametric import ParametricDataset

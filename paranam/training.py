@@ -966,6 +966,9 @@ def export_best_model(trainer, spec, member, target, selection=None):
         if exported.get("architecture") == "SlimmableContainer":
             for child in exported["config"]["submodels"]:
                 child["model"].setdefault("metadata", {}).update(metadata)
+        if static:
+            from nam.capture.input_calibration import clear_unset_output_calibration
+            clear_unset_output_calibration(exported)
         epochs = {
             size: int(checkpoints[size]["epoch"]) + 1 for size in ("full", "lite")
         }

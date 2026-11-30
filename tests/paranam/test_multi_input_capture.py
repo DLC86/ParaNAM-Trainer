@@ -158,7 +158,8 @@ def test_only_one_selector_allowed():
         validate_knobs([selector(), SwitchSpec("Other", ("A", "B"), input_channels=(4, 5))])
 
 
-def test_multi_input_static_training_exports_one_named_model_per_input(workspace, monkeypatch):
+@pytest.mark.parametrize("secondary_reference", [17, None])
+def test_multi_input_static_training_exports_one_named_model_per_input(workspace, monkeypatch, secondary_reference):
     from paranam import training
     from paranam.workspace import read_json
     from nam.capture.project import atomic_write_json
@@ -171,7 +172,7 @@ def test_multi_input_static_training_exports_one_named_model_per_input(workspace
     workspace.set_static_inputs(capture["id"], [{"channel": 1, "name": "Direct"}, {"channel": 3, "name": "SM57"}])
     from nam.capture.project import CaptureInputModel
     workspace.project.output_level_dbu = 15
-    workspace.project.audio.capture_inputs = [CaptureInputModel(channel=3, name="SM57", output_level_dbu=17)]
+    workspace.project.audio.capture_inputs = [CaptureInputModel(channel=3, name="SM57", output_level_dbu=secondary_reference)]
     x = (0.1 * np.sin(np.arange(6500) * 0.03)).astype(np.float32)
     np_to_wav(x, workspace.directory / "test-input.wav", rate=48000)
     for entry in workspace.project.entries:
@@ -184,6 +185,7 @@ def test_multi_input_static_training_exports_one_named_model_per_input(workspace
     spec = read_json(job / "spec.json")
     assert [c["name"] for c in spec["static_captures"]] == ["Capture 1 - Direct", "Capture 1 - SM57"]
     assert spec["members"] == 2
+    assert all(row.get("y_scale", 1) == 1 for row in spec["data"]["train"])
     spec["data"]["common"].update(x_path="test-input.wav", ny=32, require_input_pre_silence=None)
     for split in ("train", "validation", "train_evaluation"):
         for entry in spec["data"][split]:
@@ -198,7 +200,12 @@ def test_multi_input_static_training_exports_one_named_model_per_input(workspace
     progress = training.job_progress(job)
     assert progress["status"] == "completed", progress
     assert [Path(p).name for p in progress["exports"]] == ["Capture 1 - Direct.nam", "Capture 1 - SM57.nam"]
-    assert [read_json(Path(p))["metadata"]["output_level_dbu"] for p in progress["exports"]] == [15, 17]
+    models = [read_json(Path(p)) for p in progress["exports"]]
+    assert [model["metadata"].get("output_level_dbu") for model in models] == [15, secondary_reference]
+    if secondary_reference is None:
+        assert "output_level_dbu" not in models[1]["metadata"]
+        assert all("output_level_dbu" not in child["model"]["metadata"]
+                   for child in models[1]["config"]["submodels"])
 
 
 def test_invalid_secondary_recording_saves_no_targets(tmp_path):
