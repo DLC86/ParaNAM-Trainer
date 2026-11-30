@@ -1452,15 +1452,14 @@ class WizardWindow(
         self.advanced_fields["checkpoint_alpha"] = alpha
         advanced_form.addRow("Checkpoint alpha", alpha)
         preset = QComboBox()
-        preset.addItem("HyperA2", "HyperA2")
-        preset.addItem("HyperWaveNet (Phillip Self)", "HyperWaveNet")
+        preset.addItem("HyperWavenet", "HyperA2")
         preset.addItem("FiLMA2 Neural (experimental)", "FiLMA2 Neural")
         preset.addItem("FiLMA2 Linear (experimental)", "FiLMA2 Linear")
         preset.setToolTip(
-            "Selecting a preset resets its advanced values and batch size. You can customize them afterwards. Both presets train Full and Lite."
+            "Selecting a submodel architecture resets its advanced values and batch size. You can customize them afterwards. All architectures train Full and Lite."
         )
         self.advanced_fields["hypernetwork_recipe"] = preset
-        advanced_form.insertRow(0, "Preset", preset)
+        advanced_form.insertRow(0, "Submodel architecture", preset)
         preset.activated.connect(self.apply_training_preset)
         rate_preset = QComboBox()
         hyper_rate_preset = QComboBox()
@@ -1551,7 +1550,7 @@ class WizardWindow(
         advanced_form.addRow("Hypernetwork weight mode", weight_mode)
         for key, caption, lower, upper, value, hint in (
             ("hypernetwork_hidden_size", "Hypernetwork hidden size", 1, 4096, 16,
-             "Neurons in each hidden hypernetwork layer. Used by HyperA2 and HyperWaveNet."),
+             "Neurons in each hidden hypernetwork layer. Used by the HyperWavenet submodel architecture."),
             ("hypernetwork_hidden_layers", "Hypernetwork hidden layers", 0, 16, 1,
              "Number of hidden hypernetwork layers. Zero uses a linear map with no hidden layers."),
         ):
@@ -3561,6 +3560,11 @@ class WizardWindow(
             )
             for key, field in self.advanced_fields.items()
         }
+        # Old HyperWaveNet recipes use the same submodel architecture. Keep
+        # their saved training choices until the user explicitly selects an
+        # architecture (apply_training_preset replaces the saved recipe first).
+        if old_options["hypernetwork_recipe"] == "HyperWaveNet" and prefs["advanced_" + previous_type]["hypernetwork_recipe"] == "HyperA2":
+            prefs["advanced_" + previous_type]["hypernetwork_recipe"] = "HyperWaveNet"
         from .cadences import preserve_unchanged_cadences
 
         prefs["advanced_" + previous_type] = preserve_unchanged_cadences(

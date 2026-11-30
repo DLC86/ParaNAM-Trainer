@@ -67,3 +67,19 @@ def test_hidden_shape_controls_persist_and_are_unused_for_static_and_film(window
     assert form.isRowVisible(size)
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
     assert not form.isRowVisible(size) and not form.isRowVisible(depth)
+
+
+def test_submodel_architecture_choices_and_legacy_recipe_are_preserved(window, workspace):
+    from paranam.recipes import training_preset
+    workspace.preferences["advanced_parametric"] = training_preset("HyperWaveNet")
+    window._attach(workspace)
+    selector = window.advanced_fields["hypernetwork_recipe"]
+    assert window.advanced_panel.layout().labelForField(selector).text() == "Submodel architecture"
+    assert [selector.itemText(i) for i in range(selector.count())] == ["HyperWavenet", "FiLMA2 Neural (experimental)", "FiLMA2 Linear (experimental)"]
+    assert selector.findData("HyperWaveNet") == -1
+    assert selector.currentData() == "HyperA2"
+    window.save_preferences()
+    assert Workspace(workspace.directory).training_options()["hypernetwork_recipe"] == "HyperWaveNet"
+    assert workspace.training_options()["branch_loss_reduction"] == "mean"
+    window.apply_training_preset()
+    assert workspace.training_options() == training_preset("HyperA2")

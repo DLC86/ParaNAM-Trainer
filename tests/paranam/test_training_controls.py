@@ -98,12 +98,12 @@ def test_controls_reach_training_and_disabling_scan_avoids_work(
 def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     window._attach(workspace)
     selector = window.advanced_fields["hypernetwork_recipe"]
-    selector.setCurrentIndex(selector.findData("HyperWaveNet"))
+    selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
-    assert window.batch_size.value() == 32
-    assert window.advanced_fields["learning_rate"].value() == 0.002
-    assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.002
-    assert window.advanced_fields["optimizer"].currentData() == "AdamW"
+    assert window.batch_size.value() == 16
+    assert window.advanced_fields["learning_rate"].value() == 0.004
+    assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
+    assert window.advanced_fields["optimizer"].currentData() == "Adam"
     window.advanced_fields["hypernetwork_learning_rate"].setValue(0.0013)
     window.advanced_fields["learning_rate"].setValue(0.003)
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.0013
@@ -114,14 +114,14 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     hyper = spec["model"]["net"]["config"]["hypernet"]
     assert hyper["mode"] == "low_rank" and hyper["rank"] == 4
     assert hyper["selector"] == {"exclude_suffixes": ["_conv.weight"]}
-    assert spec["model"]["loss"]["training_recipe"] == "legacy"
+    assert spec["model"]["loss"]["training_recipe"] == "a2"
     configured = _ParametricLightningModule.init_from_config(
         spec["model"]
     ).configure_optimizers()
     optimizers, schedules = configured
     assert optimizers[0].param_groups[-1]["lr"] == pytest.approx(0.0013)
     assert len(schedules) == 2
-    assert all(schedule["interval"] == "epoch" for schedule in schedules)
+    assert all(schedule["interval"] == "step" for schedule in schedules)
     selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
     assert window.batch_size.value() == 16
@@ -481,7 +481,7 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
     fields["hypernetwork_mode"].setCurrentIndex(fields["hypernetwork_mode"].findData("low_rank"))
     assert form.isRowVisible(rank)
     assert rank.value() == 3
-    for preset in ("HyperWaveNet", "HyperA2"):
+    for preset in ("HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"):
         fields["hypernetwork_recipe"].setCurrentIndex(
             fields["hypernetwork_recipe"].findData(preset)
         )
