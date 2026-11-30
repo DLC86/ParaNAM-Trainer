@@ -874,7 +874,8 @@ class WizardWindow(
         self.switch_input_map = QTableWidget(0, 2)
         self.switch_input_map.setHorizontalHeaderLabels(["Switch position", "Capture input"])
         self.switch_input_map.horizontalHeader().setStretchLastSection(True)
-        self.switch_input_map.setMaximumHeight(190)
+        self.switch_input_map.setColumnWidth(0, 200)
+        self.switch_input_map.verticalHeader().setDefaultSectionSize(44)
         self.switch_input_map.hide()
         self.switch_simultaneous.toggled.connect(self._simultaneous_toggled)
         switch_form.addRow(self.switch_simultaneous)
@@ -3040,6 +3041,7 @@ class WizardWindow(
         from .capture_inputs_ui import input_sources
         self.switch_input_map.setVisible(self.switch_simultaneous.isChecked())
         self.switch_input_map.setRowCount(self.switch_positions.count())
+        self.switch_input_map.setFixedHeight(min(260, 44 * (self.switch_positions.count() + 1) + 4))
         sources = input_sources(self)
         for row, item in enumerate(self._switch_items()):
             caption = QTableWidgetItem(item.text())

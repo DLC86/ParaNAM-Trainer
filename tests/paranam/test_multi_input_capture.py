@@ -123,6 +123,7 @@ def test_switch_mapping_ui_and_collapsed_capture_rows(window, workspace):
     window.refresh_controls()
     assert window.switch_simultaneous.isChecked()
     assert window.switch_input_map.rowCount() == 2
+    assert window.switch_input_map.minimumHeight() >= 130
     assert window.switch_input_map.cellWidget(0, 1).currentData() == 1
     assert window.switch_input_map.cellWidget(1, 1).currentData() == 3
     window.switch_input_map.cellWidget(0, 1).setCurrentIndex(2)
