@@ -115,6 +115,7 @@ def control_from_dict(data):
             data.get("default", 0),
             data.get("planning_mode", "complex"),
             tuple(data["option_indices"]) if data.get("option_indices") is not None else None,
+            tuple(data["input_channels"]) if data.get("input_channels") is not None else None,
         )
     return KnobSpec.from_dict(data)
 
@@ -395,6 +396,20 @@ class Workspace:
                 groups.setdefault(entry.capture_id, []).append(entry)
         return list(groups.values())
 
+    def static_model_captures(self):
+        """Expand simultaneous takes into the independent static training members."""
+        captures = []
+        for capture in self.preferences["static_captures"]:
+            if not capture.get("inputs"):
+                captures.append(dict(capture))
+                continue
+            for source in capture["inputs"]:
+                member = {**capture, "id": capture["id"] + "-in" + str(source["channel"]),
+                          "name": capture["name"] + " - " + source["name"]}
+                member.pop("inputs", None)
+                captures.append(member)
+        return captures
+
     def rename_control(self, old_name, new_name):
         """Change parameter keys without moving audio or modifying frozen jobs."""
         new_name = new_name.strip()
@@ -503,7 +518,7 @@ class Workspace:
                 )
                 atomic_write_json(path, config)
 
-    def add_static_capture(self, name):
+    def add_static_capture(self, name, inputs=None):
         name = str(name).strip()
         if not name or any(
             c["name"].casefold() == name.casefold()
@@ -511,6 +526,13 @@ class Workspace:
         ):
             raise ValueError("Use a non-empty, unique capture name")
         capture = {"id": uuid.uuid4().hex, "name": name}
+        if inputs:
+            from nam.capture.project import CaptureInputModel
+            sources = [CaptureInputModel(**i).model_dump() for i in inputs]
+            if (len({i["channel"] for i in sources}) != len(sources)
+                    or len({i["name"].strip().casefold() for i in sources}) != len(sources)):
+                raise ValueError("Use distinct input channels and names")
+            capture["inputs"] = sources
         self.preferences["static_captures"].append(capture)
         if self.project.capture_type == "static":
             self.project.entries.extend(
@@ -522,6 +544,20 @@ class Workspace:
 
     @staticmethod
     def _static_pair(capture, offset):
+        inputs = capture.get("inputs")
+        if inputs:
+            entries = []
+            for source in inputs:
+                member = {**capture, "id": capture["id"] + "-in" + str(source["channel"]),
+                          "name": capture["name"] + " - " + source["name"]}
+                member.pop("inputs", None)
+                pair = Workspace._static_pair(member, offset + len(entries))
+                for entry in pair:
+                    entry.input_channel = source["channel"]
+                    entry.input_name = source["name"]
+                    entry.take_group = capture["id"]
+                entries.extend(pair)
+            return entries
         return [
             CaptureEntryModel(
                 index=offset + i,
@@ -535,7 +571,30 @@ class Workspace:
             for i, split in enumerate(("train", "validation"))
         ]
 
+    def set_static_inputs(self, capture_id, inputs):
+        from nam.capture.project import CaptureInputModel
+        sources = [CaptureInputModel(**s).model_dump() for s in inputs]
+        if not sources or len({s["channel"] for s in sources}) != len(sources) or len({s["name"].casefold() for s in sources}) != len(sources):
+            raise ValueError("Select inputs with distinct channels and names")
+        capture = next(c for c in self.preferences["static_captures"] if c["id"] == capture_id)
+        affected = [e for e in self.project.entries if (e.take_group or e.capture_id) == capture_id]
+        if any(e.status == "captured" for e in affected):
+            raise ValueError("This take has recordings. Add a new static capture to use a different input selection.")
+        capture["inputs"] = sources
+        insertion = next((i for i, e in enumerate(self.project.entries) if e in affected), len(self.project.entries))
+        self.project.entries = [e for e in self.project.entries if (e.take_group or e.capture_id) != capture_id]
+        self.project.entries[insertion:insertion] = self._static_pair(capture, insertion)
+        for i, entry in enumerate(self.project.entries):
+            entry.index = i
+        self.save()
+
     def rename_static_capture(self, capture_id, name):
+        selected = next((e for e in self.project.entries if e.capture_id == capture_id), None)
+        if selected is not None and selected.take_group:
+            capture_id = selected.take_group
+            suffix = " - " + selected.input_name
+            if name.endswith(suffix):
+                name = name[:-len(suffix)]
         name = str(name).strip()
         if not name or any(
             c["id"] != capture_id and c["name"].casefold() == name.casefold()
@@ -546,8 +605,8 @@ class Workspace:
             if capture["id"] == capture_id:
                 capture["name"] = name
         for entry in self.project.entries:
-            if entry.capture_id == capture_id:
-                entry.capture_name = name
+            if (entry.take_group or entry.capture_id) == capture_id:
+                entry.capture_name = name + (" - " + entry.input_name if entry.input_name else "")
         self.save()
 
     def remove_static_capture(self, capture_id, *, delete_wavs=False):
@@ -564,9 +623,13 @@ class Workspace:
         project.entries = [entry for entry in project.entries if entry.capture_id != capture_id]
         for index, entry in enumerate(project.entries):
             entry.index = index
+        for capture in self.preferences["static_captures"]:
+            for entry in removed:
+                if entry.take_group == capture["id"]:
+                    capture["inputs"] = [s for s in capture.get("inputs", []) if s["channel"] != entry.input_channel]
         self.preferences["static_captures"] = [
             capture for capture in self.preferences["static_captures"]
-            if capture["id"] != capture_id
+            if capture["id"] != capture_id and capture.get("inputs") != []
         ]
         project.n_train_lhs = len(self.static_groups())
         if not delete_wavs:
@@ -650,7 +713,7 @@ class Workspace:
         if self.preferences["capture_type"] != self.project.capture_type:
             return True
         if self.preferences["capture_type"] == "static":
-            actual = [g[0].capture_id for g in self.static_groups()]
+            actual = list(dict.fromkeys(g[0].take_group or g[0].capture_id for g in self.static_groups()))
             return (
                 self.desired_train_input() != self.project.train_input
                 or not self.validation_matches()
@@ -705,8 +768,8 @@ class Workspace:
                     "entry": entry.model_dump(mode="json"), "context": context,
                 }
 
-        def key(entry, context):
-            return (tuple(context), entry.split, entry.capture_id, tuple(sorted(entry.params.items())))
+        def key(entry, context, channel):
+            return (tuple(context), entry.split, entry.capture_id, channel, tuple(sorted(entry.params.items())))
 
         static = replacement.capture_type == "static"
         active_paths = {entry.y_path for entry in previous.captured_entries()}
@@ -719,7 +782,10 @@ class Workspace:
                     continue
                 if entry.validation_from_tail and not validation_matches:
                     continue
-                signature = key(entry, record["context"])
+                import re
+                route = re.search(r"\|in(\d+)\|", entry.stream_config or "")
+                channel = int(route[1]) if route else entry.input_channel or previous.audio.input_channel
+                signature = key(entry, record["context"], channel)
                 prior = available.get(signature)
                 if prior is None or (entry.captured_at or "") >= (prior.captured_at or ""):
                     available[signature] = entry
@@ -737,7 +803,8 @@ class Workspace:
                 pool.pop(entry.y_path, None)
                 continue
             context = self._recording_context(replacement, entry.split, validation_matches=True)
-            recorded = available.pop(key(entry, context), None)
+            from nam.capture.input_routes import entry_channel
+            recorded = available.pop(key(entry, context, entry_channel(replacement, entry)), None)
             if static:
                 if entry.split == "train" and recorded is not None and recorded.y_path in active_paths:
                     reused_static_train.add(entry.capture_id)
@@ -886,6 +953,9 @@ class Workspace:
                 )
                 for e in planned
             )
+        from nam.capture.input_routes import input_selector
+        if input_selector(replacement) is not None:
+            prefs["n_validation"] = len(replacement.entries_for_split("validation"))
         replacement.audio = self.project.audio.model_copy(deep=True)
         replacement.capture_level_dbfs = prefs["capture_level_dbfs"]
         replacement.user_metadata = dict(self.project.user_metadata)
@@ -1071,6 +1141,10 @@ class Workspace:
                 continue
             # The last fields hold buffer size and latency. Each take has its own delay.
             route = entry.stream_config.rsplit("|", 2)[0]
+            from nam.capture.input_routes import input_selector, entry_channel
+            if input_selector(self.project) is not None:
+                expected = entry_channel(self.project, entry)
+                route = route.replace(f"|in{expected}|", "|in-selector|")
             first_by_route.setdefault(route, entry.y_path)
         if len(first_by_route) > 1:
             first, second = list(first_by_route.values())[:2]

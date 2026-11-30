@@ -1309,6 +1309,29 @@ def plan_captures(
 ) -> tuple[list[PlannedCapture], list[PlannedCapture]]:
     """Sample requested points, including mute extrema, without adjacent-step additions."""
     knobs = _validate_knobs(knobs)
+    mapped = next((c for c in knobs if getattr(c, "input_channels", None)), None)
+    if mapped is not None:
+        import math
+        inner = tuple(c for c in knobs if c is not mapped)
+        specs = tuple(c.to_param_spec() for c in knobs)
+        # Input selector positions are virtual: sample each physical setting once.
+        # Counts round up to complete simultaneous batches.
+        if any(mapped.name in r.controls for r in rules):
+            raise ValueError("Apply capture rules to physical controls, not the input selector")
+        if inner:
+            train, validation = plan_captures(
+                inner, n_train=max(1, math.ceil(n_train / len(mapped.enum_names))),
+                n_validation=math.ceil(n_validation / len(mapped.enum_names)), seed=seed,
+                lhs_method=lhs_method, validation_method=validation_method, rules=rules,
+                include_default_as_additional_capture=include_default_as_additional_capture,
+            )
+            train, validation = [e.params for e in train], [e.params for e in validation]
+        else:
+            train, validation = [{}], ([{}] if n_validation else [])
+        def expand(settings):
+            return [{**p, mapped.name: name} for p in settings for name in mapped.enum_names]
+        return (_planned_from_params("lhs", "train", specs, expand(train)),
+                _planned_from_params("val_lhs", "validation", specs, expand(validation)))
     return _plan_captures_unadjusted(
         knobs, n_train=n_train, n_validation=n_validation, seed=seed,
         lhs_method=lhs_method, validation_method=validation_method,

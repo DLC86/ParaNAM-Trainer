@@ -212,6 +212,7 @@ class SwitchSpec:
     default: int = 0
     planning_mode: str = "complex"
     option_indices: _Optional[tuple[int, ...]] = None
+    input_channels: _Optional[tuple[int, ...]] = None
 
     def __post_init__(self):
         object.__setattr__(self, "name", str(self.name).strip())
@@ -225,6 +226,14 @@ class SwitchSpec:
         object.__setattr__(self, "enum_names", labels)
         if self.option_indices is not None:
             object.__setattr__(self, "option_indices", tuple(self.option_indices))
+        if self.input_channels is not None:
+            channels = tuple(self.input_channels)
+            if self.planning_mode != "complex":
+                raise ValueError("Simultaneous inputs require a Complex Switch")
+            if (len(channels) != len(labels) or len(set(channels)) != len(channels)
+                    or any(type(c) is not int or c < 1 for c in channels)):
+                raise ValueError("Assign a different positive input channel to every switch position")
+            object.__setattr__(self, "input_channels", channels)
         self.to_param_spec()  # Validate the name, count and default index.
 
     @property
@@ -250,6 +259,7 @@ class SwitchSpec:
             "enum_names": list(self.enum_names),
             "default": self.default,
             **({"option_indices": list(self.option_indices)} if self.option_indices is not None else {}),
+            **({"input_channels": list(self.input_channels)} if self.input_channels is not None else {}),
             **({"planning_mode": "simple"} if self.planning_mode == "simple" else {}),
         }
 
@@ -497,6 +507,8 @@ def validate_knobs(knobs: _Sequence[ControlSpec]) -> tuple[ControlSpec, ...]:
         seen[key] = knob.name
     if sum(getattr(c, "clean_volume", False) for c in knobs) > 1:
         raise ValueError("At most one Clean output volume is supported")
+    if sum(bool(getattr(c, "input_channels", None)) for c in knobs) > 1:
+        raise ValueError("Use one simultaneous-input Complex Switch per rig")
     gain_names = [knob.name for knob in knobs if knob.is_gain]
     if len(gain_names) > 2:
         raise ValueError(

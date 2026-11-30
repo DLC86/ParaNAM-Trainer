@@ -48,6 +48,7 @@ def capture_runtime():
         ("monitor", None, (handle, integer)),
         ("start", integer, (handle, handle, handle, handle, handle, count,
                             ct.POINTER(BlockTime), count) + (integer,) * 6),
+        ("inputs", integer, (handle, handle, handle, integer)),
         ("cancel", None, (handle,)),
         ("poll", integer, (handle, ct.POINTER(count), ct.POINTER(block))),
         ("finish", integer, (handle, ct.POINTER(count), ct.POINTER(block))),
@@ -184,14 +185,23 @@ class NativeDuplex:
         capacity = len(main) // (self.expected_block or 16) + 2
         times = (BlockTime * capacity)()
         ct.memset(times, 1, ct.sizeof(times))
-        buffers = (main, loop, returned, recorded, times)
+        selected = settings.get("input_channels")
+        extra = (np.zeros((len(main), len(selected)), dtype=np.float32)
+                 if selected is not None else None)
+        indices = None if selected is None else np.asarray(selected, dtype=np.int32) - 1
+        if not self.runtime.pn_capture_inputs(
+            self.handle, None if extra is None else extra.ctypes.data,
+            None if indices is None else indices.ctypes.data, 0 if selected is None else len(selected)
+        ):
+            raise AudioDeviceError("Unable to configure simultaneous capture inputs")
+        buffers = (main, loop, returned, recorded, extra, indices, times)
         pointers = [x.ctypes.data if x is not None else None for x in buffers[:4]]
         if not self.runtime.pn_capture_start(
             self.handle, *pointers, len(main), times, capacity, *channels
         ):
             raise AudioDeviceError("The native capture engine already has a pending recording.")
         self.buffers = buffers
-        return returned, recorded
+        return (extra if extra is not None else returned), recorded
 
     def poll(self):
         state = self.runtime.pn_capture_poll(

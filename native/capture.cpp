@@ -60,6 +60,9 @@ struct Capture {
 
     const float *send = nullptr, *pilot = nullptr;
     float *returned = nullptr, *loopback = nullptr;
+    float *extra = nullptr;
+    const int *extra_channels = nullptr;
+    int extra_count = 0;
     std::size_t length = 0, time_count = 0, time_capacity = 0;
     BlockTime *times = nullptr;
     int in = -1, out = -1, loop_in = -1, loop_out = -1, left = -1, right = -1;
@@ -202,6 +205,16 @@ PN_EXPORT void pn_capture_monitor(Capture* capture, int enabled) {
     capture->monitor.store(enabled != 0, std::memory_order_relaxed);
 }
 
+PN_EXPORT int pn_capture_inputs(Capture* c, float* samples, const int* channels, int count) {
+    if (c->state.load(std::memory_order_acquire) != idle || count < 0 || count > c->inputs) return 0;
+    for (int i = 0; i < count; ++i)
+        if (!samples || !channels || channels[i] < 0 || channels[i] >= c->inputs) return 0;
+    c->extra = samples;
+    c->extra_channels = channels;
+    c->extra_count = count;
+    return 1;
+}
+
 PN_EXPORT int pn_capture_start(
     Capture* capture, const float* send, const float* pilot, float* returned, float* loopback,
     std::size_t length, BlockTime* times, std::size_t time_capacity,
@@ -286,6 +299,8 @@ PN_EXPORT int pn_capture_callback(
     for (auto frame = begin; frame < end; ++frame) {
         float sample = input[capture.in];
         capture.returned[frame] = sample;
+        for (int channel = 0; channel < capture.extra_count; ++channel)
+            capture.extra[frame * capture.extra_count + channel] = input[capture.extra_channels[channel]];
         output[capture.out] = capture.send[frame];
         if (capture.pilot) {
             capture.loopback[frame] = input[capture.loop_in];

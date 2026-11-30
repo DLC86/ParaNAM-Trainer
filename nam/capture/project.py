@@ -29,6 +29,7 @@ from pydantic import BaseModel as _BaseModel
 from pydantic import AliasChoices as _AliasChoices
 from pydantic import Field as _Field
 from pydantic import PrivateAttr as _PrivateAttr
+from pydantic import model_validator as _model_validator
 
 from . import CAPTURE_APP_VERSION as _CAPTURE_APP_VERSION
 from .params import DEFAULT_KNOB_STEP
@@ -238,11 +239,13 @@ class SwitchModel(_BaseModel):
     default: int = 0
     planning_mode: str = "complex"
     option_indices: _Optional[list[int]] = None
+    input_channels: _Optional[list[int]] = None
 
     def to_knob_spec(self) -> SwitchSpec:
         return SwitchSpec(
             self.name, tuple(self.enum_names), self.default, self.planning_mode,
-            None if self.option_indices is None else tuple(self.option_indices)
+            None if self.option_indices is None else tuple(self.option_indices),
+            None if self.input_channels is None else tuple(self.input_channels),
         )
 
 
@@ -258,6 +261,18 @@ class WindowModel(_BaseModel):
     ny: _Optional[int] = _DEFAULT_NY
 
 
+class CaptureInputModel(_BaseModel):
+    channel: int = _Field(ge=1, strict=True)
+    name: str = _Field(min_length=1)
+
+    @_model_validator(mode="after")
+    def clean_name(self):
+        self.name = self.name.strip()
+        if not self.name:
+            raise ValueError("Use a non-empty capture input name")
+        return self
+
+
 class AudioSettingsModel(_BaseModel):
     """
     Devices are stored by name (not index): indices shift as devices come and go, so
@@ -270,6 +285,7 @@ class AudioSettingsModel(_BaseModel):
     input_device: _Optional[str] = None
     output_channel: _Optional[int] = 1
     input_channel: _Optional[int] = 1
+    capture_inputs: list[CaptureInputModel] = _Field(default_factory=list)
     instrument_input_channel: _Optional[int] = None
     monitor_output_left: _Optional[int] = None
     monitor_output_right: _Optional[int] = None
@@ -318,6 +334,13 @@ class AudioSettingsModel(_BaseModel):
     # blip response and its energy peak together and leaves the sub-sample timebase in
     # nam.capture.session untouched.
     latency: _Union[float, Literal["low", "high"]] = "low"
+
+    @_model_validator(mode="after")
+    def unique_capture_inputs(self):
+        if (len({s.channel for s in self.capture_inputs}) != len(self.capture_inputs)
+                or len({s.name.casefold() for s in self.capture_inputs}) != len(self.capture_inputs)):
+            raise ValueError("Use distinct capture input channels and names")
+        return self
 
     def stream_fingerprint(self) -> str:
         """
@@ -379,6 +402,9 @@ class CaptureEntryModel(_BaseModel):
     index: int
     capture_id: _Optional[str] = None
     capture_name: _Optional[str] = None
+    input_channel: _Optional[int] = _Field(default=None, ge=1)
+    input_name: _Optional[str] = None
+    take_group: _Optional[str] = None
     validation_from_tail: bool = False  # Static WAV import reserves the last 9 seconds.
     user_metadata: dict[str, _Any] = _Field(default_factory=dict)
     split: Literal["train", "validation", "gain"]

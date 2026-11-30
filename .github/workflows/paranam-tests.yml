@@ -1,7 +1,7 @@
 name: ParaNAM tests
 on:
   push:
-    branches: [main, 'beta/**', feature/filma2-slimmable-086]
+    branches: [main, 'beta/**', feature/filma2-slimmable-086, feature/capture-multi-input-090]
     # Pure packaging/installer workflow fixes do not change application
     # behavior. Do not repeat the full ~816-test suite for those commits.
     paths-ignore:

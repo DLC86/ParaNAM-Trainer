@@ -120,6 +120,7 @@ class UIPreferences:
                 )
             }
             routes[self.audio_device_identity(info)].update(
+                capture_inputs=self._capture_inputs,
                 loopback_enabled=self.loop_enabled.isChecked(),
                 playback_blocksize=setup["playback_blocksize"],
             )
@@ -230,6 +231,7 @@ class UIPreferences:
         self._loading = True
         try:
             audio = AudioSettingsModel(**setup["audio"])
+            self._capture_inputs = [s.model_dump() for s in audio.capture_inputs]
             self.monitor_return.setChecked(audio.monitor_return_enabled)
             self.verify_asio_timing.setChecked(audio.verify_asio_timing)
             matched = False
@@ -263,6 +265,7 @@ class UIPreferences:
                 index = field.findData(value)
                 if index >= 0:
                     field.setCurrentIndex(index)
+            self._capture_inputs = [s.model_dump() for s in audio.capture_inputs]
             self.loop_enabled.setChecked(audio.loopback_enabled)
             self.capture_level.set_level(setup.get("capture_level_dbfs", 0))
             for check, field, key in (

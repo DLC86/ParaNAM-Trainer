@@ -688,6 +688,8 @@ class WizardWindow(
         self.loop_input.setCurrentIndex(self.loop_input.findData(2))
         form.addRow("Output → reamp / rig", self.output_channel)
         form.addRow("Input ← load box / microphone", self.input_channel)
+        self._capture_inputs = []
+        form.addRow("Additional named returns", button("Capture inputs…", self.edit_capture_inputs))
         self.instrument_input, self.monitor_left, self.monitor_right = [
             QComboBox() for _ in range(3)
         ]
@@ -867,6 +869,16 @@ class WizardWindow(
         self.switch_mode.addItem("Simple Switch", "simple")
         self.switch_mode.addItem("Complex Switch", "complex")
         self.switch_default = QComboBox()
+        self.switch_simultaneous = QCheckBox("Simultaneous inputs")
+        self.switch_simultaneous.setToolTip("Record every position from a different named audio input in one take.")
+        self.switch_input_map = QTableWidget(0, 2)
+        self.switch_input_map.setHorizontalHeaderLabels(["Switch position", "Capture input"])
+        self.switch_input_map.horizontalHeader().setStretchLastSection(True)
+        self.switch_input_map.setMaximumHeight(190)
+        self.switch_input_map.hide()
+        self.switch_simultaneous.toggled.connect(self._simultaneous_toggled)
+        switch_form.addRow(self.switch_simultaneous)
+        switch_form.addRow(self.switch_input_map)
         switch_form.addRow("Planning", self.switch_mode)
         switch_form.addRow("Default", self.switch_default)
         switch_layout.addLayout(switch_form)
@@ -1093,6 +1105,16 @@ class WizardWindow(
 
     def _capture(self, layout):
         options = QHBoxLayout()
+        self.capture_order = QComboBox()
+        self.capture_order.addItem("Fewer control changes", "controls")
+        self.capture_order.addItem("Alternate high / low gain and volume", "alternate")
+        self.capture_order.setFixedWidth(225)
+        self.capture_order.setFixedHeight(26)
+        self.capture_order.setStyleSheet("QComboBox { min-height: 0; padding: 0 4px; }")
+        self.capture_order.setToolTip("Alternate uses normalized Gain/Drive and Volume/Master settings. It estimates levels, not valve temperature or wear.")
+        self.capture_order.currentIndexChanged.connect(self._capture_order_changed)
+        self.capture_order.setAccessibleName("Capture order")
+        options.addWidget(self.capture_order)
         options.addStretch(1)
         self.monitor_return = QCheckBox("Monitor Return")
         self.monitor_return.setToolTip("Send the live Return input to the selected Monitor outputs during capture.")
@@ -1127,6 +1149,7 @@ class WizardWindow(
         static_box.addWidget(self.static_name)
         static_actions = QHBoxLayout()
         static_actions.addWidget(button("Add static capture…", self.add_static))
+        static_actions.addWidget(button("Inputs…", self.edit_static_inputs))
         self.delete_static_button = button("Delete selected capture…", self.delete_static)
         self.delete_static_button.setEnabled(False)
         static_actions.addWidget(self.delete_static_button)
@@ -2370,6 +2393,8 @@ class WizardWindow(
             )
             self._audio_device_key = (info.host_api, info.name)
             remembered = self.remembered_audio_route(info)
+            if not same_device:
+                self._capture_inputs = remembered.get("capture_inputs", [])
             previous_buffer = remembered.get(
                 "blocksize", self.buffer.currentData() if same_device else None
             )
@@ -2433,6 +2458,7 @@ class WizardWindow(
             input_device=info.name if info else None,
             output_device=info.name if info else None,
             input_channel=self.input_channel.currentData(),
+            capture_inputs=self._capture_inputs,
             instrument_input_channel=self.instrument_input.currentData(),
             monitor_output_left=self.monitor_left.currentData(),
             monitor_output_right=self.monitor_right.currentData(),
@@ -2878,6 +2904,7 @@ class WizardWindow(
             self.control_mute_min,
             self.control_mute_max,
             self.switch_positions,
+            self.switch_simultaneous,
             self.control_name,
             self.control_min,
             self.control_max,
@@ -2899,7 +2926,21 @@ class WizardWindow(
             positions = switch.option_indices or range(len(switch.enum_names))
             for neural_index in sorted(range(len(positions)), key=positions.__getitem__):
                 self._insert_switch_position(switch.enum_names[neural_index], neural_index)
+                self.switch_positions.item(self.switch_positions.count() - 1).setData(
+                    Qt.ItemDataRole.UserRole + 1,
+                    switch.input_channels[neural_index] if switch.input_channels else None,
+                )
             self.switch_positions.setCurrentRow(0)
+            other = next((c["name"] for i, c in enumerate(self.workspace.draft_controls)
+                          if i != self.selected_control_index and c.get("input_channels")), None)
+            self.switch_simultaneous.setEnabled(other is None)
+            self.switch_simultaneous.setToolTip(
+                f"Already assigned to {other}. Disable Simultaneous inputs there first."
+                if other else "Record every position from a different named audio input in one take."
+            )
+            self.switch_mode.setEnabled(not bool(switch.input_channels))
+            self.switch_simultaneous.setChecked(bool(switch.input_channels))
+            self._refresh_switch_input_map()
             self._refresh_switch_defaults(switch.default)
             self._update_switch_position_buttons()
 
@@ -2995,6 +3036,48 @@ class WizardWindow(
             self._update_switch_position_buttons()
             self._switch_positions_changed()
 
+    def _refresh_switch_input_map(self):
+        from .capture_inputs_ui import input_sources
+        self.switch_input_map.setVisible(self.switch_simultaneous.isChecked())
+        self.switch_input_map.setRowCount(self.switch_positions.count())
+        sources = input_sources(self)
+        for row, item in enumerate(self._switch_items()):
+            caption = QTableWidgetItem(item.text())
+            caption.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.switch_input_map.setItem(row, 0, caption)
+            combo = QComboBox()
+            combo.addItem("Choose input", None)
+            for source in sources:
+                combo.addItem(f"{source['name']} · input {source['channel']}", source["channel"])
+            channel = item.data(Qt.ItemDataRole.UserRole + 1)
+            if channel is None and row < len(sources):
+                channel = sources[row]["channel"]
+                blocker = QSignalBlocker(self.switch_positions)
+                item.setData(Qt.ItemDataRole.UserRole + 1, channel)
+                blocker.unblock()
+            index = combo.findData(channel)
+            if channel is not None and index < 0:
+                combo.addItem(f"Input {channel} (not configured in Settings)", channel)
+                index = combo.count() - 1
+            combo.setCurrentIndex(max(0, index))
+            combo.currentIndexChanged.connect(lambda _, widget=combo, position=item: self._switch_input_changed(position, widget.currentData()))
+            self.switch_input_map.setCellWidget(row, 1, combo)
+
+    def _switch_input_changed(self, item, channel):
+        blocker = QSignalBlocker(self.switch_positions)
+        item.setData(Qt.ItemDataRole.UserRole + 1, channel)
+        blocker.unblock()
+        self.save_control()
+
+    def _simultaneous_toggled(self, checked):
+        if checked:
+            blocker = QSignalBlocker(self.switch_mode)
+            self.switch_mode.setCurrentIndex(self.switch_mode.findData("complex"))
+            blocker.unblock()
+        self.switch_mode.setEnabled(not checked)
+        self._refresh_switch_input_map()
+        self.save_control()
+
     def _edited_switch(self):
         visual_order = self._switch_items()
         keys = [item.data(Qt.ItemDataRole.UserRole) for item in visual_order]
@@ -3011,12 +3094,16 @@ class WizardWindow(
                     self.switch_default.currentData(),
                     self.switch_mode.currentData(),
                     previous.option_indices,
+                    tuple(item.data(Qt.ItemDataRole.UserRole + 1) for _, item in sorted(zip(keys, visual_order)))
+                    if self.switch_simultaneous.isChecked() else None,
                 )
         return SwitchSpec(
             self.control_name.text(),
             tuple(item.text() for item in visual_order),
             keys.index(self.switch_default.currentData()),
             self.switch_mode.currentData(),
+            input_channels=tuple(item.data(Qt.ItemDataRole.UserRole + 1) for item in visual_order)
+            if self.switch_simultaneous.isChecked() else None,
         )
 
     def save_control(self):
@@ -3061,6 +3148,7 @@ class WizardWindow(
             self.control_error.show()
             return
         self.workspace.save()
+        self._refresh_switch_input_map()
         self.control_strip.set_controls(
             [control_from_dict(data) for data in self.workspace.draft_controls], index
         )
@@ -3546,6 +3634,41 @@ class WizardWindow(
                     }
             self.workspace.save()
 
+    def edit_capture_inputs(self):
+        if self.busy():
+            return
+        from .capture_inputs_ui import CaptureInputsDialog, interface_channels, input_sources
+        dialog = CaptureInputsDialog(self, interface_channels(self), input_sources(self))
+        if dialog.exec():
+            self._capture_inputs = dialog.sources
+            self.save_audio()
+            self._refresh_switch_input_map()
+
+    def edit_static_inputs(self):
+        if not self.workspace or not self._static_edit_id or self.busy():
+            return
+        from .capture_inputs_ui import CaptureInputsDialog, interface_channels, input_sources
+        entry = next(e for e in self.workspace.project.entries if e.capture_id == self._static_edit_id)
+        base_id = entry.take_group or entry.capture_id
+        capture = next(c for c in self.workspace.preferences["static_captures"] if c["id"] == base_id)
+        chosen = {s["channel"]: s for s in capture.get("inputs", [])}
+        sources = [{**s, **chosen.get(s["channel"], {}), "selected": not chosen or s["channel"] in chosen}
+                   for s in input_sources(self)]
+        dialog = CaptureInputsDialog(self, interface_channels(self), sources, select=True)
+        if dialog.exec():
+            try:
+                self.workspace.set_static_inputs(base_id, dialog.sources)
+                self.session = None
+                self.refresh_captures()
+            except Exception as error:
+                self.notify_error(error)
+
+    def _capture_order_changed(self):
+        if self.workspace and not self._loading and not self.busy():
+            self.workspace.preferences["capture_order"] = self.capture_order.currentData()
+            self.workspace.save()
+            self.refresh_captures()
+
     def add_static(self):
         if not self.workspace or self.busy():
             return
@@ -3554,9 +3677,18 @@ class WizardWindow(
         )
         if ok:
             try:
-                capture = self.workspace.add_static_capture(name)
+                from .capture_inputs_ui import CaptureInputsDialog, interface_channels, input_sources
+                sources = input_sources(self)
+                if len(sources) > 1:
+                    dialog = CaptureInputsDialog(self, interface_channels(self), sources, select=True)
+                    if not dialog.exec():
+                        return
+                    sources = dialog.sources
+                else:
+                    sources = None
+                capture = self.workspace.add_static_capture(name, inputs=sources)
                 self.refresh_captures()
-                self.select_static_id(capture["id"])
+                self.select_static_id(capture["id"] + "-in" + str(sources[0]["channel"]) if sources else capture["id"])
             except Exception as error:
                 self.notify_error(error)
 
@@ -3672,6 +3804,10 @@ class WizardWindow(
         from .capture_order import order_captures
 
         project = self.workspace.project
+        blocker = QSignalBlocker(self.capture_order)
+        self.capture_order.setCurrentIndex(max(0, self.capture_order.findData(self.workspace.preferences.get("capture_order", "controls"))))
+        blocker.unblock()
+        self.capture_order.setEnabled(self.worker is None and project.capture_type == "parametric")
         self.volume_check_button.setVisible(
             project.output_gain_state.get("screen_decision") == "warning"
         )
@@ -3707,10 +3843,12 @@ class WizardWindow(
             headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings"]
         else:
             planned_entries = tuple(project.entries)
-            controls = project.control_specs()
+            from nam.capture.input_routes import display_takes, input_selector
+            controls = [c for c in project.control_specs() if not getattr(c, "input_channels", None)]
             entries = run_calculation(
-                self, lambda: order_captures(planned_entries, controls)
+                self, lambda: order_captures(planned_entries, controls, self.capture_order.currentData())
             )
+            entries = display_takes(project, entries)
             headers = [
                 "Type",
                 "Control settings",
@@ -3793,7 +3931,7 @@ class WizardWindow(
                         else f"{name}={value}"
                     )
                     for name, value in sorted(
-                        entry.params.items(),
+                        {k: v for k, v in entry.params.items() if input_selector(project) is None or k != input_selector(project).name}.items(),
                         key=lambda item: control_order.get(item[0], len(control_order)),
                     )
                 )
@@ -3803,6 +3941,17 @@ class WizardWindow(
                     entry.status.title(),
                     *(metrics := self._capture_metrics(entry)),
                 ]
+                from nam.capture.input_routes import simultaneous_entries, entry_channel
+                take = simultaneous_entries(project, entry)
+                if len(take) > 1:
+                    selector = input_selector(project)
+                    columns[1] += " · " + ", ".join(
+                        f"{e.params[selector.name]} ← input {entry_channel(project, e)}" for e in take
+                    )
+                    columns[2] = "Captured" if all(e.status == "captured" for e in take) else "Pending"
+                    combined = [self._capture_metrics(e) for e in take]
+                    metrics = tuple(" | ".join(f"{e.params[selector.name]}: {values[i]}" for e, values in zip(take, combined) if values[i] not in ("—", "")) or "—" for i in range(3))
+                    columns[3:] = metrics
                 mark = project.classification_for_entry(entry)
                 if mark is not None:
                     warning = "Mute" if mark == "mute" else "Unstable"
@@ -3855,7 +4004,8 @@ class WizardWindow(
             else f"{completed} of {len(counted)} captured · {len(counted) - completed} remaining · "
             f"{sum(e.synthetic_mute for e in project.entries)} Mute captures / "
             f"{len(project.avoided_settings)} Unstable settings (still listed). "
-            "Ordered to change fewer controls and turn knobs less."
+            + ("Alternating high / low gain and volume." if self.capture_order.currentData() == "alternate"
+             else "Ordered to change fewer controls and turn knobs less.")
         )
         if entries:
             row = next(
@@ -3937,7 +4087,7 @@ class WizardWindow(
             else:
                 self._static_edit_id = None
                 self.scene.set_controls(
-                    self.workspace.project.control_specs(), entry.params
+                    [c for c in self.workspace.project.control_specs() if not getattr(c, "input_channels", None)], entry.params
                 )
             if self._confirmed_capture != (entry.y_path, entry.params):
                 self.rig_ready.setChecked(False)
@@ -4089,6 +4239,13 @@ class WizardWindow(
                 if static
                 else [entry]
             )
+            from nam.capture.input_routes import simultaneous_entries
+            if static:
+                group = [e for e in self.workspace.project.entries if
+                         (e.take_group and e.take_group == entry.take_group)
+                         or (not entry.take_group and e.capture_id == entry.capture_id)]
+            else:
+                group = simultaneous_entries(self.workspace.project, entry)
             captures = sorted(group, key=lambda e: e.split != "train") if static else group
             if any(e.status == "captured" for e in captures):
                 backup = (
@@ -4113,36 +4270,22 @@ class WizardWindow(
 
             def capture_signals(progress, cancel):
                 if static:
-                    validation = next(e for e in captures if e.split == "validation")
-                    if validation.status == "captured":
-                        # Persist the invalidation before Train can succeed on its own.
+                    for validation in [e for e in captures if e.split == "validation"]:
                         validation.status = "pending"
-                        validation.delay = None
-                        validation.captured_at = None
-                        validation.qa = None
-                        validation.stream_config = None
+                        validation.delay = validation.qa = validation.captured_at = validation.stream_config = None
                         validation.validation_from_tail = False
-                        save_project(session.project, session.project_dir)
-                        update_data_json(session.project, session.project_dir)
+                    # Persist every invalidation before any Train take can succeed.
+                    save_project(session.project, session.project_dir)
+                    update_data_json(session.project, session.project_dir)
                 results = []
-                for offset, capture in enumerate(captures):
-                    self.capture_stage.emit(
-                        f"Recording {capture.split} · signal {offset + 1} / {len(captures)}"
-                    )
-                    if progress:
-                        progress(0.0)
-                    results.append(
-                        session.capture_entry(
-                            capture,
-                            progress=progress,
-                            cancel=cancel,
-                        )
-                    )
-                    if capture is entry:
-                        self._recorded_capture_path = entry.y_path
-                    if progress:
-                        progress(1.0)
-                return results if static else results[0]
+                for split in dict.fromkeys(e.split for e in captures):
+                    batch = [e for e in captures if e.split == split]
+                    self.capture_stage.emit(f"Recording {split} · {len(batch)} input(s) simultaneously")
+                    if len(batch) > 1:
+                        results.extend(session.capture_entries(batch, progress=progress, cancel=cancel))
+                    else:
+                        results.append(session.capture_entry(batch[0], progress=progress, cancel=cancel))
+                return results if static or len(results) > 1 else results[0]
 
             self.run_audio(capture_signals, self._capture_done)
             status_col = 1 if static else 2

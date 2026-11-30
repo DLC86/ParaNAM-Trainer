@@ -869,12 +869,20 @@ class CaptureSession:
         meter=None,
     ) -> tuple[_np.ndarray, _Optional[_np.ndarray]]:
         audio = self.project.audio
+        channel = getattr(self, "_capture_input_channel", None) or audio.input_channel
+        batch = getattr(self, "_simultaneous_batch", None)
+        if batch is not None and batch.get("recorded") is not None:
+            if not _np.array_equal(batch["playback"], playback):
+                raise CaptureSessionError("Simultaneous captures must use the same playback signal")
+            main, loopback = batch["recorded"]
+            return main[:, batch["channels"].index(channel)], loopback
         use_loopback = audio.loopback_enabled and loopback_playback is not None
         main, loopback = self._recorder.playrec(
             playback,
             sample_rate,
             output_channel=audio.output_channel,
-            input_channel=audio.input_channel,
+            input_channel=channel,
+            **({"input_channels": batch["channels"]} if batch is not None else {}),
             loopback_output_channel=(
                 audio.loopback_output_channel if use_loopback else None
             ),
@@ -893,8 +901,9 @@ class CaptureSession:
             **self._resolve_devices(),
         )
         main = _validate_recording(
-            _np.asarray(main, dtype=_np.float32).squeeze(),
-            playback.shape,
+            (_np.asarray(main, dtype=_np.float32) if batch is not None
+             else _np.asarray(main, dtype=_np.float32).squeeze()),
+            (len(playback), len(batch["channels"])) if batch is not None else playback.shape,
             label="return recording",
         )
         if loopback is not None:
@@ -903,6 +912,10 @@ class CaptureSession:
                 playback.shape,
                 label="loopback recording",
             )
+        if batch is not None:
+            batch["playback"] = playback
+            batch["recorded"] = main, loopback
+            return main[:, batch["channels"].index(channel)], loopback
         return main, loopback
 
     def _resolve_latency(
@@ -1207,6 +1220,25 @@ class CaptureSession:
             effective_buffer_size=getattr(self._recorder, "actual_blocksize", None),
         )
 
+    def capture_entries(self, entries, progress=None, cancel=None):
+        """Play once and process each return with its own QA and raw recording."""
+        from .input_routes import entry_channel, simultaneous_entries
+        entries = list(entries)
+        if not entries:
+            return []
+        compatible = simultaneous_entries(self.project, entries[0])
+        if any(not any(e is candidate for candidate in compatible) for e in entries):
+            raise CaptureSessionError("Choose captures at the same physical setting and split")
+        channels = tuple(entry_channel(self.project, e) for e in entries)
+        if len(set(channels)) != len(channels) or None in channels:
+            raise CaptureSessionError("Choose distinct capture input channels")
+        self._simultaneous_batch = {"channels": channels, "recorded": None}
+        try:
+            return [self.capture_entry(e, progress=progress, cancel=cancel) for e in entries]
+        finally:
+            self._simultaneous_batch = None
+            self._capture_input_channel = None
+
     def capture_entry(
         self,
         entry: _CaptureEntryModel,
@@ -1227,6 +1259,8 @@ class CaptureSession:
         # honoured is refused now rather than after the user has sat through a capture.
         from .output_gain import volume_control
 
+        from .input_routes import entry_channel
+        self._capture_input_channel = entry_channel(self.project, entry)
         volume = volume_control(self.project)
         if (
             entry.split != "gain"
@@ -1431,7 +1465,7 @@ class CaptureSession:
             entry,
             delay=delay,
             qa=qa,
-            stream_config=self.project.audio.stream_fingerprint(),
+            stream_config=self._capture_fingerprint(),
         )
         # Unmark only after a successful capture; a failed attempt retains
         # its Mute/Unstable warning and never enters the dataset.
@@ -1497,6 +1531,12 @@ class CaptureSession:
         _save_project(self.project, root)
         _update_data_json(self.project, root)
 
+    def _capture_fingerprint(self):
+        audio = self.project.audio
+        return audio.model_copy(update={
+            "input_channel": getattr(self, "_capture_input_channel", None) or audio.input_channel,
+        }).stream_fingerprint()
+
     def _silent_volume_minimum(self, entry, amp_latency):
         """Identify a muted minimum by the absence of the played timing blips.
 
@@ -1517,7 +1557,7 @@ class CaptureSession:
             e.split == "gain"
             and e.status == "captured"
             and e.params.get(volume.name) == volume.max
-            and e.stream_config == self.project.audio.stream_fingerprint()
+            and e.stream_config == self._capture_fingerprint()
             and all(
                 e.params.get(k) == v
                 for k, v in entry.params.items()
@@ -1624,7 +1664,7 @@ class CaptureSession:
         are used only when nothing matches the current one, so an existing project keeps
         its delay check on the next capture instead of silently losing it.
         """
-        current = self.project.audio.stream_fingerprint()
+        current = self._capture_fingerprint()
         others = [
             other
             for other in self.project.captured_entries()

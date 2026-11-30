@@ -374,6 +374,7 @@ class AsioRecorder:
             "input_device",
             "output_device",
             "input_channel",
+            "input_channels",
             "output_channel",
             "loopback_input_channel",
             "loopback_output_channel",
@@ -406,6 +407,13 @@ class AsioRecorder:
             value = settings.get(name)
             if value is not None and not 1 <= value <= maximum:
                 raise AudioDeviceError(f"{name} is outside the device's channel range.")
+        selected = settings.get("input_channels")
+        if selected is not None and (
+            not selected or len(set(selected)) != len(selected)
+            or any(type(c) is not int or not 1 <= c <= ins for c in selected)
+            or settings.get("loopback_input_channel") in selected
+        ):
+            raise AudioDeviceError("Select distinct available capture inputs, separate from loopback")
         if settings.get("monitor_return_enabled", False):
             monitors = [
                 channel
@@ -531,7 +539,10 @@ class AsioRecorder:
                 ):
                     if channel is not None:
                         outgoing[:n, channel - 1] = returned
-            job.recorded[start:stop] = incoming[:n, self.settings["input_channel"] - 1]
+            selected = self.settings.get("input_channels")
+            job.recorded[start:stop] = (incoming[:n, [c - 1 for c in selected]]
+                                       if selected is not None else
+                                       incoming[:n, self.settings["input_channel"] - 1])
             if job.loop is not None:
                 outgoing[:n, self.settings["loopback_output_channel"] - 1] = job.loop[
                     start:stop
@@ -573,7 +584,8 @@ class AsioRecorder:
         job = _BlockJob(
             main,
             loop,
-            np.zeros_like(main),
+            (np.zeros((len(main), len(settings["input_channels"])), dtype=np.float32)
+             if settings.get("input_channels") is not None else np.zeros_like(main)),
             None if loop is None else np.zeros_like(loop),
             timing_guard=(
                 _CallbackTimingGuard(sample_rate) if sample_rate else None

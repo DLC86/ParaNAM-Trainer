@@ -171,6 +171,15 @@ def test_native_callback_transfers_and_monitors_samples_without_a_python_callbac
         times = list(native.finish(4))
         assert [(time.frames, time.inputBufferAdcTime) for time in times] == [(4, 1.0)] * 2
 
+        multiple, _ = native.start(send, None, {**options, "input_channels": (2, 1)})
+        callback()
+        callback()
+        assert native.poll() == (True, 6, 4)
+        list(native.finish(4))
+        np.testing.assert_array_equal(multiple[:4, 0], inputs[:, 1])
+        np.testing.assert_array_equal(multiple[:4, 1], inputs[:, 0])
+        np.testing.assert_array_equal(multiple[4:, 0], inputs[:2, 1])
+        assert multiple.shape == (6, 2)
         native.start(send, None, options)
         callback(0x02)
         assert native.poll() == (True, 0, 4)

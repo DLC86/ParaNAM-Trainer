@@ -499,6 +499,7 @@ class PlaybackRecorder(_Protocol):
         input_device: _Optional[int] = None,
         output_channel: int = 1,
         input_channel: int = 1,
+        input_channels: _Optional[tuple[int, ...]] = None,
         loopback_output_channel: _Optional[int] = None,
         loopback_input_channel: _Optional[int] = None,
         loopback_playback: _Optional[_np.ndarray] = None,
@@ -629,6 +630,7 @@ class SounddeviceRecorder:
         input_device: _Optional[int] = None,
         output_channel: int = 1,
         input_channel: int = 1,
+        input_channels: _Optional[tuple[int, ...]] = None,
         loopback_output_channel: _Optional[int] = None,
         loopback_input_channel: _Optional[int] = None,
         loopback_playback: _Optional[_np.ndarray] = None,
@@ -671,6 +673,7 @@ class SounddeviceRecorder:
                 input_device=input_device,
                 output_device=output_device,
                 input_channel=input_channel,
+                **({"input_channels": input_channels} if input_channels is not None else {}),
                 output_channel=output_channel,
                 loopback_input_channel=loopback_input_channel,
                 loopback_output_channel=loopback_output_channel,
@@ -713,16 +716,16 @@ class SounddeviceRecorder:
         # rather than physical output 1, so "output on channel 1" would land
         # elsewhere. Addressing full-width buffers keeps channel numbers literal.
         output_channels = _device_channels(output_device, kind="output")
-        input_channels = _device_channels(input_device, kind="input")
+        input_channels_count = _device_channels(input_device, kind="input")
         if not 1 <= output_channel <= output_channels:
             raise AudioDeviceError(
                 f"Output channel {output_channel} is out of range for a device with "
                 f"{output_channels} output channels."
             )
-        if not 1 <= input_channel <= input_channels:
+        if not 1 <= input_channel <= input_channels_count:
             raise AudioDeviceError(
                 f"Input channel {input_channel} is out of range for a device with "
-                f"{input_channels} input channels."
+                f"{input_channels_count} input channels."
             )
         if monitor_return_enabled:
             monitors = [
@@ -750,10 +753,10 @@ class SounddeviceRecorder:
                     f"Loopback output channel {loopback_output_channel} is out of range "
                     f"for a device with {output_channels} output channels."
                 )
-            if not 1 <= loopback_input_channel <= input_channels:
+            if not 1 <= loopback_input_channel <= input_channels_count:
                 raise AudioDeviceError(
                     f"Loopback input channel {loopback_input_channel} is out of range "
-                    f"for a device with {input_channels} input channels."
+                    f"for a device with {input_channels_count} input channels."
                 )
             if loopback_output_channel == output_channel:
                 raise AudioDeviceError(
@@ -771,7 +774,14 @@ class SounddeviceRecorder:
         if use_loopback:
             playback_frame[:, loopback_output_channel - 1] = loopback_playback
 
-        recording = _np.empty((len(playback), input_channels), dtype=_np.float32)
+        if input_channels is not None:
+            if (not input_channels or len(set(input_channels)) != len(input_channels)
+                    or any(type(c) is not int or not 1 <= c <= input_channels_count
+                           for c in input_channels)):
+                raise AudioDeviceError("Select distinct available capture input channels")
+            if use_loopback and loopback_input_channel in input_channels:
+                raise AudioDeviceError("The clean loopback cannot also be a capture input")
+        recording = _np.empty((len(playback), input_channels_count), dtype=_np.float32)
         position = 0
         dropout = None
         timing_guard = _CallbackTimingGuard(sample_rate)
@@ -819,7 +829,7 @@ class SounddeviceRecorder:
         with sd.Stream(
             samplerate=sample_rate,
             device=(input_device, output_device),
-            channels=(input_channels, output_channels),
+            channels=(input_channels_count, output_channels),
             dtype="float32",
             blocksize=blocksize,
             latency=latency,
@@ -866,7 +876,7 @@ class SounddeviceRecorder:
                 raise
         if progress is not None:
             progress(1.0)
-        main = recording[:, input_channel - 1].copy()
+        main = recording[:, [c - 1 for c in input_channels]].copy() if input_channels is not None else recording[:, input_channel - 1].copy()
         loopback = (
             recording[:, loopback_input_channel - 1].copy()
             if use_loopback
