@@ -4314,21 +4314,27 @@ class WizardWindow(
 
             def capture_signals(progress, cancel):
                 if static:
+                    invalidated = any(e.status == "captured" for e in captures if e.split == "validation")
                     for validation in [e for e in captures if e.split == "validation"]:
                         validation.status = "pending"
                         validation.delay = validation.qa = validation.captured_at = validation.stream_config = None
                         validation.validation_from_tail = False
                     # Persist every invalidation before any Train take can succeed.
-                    save_project(session.project, session.project_dir)
-                    update_data_json(session.project, session.project_dir)
+                    if invalidated:
+                        save_project(session.project, session.project_dir)
+                        update_data_json(session.project, session.project_dir)
                 results = []
                 for split in dict.fromkeys(e.split for e in captures):
                     batch = [e for e in captures if e.split == split]
                     self.capture_stage.emit(f"Recording {split} · {len(batch)} input(s) simultaneously")
+                    if progress:
+                        progress(0.0)
                     if len(batch) > 1:
                         results.extend(session.capture_entries(batch, progress=progress, cancel=cancel))
                     else:
                         results.append(session.capture_entry(batch[0], progress=progress, cancel=cancel))
+                    if progress:
+                        progress(1.0)
                 return results if static or len(results) > 1 else results[0]
 
             self.run_audio(capture_signals, self._capture_done)
