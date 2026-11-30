@@ -2095,6 +2095,10 @@ class WizardWindow(
         if index != 6:
             self._stop_settings_audio()
         self.pages.setCurrentIndex(index)
+        if index == 1:
+            # Settings may have added or rerouted returns while this editor
+            # remained selected. Refresh choices outside any popup signal.
+            self._refresh_switch_input_map()
         if index == 4 and not self._queue_columns_autosized:
             # Queue is populated even when its polling timer has not fired yet.
             # Fit contents once on first opening; keep columns interactive from
@@ -3082,11 +3086,13 @@ class WizardWindow(
             self._update_switch_position_buttons()
             self._switch_positions_changed()
 
-    def _refresh_switch_input_map(self, *, assign_missing=False):
+    def _refresh_switch_input_map(self, *, assign_missing=False, update_choices=True):
         from .capture_inputs_ui import input_sources
         from PySide6.QtCore import QSize
         active = (self.switch_mode.currentData() == "inputs")
-        self.switch_positions.setStyleSheet("QListWidget::item { padding: 2px; }" if active else "")
+        style = "QListWidget::item { padding: 2px; }" if active else ""
+        if self.switch_positions.styleSheet() != style:
+            self.switch_positions.setStyleSheet(style)
         sources = input_sources(self)
         items = self._switch_items()
         blocker = QSignalBlocker(self.switch_positions)
@@ -3126,12 +3132,13 @@ class WizardWindow(
                 item.setSizeHint(QSize(0, 46))
             combo = widget.input_combo
             with QSignalBlocker(combo):
-                combo.clear()
-                combo.addItem("Choose input", None)
-                for source in sources:
-                    combo.addItem(f"{source['name']} · input {source['channel']}", source["channel"])
-                if channel is not None and combo.findData(channel) < 0:
-                    combo.addItem(f"Input {channel} (not configured)", channel)
+                if update_choices or combo.count() == 0:
+                    combo.clear()
+                    combo.addItem("Choose input", None)
+                    for source in sources:
+                        combo.addItem(f"{source['name']} · input {source['channel']}", source["channel"])
+                    if channel is not None and combo.findData(channel) < 0:
+                        combo.addItem(f"Input {channel} (not configured)", channel)
                 combo.setCurrentIndex(max(0, combo.findData(channel)))
                 used = {other.data(Qt.ItemDataRole.UserRole + 1) for other in items if other is not item}
                 for index in range(1, combo.count()):
@@ -3153,7 +3160,9 @@ class WizardWindow(
         self.switch_positions.setCurrentItem(item)
         with QSignalBlocker(self.switch_positions):
             item.setData(Qt.ItemDataRole.UserRole + 1, channel)
-        self._refresh_switch_input_map()
+        # Keep the popup model and its widgets stable throughout Qt's native
+        # selection signal (especially Cocoa); only update availability flags.
+        self._refresh_switch_input_map(update_choices=False)
         self.save_control()
 
     def _switch_planning_changed(self, _index):

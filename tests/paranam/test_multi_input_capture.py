@@ -132,6 +132,7 @@ def test_switch_mapping_ui_and_collapsed_capture_rows(window, workspace):
     assert not hasattr(window, "switch_input_map")
     direct = window.switch_positions.itemWidget(window.switch_positions.item(0)).input_combo
     microphone = window.switch_positions.itemWidget(window.switch_positions.item(1)).input_combo
+    direct_option = microphone.model().item(microphone.findData(1))
     assert (direct.currentData(), microphone.currentData()) == (1, 3)
     assert not direct.model().item(direct.findData(3)).isEnabled()
     direct.setCurrentIndex(direct.findData(3))  # Even programmatic duplicates are rejected.
@@ -141,7 +142,13 @@ def test_switch_mapping_ui_and_collapsed_capture_rows(window, workspace):
     microphone.setCurrentIndex(microphone.findData(1))
     assert window.switch_positions.itemWidget(window.switch_positions.item(0)).input_combo is direct
     assert window.switch_positions.itemWidget(window.switch_positions.item(1)).input_combo is microphone
+    assert microphone.model().item(microphone.findData(1)) is direct_option
     assert workspace.draft_controls[1]["input_channels"] == [3, 1]
+    window.navigate(6)
+    window._capture_inputs.append({"channel": 4, "name": "Return 3"})
+    window.navigate(1)
+    assert direct.findData(4) >= 0 and microphone.findData(4) >= 0
+    assert (direct.currentData(), microphone.currentData()) == (3, 1)
     workspace.preferences.update(n_train=4, n_validation=2)
     workspace.generate_plan()
     window.refresh_captures()
