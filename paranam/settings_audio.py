@@ -74,6 +74,7 @@ class AudioDeviceEvents(QAbstractNativeEventFilter):
 
 class SettingsAudioWorker(QThread):
     metered = Signal(float, float, float, float)
+    input_metered = Signal(object)
     failed = Signal(str)
 
     def __init__(self, device, audio, rate=48000, parent=None):
@@ -104,6 +105,7 @@ class SettingsAudioWorker(QThread):
                     "A selected Settings audio channel is unavailable."
                 )
         peaks = np.zeros(4)
+        input_peaks = np.zeros(device.max_input_channels)
         count = 0
         phase = 0.0
         phase_step = 2 * np.pi * TEST_CONNECTION_HZ / rate
@@ -154,9 +156,12 @@ class SettingsAudioWorker(QThread):
                     ),
                 )
                 np.maximum(peaks, values, out=peaks)
+                np.maximum(input_peaks, np.max(np.abs(incoming), axis=0), out=input_peaks)
                 count += frames
                 if count >= rate / 20:
                     self.metered.emit(*(float(value) for value in peaks))
+                    self.input_metered.emit({i + 1: float(value) for i, value in enumerate(input_peaks)})
+                    input_peaks.fill(0)
                     peaks.fill(0)
                     count = 0
             except Exception as error:
@@ -211,6 +216,7 @@ class SettingsAudioActions:
         worker.deleteLater()
         self.route_button.setText("Test connection")
         self._route_metered(0.0, 0.0, 0.0, 0.0)
+        self._input_route_metered({})
 
     def _sync_settings_audio(self, *, retry=False):
         from PySide6.QtWidgets import QApplication
@@ -247,6 +253,8 @@ class SettingsAudioActions:
         worker = SettingsAudioWorker(device, audio, rate, self)
         self.settings_audio_worker = worker
         worker.metered.connect(lambda *values: self._settings_metered(worker, *values))
+        if hasattr(worker, "input_metered"):
+            worker.input_metered.connect(lambda values: self._settings_inputs_metered(worker, values))
         worker.failed.connect(lambda error: self._settings_audio_failed(worker, error))
         worker.finished.connect(lambda: self._settings_audio_finished(worker))
         self.route_status.setText(
@@ -264,7 +272,12 @@ class SettingsAudioActions:
         self._capture_recorder.set_idle_callback(
             process, amplitude=lambda: worker.test_signal[1] if worker.test_signal[0] else 0.0,
             meter=worker.metered.emit,
+            **({"input_meter": worker.input_metered.emit} if hasattr(worker, "input_metered") else {}),
         )
+
+    def _settings_inputs_metered(self, worker, values):
+        if getattr(self, "settings_audio_worker", None) is worker:
+            self._input_route_metered(values)
 
     def _settings_metered(self, worker, *values):
         if getattr(self, "settings_audio_worker", None) is worker:
@@ -280,6 +293,7 @@ class SettingsAudioActions:
         if getattr(self, "settings_audio_worker", None) is worker:
             self.settings_audio_worker = None
             self._route_metered(0.0, 0.0, 0.0, 0.0)
+            self._input_route_metered({})
         worker.deleteLater()
 
     def test_route(self):

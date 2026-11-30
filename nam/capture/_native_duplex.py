@@ -42,6 +42,7 @@ def capture_runtime():
         ("free", None, (handle,)),
         ("idle", None, (handle, integer, integer, integer, integer, ct.c_double)),
         ("idle_levels", None, (handle, ct.c_float, ct.POINTER(ct.c_float))),
+        ("input_levels", None, (handle, ct.POINTER(ct.c_float), integer)),
         ("tone", ct.c_uint, (handle, integer, integer, ct.c_float, ct.c_float, ct.c_float)),
         ("tone_read", count, (handle, ct.c_uint, ct.POINTER(ct.c_float), count,
                               ct.POINTER(integer), ct.POINTER(integer))),
@@ -80,6 +81,7 @@ class NativeDuplex:
         self._position = ct.c_size_t()
         self._block = ct.c_ulong()
         self._peaks = (ct.c_float * 4)()
+        self._input_peaks = (ct.c_float * ins)()
         self._tone_key = None
         self._tone_generation = 0
         self._tone_samples = np.empty(65536, dtype=np.float32)
@@ -121,6 +123,10 @@ class NativeDuplex:
         self.runtime.pn_capture_idle_levels(self.handle, amplitude, self._peaks)
         main, loop, send, loop_send = self._peaks
         return send, main, loop_send, loop
+
+    def input_levels(self):
+        self.runtime.pn_capture_input_levels(self.handle, self._input_peaks, len(self._input_peaks))
+        return {channel + 1: float(value) for channel, value in enumerate(self._input_peaks)}
 
     def calibration_tick(self, worker):
         # All native control calls are serialized on the stream-owning thread.

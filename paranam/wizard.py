@@ -719,6 +719,10 @@ class WizardWindow(
         self.route_meter_panel = QWidget()
         self.route_meter_panel.setStyleSheet("QWidget { background: transparent; }")
         meters = QGridLayout(self.route_meter_panel)
+        self._route_meter_grid = meters
+        self._extra_input_meter_widgets = []
+        self._extra_input_meters = {}
+        self._extra_input_meter_key = None
         meters.setContentsMargins(0, 0, 0, 0)
         meters.setHorizontalSpacing(12)
         meters.setVerticalSpacing(3)
@@ -2511,6 +2515,7 @@ class WizardWindow(
         if self._loading or self.busy():
             return
         self._diagram()
+        self._refresh_input_meters()
         self.remember_setup()
         self._refresh_play_calibration()
         self._sync_capture_audio_hold()
@@ -2584,7 +2589,7 @@ class WizardWindow(
         self._send_voltage_reference = (self.capture_level.level(), volts)
         self._apply_level_calibration(self.input_calibration, self.input_dbu, dbu)
 
-    def calibrate_levels(self):
+    def calibrate_levels(self, *, return_channel=None, return_callback=None):
         if not self.device.currentData():
             self.notify_error("Select your audio interface before calibrating.")
             return
@@ -2601,16 +2606,17 @@ class WizardWindow(
             self._stop_settings_audio()
             self._sync_capture_audio_hold()
             self._calibrating = True
+            selected_return = return_channel or self.input_channel.currentData()
             dialog = LevelCalibrationDialog(
                 self.device.currentData(),
-                self.input_channel.currentData(),
+                selected_return,
                 self.output_channel.currentData(),
                 self.buffer.currentData() or 0,
                 self.capture_level.level(),
                 getattr(self, "_calibration_frequency", 1000.0),
                 self,
                 channel_names=(
-                    self.input_channel.currentText(),
+                    self.input_channel.itemText(self.input_channel.findData(selected_return)),
                     self.output_channel.currentText(),
                 ),
                 instrument_channel=self.instrument_input.currentData(),
@@ -2624,6 +2630,7 @@ class WizardWindow(
                 lambda value: self._apply_send_calibration(value, dialog.volts.value())
             )
             dialog.return_calibrated.connect(
+                return_callback if return_callback is not None else
                 lambda value: self._apply_level_calibration(
                     self.output_calibration, self.output_dbu, value
                 )
@@ -2750,6 +2757,8 @@ class WizardWindow(
             )
         elif self.workspace is None:
             self.session.project.audio = self.audio_settings()
+        if self.workspace:
+            self.session.project.audio = self.audio_settings()
         return self.session
 
     def run_audio(self, operation, success):
@@ -2789,6 +2798,37 @@ class WizardWindow(
         self._sync_capture_audio_hold()
         if self._close_after_pause:
             self.close()
+
+    def _refresh_input_meters(self):
+        from .capture_inputs_ui import interface_channels
+        named = {source["channel"]: source["name"] for source in self._capture_inputs}
+        primary, loopback = self.input_channel.currentData(), self.loop_input.currentData() if self.loop_enabled.isChecked() else None
+        channels = tuple((channel, named.get(channel, name)) for channel, name in interface_channels(self)
+                         if channel not in (primary, loopback)) if self.device.currentData() else ()
+        if channels == self._extra_input_meter_key:
+            return
+        self._extra_input_meter_key = channels
+        for widget in self._extra_input_meter_widgets:
+            self._route_meter_grid.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        self._extra_input_meter_widgets = []
+        self._extra_input_meters = {}
+        for row, (channel, name) in enumerate(channels, 4):
+            caption, meter, peak = label(f"Input {channel} · {name}"), HorizontalLevelMeter(), label("−∞ dBFS")
+            peak.setAlignment(Qt.AlignmentFlag.AlignRight)
+            peak.setMinimumWidth(82)
+            for column, widget in enumerate((caption, meter, peak)):
+                self._route_meter_grid.addWidget(widget, row, column)
+                self._extra_input_meter_widgets.append(widget)
+            self._extra_input_meters[channel] = meter, peak
+
+    def _input_route_metered(self, values):
+        import math
+        for channel, (meter, peak) in self._extra_input_meters.items():
+            value = float(values.get(channel, 0.0))
+            meter.set_levels([value])
+            peak.setText(f"{20 * math.log10(value):.1f} dBFS" if value > 1e-6 else "−∞ dBFS")
 
     def _route_metered(self, send, returned, loopback_send=0.0, loopback_return=0.0):
         import math

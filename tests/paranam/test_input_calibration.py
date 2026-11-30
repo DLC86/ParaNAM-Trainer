@@ -1,0 +1,125 @@
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from nam.capture.export import build_data_config, build_hyper_a2_model_config
+from nam.capture.input_calibration import common_reference, dataset_gain, entry_reference
+from nam.capture.params import SwitchSpec
+from nam.capture.project import AudioSettingsModel, CaptureEntryModel, CaptureProject, KnobModel
+
+
+def calibrated_project():
+    switch = SwitchSpec("Source", ("Direct", "Mic", "Ribbon"), input_channels=(1, 3, 4))
+    project = CaptureProject(
+        knobs=[KnobModel.from_knob_spec(switch)], output_level_dbu=15,
+        audio=AudioSettingsModel(input_channel=1, capture_inputs=[
+            {"channel": 3, "name": "Mic", "output_level_dbu": 17},
+            {"channel": 4, "name": "Ribbon", "output_level_dbu": None},
+        ]),
+        entries=[CaptureEntryModel(index=i, split="train", status="captured",
+                                  params={"Source": name}, y_path=f"{i}.wav")
+                 for i, name in enumerate(switch.enum_names)],
+    )
+    return project
+
+
+def test_highest_return_reference_only_attenuates_and_blank_inherits_primary():
+    project = calibrated_project()
+    assert [entry_reference(project, e) for e in project.entries] == [15, 17, 15]
+    assert common_reference(project) == 17
+    data = build_data_config(project)
+    expected = 10 ** (-2 / 20)
+    assert [row.get("y_scale", 1) for row in data["train"]] == pytest.approx([expected, 1, expected])
+    assert all(row.get("y_scale", 1) <= 1 for row in data["train"])
+    assert data["train"][0]["require_unclipped_raw_output"]
+    assert build_hyper_a2_model_config(project)["metadata"]["output_level_dbu"] == 17
+    # The physical primary reference remains distinct from the exported convention.
+    assert project.output_level_dbu == 15
+
+
+def test_capture_snapshots_survive_settings_changes_and_project_roundtrip():
+    project = calibrated_project()
+    for entry in project.entries:
+        entry.return_calibration = {"output_level_dbu": entry_reference(project, entry)}
+    project.audio.capture_inputs[0].output_level_dbu = 25
+    project.output_level_dbu = 20
+    restored = CaptureProject.model_validate_json(project.model_dump_json())
+    assert [entry_reference(restored, e) for e in restored.entries] == [15, 17, 15]
+    assert common_reference(restored) == 17
+
+
+def test_unset_primary_calibration_and_legacy_single_input_keep_original_gain():
+    project = calibrated_project()
+    project.output_level_dbu = None
+    assert common_reference(project) is None
+    assert dataset_gain(project, project.entries[0], None) == 1
+    project.knobs = []
+    project.output_level_dbu = 15
+    assert common_reference(project) == 15
+    assert all(dataset_gain(project, e, 15) == 1 for e in project.entries)
+
+
+def test_calibration_dataset_keeps_original_files_and_clipping_checks(tmp_path):
+    from nam.data import Dataset, np_to_wav
+    from nam.models.parametric import ParametricDataset
+
+    project = calibrated_project()
+    x = np.linspace(-0.99, 0.99, 64).astype(np.float32)
+    x_path, y_path = tmp_path / "x.wav", tmp_path / "y.wav"
+    np_to_wav(x, x_path, rate=48000)
+    np_to_wav(x, y_path, rate=48000)
+    original = y_path.read_bytes()
+    row = build_data_config(project)["train"][0]
+    dataset = ParametricDataset.init_from_config({
+        **row, "x_path": str(x_path), "y_path": str(y_path),
+        "param_specs": [project.control_specs()[0].to_param_spec().to_dict()],
+        "nx": 1, "ny": 64, "require_input_pre_silence": None,
+    })
+    _, _, target = dataset[0]
+    torch.testing.assert_close(target, torch.from_numpy(x) * 10 ** (-2 / 20), atol=2e-7, rtol=1e-5)
+    assert y_path.read_bytes() == original
+    dataset.teardown()
+    with pytest.raises(ValueError, match="before calibration"):
+        Dataset(torch.zeros(8), torch.full((8,), 1.01), nx=1, ny=8,
+                y_scale=0.5, require_unclipped_raw_output=True, require_input_pre_silence=None)
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_nonfinite_return_calibration_rejected(value):
+    from nam.capture.project import CaptureInputModel
+    with pytest.raises(ValueError):
+        CaptureInputModel(channel=3, name="Mic", output_level_dbu=value)
+
+
+def test_optional_calibration_field_and_named_input_persistence(window):
+    from paranam.capture_inputs_ui import CaptureInputsDialog
+    window.output_dbu.setValue(15)
+    dialog = CaptureInputsDialog(window, [(1, "Direct"), (3, "Mic"), (4, "Ribbon")], [
+        {"channel": 1, "name": "Direct"},
+        {"channel": 3, "name": "Mic", "output_level_dbu": 17},
+        {"channel": 4, "name": "Ribbon"},
+    ])
+    assert dialog.table.cellWidget(2, 2).value.text() == ""
+    dialog.accept()
+    assert [s["output_level_dbu"] for s in dialog.sources] == [None, 17, None]
+    window._capture_inputs = dialog.sources
+    assert window.audio_settings().capture_inputs[1].output_level_dbu == 17
+
+
+def test_test_connection_shows_all_interface_input_peaks(window, monkeypatch, qapp):
+    from tests.paranam.test_settings_audio import select_device
+    select_device(window, monkeypatch)
+    window._capture_inputs = [{"channel": 4, "name": "Ribbon"}]
+    window.save_audio()
+    window.show()
+    window.navigate(6)
+    qapp.processEvents()
+    assert set(window._extra_input_meters) == {1, 4}  # Return 2 and loopback 3 already have meters.
+    worker = window.settings_audio_worker
+    worker.input_metered.emit({1: 0.25, 4: 0.5})
+    assert window._extra_input_meters[1][1].text() == "-12.0 dBFS"
+    assert window._extra_input_meters[4][1].text() == "-6.0 dBFS"
+    window._stop_settings_audio()
+    assert window._extra_input_meters[4][1].text() == "−∞ dBFS"

@@ -46,6 +46,7 @@ def window(qapp, monkeypatch, tmp_path):
 
     class FakeSettingsAudio(QObject):
         metered = Signal(float, float, float, float)
+        input_metered = Signal(object)
         failed = Signal(str)
         finished = Signal()
 

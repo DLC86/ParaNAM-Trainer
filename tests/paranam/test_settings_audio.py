@@ -171,6 +171,8 @@ def test_worker_tone_routing_level_passive_metering_and_stop(
     )
     worker = SettingsAudioWorker(device, audio)
     received, blocks, settings = [], [], []
+    inputs_received = []
+    worker.input_metered.connect(inputs_received.append)
     worker.metered.connect(lambda *values: received.append(values))
     monkeypatch.setattr(settings_audio, "asio_com_apartment", nullcontext)
 
@@ -219,6 +221,7 @@ def test_worker_tone_routing_level_passive_metering_and_stop(
         assert np.max(np.abs(tone)) > amplitude * 0.99
         assert tone.std() == pytest.approx(amplitude / np.sqrt(2), rel=1e-6)
     assert received[0] == (0.0, 0.5, 0.0, 0.25)
+    assert inputs_received[0] == {1: 0.0, 2: 0.5, 3: 0.25, 4: 0.0}
     assert received[1][0] == pytest.approx(float(np.max(np.abs(tone))))
     assert received[1][2] == received[1][0]
 

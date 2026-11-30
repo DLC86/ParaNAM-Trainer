@@ -137,6 +137,8 @@ def build_data_config(project: CaptureProject, *, include_synthetic=True) -> dic
     measured per-capture delay (entry fields override ``common``), and use the
     project's per-split windowing defaults.
     """
+    from .input_calibration import common_reference, dataset_gain
+    reference = common_reference(project)
     splits: dict[str, list[dict[str, _Any]]] = {"train": [], "validation": []}
     imported = {
         e.capture_id for e in project.captured_entries()
@@ -174,6 +176,10 @@ def build_data_config(project: CaptureProject, *, include_synthetic=True) -> dic
                 "ny": window.ny,
             }
         )
+        gain = dataset_gain(project, entry, reference)
+        if gain != 1.0:
+            splits[entry.split][-1]["y_scale"] = gain
+            splits[entry.split][-1]["require_unclipped_raw_output"] = True
         if entry.split == "train" and entry.capture_id in imported:
             training = splits["train"][-1]
             training.update(start_seconds=10.0, stop_seconds=-9.0)
@@ -381,12 +387,13 @@ def apply_model_display_indices(
 
 
 def _calibration_metadata(project: CaptureProject) -> dict[str, _Any]:
+    from .input_calibration import common_reference
     metadata = {
         **project.user_metadata,
         **{
             key: value
             for key in ("input_level_dbu", "output_level_dbu")
-            if (value := getattr(project, key)) is not None
+            if (value := (common_reference(project) if key == "output_level_dbu" else getattr(project, key))) is not None
         },
     }
     return {"metadata": metadata} if metadata else {}

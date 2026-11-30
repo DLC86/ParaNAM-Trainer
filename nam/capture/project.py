@@ -264,6 +264,7 @@ class WindowModel(_BaseModel):
 class CaptureInputModel(_BaseModel):
     channel: int = _Field(ge=1, strict=True)
     name: str = _Field(min_length=1)
+    output_level_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
 
     @_model_validator(mode="after")
     def clean_name(self):
@@ -405,6 +406,9 @@ class CaptureEntryModel(_BaseModel):
     input_channel: _Optional[int] = _Field(default=None, ge=1)
     input_name: _Optional[str] = None
     take_group: _Optional[str] = None
+    # Physical ADC reference at capture time. An empty mapping records an
+    # explicitly uncalibrated take; None identifies a legacy recording.
+    return_calibration: _Optional[dict[str, float]] = None
     validation_from_tail: bool = False  # Static WAV import reserves the last 9 seconds.
     user_metadata: dict[str, _Any] = _Field(default_factory=dict)
     split: Literal["train", "validation", "gain"]

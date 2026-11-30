@@ -74,6 +74,9 @@ def test_simultaneous_capture_plays_once_and_saves_each_return_and_raw(tmp_path)
     directory = _make_project_dir(tmp_path)
     project = load_project(directory)
     project.knobs.append(KnobModel.from_knob_spec(selector()))
+    from nam.capture.project import CaptureInputModel
+    project.output_level_dbu = 15
+    project.audio.capture_inputs = [CaptureInputModel(channel=3, name="SM57", output_level_dbu=17)]
     first = project.entries[0]
     first.params["Source"] = "Direct"
     second = first.model_copy(deep=True)
@@ -93,6 +96,9 @@ def test_simultaneous_capture_plays_once_and_saves_each_return_and_raw(tmp_path)
         assert raw_paths(directory, entry.y_path)[0].is_file()
     data = json.loads((directory / "data.json").read_text())
     assert len(data["train"]) == 2
+    assert data["train"][0]["y_scale"] == pytest.approx(10 ** (-2 / 20))
+    assert data["train"][1].get("y_scale", 1) == 1
+    assert [e.return_calibration["output_level_dbu"] for e in project.entries] == [15, 17]
     assert "|in1|" in first.stream_config
     assert "|in3|" in second.stream_config
 
@@ -163,6 +169,9 @@ def test_multi_input_static_training_exports_one_named_model_per_input(workspace
     workspace.generate_plan()
     capture = workspace.preferences["static_captures"][0]
     workspace.set_static_inputs(capture["id"], [{"channel": 1, "name": "Direct"}, {"channel": 3, "name": "SM57"}])
+    from nam.capture.project import CaptureInputModel
+    workspace.project.output_level_dbu = 15
+    workspace.project.audio.capture_inputs = [CaptureInputModel(channel=3, name="SM57", output_level_dbu=17)]
     x = (0.1 * np.sin(np.arange(6500) * 0.03)).astype(np.float32)
     np_to_wav(x, workspace.directory / "test-input.wav", rate=48000)
     for entry in workspace.project.entries:
@@ -189,6 +198,7 @@ def test_multi_input_static_training_exports_one_named_model_per_input(workspace
     progress = training.job_progress(job)
     assert progress["status"] == "completed", progress
     assert [Path(p).name for p in progress["exports"]] == ["Capture 1 - Direct.nam", "Capture 1 - SM57.nam"]
+    assert [read_json(Path(p))["metadata"]["output_level_dbu"] for p in progress["exports"]] == [15, 17]
 
 
 def test_invalid_secondary_recording_saves_no_targets(tmp_path):

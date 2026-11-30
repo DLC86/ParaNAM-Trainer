@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <memory>
 
 #if defined(_WIN32)
 #define PN_EXPORT extern "C" __declspec(dllexport)
@@ -33,10 +34,12 @@ struct ToneSample { float value; unsigned generation; };
 
 struct Capture {
     Capture(int inputs, int outputs, unsigned long block)
-        : inputs(inputs), outputs(outputs), block(block) {}
+        : inputs(inputs), outputs(outputs), block(block),
+          input_peaks(new std::atomic<float>[inputs]{}) {}
 
     const int inputs, outputs;
     const unsigned long block;
+    std::unique_ptr<std::atomic<float>[]> input_peaks;
     std::atomic<int> state{idle};
     std::atomic<std::size_t> position{0};
     std::atomic<unsigned long> last_block{0};
@@ -133,7 +136,13 @@ void process_idle(Capture& capture, const float* input, float* output, unsigned 
     int channels[4];
     for (int i = 0; i < 4; ++i)
         channels[i] = capture.channels[i].load(std::memory_order_relaxed);
-    if (!input || (channels[0] < 0 && channels[1] < 0 && amplitude == 0)) return;
+    if (!input) return;
+    for (int channel = 0; channel < capture.inputs; ++channel) {
+        float maximum = 0;
+        for (unsigned long frame = 0; frame < frames; ++frame)
+            maximum = std::max(maximum, std::abs(input[frame * capture.inputs + channel]));
+        peak(capture.input_peaks[channel], maximum);
+    }
     float values[4]{};
     for (unsigned long frame = 0; frame < frames; ++frame) {
         if (amplitude != 0) {
@@ -172,6 +181,11 @@ PN_EXPORT void pn_capture_idle(Capture* capture, int in, int loop_in, int out, i
 PN_EXPORT void pn_capture_idle_levels(Capture* capture, float amplitude, float* peaks) {
     capture->test_amplitude.store(amplitude, std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i) peaks[i] = capture->peaks[i].exchange(0, std::memory_order_relaxed);
+}
+
+PN_EXPORT void pn_capture_input_levels(Capture* c, float* levels, int count) {
+    for (int channel = 0; channel < std::min(count, c->inputs); ++channel)
+        levels[channel] = c->input_peaks[channel].exchange(0, std::memory_order_relaxed);
 }
 
 PN_EXPORT unsigned pn_capture_tone(Capture* c, int in, int out, float rate,

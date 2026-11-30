@@ -1461,6 +1461,9 @@ class CaptureSession:
             # Re-recording a previously muted position must invalidate its
             # silence marker; only the current recording may suppress warnings.
             entry.user_metadata.get("output_gain", {}).pop("silent_minimum", None)
+        from .input_calibration import channel_reference
+        reference = channel_reference(self.project, self._capture_input_channel)
+        entry.return_calibration = {} if reference is None else {"output_level_dbu": reference}
         entry.validation_from_tail = False
         _mark_captured(
             entry,
@@ -1526,6 +1529,10 @@ class CaptureSession:
         for source in stale:
             source.unlink()
         entry.validation_from_tail = True
+        from .input_calibration import channel_reference
+        from .input_routes import entry_channel
+        reference = channel_reference(self.project, entry_channel(self.project, entry))
+        entry.return_calibration = {} if reference is None else {"output_level_dbu": reference}
         _mark_captured(entry, delay=-1, qa=qa)
         validation.status = "pending"
         validation.delay = validation.qa = validation.captured_at = validation.stream_config = None

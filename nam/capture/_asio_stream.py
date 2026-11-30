@@ -298,11 +298,13 @@ class AsioRecorder:
                             if tone is not None or idle is None:
                                 self.native.idle_levels(0)
                             else:
-                                amplitude, meter = idle
+                                amplitude, meter, *input_meter = idle
                                 levels = self.native.idle_levels(amplitude())
                                 if self.native_idle is idle:
                                     try:
                                         meter(*levels)
+                                        if input_meter and input_meter[0] is not None:
+                                            input_meter[0](self.native.input_levels())
                                     except RuntimeError:
                                         # The Qt receiver can be destroyed while leaving Settings.
                                         if self.native_idle is idle:

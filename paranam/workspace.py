@@ -343,9 +343,10 @@ class Workspace:
     def capture_calibration(self):
         """Historical references used by this dataset, independent of Settings."""
         snapshot = dict(self.preferences.get("capture_calibration", {}))
+        from nam.capture.input_calibration import common_reference
         snapshot.update(
             input_level_dbu=self.project.input_level_dbu,
-            output_level_dbu=self.project.output_level_dbu,
+            output_level_dbu=common_reference(self.project),
             capture_level_dbfs=self.project.capture_level_dbfs,
         )
         snapshot.setdefault(
@@ -407,6 +408,11 @@ class Workspace:
                 member = {**capture, "id": capture["id"] + "-in" + str(source["channel"]),
                           "name": capture["name"] + " - " + source["name"]}
                 member.pop("inputs", None)
+                from nam.capture.input_calibration import entry_reference, channel_reference
+                entries = [e for e in self.project.entries if e.capture_id == member["id"]]
+                reference = (entry_reference(self.project, entries[0]) if entries
+                             else channel_reference(self.project, source["channel"]))
+                member["metadata"] = {**member.get("metadata", {}), "output_level_dbu": reference}
                 captures.append(member)
         return captures
 
@@ -815,7 +821,7 @@ class Workspace:
                 if entry.split == "train" and entry.is_corner is None:
                     entry.is_corner = False
                 for field in ("y_path", "status", "delay", "captured_at", "qa",
-                              "stream_config", "validation_from_tail"):
+                              "stream_config", "validation_from_tail", "return_calibration"):
                     setattr(entry, field, getattr(recorded, field))
                 if entry.split == "gain":
                     entry.user_metadata = dict(recorded.user_metadata)
@@ -1303,6 +1309,10 @@ class Workspace:
                 if self.project.capture_type == "static"
                 else None
             ),
+            **({"return_calibrations": {
+                e.y_path: e.return_calibration for e in self.project.captured_entries()
+                if e.return_calibration is not None
+            }} if any(e.return_calibration is not None for e in self.project.captured_entries()) else {}),
             "metadata": self.project.user_metadata,
             "controls": [c.to_dict() for c in self.project.control_specs()],
             **(

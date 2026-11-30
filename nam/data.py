@@ -401,6 +401,7 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
         stop_seconds: _Optional[_Union[int, float]] = None,
         delay: _Optional[_Union[int, float]] = None,
         y_scale: float = 1.0,
+        require_unclipped_raw_output: bool = False,
         x_path: _Optional[_Union[str, _Path]] = None,
         y_path: _Optional[_Union[str, _Path]] = None,
         input_gain: float = 0.0,
@@ -471,6 +472,8 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
         if delay is not None and delay != 0:
             x, y = self._apply_delay(x, y, delay)
         x_scale = 10.0 ** (input_gain / 20.0)
+        if require_unclipped_raw_output and _torch.abs(y).max() >= 1.0:
+            raise ValueError(f"Output clipped before calibration compensation. Source is {y_path}")
         x = x * x_scale
         y = y * y_scale
         self._x_path = x_path

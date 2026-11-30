@@ -1,17 +1,61 @@
-"""Editors for named interface returns and virtual switch input assignments."""
+"""Editors for named and calibrated interface returns."""
+
+import math
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
+
+
+class ReturnCalibrationField(QWidget):
+    def __init__(self, parent, channel_combo, value, *, readonly=False):
+        super().__init__()
+        self.channel_combo = channel_combo
+        self.window = parent
+        self.value = QLineEdit("" if value is None else f"{value:g}")
+        self.value.setPlaceholderText("Same as primary")
+        self.value.setAccessibleName("Return calibration at 0 dBFS in dBu; blank inherits primary")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.value)
+        self.calibrate = QPushButton("Calibrate…")
+        self.calibrate.clicked.connect(self.measure)
+        layout.addWidget(self.calibrate)
+        self.readonly = readonly
+        channel_combo.currentIndexChanged.connect(self.update_channel)
+        self.update_channel()
+
+    def update_channel(self):
+        primary = self.channel_combo.currentData() == self.window.input_channel.currentData()
+        self.value.setReadOnly(self.readonly or primary)
+        self.value.setPlaceholderText("Primary return calibration" if primary else "Same as primary")
+        self.calibrate.setVisible(not self.readonly and not primary)
+
+    def measure(self):
+        self.window.calibrate_levels(
+            return_channel=self.channel_combo.currentData(),
+            return_callback=lambda value: self.value.setText(f"{value:.3f}"),
+        )
+
+    def reference(self):
+        if self.channel_combo.currentData() == self.window.input_channel.currentData():
+            return None
+        text = self.value.text().strip()
+        if not text:
+            return None
+        value = float(text.replace(",", "."))
+        if not math.isfinite(value) or not -200 <= value <= 200:
+            raise ValueError("Enter a finite return calibration between -200 and 200 dBu")
+        return value
 
 
 class CaptureInputsDialog(QDialog):
     def __init__(self, parent, channels, sources, *, select=False):
         super().__init__(parent)
         self.setWindowTitle("Capture inputs")
-        self.resize(570, 350)
+        self.resize(860, 380)
         self.channels = list(channels)
         self.select = select
         layout = QVBoxLayout(self)
@@ -19,8 +63,14 @@ class CaptureInputsDialog(QDialog):
             "Select inputs for this take. Each selected input creates a separate model."
             if select else "Name the return inputs on this interface (for example Direct, SM57, Ribbon)."
         ))
-        self.table = QTableWidget(0, 3 if select else 2)
-        self.table.setHorizontalHeaderLabels(["Use", "Input", "Name suffix"] if select else ["Input", "Name"])
+        layout.addWidget(QLabel("Return calibration is dBu at 0 dBFS. Blank secondary values inherit the primary Return calibration."))
+        self.table = QTableWidget(0, 4 if select else 3)
+        self.table.setHorizontalHeaderLabels(["Use", "Input", "Name suffix", "Return calibration (dBu)"] if select else ["Input", "Name", "Return calibration (dBu)"])
+        if select:
+            self.table.setColumnWidth(0, 45)
+        self.table.setColumnWidth(int(select), 180)
+        self.table.setColumnWidth(int(select) + 1, 160)
+        self.table.verticalHeader().setDefaultSectionSize(44)
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table)
         for source in sources:
@@ -63,6 +113,8 @@ class CaptureInputsDialog(QDialog):
         combo.setEnabled(not self.select)
         self.table.setCellWidget(row, offset, combo)
         self.table.setCellWidget(row, offset + 1, QLineEdit(source.get("name", f"Input {wanted or row + 1}")))
+        self.table.setCellWidget(row, offset + 2, ReturnCalibrationField(
+            self.parent(), combo, source.get("output_level_dbu"), readonly=self.select))
 
     def accept(self):
         values = []
@@ -70,8 +122,14 @@ class CaptureInputsDialog(QDialog):
         for row in range(self.table.rowCount()):
             if self.select and self.table.item(row, 0).checkState() != Qt.CheckState.Checked:
                 continue
+            try:
+                reference = self.table.cellWidget(row, offset + 2).reference()
+            except ValueError:
+                QMessageBox.warning(self, "Return calibration", "Enter a finite calibration in dBu, or leave the field blank to inherit the primary.")
+                return
             values.append({"channel": self.table.cellWidget(row, offset).currentData(),
-                           "name": self.table.cellWidget(row, offset + 1).text().strip()})
+                           "name": self.table.cellWidget(row, offset + 1).text().strip(),
+                           "output_level_dbu": reference})
         if (self.select and not values) or any(v["channel"] is None or not v["name"] for v in values):
             QMessageBox.warning(self, "Capture inputs", "Choose an input and a name for each row.")
             return
