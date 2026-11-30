@@ -95,22 +95,12 @@ def _snapshot_workspace(workspace, root, *, editable):
             shutil.copy2(original, target)
         return relative
 
-    project.train_input = freeze(
-        project.train_input,
-        (
-            "input_standard.wav"
-            if preferences["input_mode"] == "standard"
-            else (
-                "input_tts_v11.wav"
-                if preferences["input_mode"] == "tts"
-                else (
-                    "input_trunc.wav"
-                    if preferences["input_mode"] == "trunc"
-                    else "input_custom.wav"
-                )
-            )
-        ),
-    )
+    project.train_input = freeze(project.train_input, {
+        "standard": "input_standard.wav", "tts": "input_tts_v11.wav",
+        "trunc": "input_trunc.wav", "faverooo": "input_faverooo.wav",
+    }.get(preferences["input_mode"], "input_custom.wav"))
+    if preferences["input_mode"] == "faverooo":
+        preferences["faverooo_input"] = project.train_input
     preferences["custom_input"] = (
         project.train_input
         if preferences["input_mode"] != "standard"

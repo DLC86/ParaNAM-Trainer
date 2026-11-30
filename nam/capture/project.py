@@ -262,9 +262,10 @@ class WindowModel(_BaseModel):
 
 
 class CaptureInputModel(_BaseModel):
-    channel: int = _Field(ge=1, strict=True)
+    channel: _Optional[int] = _Field(default=None, ge=1, strict=True)
     name: str = _Field(min_length=1)
     output_level_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
+    calibration_value_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
 
     @_model_validator(mode="after")
     def clean_name(self):
@@ -338,7 +339,7 @@ class AudioSettingsModel(_BaseModel):
 
     @_model_validator(mode="after")
     def unique_capture_inputs(self):
-        if (len({s.channel for s in self.capture_inputs}) != len(self.capture_inputs)
+        if (len({s.channel for s in self.capture_inputs if s.channel is not None}) != sum(s.channel is not None for s in self.capture_inputs)
                 or len({s.name.casefold() for s in self.capture_inputs}) != len(self.capture_inputs)):
             raise ValueError("Use distinct capture input channels and names")
         return self

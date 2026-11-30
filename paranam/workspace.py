@@ -535,6 +535,8 @@ class Workspace:
         if inputs:
             from nam.capture.project import CaptureInputModel
             sources = [CaptureInputModel(**i).model_dump() for i in inputs]
+            if any(s["channel"] is None for s in sources):
+                raise ValueError("Choose a channel for each capture input")
             if (len({i["channel"] for i in sources}) != len(sources)
                     or len({i["name"].strip().casefold() for i in sources}) != len(sources)):
                 raise ValueError("Use distinct input channels and names")
@@ -580,6 +582,8 @@ class Workspace:
     def set_static_inputs(self, capture_id, inputs):
         from nam.capture.project import CaptureInputModel
         sources = [CaptureInputModel(**s).model_dump() for s in inputs]
+        if any(s["channel"] is None for s in sources):
+            raise ValueError("Choose a channel for each capture input")
         if not sources or len({s["channel"] for s in sources}) != len(sources) or len({s["name"].casefold() for s in sources}) != len(sources):
             raise ValueError("Select inputs with distinct channels and names")
         capture = next(c for c in self.preferences["static_captures"] if c["id"] == capture_id)
@@ -684,7 +688,7 @@ class Workspace:
     def desired_train_input(self):
         referenced = Path(self.project.train_input)
         stock = {"standard": "input_standard.wav", "tts": "input_tts_v11.wav",
-                 "trunc": "input_trunc.wav"}
+                 "trunc": "input_trunc.wav", "faverooo": "input_faverooo.wav"}
         if referenced.is_absolute() and referenced.name == stock.get(self.preferences["input_mode"]):
             return str(referenced)
         if self.preferences["input_mode"] == "standard":
@@ -701,7 +705,16 @@ class Workspace:
             if not (self.directory / "input_trunc.wav").is_file():
                 install_signals(self.directory, include_trunc=True)
             return "input_trunc.wav"
-        relative = self.preferences.get("faverooo_input" if self.preferences["input_mode"] == "faverooo" else "custom_input")
+        if self.preferences["input_mode"] == "faverooo":
+            # Retain explicit imported sources for existing projects/snapshots.
+            legacy = self.preferences.get("faverooo_input")
+            if legacy and (self.directory / legacy).is_file():
+                return legacy
+            from .signals import install_signals
+            if not (self.directory / "input_faverooo.wav").is_file():
+                install_signals(self.directory, include_faverooo=True)
+            return "input_faverooo.wav"
+        relative = self.preferences.get("custom_input")
         if not relative or not (self.directory / relative).is_file():
             raise ValueError(
                 "Choose a custom mono 48 kHz training WAV in the Controls step."

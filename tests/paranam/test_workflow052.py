@@ -132,18 +132,19 @@ def test_export_names_preserve_unicode_and_safely_replace_invalid_filename_chara
     assert len((model_basename("音" * 200) + ".pnam").encode("utf8")) <= 255
 
 
-def test_tts_input_is_bundled_and_stays_selected_for_queue_and_retrain(
-    workspace, tmp_path
+@pytest.mark.parametrize("mode, filename, asset", [("tts", "input_tts_v11.wav", "tts-input-v11.wav"), ("faverooo", "input_faverooo.wav", "faverooo-input-with-validation.wav")])
+def test_bundled_input_stays_selected_for_queue_and_retrain(
+    workspace, tmp_path, mode, filename, asset
 ):
-    workspace.preferences["input_mode"] = "tts"
+    workspace.preferences["input_mode"] = mode
     workspace.generate_plan()
-    assert workspace.project.train_input == "input_tts_v11.wav"
+    assert workspace.project.train_input == filename
     assert workspace.validation_matches()
     assert (
         hashlib.sha256(
             (workspace.directory / workspace.project.train_input).read_bytes()
         ).digest()
-        == hashlib.sha256(asset_path("tts-input-v11.wav").read_bytes()).digest()
+        == hashlib.sha256(asset_path(asset).read_bytes()).digest()
     )
     for entry in workspace.project.entries:
         path = workspace.directory / entry.y_path
@@ -155,8 +156,9 @@ def test_tts_input_is_bundled_and_stays_selected_for_queue_and_retrain(
     entry = queue.add(workspace)
     queue.update(entry["id"], state="failed")
     editable = queue.retrain(entry["id"])
-    assert editable.preferences["input_mode"] == "tts"
-    assert editable.project.train_input == "input_tts_v11.wav"
+    assert editable.preferences["input_mode"] == mode
+    assert Path(editable.project.train_input).name == filename
+    assert hashlib.sha256((editable.directory / editable.project.train_input).read_bytes()).digest() == hashlib.sha256(asset_path(asset).read_bytes()).digest()
     assert not editable.plan_changed()
 
 

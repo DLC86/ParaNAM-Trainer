@@ -60,7 +60,10 @@ def test_settings_live_meters_one_stream_and_noise_toggle(window, monkeypatch, q
         "_get_session",
         lambda: pytest.fail("No alignment/capture session for tone"),
     )
+    button_size = window.route_button.size()
     window.test_route()
+    qapp.processEvents()
+    assert window.route_button.size() == button_size
     assert worker.test_signal == (True, -12)
     assert window.route_button.text() == "Stop test"
     window.capture_level.set_level(-18)

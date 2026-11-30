@@ -100,22 +100,32 @@ def test_nonfinite_return_calibration_rejected(value):
         CaptureInputModel(channel=3, name="Mic", output_level_dbu=value)
 
 
-def test_optional_calibration_field_and_named_input_persistence(window):
-    from paranam.capture_inputs_ui import CaptureInputsDialog
-    window.output_dbu.setValue(15)
-    dialog = CaptureInputsDialog(window, [(1, "Direct"), (3, "Mic"), (4, "Ribbon")], [
-        {"channel": 1, "name": "Direct"},
-        {"channel": 3, "name": "Mic", "output_level_dbu": 17},
-        {"channel": 4, "name": "Ribbon"},
-    ])
-    assert dialog.table.cellWidget(2, 2).value.text() == ""
-    dialog.accept()
-    assert [s["output_level_dbu"] for s in dialog.sources] == [None, 17, None]
-    window._capture_inputs = dialog.sources
-    assert window.audio_settings().capture_inputs[1].output_level_dbu == 17
+def test_inline_returns_and_optional_calibration_persist_without_dialog(window, monkeypatch):
+    from tests.paranam.test_settings_audio import select_device
+    select_device(window, monkeypatch)
+    window.add_input_button.click()
+    window.add_input_button.click()
+    assert [s["name"] for s in window._capture_inputs] == ["Return 2", "Return 3"]
+    assert len(window._return_rows) == 2
+    row = window._return_rows[0]
+    assert window._audio_routing_form.labelForField(window.input_channel).text() == "Return 1 (Main)"
+    assert window._audio_routing_form.getWidgetPosition(row["name"])[0] == 3
+    assert window._return_calibration_form.getWidgetPosition(row["check"])[0] == 2
+    assert not row["check"].isChecked()
+    row["field"].setValue(17)
+    assert window.audio_settings().capture_inputs[0].output_level_dbu is None
+    row["check"].setChecked(True)
+    assert window.audio_settings().capture_inputs[0].output_level_dbu == 17
+    row["check"].setChecked(False)
+    window.restore_startup_setup()
+    row = window._return_rows[0]
+    assert not row["check"].isChecked() and row["field"].value() == 17
+    assert window.audio_settings().capture_inputs[0].output_level_dbu is None
+    window._apply_measurement_calibration("return", row["channel"].currentData(), 19.5)
+    assert row["check"].isChecked() and row["field"].value() == 19.5
 
 
-def test_test_connection_shows_all_interface_input_peaks(window, monkeypatch, qapp):
+def test_test_connection_shows_only_configured_input_peaks(window, monkeypatch, qapp):
     from tests.paranam.test_settings_audio import select_device
     select_device(window, monkeypatch)
     window._capture_inputs = [{"channel": 4, "name": "Ribbon"}]
@@ -123,10 +133,9 @@ def test_test_connection_shows_all_interface_input_peaks(window, monkeypatch, qa
     window.show()
     window.navigate(6)
     qapp.processEvents()
-    assert set(window._extra_input_meters) == {1, 4}  # Return 2 and loopback 3 already have meters.
+    assert set(window._extra_input_meters) == {4}
     worker = window.settings_audio_worker
     worker.input_metered.emit({1: 0.25, 4: 0.5})
-    assert window._extra_input_meters[1][1].text() == "-12.0 dBFS"
     assert window._extra_input_meters[4][1].text() == "-6.0 dBFS"
     window._stop_settings_audio()
     assert window._extra_input_meters[4][1].text() == "−∞ dBFS"

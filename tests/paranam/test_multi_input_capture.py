@@ -127,18 +127,20 @@ def test_switch_mapping_ui_and_collapsed_capture_rows(window, workspace):
     workspace.draft_controls.append(selector().to_dict())
     window.selected_control_index = 1
     window.refresh_controls()
-    assert window.switch_simultaneous.isChecked()
-    assert window.switch_input_map.rowCount() == 2
-    assert window.switch_input_map.minimumHeight() >= 130
-    assert window.switch_input_map.cellWidget(0, 1).currentData() == 1
-    assert window.switch_input_map.cellWidget(1, 1).currentData() == 3
-    direct = window.switch_input_map.cellWidget(0, 1)
-    microphone = window.switch_input_map.cellWidget(1, 1)
-    direct.setCurrentIndex(2)
-    microphone.setCurrentIndex(1)
-    # Saving from currentIndexChanged must keep its sender alive until return.
-    assert window.switch_input_map.cellWidget(0, 1) is direct
-    assert window.switch_input_map.cellWidget(1, 1) is microphone
+    assert window.switch_mode.currentData() == "inputs"
+    assert not hasattr(window, "switch_simultaneous")
+    assert not hasattr(window, "switch_input_map")
+    direct = window.switch_positions.itemWidget(window.switch_positions.item(0)).input_combo
+    microphone = window.switch_positions.itemWidget(window.switch_positions.item(1)).input_combo
+    assert (direct.currentData(), microphone.currentData()) == (1, 3)
+    assert not direct.model().item(direct.findData(3)).isEnabled()
+    direct.setCurrentIndex(direct.findData(3))  # Even programmatic duplicates are rejected.
+    assert direct.currentData() == 1
+    microphone.setCurrentIndex(0)  # Free the input first to swap positions.
+    direct.setCurrentIndex(direct.findData(3))
+    microphone.setCurrentIndex(microphone.findData(1))
+    assert window.switch_positions.itemWidget(window.switch_positions.item(0)).input_combo is direct
+    assert window.switch_positions.itemWidget(window.switch_positions.item(1)).input_combo is microphone
     assert workspace.draft_controls[1]["input_channels"] == [3, 1]
     workspace.preferences.update(n_train=4, n_validation=2)
     workspace.generate_plan()
@@ -148,8 +150,12 @@ def test_switch_mapping_ui_and_collapsed_capture_rows(window, workspace):
     workspace.draft_controls.append(SwitchSpec("Mode", ("A", "B")).to_dict())
     window.selected_control_index = 2
     window.refresh_controls()
-    assert not window.switch_simultaneous.isEnabled()
-    assert "Source" in window.switch_simultaneous.toolTip()
+    index = window.switch_mode.findData("inputs")
+    assert not window.switch_mode.model().item(index).isEnabled()
+    assert window.switch_mode.itemText(index).endswith(" (already in use)")
+    window.switch_mode.setCurrentIndex(index)
+    assert window.switch_mode.currentData() == "complex"
+    assert not workspace.draft_controls[2].get("input_channels")
 
 
 def test_only_one_selector_allowed():

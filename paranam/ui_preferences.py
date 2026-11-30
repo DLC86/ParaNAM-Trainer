@@ -326,4 +326,6 @@ class UIPreferences:
         self._send_voltage_reference = setup.get("send_voltage_reference")
         self.settings.setValue("last_audio_setup", json.dumps(setup))
         self._diagram()
+        self._refresh_return_rows()
+        self._refresh_input_meters()
         self.remember_setup()

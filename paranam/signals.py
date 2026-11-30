@@ -24,7 +24,7 @@ def verify_assets():
     return records
 
 
-def install_signals(directory, include_tts=False, include_trunc=False):
+def install_signals(directory, include_tts=False, include_trunc=False, include_faverooo=False):
     verify_assets()
     signals = [
         ("standard.wav", "input_standard.wav"),
@@ -34,6 +34,8 @@ def install_signals(directory, include_tts=False, include_trunc=False):
         signals.append(("tts-input-v11.wav", "input_tts_v11.wav"))
     if include_trunc:
         signals.append(("input-trunc-with-validation.wav", "input_trunc.wav"))
+    if include_faverooo:
+        signals.append(("faverooo-input-with-validation.wav", "input_faverooo.wav"))
     for asset, target in signals:
         destination = Path(directory) / target
         source = asset_path(asset)
@@ -48,9 +50,9 @@ def install_signals(directory, include_tts=False, include_trunc=False):
 
 
 def prepare_faverooo_input(source, destination):
-    """Adapt a user-supplied stimulus to ParaNAM's existing 10s/9s split.
+    """Adapt the upstream stimulus to ParaNAM's existing 10s/9s split.
 
-    The upstream WAV is not redistributed. Preserve its samples inside the
+    Preserve the original samples inside the
     training region and use bundled standard audio for the held-out regions.
     """
     import numpy as np

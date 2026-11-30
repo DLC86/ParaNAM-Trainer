@@ -238,3 +238,7 @@ iPlug 2 includes the following 3rd party libraries (see each license info):
 
 */
 ````
+
+## Faverooo CaptureStimulus
+
+CaptureStimulus.wav from [ParametricNAM-Capture](https://github.com/Faverooo/ParametricNAM-Capture/tree/c162cfafa606ab008b8ca8f51977125741ee13a2), copyright (c) 2026 ParametricNAM contributors, MIT license. The bundled adaptation preserves the original stimulus and prepends/appends ParaNAM standard validation segments. The complete license is included in `paranam/assets/Faverooo-Capture-LICENSE.txt`; provenance and checksums are recorded in the asset manifest.

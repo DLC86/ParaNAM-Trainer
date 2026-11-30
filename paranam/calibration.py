@@ -8,7 +8,7 @@ from collections import deque
 import numpy as np
 from .numeric import DecimalSpinBox as QDoubleSpinBox
 
-from PySide6.QtCore import QSignalBlocker, QThread, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, Signal, Qt
 from PySide6.QtGui import QValidator
 from PySide6.QtWidgets import (
     QDialog,
@@ -246,6 +246,7 @@ class LevelCalibrationDialog(QDialog):
     send_calibrated = Signal(float)
     return_calibrated = Signal(float)
     instrument_calibrated = Signal(float)
+    measurement_calibrated = Signal(str, int, float)
 
     def __init__(
         self,
@@ -262,6 +263,7 @@ class LevelCalibrationDialog(QDialog):
         send_voltage_reference=None,
         recorder=None,
         rate=48000,
+        additional_inputs=(),
     ):
         super().__init__(parent)
         self.setWindowTitle("Send, return and instrument level calibration")
@@ -329,12 +331,19 @@ class LevelCalibrationDialog(QDialog):
         instruction.setWordWrap(True)
         layout.addWidget(instruction)
         self.measure_input = QComboBox()
-        self.measure_input.addItem(f"Return: {input_name}", input_channel)
+        self.measure_input.addItem(f"Return 1 (Main): {input_name}", input_channel)
+        self.measure_input.setItemData(0, "return", Qt.ItemDataRole.UserRole + 1)
+        self.measure_input.setItemData(0, "Return 1", Qt.ItemDataRole.UserRole + 2)
+        for source in additional_inputs:
+            self.measure_input.addItem(f"{source['name']} · input {source['channel']}", source["channel"])
+            index = self.measure_input.count() - 1
+            self.measure_input.setItemData(index, "return", Qt.ItemDataRole.UserRole + 1)
+            self.measure_input.setItemData(index, source["name"], Qt.ItemDataRole.UserRole + 2)
         if instrument_channel is not None:
-            self.measure_input.addItem(
-                f"Instrument: {instrument_name or instrument_channel}",
-                instrument_channel,
-            )
+            self.measure_input.addItem(f"Instrument: {instrument_name or instrument_channel}", instrument_channel)
+            index = self.measure_input.count() - 1
+            self.measure_input.setItemData(index, "instrument", Qt.ItemDataRole.UserRole + 1)
+            self.measure_input.setItemData(index, "instrument", Qt.ItemDataRole.UserRole + 2)
         layout.addWidget(self.measure_input)
         instrument_instruction = QLabel(
             "3. To calibrate Instrument, stop the sine and move the same measured cable directly to the instrument input. Select Instrument above, confirm the direct cable, restart the sine and apply instrument calibration. Keep its input gain unchanged afterwards. This reference is used by Play."
@@ -352,14 +361,10 @@ class LevelCalibrationDialog(QDialog):
         )
         self.meter.setWordWrap(True)
         layout.addWidget(self.meter)
-        self.use_return = QPushButton("Apply return calibration")
-        self.use_return.setEnabled(False)
-        self.use_return.clicked.connect(self.apply_return)
-        layout.addWidget(self.use_return)
-        self.use_instrument = QPushButton("Apply instrument calibration")
-        self.use_instrument.setEnabled(False)
-        self.use_instrument.clicked.connect(self.apply_instrument)
-        layout.addWidget(self.use_instrument)
+        self.use_input = QPushButton("Apply Return 1 calibration")
+        self.use_input.setEnabled(False)
+        self.use_input.clicked.connect(self.apply_selected_input)
+        layout.addWidget(self.use_input)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -503,24 +508,23 @@ class LevelCalibrationDialog(QDialog):
         )
 
     def update_return(self, *_):
-        ready = self.return_ready()
-        self.use_return.setEnabled(ready and self.measure_input.currentIndex() == 0)
-        self.use_instrument.setEnabled(ready and self.measure_input.currentIndex() == 1)
+        self.use_input.setEnabled(self.return_ready())
+        name = self.measure_input.currentData(Qt.ItemDataRole.UserRole + 2)
+        self.use_input.setText(f"Apply {name} calibration")
 
-    def apply_return(self):
-        if self.return_ready() and self.measure_input.currentIndex() == 0:
-            reference = self.send_measurement[0] - self.last_measurement["dbfs"]
-            self.return_calibrated.emit(reference)
-            self.status.setText(f"Return calibrated: {reference:.3f} dBu at 0 dBFS.")
-
-    def apply_instrument(self):
-        if self.return_ready() and self.measure_input.currentIndex() == 1:
-            reference = self.send_measurement[0] - self.last_measurement["dbfs"]
+    def apply_selected_input(self):
+        if not self.return_ready():
+            return
+        reference = self.send_measurement[0] - self.last_measurement["dbfs"]
+        kind = self.measure_input.currentData(Qt.ItemDataRole.UserRole + 1)
+        channel = self.measure_input.currentData()
+        name = self.measure_input.currentData(Qt.ItemDataRole.UserRole + 2)
+        self.measurement_calibrated.emit(kind, channel, reference)
+        if kind == "instrument":
             self.instrument_calibrated.emit(reference)
-            self.status.setText(
-                f"Instrument calibrated: {reference:.3f} dBu at 0 dBFS. Used by Play."
-            )
-
+        elif channel == self.channels[0]:
+            self.return_calibrated.emit(reference)
+        self.status.setText(f"{name} calibrated: {reference:.3f} dBu at 0 dBFS.")
 
     def reject(self):
         if self.worker:

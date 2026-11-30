@@ -43,5 +43,16 @@
     "frames": 2736000,
     "channels": 1,
     "seconds": 57.0
+  },
+  {
+    "file": "faverooo-input-with-validation.wav",
+    "source": "https://github.com/Faverooo/ParametricNAM-Capture/blob/c162cfafa606ab008b8ca8f51977125741ee13a2/Resources/CaptureStimulus.wav",
+    "derivation": "Original stimulus between bundled standard first 10 s and final 9 s; MIT, see Faverooo-Capture-LICENSE.txt",
+    "upstream_sha256": "cf527fa9b6b02b78cd81d76be088ced03bba5e774df546d33d6b69b690be678f",
+    "sha256": "6d6ca698f2a633344625c39024ac25ab9af51b5be36964cd61d866f4fc31d063",
+    "sample_rate": 48000,
+    "frames": 5232000,
+    "channels": 1,
+    "seconds": 109.0
   }
 ]

@@ -64,13 +64,13 @@ def test_tone_send_and_return_share_capture_attenuation(qapp):
     dialog.measured(
         dict(valid=True, clipping=False, dbfs=-18.0, frequency=1000.0, level=-12.0)
     )
-    assert dialog.use_return.isEnabled()
-    dialog.apply_return()
+    assert dialog.use_input.isEnabled()
+    dialog.apply_selected_input()
     assert returns == [18.0]
     dialog.measured(
         dict(valid=True, clipping=True, dbfs=0.0, frequency=1000.0, level=-12.0)
     )
-    assert not dialog.use_return.isEnabled()
+    assert not dialog.use_input.isEnabled()
     assert "lower" in dialog.meter.text().lower()
     dialog.worker = None
     dialog.reject()
@@ -292,3 +292,24 @@ def test_training_log_keeps_epoch_progress_visible(window, workspace):
     text = window.details.toPlainText()
     assert "Epoch 0: 50%" in text
     assert "\x1b" not in text and "\r" not in text
+
+
+def test_additional_returns_share_input_selector_and_single_apply_button(qapp):
+    dialog = LevelCalibrationDialog(DEVICE, 1, 2, 128, instrument_channel=4,
+        additional_inputs=[{"channel": 3, "name": "Return 2"}])
+    results = []
+    dialog.measurement_calibrated.connect(lambda *values: results.append(values))
+    dialog.volts.setValue(0.775)
+    dialog.apply_send()
+    for index, kind, channel, name in [(0, "return", 1, "Return 1"), (1, "return", 3, "Return 2"), (2, "instrument", 4, "instrument")]:
+        dialog.measure_input.setCurrentIndex(index)
+        assert not dialog.use_input.isEnabled()
+        assert dialog.use_input.text() == f"Apply {name} calibration"
+        dialog.direct.setChecked(True)
+        dialog.worker = SimpleNamespace(stopping=threading.Event())
+        dialog.measured(dict(valid=True, clipping=False, dbfs=-17.0, frequency=1000.0, level=0.0))
+        dialog.apply_selected_input()
+        assert results[-1] == (kind, channel, 17.0)
+        dialog.worker = None
+    assert not hasattr(dialog, "use_instrument") and not hasattr(dialog, "use_return")
+    dialog.reject()

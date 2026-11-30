@@ -90,6 +90,7 @@ from . import training
 from . import __version__
 from .audio_devices import capabilities
 from .calibration import OutputLevelEdit, LevelCalibrationDialog, gain_from_dbfs
+from .return_inputs_ui import ReturnInputsActions
 from .signals import asset_path
 from .queue_ui import QueueActions
 from .play_ui import PlayActions, HorizontalLevelMeter
@@ -146,6 +147,7 @@ def duration(seconds):
 
 class WizardWindow(
     UIPreferences,
+    ReturnInputsActions,
     QueueActions,
     PlayActions,
     EditorActions,
@@ -687,9 +689,13 @@ class WizardWindow(
         self.loop_output.setCurrentIndex(self.loop_output.findData(2))
         self.loop_input.setCurrentIndex(self.loop_input.findData(2))
         form.addRow("Output → reamp / rig", self.output_channel)
-        form.addRow("Input ← load box / microphone", self.input_channel)
+        form.addRow("Return 1 (Main)", self.input_channel)
+        self._audio_routing_form = form
         self._capture_inputs = []
-        form.addRow("Additional named returns", button("Capture inputs…", self.edit_capture_inputs))
+        self._return_rows = []
+        self._return_rows_key = None
+        self.add_input_button = button("Add input", self.add_return_input)
+        form.addRow("", self.add_input_button)
         self.instrument_input, self.monitor_left, self.monitor_right = [
             QComboBox() for _ in range(3)
         ]
@@ -711,6 +717,8 @@ class WizardWindow(
         box.addLayout(form)
         row = QHBoxLayout()
         self.route_button = button("Test connection", self.test_route)
+        self.route_button.setFixedSize(150, 40)
+        self.route_button.setStyleSheet("QPushButton { min-width: 150px; max-width: 150px; min-height: 40px; max-height: 40px; padding: 0; }")
         self.route_status = label(
             "Live input meters. Test connection sends white noise to Send and Loopback output.",
             "muted",
@@ -754,9 +762,10 @@ class WizardWindow(
         self.calibration_card, box = card("Level calibration · optional")
         self.input_calibration, self.output_calibration = QCheckBox(
             "Send level at capture output setting"
-        ), QCheckBox("Return level at 0 dBFS")
+        ), QCheckBox("Return 1 level at 0 dBFS")
         self.input_dbu, self.output_dbu = QDoubleSpinBox(), QDoubleSpinBox()
         form = QFormLayout()
+        self._return_calibration_form = form
         for checkbox, spin in (
             (self.input_calibration, self.input_dbu),
             (self.output_calibration, self.output_dbu),
@@ -873,17 +882,7 @@ class WizardWindow(
         self.switch_mode.addItem("Simple Switch", "simple")
         self.switch_mode.addItem("Complex Switch", "complex")
         self.switch_default = QComboBox()
-        self.switch_simultaneous = QCheckBox("Simultaneous inputs")
-        self.switch_simultaneous.setToolTip("Record every position from a different named audio input in one take.")
-        self.switch_input_map = QTableWidget(0, 2)
-        self.switch_input_map.setHorizontalHeaderLabels(["Switch position", "Capture input"])
-        self.switch_input_map.horizontalHeader().setStretchLastSection(True)
-        self.switch_input_map.setColumnWidth(0, 200)
-        self.switch_input_map.verticalHeader().setDefaultSectionSize(44)
-        self.switch_input_map.hide()
-        self.switch_simultaneous.toggled.connect(self._simultaneous_toggled)
-        switch_form.addRow(self.switch_simultaneous)
-        switch_form.addRow(self.switch_input_map)
+        self.switch_mode.addItem("Complex switch from different audio inputs", "inputs")
         switch_form.addRow("Planning", self.switch_mode)
         switch_form.addRow("Default", self.switch_default)
         switch_layout.addLayout(switch_form)
@@ -919,10 +918,11 @@ class WizardWindow(
         )
         for field in (self.control_name, self.control_min, self.control_max, self.control_step, self.control_default):
             field.editingFinished.connect(self.save_control)
-        for field in (self.control_kind, self.control_bias, self.switch_mode, self.switch_default):
+        for field in (self.control_kind, self.control_bias, self.switch_default):
             field.currentIndexChanged.connect(self.save_control)
         for field in (self.control_gain, self.control_clean_volume, self.control_mute_min, self.control_mute_max):
             field.clicked.connect(self.save_control)
+        self.switch_mode.currentIndexChanged.connect(self._switch_planning_changed)
         self.control_error = label("", "muted")
         editor.addWidget(self.control_error)
         self.control_error.hide()
@@ -960,7 +960,7 @@ class WizardWindow(
         self.signal_mode.addItem(
             "Custom — choose a training WAV from this computer", "custom"
         )
-        self.signal_mode.addItem("Faverooo CaptureStimulus — import WAV", "faverooo")
+        self.signal_mode.addItem("Faverooo CaptureStimulus (bundled)", "faverooo")
         signal_form.addRow("Training input", self.signal_mode)
         # A selectable single-line path avoids clipped word-wrapped labels
         # in macOS QFormLayout rows.
@@ -982,7 +982,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom input must be mono at 48 kHz and retain the standard initial/final validation segments. Faverooo import wraps the supplied stimulus with these segments automatically; the original WAV is not bundled. Training excludes the first 10 and final 9 seconds.",
+                "Custom input must be mono at 48 kHz and retain the standard initial/final validation segments. The bundled Faverooo stimulus includes these validation segments automatically. Training excludes the first 10 and final 9 seconds.",
                 "muted",
             )
         )
@@ -2276,7 +2276,7 @@ class WizardWindow(
                 max(0, self.signal_mode.findData(prefs["input_mode"]))
             )
             self.custom_label.setText(
-                prefs.get("faverooo_input" if prefs["input_mode"] == "faverooo" else "custom_input") or "No custom file selected"
+                "Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected"
             )
             self.accelerator.setCurrentIndex(
                 max(0, self.accelerator.findData(prefs["device"]))
@@ -2383,6 +2383,7 @@ class WizardWindow(
         info = self.device.currentData()
         self._play_model_options_loaded = False
         self._populate_audio_controls(info)
+        self._refresh_return_rows()
         self.restore_interface_calibration(info)
         self.save_audio()
         self.asio_settings_button.setVisible(info is not None and info.host_api == "ASIO")
@@ -2515,6 +2516,7 @@ class WizardWindow(
         if self._loading or self.busy():
             return
         self._diagram()
+        self._update_return_channel_choices()
         self._refresh_input_meters()
         self.remember_setup()
         self._refresh_play_calibration()
@@ -2589,7 +2591,7 @@ class WizardWindow(
         self._send_voltage_reference = (self.capture_level.level(), volts)
         self._apply_level_calibration(self.input_calibration, self.input_dbu, dbu)
 
-    def calibrate_levels(self, *, return_channel=None, return_callback=None):
+    def calibrate_levels(self):
         if not self.device.currentData():
             self.notify_error("Select your audio interface before calibrating.")
             return
@@ -2606,7 +2608,7 @@ class WizardWindow(
             self._stop_settings_audio()
             self._sync_capture_audio_hold()
             self._calibrating = True
-            selected_return = return_channel or self.input_channel.currentData()
+            selected_return = self.input_channel.currentData()
             dialog = LevelCalibrationDialog(
                 self.device.currentData(),
                 selected_return,
@@ -2621,6 +2623,7 @@ class WizardWindow(
                 ),
                 instrument_channel=self.instrument_input.currentData(),
                 instrument_name=self.instrument_input.currentText(),
+                additional_inputs=[dict(s) for s in self._capture_inputs if s.get("channel") is not None],
                 send_voltage_reference=self._send_voltage_reference,
                 recorder=self._capture_recorder,
                 rate=(self.workspace.project.sample_rate if self.workspace else None) or 48000,
@@ -2629,13 +2632,7 @@ class WizardWindow(
             dialog.send_calibrated.connect(
                 lambda value: self._apply_send_calibration(value, dialog.volts.value())
             )
-            dialog.return_calibrated.connect(
-                return_callback if return_callback is not None else
-                lambda value: self._apply_level_calibration(
-                    self.output_calibration, self.output_dbu, value
-                )
-            )
-            dialog.instrument_calibrated.connect(self.apply_instrument_calibration)
+            dialog.measurement_calibrated.connect(self._apply_measurement_calibration)
             dialog.exec()
             self._calibration_frequency = dialog.frequency.value()
             self.remember_setup()
@@ -2670,15 +2667,8 @@ class WizardWindow(
             folder = self.workspace.directory / "signals"
             folder.mkdir(exist_ok=True)
             relative = "signals/custom-" + uuid.uuid4().hex[:8] + ".wav"
-            if self.signal_mode.currentData() == "faverooo":
-                from .signals import prepare_faverooo_input
-
-                relative = "signals/faverooo-" + uuid.uuid4().hex[:8] + ".wav"
-                prepare_faverooo_input(path, self.workspace.directory / relative)
-                self.workspace.preferences["faverooo_input"] = relative
-            else:
-                shutil.copy2(path, self.workspace.directory / relative)
-                self.workspace.preferences["custom_input"] = relative
+            shutil.copy2(path, self.workspace.directory / relative)
+            self.workspace.preferences["custom_input"] = relative
             self.custom_label.setText(Path(path).name)
             self.workspace.save()
         except Exception as error:
@@ -2800,11 +2790,10 @@ class WizardWindow(
             self.close()
 
     def _refresh_input_meters(self):
-        from .capture_inputs_ui import interface_channels
-        named = {source["channel"]: source["name"] for source in self._capture_inputs}
-        primary, loopback = self.input_channel.currentData(), self.loop_input.currentData() if self.loop_enabled.isChecked() else None
-        channels = tuple((channel, named.get(channel, name)) for channel, name in interface_channels(self)
-                         if channel not in (primary, loopback)) if self.device.currentData() else ()
+        primary = self.input_channel.currentData()
+        loopback = self.loop_input.currentData() if self.loop_enabled.isChecked() else None
+        channels = tuple((s["channel"], s["name"]) for s in self._capture_inputs
+                         if s.get("channel") is not None and s["channel"] not in (primary, loopback)) if self.device.currentData() else ()
         if channels == self._extra_input_meter_key:
             return
         self._extra_input_meter_key = channels
@@ -2946,7 +2935,6 @@ class WizardWindow(
             self.control_mute_min,
             self.control_mute_max,
             self.switch_positions,
-            self.switch_simultaneous,
             self.control_name,
             self.control_min,
             self.control_max,
@@ -2963,7 +2951,7 @@ class WizardWindow(
             self.control_kind.setCurrentIndex(int(is_switch))
             self.control_pages.setCurrentIndex(int(is_switch))
             switch = control if is_switch else SwitchSpec(control.name, ("Position 1", "Position 2"), planning_mode="simple")
-            self.switch_mode.setCurrentIndex(self.switch_mode.findData(switch.planning_mode))
+            self.switch_mode.setCurrentIndex(self.switch_mode.findData("inputs" if switch.input_channels else switch.planning_mode))
             self.switch_positions.clear()
             positions = switch.option_indices or range(len(switch.enum_names))
             for neural_index in sorted(range(len(positions)), key=positions.__getitem__):
@@ -2975,13 +2963,10 @@ class WizardWindow(
             self.switch_positions.setCurrentRow(0)
             other = next((c["name"] for i, c in enumerate(self.workspace.draft_controls)
                           if i != self.selected_control_index and c.get("input_channels")), None)
-            self.switch_simultaneous.setEnabled(other is None)
-            self.switch_simultaneous.setToolTip(
-                f"Already assigned to {other}. Disable Simultaneous inputs there first."
-                if other else "Record every position from a different named audio input in one take."
-            )
-            self.switch_mode.setEnabled(not bool(switch.input_channels))
-            self.switch_simultaneous.setChecked(bool(switch.input_channels))
+            inputs_index = self.switch_mode.findData("inputs")
+            self.switch_mode.model().item(inputs_index).setEnabled(other is None)
+            self.switch_mode.setItemText(inputs_index, "Complex switch from different audio inputs" + (" (already in use)" if other else ""))
+            self.switch_mode.setItemData(inputs_index, f"Already assigned to {other}" if other else "Record each position from a different return in one take.", Qt.ItemDataRole.ToolTipRole)
             self._refresh_switch_input_map()
             self._refresh_switch_defaults(switch.default)
             self._update_switch_position_buttons()
@@ -3079,47 +3064,87 @@ class WizardWindow(
             self._update_switch_position_buttons()
             self._switch_positions_changed()
 
-    def _refresh_switch_input_map(self):
+    def _refresh_switch_input_map(self, *, assign_missing=False):
         from .capture_inputs_ui import input_sources
-        self.switch_input_map.setVisible(self.switch_simultaneous.isChecked())
-        self.switch_input_map.setRowCount(self.switch_positions.count())
-        self.switch_input_map.setFixedHeight(min(260, 44 * (self.switch_positions.count() + 1) + 4))
+        from PySide6.QtCore import QSize
+        active = (self.switch_mode.currentData() == "inputs")
+        self.switch_positions.setStyleSheet("QListWidget::item { padding: 2px; }" if active else "")
         sources = input_sources(self)
-        for row, item in enumerate(self._switch_items()):
-            caption = QTableWidgetItem(item.text())
-            caption.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.switch_input_map.setItem(row, 0, caption)
-            combo = QComboBox()
-            combo.addItem("Choose input", None)
-            for source in sources:
-                combo.addItem(f"{source['name']} · input {source['channel']}", source["channel"])
+        items = self._switch_items()
+        blocker = QSignalBlocker(self.switch_positions)
+        assigned = {item.data(Qt.ItemDataRole.UserRole + 1) for item in items}
+        for item in items:
+            widget = self.switch_positions.itemWidget(item)
+            if not active:
+                if widget is not None:
+                    self.switch_positions.removeItemWidget(item)
+                    widget.hide()
+                    widget.deleteLater()
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                item.setSizeHint(QSize())
+                continue
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             channel = item.data(Qt.ItemDataRole.UserRole + 1)
-            if channel is None and row < len(sources):
-                channel = sources[row]["channel"]
-                blocker = QSignalBlocker(self.switch_positions)
+            if channel is None and assign_missing:
+                channel = next((s["channel"] for s in sources if s["channel"] not in assigned), None)
                 item.setData(Qt.ItemDataRole.UserRole + 1, channel)
-                blocker.unblock()
-            index = combo.findData(channel)
-            if channel is not None and index < 0:
-                combo.addItem(f"Input {channel} (not configured in Settings)", channel)
-                index = combo.count() - 1
-            combo.setCurrentIndex(max(0, index))
-            combo.currentIndexChanged.connect(lambda _, widget=combo, position=item: self._switch_input_changed(position, widget.currentData()))
-            self.switch_input_map.setCellWidget(row, 1, combo)
+                assigned.add(channel)
+            if widget is None:
+                widget = QWidget()
+                widget.setObjectName("inputPosition")
+                widget.setAutoFillBackground(True)
+                widget.setStyleSheet("QWidget#inputPosition { background: #171717; }")
+                row = QHBoxLayout(widget)
+                row.setContentsMargins(4, 2, 4, 2)
+                widget.position_name = QLineEdit(item.text())
+                widget.input_combo = QComboBox()
+                widget.input_combo.setAccessibleName(f"Input for {item.text()}")
+                row.addWidget(widget.position_name, 1)
+                row.addWidget(widget.input_combo, 1)
+                widget.position_name.editingFinished.connect(lambda item=item, field=widget.position_name: self._switch_position_name_changed(item, field.text()))
+                widget.position_name.textEdited.connect(lambda _, item=item: self.switch_positions.setCurrentItem(item))
+                widget.input_combo.currentIndexChanged.connect(lambda _, item=item, combo=widget.input_combo: self._switch_input_changed(item, combo.currentData()))
+                self.switch_positions.setItemWidget(item, widget)
+                item.setSizeHint(QSize(0, 46))
+            combo = widget.input_combo
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItem("Choose input", None)
+                for source in sources:
+                    combo.addItem(f"{source['name']} · input {source['channel']}", source["channel"])
+                if channel is not None and combo.findData(channel) < 0:
+                    combo.addItem(f"Input {channel} (not configured)", channel)
+                combo.setCurrentIndex(max(0, combo.findData(channel)))
+                used = {other.data(Qt.ItemDataRole.UserRole + 1) for other in items if other is not item}
+                for index in range(1, combo.count()):
+                    combo.model().item(index).setEnabled(combo.itemData(index) not in used)
+        blocker.unblock()
+
+    def _switch_position_name_changed(self, item, text):
+        with QSignalBlocker(self.switch_positions):
+            item.setText(text)
+        self._switch_positions_changed()
 
     def _switch_input_changed(self, item, channel):
-        blocker = QSignalBlocker(self.switch_positions)
-        item.setData(Qt.ItemDataRole.UserRole + 1, channel)
-        blocker.unblock()
+        previous = item.data(Qt.ItemDataRole.UserRole + 1)
+        if channel is not None and any(other is not item and other.data(Qt.ItemDataRole.UserRole + 1) == channel for other in self._switch_items()):
+            widget = self.switch_positions.itemWidget(item)
+            with QSignalBlocker(widget.input_combo):
+                widget.input_combo.setCurrentIndex(max(0, widget.input_combo.findData(previous)))
+            return
+        self.switch_positions.setCurrentItem(item)
+        with QSignalBlocker(self.switch_positions):
+            item.setData(Qt.ItemDataRole.UserRole + 1, channel)
+        self._refresh_switch_input_map()
         self.save_control()
 
-    def _simultaneous_toggled(self, checked):
-        if checked:
-            blocker = QSignalBlocker(self.switch_mode)
-            self.switch_mode.setCurrentIndex(self.switch_mode.findData("complex"))
-            blocker.unblock()
-        self.switch_mode.setEnabled(not checked)
-        self._refresh_switch_input_map()
+    def _switch_planning_changed(self, _index):
+        active = self.switch_mode.currentData() == "inputs"
+        if active and self.workspace and any(c.get("input_channels") for i, c in enumerate(self.workspace.draft_controls) if i != self.selected_control_index):
+            with QSignalBlocker(self.switch_mode):
+                self.switch_mode.setCurrentIndex(self.switch_mode.findData("complex"))
+            return
+        self._refresh_switch_input_map(assign_missing=active)
         self.save_control()
 
     def _edited_switch(self):
@@ -3136,18 +3161,18 @@ class WizardWindow(
                     self.control_name.text(),
                     tuple(names[key] for key in range(len(keys))),
                     self.switch_default.currentData(),
-                    self.switch_mode.currentData(),
+                    "complex" if self.switch_mode.currentData() == "inputs" else self.switch_mode.currentData(),
                     previous.option_indices,
                     tuple(item.data(Qt.ItemDataRole.UserRole + 1) for _, item in sorted(zip(keys, visual_order)))
-                    if self.switch_simultaneous.isChecked() else None,
+                    if (self.switch_mode.currentData() == "inputs") else None,
                 )
         return SwitchSpec(
             self.control_name.text(),
             tuple(item.text() for item in visual_order),
             keys.index(self.switch_default.currentData()),
-            self.switch_mode.currentData(),
+            "complex" if self.switch_mode.currentData() == "inputs" else self.switch_mode.currentData(),
             input_channels=tuple(item.data(Qt.ItemDataRole.UserRole + 1) for item in visual_order)
-            if self.switch_simultaneous.isChecked() else None,
+            if (self.switch_mode.currentData() == "inputs") else None,
         )
 
     def save_control(self):
@@ -3597,8 +3622,8 @@ class WizardWindow(
         if refresh_capture_recommendation:
             self.refresh_recommendation()
         self.refresh_rate_preview()
-        self.custom_button.setEnabled(prefs["input_mode"] in ("custom", "faverooo"))
-        self.custom_label.setText(prefs.get("faverooo_input" if prefs["input_mode"] == "faverooo" else "custom_input") or "No custom file selected")
+        self.custom_button.setEnabled(prefs["input_mode"] == "custom")
+        self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
     def apply_plan(self):
         if not self.workspace or self.busy():
@@ -3676,16 +3701,6 @@ class WizardWindow(
                         k: v for k, v in entry.user_metadata.items() if k not in keys
                     }
             self.workspace.save()
-
-    def edit_capture_inputs(self):
-        if self.busy():
-            return
-        from .capture_inputs_ui import CaptureInputsDialog, interface_channels, input_sources
-        dialog = CaptureInputsDialog(self, interface_channels(self), input_sources(self))
-        if dialog.exec():
-            self._capture_inputs = dialog.sources
-            self.save_audio()
-            self._refresh_switch_input_map()
 
     def edit_static_inputs(self):
         if not self.workspace or not self._static_edit_id or self.busy():
