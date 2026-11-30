@@ -122,6 +122,19 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
     saved = spec.get("fingerprint")
     if not saved:
         return False
+    # Old preset names were included in fingerprints, although both names
+    # built the same architecture. Compare with the original name only after
+    # its settings normalize to the current architecture; every other option,
+    # capture and calibration remains part of the strict fingerprint.
+    from .recipes import normalize_training_architecture
+    old_recipe = (spec.get("preferences", {}).get("advanced_training") or {}).get("hypernetwork_recipe")
+    current = workspace.training_options()
+    if old_recipe and old_recipe != normalize_training_architecture({"hypernetwork_recipe": old_recipe})["hypernetwork_recipe"] and current["hypernetwork_recipe"] == "HyperA2":
+        import copy
+        legacy = copy.copy(workspace)
+        legacy.training_options = lambda kind=None: dict(workspace.training_options(kind), hypernetwork_recipe=old_recipe)
+        if saved == legacy.fingerprint(batch_size=batch_size):
+            return True
     return saved == workspace.legacy_knob_fingerprint(spec, batch_size) or (
         saved == legacy_cadence_fingerprint(workspace, spec, batch_size)
     )
@@ -521,9 +534,9 @@ def make_job(workspace, resume=False, job_directory=None):
                 config.pop("hypernet")
                 config["conditioning"] = conditioning
             else:
-                if recipe not in ("HyperA2", "HyperWaveNet"):
+                if recipe != "HyperA2":
                     raise ValueError(
-                        "Choose HyperA2 or HyperWaveNet as the training preset"
+                        "Choose a listed submodel architecture"
                     )
                 if options["hypernetwork_mode"] not in ("full", "low_rank"):
                     raise ValueError("Hypernetwork weight mode must be full or low_rank")

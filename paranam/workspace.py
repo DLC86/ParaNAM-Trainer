@@ -1261,6 +1261,8 @@ class Workspace:
         options.setdefault("hypernetwork_learning_rate", options["learning_rate"] * 0.1)
         options.setdefault("hypernetwork_rate_preset", "follow")
         options.setdefault("hypernetwork_lr_decay", options["lr_decay"])
+        from .recipes import normalize_training_architecture
+        options = normalize_training_architecture(options)
         hyper_a2 = options["hypernetwork_recipe"] == "HyperA2"
         options.setdefault("hypernetwork_mode", "full" if hyper_a2 else "low_rank")
         options.setdefault("hypernetwork_rank", 2)

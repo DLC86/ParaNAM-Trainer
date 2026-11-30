@@ -497,9 +497,11 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
         assert not fields[key].isEnabled()
 
 
-@pytest.mark.parametrize("preset", ["HyperA2", "HyperWaveNet"])
-def test_existing_044_job_resumes_only_with_matching_generation(workspace, preset):
-    workspace.preferences["advanced_parametric"] = training_preset(preset)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_existing_044_job_resumes_only_with_matching_generation(workspace, legacy):
+    from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset
+    recipe = legacy_hyperwavenet_preset() if legacy else training_preset("HyperA2")
+    workspace.preferences["advanced_parametric"] = recipe
     ready(workspace)
     job = training.make_job(workspace)
     spec = read_json(job / "spec.json")
@@ -517,10 +519,10 @@ def test_existing_044_job_resumes_only_with_matching_generation(workspace, prese
     for key, value in dict(
         hypernetwork_mode="full",
         condition_dilated_convolutions=True,
-        branch_loss_reduction="mean" if preset == "HyperA2" else "sum",
+        branch_loss_reduction="sum" if legacy else "mean",
     ).items():
         workspace.preferences["advanced_parametric"] = {
-            **training_preset(preset),
+            **recipe,
             key: value,
         }
         assert not training.job_can_resume(workspace, job)

@@ -76,12 +76,14 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     assert learning["dual_raw_weight"] == 1.0
     assert learning["dual_floor_db"] == 40.0
 
-    legacy = training_preset("HyperWaveNet")
+    from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset
+    from paranam.recipes import normalize_training_architecture
+    legacy = legacy_hyperwavenet_preset()
     workspace.preferences["advanced_parametric"] = {
         key: value for key, value in legacy.items() if key != "waveform_loss"
     }
     workspace.save()
-    assert Workspace(workspace.directory).training_options() == legacy
+    assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1))
     workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2
     workspace.save()
     assert Workspace(workspace.directory).training_options()["hypernetwork_rank"] == 2
