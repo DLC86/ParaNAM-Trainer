@@ -4,6 +4,7 @@ Based on the complete 0.8.6 draft, including FiLMA2 Full/Lite and its capture ti
 
 - Capture order can minimize control changes or alternate high/low Gain/Drive and Volume/Master settings. Calibration prerequisites retain their required order. Alternating levels is a scheduling heuristic, not a guarantee of lower valve wear.
 - Settings can name multiple return inputs on the same audio interface.
+- Level calibration is remembered per interface (device name and driver), including send/return/instrument references, output level and the measured-voltage reference. Selecting an interface restores its saved calibration; an interface without saved values leaves the displayed fields unchanged. Calibration remains shared across a simultaneous-input model.
 - One Complex Switch per project can use **Simultaneous inputs**, with an explicit input assignment for every position. All positions share sampled physical settings. Capture shows one row per take, records every assigned input in one duplex stream, and saves independent raw audio, targets and QA. The exported model uses the existing switch format.
 - Static captures can select multiple named inputs. Each selected input produces its own recordings and static Full/Lite model, with the input name appended to the capture name. Train and validation signals are recorded once per take across all selected inputs.
 

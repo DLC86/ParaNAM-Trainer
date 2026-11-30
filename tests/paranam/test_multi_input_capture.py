@@ -126,8 +126,13 @@ def test_switch_mapping_ui_and_collapsed_capture_rows(window, workspace):
     assert window.switch_input_map.minimumHeight() >= 130
     assert window.switch_input_map.cellWidget(0, 1).currentData() == 1
     assert window.switch_input_map.cellWidget(1, 1).currentData() == 3
-    window.switch_input_map.cellWidget(0, 1).setCurrentIndex(2)
-    window.switch_input_map.cellWidget(1, 1).setCurrentIndex(1)
+    direct = window.switch_input_map.cellWidget(0, 1)
+    microphone = window.switch_input_map.cellWidget(1, 1)
+    direct.setCurrentIndex(2)
+    microphone.setCurrentIndex(1)
+    # Saving from currentIndexChanged must keep its sender alive until return.
+    assert window.switch_input_map.cellWidget(0, 1) is direct
+    assert window.switch_input_map.cellWidget(1, 1) is microphone
     assert workspace.draft_controls[1]["input_channels"] == [3, 1]
     workspace.preferences.update(n_train=4, n_validation=2)
     workspace.generate_plan()

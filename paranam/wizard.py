@@ -2379,6 +2379,7 @@ class WizardWindow(
         info = self.device.currentData()
         self._play_model_options_loaded = False
         self._populate_audio_controls(info)
+        self.restore_interface_calibration(info)
         self.save_audio()
         self.asio_settings_button.setVisible(info is not None and info.host_api == "ASIO")
 
@@ -2997,6 +2998,7 @@ class WizardWindow(
     def _switch_positions_changed(self, *_):
         self._refresh_switch_defaults()
         self.save_control()
+        self._refresh_switch_input_map()
 
     def _update_switch_position_buttons(self, *_):
         row = self.switch_positions.currentRow()
@@ -3150,7 +3152,6 @@ class WizardWindow(
             self.control_error.show()
             return
         self.workspace.save()
-        self._refresh_switch_input_map()
         self.control_strip.set_controls(
             [control_from_dict(data) for data in self.workspace.draft_controls], index
         )
