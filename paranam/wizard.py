@@ -688,7 +688,7 @@ class WizardWindow(
             spin.setCurrentIndex(spin.findData(1))
         self.loop_output.setCurrentIndex(self.loop_output.findData(2))
         self.loop_input.setCurrentIndex(self.loop_input.findData(2))
-        form.addRow("Output → reamp / rig", self.output_channel)
+        form.addRow("Send", self.output_channel)
         form.addRow("Return 1 (Main)", self.input_channel)
         self._audio_routing_form = form
         self._capture_inputs = []
@@ -701,16 +701,16 @@ class WizardWindow(
         ]
         for combo in (self.instrument_input, self.monitor_left, self.monitor_right):
             combo.addItem("None", None)
-        form.addRow("Instrument input ← guitar", self.instrument_input)
-        form.addRow("Monitor out L → speakers / headphones", self.monitor_left)
-        form.addRow("Monitor out R → speakers / headphones", self.monitor_right)
+        form.addRow("Instrument input", self.instrument_input)
+        form.addRow("Monitor out L", self.monitor_left)
+        form.addRow("Monitor out R", self.monitor_right)
         self.loop_enabled = QCheckBox(
             "Use a separate clean loopback for precise alignment"
         )
         self.loop_enabled.setChecked(True)
         form.addRow(self.loop_enabled)
-        form.addRow("Loopback output → cable", self.loop_output)
-        form.addRow("Loopback input ← cable", self.loop_input)
+        form.addRow("Loopback send", self.loop_output)
+        form.addRow("Loopback return", self.loop_input)
         self.buffer = QComboBox()
         self.buffer.addItem("Driver managed", 0)
         form.addRow("Buffer size", self.buffer)
