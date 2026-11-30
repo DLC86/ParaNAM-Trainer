@@ -401,7 +401,6 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
         stop_seconds: _Optional[_Union[int, float]] = None,
         delay: _Optional[_Union[int, float]] = None,
         y_scale: float = 1.0,
-        require_unclipped_raw_output: bool = False,
         x_path: _Optional[_Union[str, _Path]] = None,
         y_path: _Optional[_Union[str, _Path]] = None,
         input_gain: float = 0.0,
@@ -409,6 +408,7 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
         require_input_pre_silence: _Optional[
             float
         ] = _DEFAULT_REQUIRE_INPUT_PRE_SILENCE,
+        require_unclipped_raw_output: bool = False,
     ):
         """
         :param x: The input signal. A 1D array.
