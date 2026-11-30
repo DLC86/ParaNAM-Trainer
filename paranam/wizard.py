@@ -3843,12 +3843,14 @@ class WizardWindow(
             headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings"]
         else:
             planned_entries = tuple(project.entries)
-            from nam.capture.input_routes import display_takes, input_selector
+            from nam.capture.input_routes import display_take_groups, input_selector
             controls = [c for c in project.control_specs() if not getattr(c, "input_channels", None)]
             entries = run_calculation(
                 self, lambda: order_captures(planned_entries, controls, self.capture_order.currentData())
             )
-            entries = display_takes(project, entries)
+            take_groups = display_take_groups(project, entries)
+            entries = [next((e for e in take if e.status != "captured"), take[0]) for take in take_groups]
+            selector = input_selector(project)
             headers = [
                 "Type",
                 "Control settings",
@@ -3931,7 +3933,7 @@ class WizardWindow(
                         else f"{name}={value}"
                     )
                     for name, value in sorted(
-                        {k: v for k, v in entry.params.items() if input_selector(project) is None or k != input_selector(project).name}.items(),
+                        {k: v for k, v in entry.params.items() if selector is None or k != selector.name}.items(),
                         key=lambda item: control_order.get(item[0], len(control_order)),
                     )
                 )
@@ -3942,9 +3944,8 @@ class WizardWindow(
                     *(metrics := self._capture_metrics(entry)),
                 ]
                 from nam.capture.input_routes import simultaneous_entries, entry_channel
-                take = simultaneous_entries(project, entry)
+                take = take_groups[row]
                 if len(take) > 1:
-                    selector = input_selector(project)
                     columns[1] += " · " + ", ".join(
                         f"{e.params[selector.name]} ← input {entry_channel(project, e)}" for e in take
                     )

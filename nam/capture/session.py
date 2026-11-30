@@ -1188,6 +1188,7 @@ class CaptureSession:
         Play just the blip preamble through the configured route and check that the
         impulses come back. Verifies routing and measures delay without a full pass.
         """
+        self._capture_input_channel = None
         if sample_rate is None:
             sample_rate = (
                 self.project.sample_rate
