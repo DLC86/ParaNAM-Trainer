@@ -776,4 +776,9 @@ class QueueActions:
         self.settings.sync()
         if getattr(self, "_update_dialog", None) is not None:
             self._update_dialog.accept()
+        # Do not leave a Python event filter installed on QApplication while
+        # closed windows await collection at interpreter shutdown.
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.instance().removeEventFilter(self._value_wheel_guard)
         event.accept()

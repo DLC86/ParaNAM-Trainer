@@ -81,7 +81,15 @@ def window(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(wizard, "QSettings", lambda *args: settings)
     instance = wizard.WizardWindow()
     yield instance
-    instance.close()
+    closed = instance.close()
+    # Release widgets while Python and Qt are both fully alive, as pytest-qt
+    # does, rather than deferring cyclic widget ownership to module shutdown.
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    if closed:
+        qapp.processEvents()
+        instance.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture(autouse=True)

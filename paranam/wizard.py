@@ -2698,6 +2698,7 @@ class WizardWindow(
         self._audio_hold_key = None
 
     def showEvent(self, event):
+        QApplication.instance().installEventFilter(self._value_wheel_guard)
         super().showEvent(event)
         QTimer.singleShot(0, self._sync_capture_audio_hold)
 

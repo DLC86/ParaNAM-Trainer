@@ -143,6 +143,14 @@ def test_mouse_wheel_cannot_change_form_values(window, qapp):
     scrollbar = QScrollBar(window)
     assert not window._value_wheel_guard.eventFilter(scrollbar, wheel_event(scrollbar))
 
+    # Closing releases the application filter; reopening must restore the
+    # protection against accidentally editing form values while scrolling.
+    assert window.close()
+    window.show()
+    qapp.processEvents()
+    qapp.sendEvent(spin, wheel_event(spin))
+    assert spin.value() == 5
+
 
 def test_tts_logo_uses_exact_unmodified_256px_artwork():
     import hashlib
