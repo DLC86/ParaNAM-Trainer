@@ -42,6 +42,7 @@ transformers-compat = [
 ]
 
 test = [
+    "jsonschema>=4.18,<5",
     "pytest",
     "pytest-mock",
     "requests",

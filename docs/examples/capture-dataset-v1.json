@@ -1,0 +1,19 @@
+{
+  "format": "paranam.capture-dataset",
+  "version": 1,
+  "name": "Simulated amplifier",
+  "sample_rate": 48000,
+  "input_signal": "standard",
+  "controls": [
+    {"type": "knob", "name": "Gain", "min": 0, "max": 10, "step": 0.1, "default": 5,
+     "is_gain": true, "description": "Drive before the tone stack"},
+    {"type": "switch", "name": "Bright", "positions": ["Off", "On"], "default": "Off",
+     "description": "Bright capacitor"}
+  ],
+  "captures": [
+    {"split": "train", "params": {"Gain": 2.5, "Bright": "Off"}, "path": "audio/gain-2.5-off.wav"},
+    {"split": "train", "params": {"Gain": 7.5, "Bright": "On"}, "path": "audio/gain-7.5-on.wav"},
+    {"split": "validation", "params": {"Gain": 5, "Bright": "Off"}, "path": "audio/validation-gain-5-off.wav"}
+  ],
+  "metadata": {"modeled_by": "SpiceForge"}
+}

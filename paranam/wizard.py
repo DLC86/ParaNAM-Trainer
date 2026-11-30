@@ -468,6 +468,12 @@ class WizardWindow(
         self.clear_project_cache_button.setEnabled(False)
         row.addWidget(self.clear_project_cache_button)
         box.addLayout(row)
+        import_row = QHBoxLayout()
+        self.import_dataset_button = button("Import dataset JSON…", self.import_dataset)
+        import_row.addWidget(self.import_dataset_button)
+        import_row.addWidget(label("Use captures rendered by a circuit simulator or another tool.", "muted"))
+        import_row.addStretch()
+        box.addLayout(import_row)
         self.recent = QListWidget()
         self.recent.setItemDelegate(RecentProjectDelegate(self.recent))
         self.recent.setMinimumHeight(320)
@@ -2192,6 +2198,27 @@ class WizardWindow(
             workspace = Workspace.create(directory, name.strip(), self.audio_settings())
             self._attach(workspace, use_last_setup=True)
             self.navigate(1)
+        except Exception as error:
+            self.notify_error(error)
+
+    def import_dataset(self):
+        if self.busy():
+            return
+        path, _ = self.choose_open_file("Import capture dataset", "Capture dataset JSON (*.json)")
+        if not path:
+            return
+        try:
+            from .dataset_exchange import import_dataset, read_manifest
+
+            manifest = read_manifest(path)
+            parent = self.choose_directory("Choose where to save the imported project", str(Path(path).parent))
+            if not parent:
+                return
+            safe_name = re.sub(r"[^\w .-]", "_", manifest.name).strip(" .")[:80] or "Imported dataset"
+            with foreground_operation(self, immediate=True):
+                workspace = run_calculation(self, lambda: import_dataset(path, Path(parent) / safe_name))
+                self._attach(workspace, use_last_setup=True)
+                self.navigate(3)
         except Exception as error:
             self.notify_error(error)
 

@@ -560,6 +560,7 @@ class QueueActions:
             )
         for widget in (
             self.new_button,
+            self.import_dataset_button,
             self.open_button,
             self.recent,
             self.audio_card,
@@ -776,6 +777,11 @@ class QueueActions:
         self.settings.sync()
         if getattr(self, "_update_dialog", None) is not None:
             self._update_dialog.accept()
+        feedback = getattr(self, "_calculation_feedback", None)
+        if feedback is not None:
+            feedback.reveal.stop()
+            feedback.dismiss.stop()
+            feedback.hide()
         # Do not leave a Python event filter installed on QApplication while
         # closed windows await collection at interpreter shutdown.
         from PySide6.QtWidgets import QApplication
