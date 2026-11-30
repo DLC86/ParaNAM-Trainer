@@ -50,6 +50,8 @@ def training_preset(name):
         hypernetwork_recipe=name,
         hypernetwork_mode="low_rank",
         hypernetwork_rank=DEFAULT_HYPERNETWORK_RANK,
+        hypernetwork_hidden_size=16,
+        hypernetwork_hidden_layers=1,
         condition_dilated_convolutions=False,
         branch_loss_reduction="sum" if hyper_a2 else "mean",
         optimizer="Adam" if hyper_a2 else "AdamW",

@@ -2,7 +2,7 @@
 
 import re
 from PySide6.QtCore import QSignalBlocker
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLineEdit, QPushButton, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget
 from .numeric import DecimalSpinBox
 
 
@@ -25,7 +25,7 @@ class ReturnInputsActions:
         self._return_rows = []
         self._capture_inputs = sources
         for index, source in enumerate(sources):
-            name = QLineEdit(source["name"])
+            name = QLabel(source["name"])
             name.setAccessibleName("Return name")
             panel = QWidget()
             layout = QHBoxLayout(panel)
@@ -56,7 +56,6 @@ class ReturnInputsActions:
             row = dict(source=source, name=name, channel=combo, check=check, field=field)
             self._return_rows.append(row)
             combo.currentIndexChanged.connect(lambda _, row=row: self._return_channel_changed(row))
-            name.editingFinished.connect(lambda row=row: self._return_name_changed(row))
             check.toggled.connect(lambda _, row=row: self._return_reference_changed(row))
             field.valueChanged.connect(lambda _, row=row: self._return_reference_changed(row))
             remove.clicked.connect(lambda _, row=row: self.remove_return_input(row))
@@ -110,15 +109,6 @@ class ReturnInputsActions:
             return
         row["source"]["channel"] = channel
         self._update_return_channel_choices()
-        self.save_audio()
-
-    def _return_name_changed(self, row):
-        name = row["name"].text().strip()
-        if not name or any(s is not row["source"] and s["name"].casefold() == name.casefold() for s in self._capture_inputs):
-            row["name"].setText(row["source"]["name"])
-            return
-        row["source"]["name"] = name
-        row["check"].setText(f"{name} level at 0 dBFS")
         self.save_audio()
 
     def _return_reference_changed(self, row):

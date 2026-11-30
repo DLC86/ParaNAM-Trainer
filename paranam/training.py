@@ -527,6 +527,14 @@ def make_job(workspace, resume=False, job_directory=None):
                     )
                 if options["hypernetwork_mode"] not in ("full", "low_rank"):
                     raise ValueError("Hypernetwork weight mode must be full or low_rank")
+                hidden_size = options["hypernetwork_hidden_size"]
+                hidden_layers = options["hypernetwork_hidden_layers"]
+                for name, value, minimum, maximum in (
+                    ("hidden size", hidden_size, 1, 4096),
+                    ("hidden layers", hidden_layers, 0, 16),
+                ):
+                    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+                        raise ValueError(f"Hypernetwork {name} must be an integer from {minimum} to {maximum}")
                 rank = options["hypernetwork_rank"]
                 if (
                     isinstance(rank, bool)
@@ -537,6 +545,7 @@ def make_job(workspace, resume=False, job_directory=None):
                 if not isinstance(options["condition_dilated_convolutions"], bool):
                     raise ValueError("Condition dilated convolutions must be a boolean")
                 model["net"]["config"]["hypernet"].update(
+                    hidden_sizes=[hidden_size] * hidden_layers,
                     mode=options["hypernetwork_mode"],
                     rank=rank,
                     selector=(

@@ -1549,6 +1549,19 @@ class WizardWindow(
         )
         self.advanced_fields["hypernetwork_mode"] = weight_mode
         advanced_form.addRow("Hypernetwork weight mode", weight_mode)
+        for key, caption, lower, upper, value, hint in (
+            ("hypernetwork_hidden_size", "Hypernetwork hidden size", 1, 4096, 16,
+             "Neurons in each hidden hypernetwork layer. Used by HyperA2 and HyperWaveNet."),
+            ("hypernetwork_hidden_layers", "Hypernetwork hidden layers", 0, 16, 1,
+             "Number of hidden hypernetwork layers. Zero uses a linear map with no hidden layers."),
+        ):
+            field = QSpinBox()
+            field.setRange(lower, upper)
+            field.setValue(value)
+            field.setToolTip(hint)
+            self.advanced_fields[key] = field
+            advanced_form.addRow(caption, field)
+            field.valueChanged.connect(lambda *_: self.refresh_hypernetwork_controls())
         rank = QSpinBox()
         rank.setRange(1, 8)
         from .recipes import DEFAULT_HYPERNETWORK_RANK
@@ -1991,6 +2004,11 @@ class WizardWindow(
         film = FILM_PRESETS.get(self.advanced_fields["hypernetwork_recipe"].currentData())
         for key in ("hypernetwork_mode", "condition_dilated_convolutions"):
             self.advanced_fields[key].setEnabled(parametric and film is None)
+        for key in ("hypernetwork_hidden_size", "hypernetwork_hidden_layers"):
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], parametric and film is None)
+            self.advanced_fields[key].setEnabled(parametric and film is None)
+        self.advanced_fields["hypernetwork_hidden_size"].setEnabled(
+            parametric and film is None and self.advanced_fields["hypernetwork_hidden_layers"].value() > 0)
         self.advanced_fields["branch_loss_reduction"].setEnabled(parametric)
         self.preset_description.setVisible(parametric)
         low_rank = self.advanced_fields["hypernetwork_mode"].currentData() == "low_rank"

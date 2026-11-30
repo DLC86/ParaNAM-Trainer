@@ -12,6 +12,8 @@ Based on the complete 0.8.6 draft, including FiLMA2 Full/Lite and its capture ti
 
 - Faverooo CaptureStimulus is bundled for offline use, with the standard held-out validation segments. The upstream MIT license and pinned source/hash are included.
 
+- Advanced training settings exposes Hypernetwork hidden size and hidden layers for HyperA2/HyperWaveNet. Defaults preserve the existing 16-neuron, one-hidden-layer architecture; zero hidden layers selects a linear map. These settings persist per project/preset and changing them prevents resuming an incompatible checkpoint. FiLM keeps its existing fixed conditioner.
+
 Input channels must be distinct and separate from the clean timing loopback. Capture counts for simultaneous selectors round up to complete input batches. Use physical controls in planning rules; input assignments and additional virtual positions do not require moving a physical switch. Existing single-input projects keep their routing and model format.
 
 Draft for hardware validation. Includes Windows x64, Linux x86_64 (DEB and tar.gz), macOS Apple Silicon and Intel installers.

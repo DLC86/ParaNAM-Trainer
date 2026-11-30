@@ -1264,6 +1264,8 @@ class Workspace:
         hyper_a2 = options["hypernetwork_recipe"] == "HyperA2"
         options.setdefault("hypernetwork_mode", "full" if hyper_a2 else "low_rank")
         options.setdefault("hypernetwork_rank", 2)
+        options.setdefault("hypernetwork_hidden_size", 16)
+        options.setdefault("hypernetwork_hidden_layers", 1)
         options.setdefault("condition_dilated_convolutions", hyper_a2)
         options.setdefault("branch_loss_reduction", "sum" if hyper_a2 else "mean")
         if options["deterministic_training"] is True:
@@ -1372,6 +1374,14 @@ class Workspace:
             if not options["synthetic_mute_reference_rms"]:
                 options.pop("synthetic_mute_reference_rms", None)
             static = self.project.capture_type == "static"
+            # Default depth/width preserve fingerprints of existing jobs.
+            # FiLM uses its fixed conditioner; static models have no hypernetwork.
+            from .recipes import FILM_PRESETS
+            unused_trunk = static or options["hypernetwork_recipe"] in FILM_PRESETS
+            if unused_trunk or options["hypernetwork_hidden_size"] == 16 or options["hypernetwork_hidden_layers"] == 0:
+                options.pop("hypernetwork_hidden_size", None)
+            if unused_trunk or options["hypernetwork_hidden_layers"] == 1:
+                options.pop("hypernetwork_hidden_layers", None)
             segment_esr = not static and options["waveform_loss"] == "segment_esr"
             dual = not static and options["waveform_loss"] in DUAL_FILE_ESR_MODES
             if static or options["waveform_loss"] != RMS_LEVEL_LOSS_MODE:
