@@ -37,6 +37,8 @@ def test_calculation_animates_and_blocks_clicks(qapp):
         if overlay is not None and overlay.isVisible():
             angles.append(overlay.angle)
             QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            QTest.keyClick(button, Qt.Key.Key_Space)
+            assert not window.close()
 
     timer = QTimer(interval=40)
     timer.timeout.connect(probe)
@@ -73,7 +75,8 @@ def test_finished_calculation_removes_guard_before_overlay_fades(qapp, monkeypat
     calls = []
     original = _InputGuard.eventFilter
     def observe(guard, watched, event):
-        calls.append(event.type())
+        if watched is guard.window or watched is button:
+            calls.append(watched)
         return original(guard, watched, event)
     monkeypatch.setattr(_InputGuard, "eventFilter", observe)
     window = QMainWindow()
@@ -85,7 +88,7 @@ def test_finished_calculation_removes_guard_before_overlay_fades(qapp, monkeypat
             feedback = window._calculation_feedback
             assert feedback.guard.parent() is window
             qapp.sendEvent(button, QEvent(QEvent.Type.User))
-            assert QEvent.Type.User in calls
+            assert button in calls
         assert feedback.overlay.isVisible()
         calls.clear()
         qapp.sendEvent(button, QEvent(QEvent.Type.User))

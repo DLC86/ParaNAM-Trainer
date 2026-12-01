@@ -6,8 +6,8 @@ from PySide6 import QtSvg  # Include SVG image support in frozen installers.
 
 from .numeric import DecimalSpinBox as QDoubleSpinBox
 
-from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QTimer, QObject, QEvent
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QFont, QFontDatabase, QFontMetrics
+from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QTimer, QObject
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QFont, QFontDatabase, QFontMetrics, QWheelEvent
 from PySide6.QtWidgets import (
     QWidget,
     QDialog,
@@ -76,9 +76,6 @@ class ValueWheelGuard(QObject):
     """Prevent mouse wheel changes to form values while allowing page scrolling."""
 
     def eventFilter(self, watched, event):
-        if event.type() != QEvent.Type.Wheel:
-            return super().eventFilter(watched, event)
-
         # Spin box editors can receive the event before their parent field.
         field = watched
         if isinstance(watched, QLineEdit) and isinstance(
@@ -86,20 +83,15 @@ class ValueWheelGuard(QObject):
         ):
             field = watched.parentWidget()
 
+        if not isinstance(field, (QComboBox, QAbstractSpinBox, QAbstractSlider)) or isinstance(field, QScrollBar):
+            return False
+        # Do not inspect unrelated internal Qt events in this application filter.
+        if not isinstance(event, QWheelEvent):
+            return False
         if isinstance(field, QComboBox):
             # Scrolling the actual open dropdown must continue to work.
             if field.view().isVisible():
                 return super().eventFilter(watched, event)
-        elif not (
-            isinstance(field, QAbstractSpinBox)
-            or (
-                isinstance(field, QAbstractSlider)
-                and not isinstance(field, QScrollBar)
-            )
-        ):
-            # Real scrollbars and scrollable content remain usable.
-            return super().eventFilter(watched, event)
-
         event.ignore()
         return True
 

@@ -2,8 +2,11 @@
 
 from contextlib import contextmanager
 
-from PySide6.QtCore import QEvent, QEventLoop, QObject, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QEventLoop, QObject, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QCloseEvent, QColor, QContextMenuEvent, QKeyEvent, QMouseEvent,
+    QPainter, QPen, QResizeEvent, QShortcut, QShortcutEvent, QTouchEvent, QWheelEvent,
+)
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -61,22 +64,19 @@ class _InputGuard(QObject):
     def eventFilter(self, watched, event):
         if not self.window._foreground_calculation:
             return False
-        kind = event.type()
-        if watched is self.surface and kind == QEvent.Type.Resize:
+        target = watched.parent() if isinstance(watched, QShortcut) else watched
+        if not isinstance(target, QWidget) or target.window() is not self.window:
+            return False
+        # Match concrete event classes without dereferencing unrelated native
+        # event wrappers. Qt 6.8 on Windows can invalidate internal events while
+        # the nested calculation loop processes another widget's destruction.
+        if watched is self.surface and isinstance(event, QResizeEvent):
             self.overlay.setGeometry(watched.rect())
-        if kind == QEvent.Type.Close and watched is self.window:
+        if isinstance(event, QCloseEvent) and watched is self.window:
             event.ignore()
             return True
-        if kind in (
-            QEvent.Type.KeyPress, QEvent.Type.KeyRelease, QEvent.Type.Shortcut,
-            QEvent.Type.ShortcutOverride, QEvent.Type.MouseButtonPress,
-            QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick,
-            QEvent.Type.Wheel, QEvent.Type.ContextMenu, QEvent.Type.TouchBegin,
-        ):
-            if kind in (QEvent.Type.Shortcut, QEvent.Type.ShortcutOverride):
-                return True
-            return isinstance(watched, QWidget) and watched.window() is self.window
-        return False
+        return isinstance(event, (QKeyEvent, QShortcutEvent, QMouseEvent,
+                                  QWheelEvent, QContextMenuEvent, QTouchEvent))
 
 
 class _Feedback(QObject):
