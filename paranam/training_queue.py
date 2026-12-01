@@ -709,6 +709,27 @@ class TrainingQueue:
 
         self._edit(edit)
 
+    def move_many(self, identifiers, offset):
+        """Move a contiguous selection by one row without changing its order."""
+        identifiers = set(identifiers)
+        if not identifiers or offset not in (-1, 1):
+            return False
+
+        def edit(entries):
+            rows = [i for i, entry in enumerate(entries) if entry["id"] in identifiers]
+            if len(rows) != len(identifiers) or rows[-1] - rows[0] + 1 != len(rows):
+                return False
+            first, last = rows[0], rows[-1]
+            if offset == -1 and first > 0:
+                entries[first - 1:last + 1] = entries[first:last + 1] + entries[first - 1:first]
+            elif offset == 1 and last + 1 < len(entries):
+                entries[first:last + 2] = entries[last + 1:last + 2] + entries[first:last + 1]
+            else:
+                return False
+            return True
+
+        return self._edit(edit)
+
     def prioritize(self, identifier):
         """Resume a paused queue's current instance before its waiting successors."""
 
