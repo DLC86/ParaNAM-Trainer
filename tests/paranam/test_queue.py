@@ -754,7 +754,10 @@ def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypat
 def test_queue_contiguous_block_move_boundaries(tmp_path):
     queue = TrainingQueue(tmp_path / "queue")
     queue._edit(lambda entries: entries.extend(
-        {"id": str(i), "state": "queued"} for i in range(5)
+        dict(id=str(i), job=str(tmp_path / f"job-{i}"),
+             project=str(tmp_path), name=f"Job {i}", kind="parametric",
+             state="queued", created_at=0.0)
+        for i in range(5)
     ))
 
     def order():
