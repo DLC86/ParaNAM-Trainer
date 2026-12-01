@@ -152,8 +152,8 @@ class QueueActions:
             self.notify_error("\n".join(errors))
 
     def move_job(self, offset):
-        if self.selected_job_id:
-            self.queue_controller.store.move(self.selected_job_id, offset)
+        selected = self._selected_queue_ids()
+        if selected and self.queue_controller.store.move_many(selected, offset):
             self.refresh_training()
 
     def remove_job(self):
@@ -548,7 +548,6 @@ class QueueActions:
         self.refresh_recovery_notice()
         self._sync_capture_audio_hold()
         self._sync_settings_audio()
-        self.export_status.setVisible(bool(self.export_status.text()))
         active, present = self.busy(), self.workspace is not None
         listening = getattr(self, "play_worker", None) is not None
         if hasattr(self, "play_transport_bar"):
@@ -691,25 +690,33 @@ class QueueActions:
         self.remove_job_button.setEnabled(
             not preparing and any(e["state"] not in ACTIVE for e in selected)
         )
-        self.job_up.setEnabled(not multiple and bool(entry))
-        self.job_down.setEnabled(not multiple and bool(entry))
+        selected_ids = {e["id"] for e in selected}
+        rows = [i for i, e in enumerate(entries) if e["id"] in selected_ids]
+        contiguous = bool(rows) and rows[-1] - rows[0] + 1 == len(rows)
+        self.job_up.setEnabled(contiguous and rows[0] > 0)
+        self.job_down.setEnabled(contiguous and rows[-1] < len(entries) - 1)
         capture_round = not multiple and state == "needs_captures"
         self.capture_round_button.setEnabled(capture_round and not active)
-        self.capture_round_button.setVisible(capture_round)
         self.models_button.setEnabled(not multiple and bool(entry))
-        if multiple and not getattr(self, "_queue_height_frozen", False):
-            self.queue_table.setFixedHeight(self.queue_table.height())
-            self._queue_height_frozen = True
-        elif not multiple and getattr(self, "_queue_height_frozen", False):
-            self.queue_table.setMinimumHeight(100)
-            self.queue_table.setMaximumHeight(16777215)
-            self._queue_height_frozen = False
-        for widget in (
-            self.training_status, *self.queue_metric_cards, self.train_progress,
-            self.training_tabs,
-        ):
-            widget.setVisible(not multiple)
-        self.export_status.setVisible(not multiple and bool(self.export_status.text()))
+        # Keep the original layout items (including their stretch factors)
+        # participating in geometry calculation even while their contents are hidden.
+        # Conditional rows retain space only if visible before multi-selection.
+        details = (
+            (self.capture_round_button, capture_round),
+            (self.training_status, True),
+            *((card, True) for card in self.queue_metric_cards),
+            (self.train_progress, True),
+            (self.export_status, bool(self.export_status.text())),
+            (self.training_tabs, True),
+        )
+        was_multiple = getattr(self, "_queue_details_hidden", False)
+        for widget, visible in details:
+            if multiple != was_multiple:
+                policy = widget.sizePolicy()
+                policy.setRetainSizeWhenHidden(multiple and not widget.isHidden())
+                widget.setSizePolicy(policy)
+            widget.setVisible(not multiple and visible)
+        self._queue_details_hidden = multiple
         spec = self._cached_job_json(self.job, "spec.json") if self.job else {}
         extension = training.intermediate_export_extension(spec) if spec else ".nam"
         self.export_best_button.setText(
