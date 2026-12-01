@@ -1,0 +1,154 @@
+"""Additional physical sends and their independent calibration references."""
+
+import re
+
+from PySide6.QtCore import QSignalBlocker, QTimer
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget
+
+from .numeric import DecimalSpinBox
+
+
+class SendOutputsActions:
+    def _send_channels(self):
+        # These selectors already contain the selected interface's physical names.
+        combo = self.output_channel
+        return [(combo.itemData(i), combo.itemText(i)) for i in range(combo.count())
+                if combo.itemData(i) is not None]
+
+    def _refresh_send_rows(self):
+        if not hasattr(self, "_send_calibration_form"):
+            return
+        channels = self._send_channels()
+        sources = self._send_outputs
+        key = (tuple(channels), repr(sources))
+        if key == self._send_rows_key:
+            self._update_send_channel_choices()
+            return
+        for row in self._send_rows:
+            self._send_routing_form.removeRow(row["name"])
+            self._send_calibration_form.removeRow(row["check"])
+        self._send_rows = []
+        for index, source in enumerate(sources):
+            name, panel = QLabel(source["name"]), QWidget()
+            layout = QHBoxLayout(panel)
+            layout.setContentsMargins(0, 0, 0, 0)
+            combo = QComboBox()
+            combo.setMaximumWidth(560)
+            combo.addItem("None", None)
+            for channel, caption in channels:
+                combo.addItem(caption, channel)
+            selected = source.get("channel")
+            if selected is not None and combo.findData(selected) < 0:
+                combo.addItem(f"Output {selected} (unavailable)", selected)
+            combo.setCurrentIndex(max(0, combo.findData(selected)))
+            remove = QPushButton("Remove")
+            layout.addWidget(combo, 1)
+            layout.addWidget(remove)
+            self._send_routing_form.insertRow(1 + index, name, panel)
+            check = QCheckBox(f"{source['name']} level at capture output setting")
+            field = DecimalSpinBox()
+            field.setMaximumWidth(260)
+            field.setRange(-200, 200)
+            field.setDecimals(3)
+            field.setSuffix(" dBu")
+            reference = source.get("input_level_dbu")
+            value = reference if reference is not None else source.get("calibration_value_dbu")
+            field.setValue(12 if value is None else value)
+            check.setChecked(reference is not None)
+            self._send_calibration_form.insertRow(1 + index, check, field)
+            row = dict(source=source, name=name, channel=combo, check=check, field=field)
+            self._send_rows.append(row)
+            combo.currentIndexChanged.connect(lambda _, row=row: self._send_channel_changed(row))
+            check.toggled.connect(lambda _, row=row: self._send_reference_changed(row))
+            field.valueChanged.connect(lambda _, row=row: self._send_reference_changed(row))
+            remove.clicked.connect(lambda _, row=row: self.remove_send_output(row))
+        self._send_rows_key = key
+        self._update_send_channel_choices()
+
+    def _reserved_send_channels(self):
+        return {self.output_channel.currentData(),
+                self.loop_output.currentData() if self.loop_enabled.isChecked() else None,
+                self.monitor_left.currentData(), self.monitor_right.currentData()}
+
+    def _update_send_channel_choices(self):
+        for row in self._send_rows:
+            used = self._reserved_send_channels()
+            used.update(r["source"].get("channel") for r in self._send_rows if r is not row)
+            for index in range(row["channel"].count()):
+                channel = row["channel"].itemData(index)
+                row["channel"].model().item(index).setEnabled(channel is None or channel not in used)
+
+    def add_send_output(self):
+        if self.busy():
+            return
+        used = self._reserved_send_channels()
+        used.update(s.get("channel") for s in self._send_outputs)
+        numbers = [int(m[1]) for s in self._send_outputs if (m := re.fullmatch(r"Send (\d+)", s["name"]))]
+        number = max([1, *numbers]) + 1
+        channel = next((c for c, _ in self._send_channels() if c not in used), None)
+        self._send_outputs.append(dict(channel=channel, name=f"Send {number}", input_level_dbu=None))
+        self._refresh_send_rows()
+        self.save_audio()
+
+    def remove_send_output(self, row):
+        if self.busy():
+            return
+        self._send_outputs = [s for s in self._send_outputs if s is not row["source"]]
+        QTimer.singleShot(0, self._finish_send_removal)
+
+    def _finish_send_removal(self):
+        self._refresh_send_rows()
+        self.save_audio()
+
+    def _send_channel_changed(self, row):
+        channel = row["channel"].currentData()
+        used = self._reserved_send_channels()
+        used.update(r["source"].get("channel") for r in self._send_rows if r is not row)
+        if channel is not None and channel in used:
+            with QSignalBlocker(row["channel"]):
+                row["channel"].setCurrentIndex(max(0, row["channel"].findData(row["source"].get("channel"))))
+            return
+        row["source"]["channel"] = channel
+        self._update_send_channel_choices()
+        self.save_audio()
+
+    def _send_reference_changed(self, row):
+        source = row["source"]
+        source["calibration_value_dbu"] = row["field"].value()
+        source["input_level_dbu"] = row["field"].value() if row["check"].isChecked() else None
+        level = self.capture_level.level()
+        if level is not None and source["input_level_dbu"] is not None:
+            source["dbu_reference"] = (level, source["input_level_dbu"])
+        self.save_calibration()
+        self._sync_settings_audio()
+
+    def _scale_send_references(self, level):
+        if level is None:
+            return
+        for row in self._send_rows:
+            source = row["source"]
+            reference = source.get("dbu_reference")
+            if reference is None or not row["check"].isChecked():
+                continue
+            measured_level, dbu = reference
+            with QSignalBlocker(row["field"]):
+                row["field"].setValue(dbu + level - measured_level)
+            source["input_level_dbu"] = source["calibration_value_dbu"] = row["field"].value()
+
+    def _effective_send_outputs(self):
+        main = self.input_dbu.value() if self.input_calibration.isChecked() else None
+        return [dict(source, level_offset_db=(main - source["input_level_dbu"]
+                     if main is not None and source.get("input_level_dbu") is not None else 0.0))
+                for source in self._send_outputs]
+
+    def _apply_selected_send_calibration(self, channel, value, volts):
+        if channel == self.output_channel.currentData():
+            self._apply_send_calibration(value, volts)
+            return
+        row = next((r for r in self._send_rows if r["source"].get("channel") == channel), None)
+        if row is not None:
+            row["source"]["voltage_reference"] = (self.capture_level.level(), volts)
+            with QSignalBlocker(row["field"]), QSignalBlocker(row["check"]):
+                row["field"].setValue(value)
+                row["check"].setChecked(True)
+            self._send_reference_changed(row)

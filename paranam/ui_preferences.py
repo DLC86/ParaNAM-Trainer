@@ -123,6 +123,7 @@ class UIPreferences:
             }
             routes[self.audio_device_identity(info)].update(
                 capture_inputs=self._capture_inputs,
+                send_outputs=self._send_outputs,
                 calibration={key: value for key, value in setup.items()
                              if key not in ("audio", "audio_disabled", "playback_blocksize")},
                 loopback_enabled=self.loop_enabled.isChecked(),
@@ -268,6 +269,7 @@ class UIPreferences:
         try:
             audio = AudioSettingsModel(**setup["audio"])
             self._capture_inputs = [s.model_dump() for s in audio.capture_inputs]
+            self._send_outputs = [s.model_dump() for s in audio.send_outputs]
             self.monitor_return.setChecked(audio.monitor_return_enabled)
             self.verify_asio_timing.setChecked(audio.verify_asio_timing)
             matched = False
@@ -302,6 +304,7 @@ class UIPreferences:
                 if index >= 0:
                     field.setCurrentIndex(index)
             self._capture_inputs = [s.model_dump() for s in audio.capture_inputs]
+            self._send_outputs = [s.model_dump() for s in audio.send_outputs]
             self.loop_enabled.setChecked(audio.loopback_enabled)
             self.capture_level.set_level(setup.get("capture_level_dbfs", 0))
             for check, field, key in (
@@ -327,5 +330,6 @@ class UIPreferences:
         self.settings.setValue("last_audio_setup", json.dumps(setup))
         self._diagram()
         self._refresh_return_rows()
+        self._refresh_send_rows()
         self._refresh_input_meters()
         self.remember_setup()

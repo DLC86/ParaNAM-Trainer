@@ -244,6 +244,7 @@ class ToneWorker(QThread):
 class LevelCalibrationDialog(QDialog):
     level_changed = Signal(object)
     send_calibrated = Signal(float)
+    send_output_calibrated = Signal(int, float)
     return_calibrated = Signal(float)
     instrument_calibrated = Signal(float)
     measurement_calibrated = Signal(str, int, float)
@@ -264,6 +265,7 @@ class LevelCalibrationDialog(QDialog):
         recorder=None,
         rate=48000,
         additional_inputs=(),
+        additional_outputs=(),
     ):
         super().__init__(parent)
         self.setWindowTitle("Send, return and instrument level calibration")
@@ -298,6 +300,17 @@ class LevelCalibrationDialog(QDialog):
         intro.setWordWrap(True)
         layout.addWidget(intro)
         form = QFormLayout()
+        self.measure_send = QComboBox()
+        self.measure_send.addItem(f"Send 1 (Main): {output_name}", output_channel)
+        self.measure_send.setItemData(0, "Send 1", Qt.ItemDataRole.UserRole + 1)
+        self._send_voltages = {output_channel: send_voltage_reference}
+        for source in additional_outputs:
+            if source.get("channel") is None:
+                continue
+            self.measure_send.addItem(f"{source['name']} · output {source['channel']}", source["channel"])
+            self.measure_send.setItemData(self.measure_send.count() - 1, source["name"], Qt.ItemDataRole.UserRole + 1)
+            self._send_voltages[source["channel"]] = source.get("voltage_reference")
+        form.addRow("Send output", self.measure_send)
         self.frequency = QDoubleSpinBox()
         self.frequency.setRange(20, 20000)
         self.frequency.setDecimals(1)
@@ -322,7 +335,7 @@ class LevelCalibrationDialog(QDialog):
         row.addWidget(self.start)
         row.addWidget(self.stop)
         layout.addLayout(row)
-        self.use_send = QPushButton("Apply send calibration")
+        self.use_send = QPushButton("Apply Send 1 calibration")
         self.use_send.clicked.connect(self.apply_send)
         layout.addWidget(self.use_send)
         instruction = QLabel(
@@ -376,6 +389,18 @@ class LevelCalibrationDialog(QDialog):
         self.volts.valueChanged.connect(self.invalidate_voltage)
         self.direct.toggled.connect(self.update_return)
         self.measure_input.currentIndexChanged.connect(self.change_measurement_input)
+        self.measure_send.currentIndexChanged.connect(self.change_send_output)
+
+    def change_send_output(self, *_):
+        self.send_measurement = self.last_measurement = None
+        self.direct.setChecked(False)
+        self.send_voltage_reference = self._send_voltages.get(self.measure_send.currentData())
+        with QSignalBlocker(self.volts):
+            self.volts.setValue(voltage_at_output(self.send_voltage_reference, self.level.level()) or 0.0)
+        name = self.measure_send.currentData(Qt.ItemDataRole.UserRole + 1)
+        self.use_send.setText(f"Apply {name} calibration")
+        self.status.clear()
+        self.update_return()
 
     def change_measurement_input(self, *_):
         self.last_measurement = None
@@ -400,6 +425,7 @@ class LevelCalibrationDialog(QDialog):
     def invalidate_voltage(self, *_):
         self.send_measurement = None
         self.send_voltage_reference = None
+        self._send_voltages[self.measure_send.currentData()] = None
         self.update_return()
 
     def start_tone(self):
@@ -417,7 +443,7 @@ class LevelCalibrationDialog(QDialog):
             self.worker = ToneWorker(
                 self.device,
                 self.measure_input.currentData(),
-                self.channels[1],
+                self.measure_send.currentData(),
                 self.blocksize,
                 self.frequency.value(),
                 level,
@@ -431,6 +457,7 @@ class LevelCalibrationDialog(QDialog):
             self.start.setEnabled(False)
             self.stop.setEnabled(True)
             self.measure_input.setEnabled(False)
+            self.measure_send.setEnabled(False)
             self.meter.setText("Starting sine…")
             self.worker.start()
         except ValueError as error:
@@ -450,6 +477,7 @@ class LevelCalibrationDialog(QDialog):
         self.start.setEnabled(True)
         self.stop.setEnabled(False)
         self.measure_input.setEnabled(True)
+        self.measure_send.setEnabled(True)
         self.meter.setText("Sine stopped.")
         self.update_return()
         if self._closing:
@@ -482,9 +510,14 @@ class LevelCalibrationDialog(QDialog):
             self.send_measurement = (dbu, self.frequency.value(), level)
             self.send_voltage_reference = (level, self.volts.value())
             self.last_measurement = None
-            self.send_calibrated.emit(dbu)
+            channel = self.measure_send.currentData()
+            self._send_voltages[channel] = self.send_voltage_reference
+            self.send_output_calibrated.emit(channel, dbu)
+            if channel == self.channels[1]:
+                self.send_calibrated.emit(dbu)
+            name = self.measure_send.currentData(Qt.ItemDataRole.UserRole + 1)
             self.status.setText(
-                f"Send calibrated: {dbu:.3f} dBu at this capture output setting."
+                f"{name} calibrated: {dbu:.3f} dBu at this capture output setting."
             )
             self.update_return()
         except ValueError as error:

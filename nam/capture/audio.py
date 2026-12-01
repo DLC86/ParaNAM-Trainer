@@ -498,6 +498,7 @@ class PlaybackRecorder(_Protocol):
         output_device: _Optional[int] = None,
         input_device: _Optional[int] = None,
         output_channel: int = 1,
+        send_outputs=(),
         input_channel: int = 1,
         input_channels: _Optional[tuple[int, ...]] = None,
         loopback_output_channel: _Optional[int] = None,
@@ -605,11 +606,11 @@ class SounddeviceRecorder:
             self._persistent_host = host_api
         self._asio.reserve(on_error, **settings)
 
-    def set_idle_callback(self, callback, *, amplitude=None, meter=None, input_meter=None):
+    def set_idle_callback(self, callback, *, amplitude=None, meter=None, input_meter=None, output_meter=None):
         if self._asio is not None:
             self._asio.idle_callback = callback
             self._asio.native_idle = (
-                (amplitude, meter, input_meter) if amplitude is not None and meter is not None else None
+                (amplitude, meter, input_meter, output_meter) if amplitude is not None and meter is not None else None
             )
 
     def set_calibration(self, worker):
@@ -629,6 +630,7 @@ class SounddeviceRecorder:
         output_device: _Optional[int] = None,
         input_device: _Optional[int] = None,
         output_channel: int = 1,
+        send_outputs=(),
         input_channel: int = 1,
         input_channels: _Optional[tuple[int, ...]] = None,
         loopback_output_channel: _Optional[int] = None,
@@ -652,6 +654,10 @@ class SounddeviceRecorder:
                 "Select a Send output and Return input before capturing audio."
             )
         playback = _np.asarray(playback, dtype=_np.float32)
+        from ._send_outputs import send_output_gains
+        sends = send_output_gains(send_outputs, main_channel=output_channel,
+                                  loopback_channel=loopback_output_channel,
+                                  peak=float(_np.max(_np.abs(playback))) if playback.size else 0.0)
         use_verified_loopback = (
             verify_asio_timing
             and loopback_playback is not None
@@ -675,6 +681,7 @@ class SounddeviceRecorder:
                 input_channel=input_channel,
                 **({"input_channels": input_channels} if input_channels is not None else {}),
                 output_channel=output_channel,
+                **({"send_outputs": send_outputs} if send_outputs else {}),
                 loopback_input_channel=loopback_input_channel,
                 loopback_output_channel=loopback_output_channel,
                 loopback_playback=loopback_playback,
@@ -738,7 +745,7 @@ class SounddeviceRecorder:
                 )
             if any(not 1 <= channel <= output_channels for channel in monitors):
                 raise AudioDeviceError("Monitor output is outside the device's channel range.")
-            reserved = {output_channel}
+            reserved = {output_channel, *(channel for channel, _ in sends)}
             if use_loopback:
                 reserved.add(loopback_output_channel)
             if len(set(monitors)) != len(monitors) or any(
@@ -771,6 +778,10 @@ class SounddeviceRecorder:
 
         playback_frame = _np.zeros((len(playback), output_channels), dtype=_np.float32)
         playback_frame[:, output_channel - 1] = playback
+        sends = send_output_gains(send_outputs, main_channel=output_channel,
+                                  loopback_channel=loopback_output_channel, maximum=output_channels)
+        for channel, gain in sends:
+            playback_frame[:, channel - 1] = playback * gain
         if use_loopback:
             playback_frame[:, loopback_output_channel - 1] = loopback_playback
 

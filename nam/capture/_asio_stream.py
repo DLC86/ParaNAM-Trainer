@@ -305,6 +305,8 @@ class AsioRecorder:
                                         meter(*levels)
                                         if input_meter and input_meter[0] is not None:
                                             input_meter[0](self.native.input_levels())
+                                        if len(input_meter) > 1 and input_meter[1] is not None:
+                                            input_meter[1](self.native.output_levels())
                                     except RuntimeError:
                                         # The Qt receiver can be destroyed while leaving Settings.
                                         if self.native_idle is idle:
@@ -378,6 +380,7 @@ class AsioRecorder:
             "input_channel",
             "input_channels",
             "output_channel",
+            "send_outputs",
             "loopback_input_channel",
             "loopback_output_channel",
             "monitor_return_enabled",
@@ -409,6 +412,10 @@ class AsioRecorder:
             value = settings.get(name)
             if value is not None and not 1 <= value <= maximum:
                 raise AudioDeviceError(f"{name} is outside the device's channel range.")
+        from ._send_outputs import send_output_gains
+        sends = send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
+                                  loopback_channel=settings.get("loopback_output_channel"), maximum=outs)
+        configured["send_gains"] = sends
         selected = settings.get("input_channels")
         if selected is not None and (
             not selected or len(set(selected)) != len(selected)
@@ -430,7 +437,7 @@ class AsioRecorder:
                     "Select at least one Monitor output in Audio settings to monitor Return."
                 )
             if len(set(monitors)) != len(monitors) or any(
-                channel in (settings.get("output_channel"), settings.get("loopback_output_channel"))
+                channel in {settings.get("output_channel"), settings.get("loopback_output_channel"), *(c for c, _ in sends)}
                 for channel in monitors
             ):
                 raise AudioDeviceError(
@@ -530,6 +537,8 @@ class AsioRecorder:
             n = min(frames, len(job.main) - start)
             stop = start + n
             outgoing[:n, self.settings["output_channel"] - 1] = job.main[start:stop]
+            for channel, gain in self.settings.get("send_gains", ()):
+                outgoing[:n, channel - 1] = job.main[start:stop] * gain
             monitoring = self.settings["monitor_return_enabled"]
             if callable(monitoring):
                 monitoring = monitoring()
@@ -571,6 +580,11 @@ class AsioRecorder:
     ):
         if cancel is not None and cancel():
             raise CaptureCancelled()
+        from ._send_outputs import send_output_gains
+        settings = getattr(self, "settings", None) or {}
+        send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
+                          loopback_channel=settings.get("loopback_output_channel"),
+                          peak=float(np.max(np.abs(main))) if len(main) else 0.0)
         if getattr(self, "native", None) is not None:
             return self._exchange_native(main, loop, cancel, progress, meter, timestamp_jumps)
         settings = getattr(self, "settings", None) or {}
@@ -786,6 +800,9 @@ class AsioRecorder:
         loop = settings["loopback_playback"]
         if main.ndim != 1 or not len(main):
             raise AudioDeviceError("Playback must be non-empty mono audio.")
+        from ._send_outputs import send_output_gains
+        send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
+                          loopback_channel=settings.get("loopback_output_channel"), peak=float(np.max(np.abs(main))))
         verify_timing = loop is not None and settings.get("verify_asio_timing", True)
         if loop is not None:
             loop = np.asarray(loop, dtype=np.float32)

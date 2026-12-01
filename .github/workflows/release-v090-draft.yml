@@ -132,7 +132,7 @@ jobs:
           python tests/run_pytest_isolated.py tests/paranam/test_projects_metadata073.py -q -o addopts= --basetemp .test-temp
           python -m pytest -q -o addopts= --basetemp .test-temp tests/paranam/test_queue.py::test_delete_training_data_preserves_models_and_prunes_only_unused_audio tests/paranam/test_queue.py::test_clear_cache_removes_unused_retrain_and_removed_jobs
       - name: Verify simultaneous capture and input selector UI
-        run: python -m pytest tests/paranam/test_multi_input_capture.py tests/paranam/test_interface_calibration.py tests/paranam/test_input_calibration.py tests/paranam/test_settings_audio.py tests/paranam/test_hypernetwork_trunk.py -q -o addopts= --basetemp .test-temp-multi
+        run: python -m pytest tests/paranam/test_multi_input_capture.py tests/paranam/test_additional_sends.py tests/paranam/test_interface_calibration.py tests/paranam/test_input_calibration.py tests/paranam/test_settings_audio.py tests/paranam/test_hypernetwork_trunk.py -q -o addopts= --basetemp .test-temp-multi
       - name: Freeze application and package installer
         run: python packaging/build.py --flavor ${{ matrix.flavor }}
       - name: Upload installer
@@ -184,7 +184,8 @@ jobs:
           )
           for package in "${packages[@]}"; do test -s "$package"; done
           if gh release view v0.9.0 --json isDraft,targetCommitish > existing.json; then
-            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha' existing.json
+            jq -e '.isDraft' existing.json
+            gh release edit v0.9.0 --target "$GITHUB_SHA" --notes-file docs/release-0.9.0.md
             gh release upload v0.9.0 "${packages[@]}" --clobber
           else
             gh release create v0.9.0 "${packages[@]}" --target "$GITHUB_SHA" --draft --prerelease --title "ParaNAM Trainer 0.9.0" --notes-file docs/release-0.9.0.md

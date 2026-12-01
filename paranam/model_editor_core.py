@@ -287,7 +287,7 @@ def write_model_file(source, destination, model):
     if destination.exists() and not destination.is_file():
         raise ValueError("Destination is not a regular file")
     # Preflight serialization/finite values before touching any file.
-    payload = json.dumps(model, ensure_ascii=False, allow_nan=False, indent=2)
+    payload = json.dumps(model, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{destination.name}.editor.", suffix=".tmp",
         dir=destination.parent,
@@ -295,7 +295,6 @@ def write_model_file(source, destination, model):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(payload)
-            output.write("\n")
             output.flush()
             os.fsync(output.fileno())
         if destination.is_file():

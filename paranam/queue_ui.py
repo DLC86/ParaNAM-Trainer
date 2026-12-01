@@ -683,7 +683,7 @@ class QueueActions:
         self.resume_button.setText("Retry" if not multiple and state == "failed" else "Resume")
         self.resume_button.setEnabled(resumable)
         self.retrain_button.setEnabled(
-            not multiple and state in FINISHED and not running and not active and not preparing
+            not multiple and state in FINISHED | {"queued", "starting", "running"} and not active and not preparing
         )
         self.resume_batch_size.setEnabled(not multiple and resumable)
         self.resume_device.setEnabled(not multiple and resumable)
@@ -697,6 +697,13 @@ class QueueActions:
         self.capture_round_button.setEnabled(capture_round and not active)
         self.capture_round_button.setVisible(capture_round)
         self.models_button.setEnabled(not multiple and bool(entry))
+        if multiple and not getattr(self, "_queue_height_frozen", False):
+            self.queue_table.setFixedHeight(self.queue_table.height())
+            self._queue_height_frozen = True
+        elif not multiple and getattr(self, "_queue_height_frozen", False):
+            self.queue_table.setMinimumHeight(100)
+            self.queue_table.setMaximumHeight(16777215)
+            self._queue_height_frozen = False
         for widget in (
             self.training_status, *self.queue_metric_cards, self.train_progress,
             self.training_tabs,

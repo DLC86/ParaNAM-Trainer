@@ -43,6 +43,8 @@ def capture_runtime():
         ("idle", None, (handle, integer, integer, integer, integer, ct.c_double)),
         ("idle_levels", None, (handle, ct.c_float, ct.POINTER(ct.c_float))),
         ("input_levels", None, (handle, ct.POINTER(ct.c_float), integer)),
+        ("output_levels", None, (handle, ct.POINTER(ct.c_float), integer)),
+        ("send_outputs", None, (handle, ct.POINTER(ct.c_float), integer)),
         ("tone", ct.c_uint, (handle, integer, integer, ct.c_float, ct.c_float, ct.c_float)),
         ("tone_read", count, (handle, ct.c_uint, ct.POINTER(ct.c_float), count,
                               ct.POINTER(integer), ct.POINTER(integer))),
@@ -82,6 +84,7 @@ class NativeDuplex:
         self._block = ct.c_ulong()
         self._peaks = (ct.c_float * 4)()
         self._input_peaks = (ct.c_float * ins)()
+        self._output_peaks = (ct.c_float * outs)()
         self._tone_key = None
         self._tone_generation = 0
         self._tone_samples = np.empty(65536, dtype=np.float32)
@@ -118,6 +121,16 @@ class NativeDuplex:
         )
         phase_step = math.tau * TEST_CONNECTION_HZ / settings["sample_rate"]
         self.runtime.pn_capture_idle(self.handle, *channels, phase_step)
+        from ._send_outputs import send_output_gains
+        gains = (ct.c_float * len(self._output_peaks))()
+        for channel, gain in send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
+                                               loopback_channel=settings.get("loopback_output_channel"), maximum=len(gains)):
+            gains[channel - 1] = gain
+        self.runtime.pn_capture_send_outputs(self.handle, gains, len(gains))
+
+    def output_levels(self):
+        self.runtime.pn_capture_output_levels(self.handle, self._output_peaks, len(self._output_peaks))
+        return {channel + 1: float(value) for channel, value in enumerate(self._output_peaks)}
 
     def idle_levels(self, amplitude):
         self.runtime.pn_capture_idle_levels(self.handle, amplitude, self._peaks)

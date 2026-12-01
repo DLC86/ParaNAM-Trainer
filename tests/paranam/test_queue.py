@@ -207,8 +207,29 @@ def test_retrain_restores_original_job_plan_into_independent_editable_copy(
     assert (job / "spec.json").read_bytes() == spec_before
     assert workspace.project.user_metadata == {"modeled_by": "Later project edits"}
     assert queue.get(entry["id"])["state"] == "completed"
-    with pytest.raises(ValueError, match="queued"):
-        queue.retrain(new["id"])
+    another = queue.retrain(new["id"])
+    assert another.directory != editable.directory
+    assert queue.get(new["id"])["state"] == "queued"
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_retrain_queued_or_running_job_keeps_original_instance(window, workspace, state, monkeypatch):
+    small_ready(workspace)
+    queue = window.queue_controller.store
+    entry = queue.add(workspace)
+    queue.update(entry["id"], state=state)
+    original_spec = (Path(entry["job"]) / "spec.json").read_bytes()
+    window._attach(workspace)
+    window.selected_job_id = entry["id"]
+    window.navigate(4)
+    window.refresh_training()
+    assert window.retrain_button.isEnabled()
+    window.retrain_button.click()
+    assert window.pages.currentIndex() == 3
+    assert window.workspace.directory != workspace.directory
+    assert window.workspace.training_ready()
+    assert queue.get(entry["id"])["state"] == state
+    assert (Path(entry["job"]) / "spec.json").read_bytes() == original_spec
 
 
 def test_retrain_uses_original_captures_after_source_plan_changes(
@@ -637,7 +658,7 @@ def _queue_entries(window, tmp_path, states):
     return entries
 
 
-def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypatch, request):
+def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypatch, request, qapp):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     import paranam.queue_ui as ui
@@ -661,8 +682,12 @@ def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypat
                          table.visualItemRect(table.item(row, 0)).center())
 
     click(0)
+    qapp.processEvents()
+    original_height = table.height()
     assert window.export_best_button.isEnabled()
     click(2, Qt.KeyboardModifier.ShiftModifier)
+    qapp.processEvents()
+    assert table.height() == original_height
     assert window._selected_queue_ids() == ("0", "1", "2")
     click(4, Qt.KeyboardModifier.ControlModifier)
     assert window._selected_queue_ids() == ("0", "1", "2", "4")

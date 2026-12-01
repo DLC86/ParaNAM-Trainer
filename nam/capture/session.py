@@ -747,6 +747,7 @@ class CaptureSession:
     def _monitor_settings(self):
         audio = self.project.audio
         reserved = {None, audio.output_channel}
+        reserved.update(s.channel for s in audio.send_outputs)
         if audio.loopback_enabled:
             reserved.add(audio.loopback_output_channel)
         left = audio.monitor_output_left
@@ -770,6 +771,7 @@ class CaptureSession:
             sample_rate=self.project.sample_rate or 48000,
             input_channel=audio.input_channel,
             output_channel=audio.output_channel,
+            **({"send_outputs": [s.model_dump() for s in audio.send_outputs]} if audio.send_outputs else {}),
             loopback_input_channel=(
                 audio.loopback_input_channel if audio.loopback_enabled else None
             ),
@@ -881,6 +883,7 @@ class CaptureSession:
             playback,
             sample_rate,
             output_channel=audio.output_channel,
+            **({"send_outputs": [s.model_dump() for s in audio.send_outputs]} if audio.send_outputs else {}),
             input_channel=channel,
             **({"input_channels": batch["channels"]} if batch is not None else {}),
             loopback_output_channel=(

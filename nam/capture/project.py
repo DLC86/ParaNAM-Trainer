@@ -157,8 +157,11 @@ def atomic_write_json(path: _Path, payload: _Any) -> None:
     backup_tmp = None
     try:
         with _os.fdopen(fd, "w", encoding="utf-8") as fp:
-            _json.dump(payload, fp, indent=4)
-            fp.write("\n")
+            if path.suffix.lower() in (".nam", ".pnam"):
+                _json.dump(payload, fp, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+            else:
+                _json.dump(payload, fp, indent=4)
+                fp.write("\n")
             fp.flush()
             if not live_progress:
                 _os.fsync(fp.fileno())
@@ -275,6 +278,16 @@ class CaptureInputModel(_BaseModel):
         return self
 
 
+class SendOutputModel(_BaseModel):
+    channel: _Optional[int] = _Field(default=None, ge=1, strict=True)
+    name: str = _Field(min_length=1)
+    input_level_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
+    calibration_value_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
+    dbu_reference: _Optional[tuple[float, float]] = None
+    voltage_reference: _Optional[tuple[float, float]] = None
+    level_offset_db: float = _Field(default=0.0, ge=-400, le=400, allow_inf_nan=False)
+
+
 class AudioSettingsModel(_BaseModel):
     """
     Devices are stored by name (not index): indices shift as devices come and go, so
@@ -288,6 +301,7 @@ class AudioSettingsModel(_BaseModel):
     output_channel: _Optional[int] = 1
     input_channel: _Optional[int] = 1
     capture_inputs: list[CaptureInputModel] = _Field(default_factory=list)
+    send_outputs: list[SendOutputModel] = _Field(default_factory=list)
     instrument_input_channel: _Optional[int] = None
     monitor_output_left: _Optional[int] = None
     monitor_output_right: _Optional[int] = None
@@ -342,6 +356,9 @@ class AudioSettingsModel(_BaseModel):
         if (len({s.channel for s in self.capture_inputs if s.channel is not None}) != sum(s.channel is not None for s in self.capture_inputs)
                 or len({s.name.casefold() for s in self.capture_inputs}) != len(self.capture_inputs)):
             raise ValueError("Use distinct capture input channels and names")
+        channels = [s.channel for s in self.send_outputs if s.channel is not None]
+        if len(set(channels)) != len(channels) or len({s.name.casefold() for s in self.send_outputs}) != len(self.send_outputs):
+            raise ValueError("Use distinct send output channels and names")
         return self
 
     def stream_fingerprint(self) -> str:
@@ -355,6 +372,8 @@ class AudioSettingsModel(_BaseModel):
             f"|in{self.input_channel}|out{self.output_channel}"
             f"|lb{self.loopback_input_channel}>{self.loopback_output_channel}"
             f"|bs{self.blocksize}|lat{self.latency}"
+            + ("|sends" + ",".join(f"{s.channel}@{s.level_offset_db:.6g}" for s in self.send_outputs if s.channel is not None)
+               if any(s.channel is not None for s in self.send_outputs) else "")
         )
 
     @property

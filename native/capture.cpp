@@ -35,11 +35,13 @@ struct ToneSample { float value; unsigned generation; };
 struct Capture {
     Capture(int inputs, int outputs, unsigned long block)
         : inputs(inputs), outputs(outputs), block(block),
-          input_peaks(new std::atomic<float>[inputs]{}) {}
+          input_peaks(new std::atomic<float>[inputs]{}),
+          output_peaks(new std::atomic<float>[outputs]{}),
+          send_gains(new std::atomic<float>[outputs]{}) {}
 
     const int inputs, outputs;
     const unsigned long block;
-    std::unique_ptr<std::atomic<float>[]> input_peaks;
+    std::unique_ptr<std::atomic<float>[]> input_peaks, output_peaks, send_gains;
     std::atomic<int> state{idle};
     std::atomic<std::size_t> position{0};
     std::atomic<unsigned long> last_block{0};
@@ -144,11 +146,18 @@ void process_idle(Capture& capture, const float* input, float* output, unsigned 
         peak(capture.input_peaks[channel], maximum);
     }
     float values[4]{};
+    const float* first_output = output;
     for (unsigned long frame = 0; frame < frames; ++frame) {
         if (amplitude != 0) {
             float sample = float(amplitude * std::sin(capture.test_phase));
             capture.test_phase += phase_step;
             if (capture.test_phase >= tau) capture.test_phase -= tau;
+            for (int channel = 0; channel < capture.outputs; ++channel) {
+                const float gain = capture.send_gains[channel].load(std::memory_order_relaxed);
+                if (gain != 0) {
+                    output[channel] = sample * gain;
+                }
+            }
             for (int i = 2; i < 4; ++i) {
                 if (channels[i] >= 0) {
                     output[channels[i]] = sample;
@@ -162,6 +171,13 @@ void process_idle(Capture& capture, const float* input, float* output, unsigned 
         output += capture.outputs;
     }
     for (int i = 0; i < 4; ++i) peak(capture.peaks[i], values[i]);
+    for (int channel = 0; channel < capture.outputs; ++channel) {
+        if (capture.send_gains[channel].load(std::memory_order_relaxed) == 0) continue;
+        float maximum = 0;
+        for (unsigned long frame = 0; frame < frames; ++frame)
+            maximum = std::max(maximum, std::abs(first_output[frame * capture.outputs + channel]));
+        peak(capture.output_peaks[channel], maximum);
+    }
 }
 }  // namespace
 
@@ -181,6 +197,16 @@ PN_EXPORT void pn_capture_idle(Capture* capture, int in, int loop_in, int out, i
 PN_EXPORT void pn_capture_idle_levels(Capture* capture, float amplitude, float* peaks) {
     capture->test_amplitude.store(amplitude, std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i) peaks[i] = capture->peaks[i].exchange(0, std::memory_order_relaxed);
+}
+
+PN_EXPORT void pn_capture_send_outputs(Capture* c, const float* gains, int count) {
+    for (int channel = 0; channel < c->outputs; ++channel)
+        c->send_gains[channel].store(channel < count ? gains[channel] : 0, std::memory_order_relaxed);
+}
+
+PN_EXPORT void pn_capture_output_levels(Capture* c, float* levels, int count) {
+    for (int channel = 0; channel < std::min(count, c->outputs); ++channel)
+        levels[channel] = c->output_peaks[channel].exchange(0, std::memory_order_relaxed);
 }
 
 PN_EXPORT void pn_capture_input_levels(Capture* c, float* levels, int count) {
@@ -316,6 +342,10 @@ PN_EXPORT int pn_capture_callback(
         for (int channel = 0; channel < capture.extra_count; ++channel)
             capture.extra[frame * capture.extra_count + channel] = input[capture.extra_channels[channel]];
         output[capture.out] = capture.send[frame];
+        for (int channel = 0; channel < capture.outputs; ++channel) {
+            const float gain = capture.send_gains[channel].load(std::memory_order_relaxed);
+            if (gain != 0) output[channel] = capture.send[frame] * gain;
+        }
         if (capture.pilot) {
             capture.loopback[frame] = input[capture.loop_in];
             output[capture.loop_out] = capture.pilot[frame];

@@ -111,8 +111,8 @@ def test_inline_returns_and_optional_calibration_persist_without_dialog(window, 
     from PySide6.QtWidgets import QLabel
     assert isinstance(row["name"], QLabel)
     assert window._audio_routing_form.labelForField(window.input_channel).text() == "Return 1 (Main)"
-    assert window._audio_routing_form.getWidgetPosition(row["name"])[0] == 3
-    assert window._return_calibration_form.getWidgetPosition(row["check"])[0] == 2
+    assert window._audio_routing_form.getWidgetPosition(row["name"])[0] == 1
+    assert window._return_calibration_form.getWidgetPosition(row["check"])[0] == 1
     assert not row["check"].isChecked()
     row["field"].setValue(17)
     assert window.audio_settings().capture_inputs[0].output_level_dbu is None

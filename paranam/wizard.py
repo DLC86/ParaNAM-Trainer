@@ -61,7 +61,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 
-from nam.capture.audio import SounddeviceRecorder, list_devices
+from nam.capture.audio import AudioDeviceError, SounddeviceRecorder, list_devices
 from nam.capture.export import update_data_json
 from nam.capture.gui.workers import CancelToken, SessionWorker
 from nam.capture.params import (
@@ -91,6 +91,7 @@ from . import __version__
 from .audio_devices import capabilities
 from .calibration import OutputLevelEdit, LevelCalibrationDialog, gain_from_dbfs
 from .return_inputs_ui import ReturnInputsActions
+from .send_outputs_ui import SendOutputsActions
 from .signals import asset_path
 from .queue_ui import QueueActions
 from .play_ui import PlayActions, HorizontalLevelMeter
@@ -148,6 +149,7 @@ def duration(seconds):
 class WizardWindow(
     UIPreferences,
     ReturnInputsActions,
+    SendOutputsActions,
     QueueActions,
     PlayActions,
     EditorActions,
@@ -694,7 +696,16 @@ class WizardWindow(
             spin.setCurrentIndex(spin.findData(1))
         self.loop_output.setCurrentIndex(self.loop_output.findData(2))
         self.loop_input.setCurrentIndex(self.loop_input.findData(2))
-        form.addRow("Send", self.output_channel)
+        box.addLayout(form)
+        form = QFormLayout()
+        self._send_routing_form = form
+        self._send_outputs, self._send_rows = [], []
+        self._send_rows_key = None
+        form.addRow("Send 1 (Main)", self.output_channel)
+        self.add_output_button = button("Add output", self.add_send_output)
+        form.addRow("", self.add_output_button)
+        box.addLayout(form)
+        form = QFormLayout()
         form.addRow("Return 1 (Main)", self.input_channel)
         self._audio_routing_form = form
         self._capture_inputs = []
@@ -707,26 +718,38 @@ class WizardWindow(
         ]
         for combo in (self.instrument_input, self.monitor_left, self.monitor_right):
             combo.addItem("None", None)
-        form.addRow("Instrument input", self.instrument_input)
-        form.addRow("Monitor out L", self.monitor_left)
-        form.addRow("Monitor out R", self.monitor_right)
+        box.addLayout(form)
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        grid.setHorizontalSpacing(20)
+        grid.addWidget(label("Instrument input"), 0, 0)
+        grid.addWidget(self.instrument_input, 0, 1)
+        grid.addWidget(label("Monitor out L"), 0, 2)
+        grid.addWidget(self.monitor_left, 0, 3)
+        grid.addWidget(label("Monitor out R"), 1, 2)
+        grid.addWidget(self.monitor_right, 1, 3)
         self.loop_enabled = QCheckBox(
             "Use a separate clean loopback for precise alignment"
         )
         self.loop_enabled.setChecked(True)
-        form.addRow(self.loop_enabled)
-        form.addRow("Loopback send", self.loop_output)
-        form.addRow("Loopback return", self.loop_input)
+        grid.addWidget(self.loop_enabled, 2, 0, 1, 2)
+        grid.addWidget(label("Loopback send"), 3, 0)
+        grid.addWidget(self.loop_output, 3, 1)
+        grid.addWidget(label("Loopback return"), 3, 2)
+        grid.addWidget(self.loop_input, 3, 3)
         self.buffer = QComboBox()
         self.buffer.addItem("Driver managed", 0)
-        form.addRow("Buffer size", self.buffer)
-        box.addLayout(form)
+        grid.addWidget(label("Buffer size"), 1, 0)
+        grid.addWidget(self.buffer, 1, 1)
+        self._additional_audio_grid = grid
+        box.addLayout(grid)
         row = QHBoxLayout()
         self.route_button = button("Test connection", self.test_route)
         self.route_button.setFixedSize(150, 40)
         self.route_button.setStyleSheet("QPushButton { min-width: 150px; max-width: 150px; min-height: 40px; max-height: 40px; padding: 0; }")
         self.route_status = label(
-            "Live input meters. Test connection sends white noise to Send and Loopback output.",
+            "Live input meters. Test connection sends a 1 kHz sine to all configured Sends and Loopback.",
             "muted",
         )
         row.addWidget(self.route_button)
@@ -744,7 +767,8 @@ class WizardWindow(
         for index, name in enumerate(
             ("send", "return", "loopback_send", "loopback_return")
         ):
-            title = label(name.replace("_", " ").title())
+            title = label({"send": "Send 1", "return": "Return 1"}.get(name, name.replace("_", " ").title()))
+            setattr(self, f"route_{name}_title", title)
             title.setAlignment(Qt.AlignmentFlag.AlignVCenter)
             meter = HorizontalLevelMeter()
             peak = label("−∞ dBFS")
@@ -767,11 +791,12 @@ class WizardWindow(
         layout.addWidget(self.audio_card)
         self.calibration_card, box = card("Level calibration · optional")
         self.input_calibration, self.output_calibration = QCheckBox(
-            "Send level at capture output setting"
+            "Send 1 level at capture output setting"
         ), QCheckBox("Return 1 level at 0 dBFS")
         self.input_dbu, self.output_dbu = QDoubleSpinBox(), QDoubleSpinBox()
-        form = QFormLayout()
-        self._return_calibration_form = form
+        send_form, return_form = QFormLayout(), QFormLayout()
+        self._send_calibration_form = send_form
+        self._return_calibration_form = return_form
         for checkbox, spin in (
             (self.input_calibration, self.input_dbu),
             (self.output_calibration, self.output_dbu),
@@ -780,14 +805,13 @@ class WizardWindow(
             spin.setDecimals(3)
             spin.setValue(12)
             spin.setSuffix(" dBu")
-            form.addRow(checkbox, spin)
+            (send_form if checkbox is self.input_calibration else return_form).addRow(checkbox, spin)
             save = (
                 self.save_send_calibration
                 if checkbox is self.input_calibration else self.save_calibration
             )
             checkbox.toggled.connect(save)
             spin.valueChanged.connect(save)
-        box.addLayout(form)
         self.capture_level = OutputLevelEdit(0.0)
         self.capture_level.setMaximumWidth(260)
         self.instrument_calibration = QCheckBox("Instrument input at 0 dBFS")
@@ -795,11 +819,23 @@ class WizardWindow(
         self.instrument_dbu.setRange(-200, 200)
         self.instrument_dbu.setDecimals(3)
         self.instrument_dbu.setSuffix(" dBu")
-        form.addRow(self.instrument_calibration, self.instrument_dbu)
+        top_left, top_right = QFormLayout(), QFormLayout()
+        top_left.addRow("Output level", self.capture_level)
+        top_right.addRow(self.instrument_calibration, self.instrument_dbu)
+        calibration_grid = QGridLayout()
+        calibration_grid.setColumnStretch(0, 1)
+        calibration_grid.setColumnStretch(1, 1)
+        calibration_grid.setHorizontalSpacing(24)
+        calibration_grid.addLayout(top_left, 0, 0)
+        calibration_grid.addLayout(top_right, 0, 1)
+        calibration_grid.setRowMinimumHeight(1, 18)
+        calibration_grid.addLayout(send_form, 2, 0, Qt.AlignmentFlag.AlignTop)
+        calibration_grid.addLayout(return_form, 2, 1, Qt.AlignmentFlag.AlignTop)
+        self._calibration_grid = calibration_grid
+        box.addLayout(calibration_grid)
         self.instrument_calibration.toggled.connect(self.save_instrument_calibration)
         self.instrument_dbu.valueChanged.connect(self.save_instrument_calibration)
         self.capture_level.valueChanged.connect(self.save_capture_level)
-        form.addRow("Output level", self.capture_level)
         box.addWidget(button("Calibrate send and return…", self.calibrate_levels))
         box.addWidget(
             label(
@@ -963,10 +999,10 @@ class WizardWindow(
         self.signal_mode.addItem("Standard — bundled TONE3000 sweep", "standard")
         self.signal_mode.addItem("TTS input v11 — bundled", "tts")
         self.signal_mode.addItem("Truncated (Phillip Self)", "trunc")
+        self.signal_mode.addItem("Faverooo CaptureStimulus (bundled)", "faverooo")
         self.signal_mode.addItem(
             "Custom — choose a training WAV from this computer", "custom"
         )
-        self.signal_mode.addItem("Faverooo CaptureStimulus (bundled)", "faverooo")
         signal_form.addRow("Training input", self.signal_mode)
         # A selectable single-line path avoids clipped word-wrapped labels
         # in macOS QFormLayout rows.
@@ -1125,7 +1161,6 @@ class WizardWindow(
         self.capture_order.setToolTip("Alternate uses normalized Gain/Drive and Volume/Master settings. It estimates levels, not valve temperature or wear.")
         self.capture_order.currentIndexChanged.connect(self._capture_order_changed)
         self.capture_order.setAccessibleName("Capture order")
-        options.addWidget(self.capture_order)
         options.addStretch(1)
         self.monitor_return = QCheckBox("Monitor Return")
         self.monitor_return.setToolTip("Send the live Return input to the selected Monitor outputs during capture.")
@@ -1194,7 +1229,10 @@ class WizardWindow(
             "Select a capture below. Set the real controls to match the diagram.",
             "muted",
         )
-        layout.addWidget(self.capture_status)
+        capture_heading = QHBoxLayout()
+        capture_heading.addWidget(self.capture_status, 1)
+        capture_heading.addWidget(self.capture_order, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(capture_heading)
         self.mark_mute_button = button(
             "Mark as mute", lambda: self.classify_selected_capture("mute")
         )
@@ -1562,6 +1600,7 @@ class WizardWindow(
         ):
             field = QSpinBox()
             field.setRange(lower, upper)
+            field.setMinimumWidth(120)
             field.setValue(value)
             field.setToolTip(hint)
             self.advanced_fields[key] = field
@@ -2432,6 +2471,7 @@ class WizardWindow(
         self._play_model_options_loaded = False
         self._populate_audio_controls(info)
         self._refresh_return_rows()
+        self._refresh_send_rows()
         self.restore_interface_calibration(info)
         self.save_audio()
         self.asio_settings_button.setVisible(info is not None and info.host_api == "ASIO")
@@ -2450,6 +2490,7 @@ class WizardWindow(
             remembered = self.remembered_audio_route(info)
             if not same_device:
                 self._capture_inputs = remembered.get("capture_inputs", [])
+                self._send_outputs = remembered.get("send_outputs", [])
             previous_buffer = remembered.get(
                 "blocksize", self.buffer.currentData() if same_device else None
             )
@@ -2514,6 +2555,7 @@ class WizardWindow(
             output_device=info.name if info else None,
             input_channel=self.input_channel.currentData(),
             capture_inputs=self._capture_inputs,
+            send_outputs=self._effective_send_outputs(),
             instrument_input_channel=self.instrument_input.currentData(),
             monitor_output_left=self.monitor_left.currentData(),
             monitor_output_right=self.monitor_right.currentData(),
@@ -2565,6 +2607,7 @@ class WizardWindow(
             return
         self._diagram()
         self._update_return_channel_choices()
+        self._update_send_channel_choices()
         self._refresh_input_meters()
         self.remember_setup()
         self._refresh_play_calibration()
@@ -2588,6 +2631,7 @@ class WizardWindow(
             if level is not None and self.input_calibration.isChecked():
                 self._send_dbu_reference = (level, self.input_dbu.value())
             self.save_calibration()
+            self._sync_settings_audio()
         except ValueError as error:
             self.notify_error(error)
 
@@ -2611,12 +2655,15 @@ class WizardWindow(
                     measured_level, dbu = reference
                     with QSignalBlocker(self.input_dbu):
                         self.input_dbu.setValue(dbu + (level - measured_level))
+            self._scale_send_references(level)
             self.remember_setup()
             self._refresh_play_calibration()
             worker = getattr(self, "settings_audio_worker", None)
             if worker is not None:
+                worker.audio = self.audio_settings()
                 worker.set_test_signal(worker.test_signal[0], level)
-        except ValueError as error:
+        except (ValueError, AudioDeviceError) as error:
+            self._stop_settings_audio()
             self.notify_error(error)
 
     def _set_capture_level(self, level):
@@ -2671,14 +2718,15 @@ class WizardWindow(
                 ),
                 instrument_channel=self.instrument_input.currentData(),
                 instrument_name=self.instrument_input.currentText(),
+                additional_outputs=[dict(s) for s in self._send_outputs],
                 additional_inputs=[dict(s) for s in self._capture_inputs if s.get("channel") is not None],
                 send_voltage_reference=self._send_voltage_reference,
                 recorder=self._capture_recorder,
                 rate=(self.workspace.project.sample_rate if self.workspace else None) or 48000,
             )
             dialog.level_changed.connect(self._set_capture_level)
-            dialog.send_calibrated.connect(
-                lambda value: self._apply_send_calibration(value, dialog.volts.value())
+            dialog.send_output_calibrated.connect(
+                lambda channel, value: self._apply_selected_send_calibration(channel, value, dialog.volts.value())
             )
             dialog.measurement_calibrated.connect(self._apply_measurement_calibration)
             dialog.exec()
@@ -2841,25 +2889,56 @@ class WizardWindow(
     def _refresh_input_meters(self):
         primary = self.input_channel.currentData()
         loopback = self.loop_input.currentData() if self.loop_enabled.isChecked() else None
-        channels = tuple((s["channel"], s["name"]) for s in self._capture_inputs
-                         if s.get("channel") is not None and s["channel"] not in (primary, loopback)) if self.device.currentData() else ()
-        if channels == self._extra_input_meter_key:
+        inputs = tuple((s["channel"], s["name"]) for s in self._capture_inputs
+                       if s.get("channel") is not None and s["channel"] not in (primary, loopback)) if self.device.currentData() else ()
+        outputs = tuple((s["channel"], s["name"]) for s in self._send_outputs
+                        if s.get("channel") is not None) if self.device.currentData() else ()
+        key = (inputs, outputs)
+        if key == self._extra_input_meter_key:
             return
-        self._extra_input_meter_key = channels
+        self._extra_input_meter_key = key
         for widget in self._extra_input_meter_widgets:
             self._route_meter_grid.removeWidget(widget)
             widget.hide()
             widget.deleteLater()
         self._extra_input_meter_widgets = []
-        self._extra_input_meters = {}
-        for row, (channel, name) in enumerate(channels, 4):
-            caption, meter, peak = label(f"Input {channel} · {name}"), HorizontalLevelMeter(), label("−∞ dBFS")
-            peak.setAlignment(Qt.AlignmentFlag.AlignRight)
-            peak.setMinimumWidth(82)
-            for column, widget in enumerate((caption, meter, peak)):
+        self._extra_input_meters, self._extra_output_meters = {}, {}
+        row = 0
+
+        def primary_row(name):
+            nonlocal row
+            widgets = (getattr(self, f"route_{name}_title"), getattr(self, f"route_{name}_meter"), getattr(self, f"route_{name}_peak"))
+            for widget in widgets:
+                self._route_meter_grid.removeWidget(widget)
+            for column, widget in enumerate(widgets):
                 self._route_meter_grid.addWidget(widget, row, column)
-                self._extra_input_meter_widgets.append(widget)
-            self._extra_input_meters[channel] = meter, peak
+            row += 1
+
+        def extra_rows(channels, destination):
+            nonlocal row
+            for channel, name in channels:
+                widgets = (label(name), HorizontalLevelMeter(), label("−∞ dBFS"))
+                widgets[2].setAlignment(Qt.AlignmentFlag.AlignRight)
+                widgets[2].setMinimumWidth(82)
+                for column, widget in enumerate(widgets):
+                    self._route_meter_grid.addWidget(widget, row, column)
+                    self._extra_input_meter_widgets.append(widget)
+                destination[channel] = widgets[1:]
+                row += 1
+
+        primary_row("send")
+        extra_rows(outputs, self._extra_output_meters)
+        primary_row("return")
+        extra_rows(inputs, self._extra_input_meters)
+        primary_row("loopback_send")
+        primary_row("loopback_return")
+
+    def _output_route_metered(self, values):
+        import math
+        for channel, (meter, peak) in getattr(self, "_extra_output_meters", {}).items():
+            value = float(values.get(channel, 0.0))
+            meter.set_levels([value])
+            peak.setText(f"{20 * math.log10(value):.1f} dBFS" if value > 1e-6 else "−∞ dBFS")
 
     def _input_route_metered(self, values):
         import math
@@ -3148,6 +3227,7 @@ class WizardWindow(
                 row = QHBoxLayout(widget)
                 row.setContentsMargins(4, 2, 4, 2)
                 widget.position_name = QLineEdit(item.text())
+                widget.position_name.setStyleSheet("QLineEdit { background: transparent; border: none; border-radius: 0; padding: 2px 6px; }")
                 widget.input_combo = QComboBox()
                 widget.input_combo.setAccessibleName(f"Input for {item.text()}")
                 row.addWidget(widget.position_name, 1)

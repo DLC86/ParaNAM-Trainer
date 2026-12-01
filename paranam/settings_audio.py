@@ -1,5 +1,6 @@
 """One duplex stream for passive Settings meters and an optional test tone."""
 
+import json
 import threading
 
 import numpy as np
@@ -75,6 +76,7 @@ class AudioDeviceEvents(QAbstractNativeEventFilter):
 class SettingsAudioWorker(QThread):
     metered = Signal(float, float, float, float)
     input_metered = Signal(object)
+    output_metered = Signal(object)
     failed = Signal(str)
 
     def __init__(self, device, audio, rate=48000, parent=None):
@@ -85,7 +87,12 @@ class SettingsAudioWorker(QThread):
 
     def set_test_signal(self, enabled, level):
         # Replace the pair atomically; the callback never reads Qt widgets.
-        self.test_signal = (bool(enabled), gain_from_dbfs(level))
+        from nam.capture._send_outputs import send_output_gains
+        amplitude = gain_from_dbfs(level)
+        send_output_gains([s.model_dump() for s in self.audio.send_outputs], main_channel=self.audio.output_channel,
+                          loopback_channel=self.audio.loopback_output_channel, maximum=self.device.max_output_channels,
+                          peak=amplitude if enabled else None)
+        self.test_signal = (bool(enabled), amplitude)
 
     def stop(self):
         self.test_signal = (False, 0.0)
@@ -104,7 +111,11 @@ class SettingsAudioWorker(QThread):
                 raise ValueError(
                     "A selected Settings audio channel is unavailable."
                 )
+        from nam.capture._send_outputs import send_output_gains
+        sends = send_output_gains([s.model_dump() for s in audio.send_outputs], main_channel=audio.output_channel,
+                                  loopback_channel=audio.loopback_output_channel, maximum=device.max_output_channels)
         peaks = np.zeros(4)
+        output_peaks = np.zeros(device.max_output_channels)
         input_peaks = np.zeros(device.max_input_channels)
         count = 0
         phase = 0.0
@@ -127,6 +138,8 @@ class SettingsAudioWorker(QThread):
                     }:
                         if channel is not None:
                             outgoing[:, channel - 1] = tone
+                    for channel, gain in sends:
+                        outgoing[:, channel - 1] = tone * gain
                 else:
                     phase = 0.0
                 values = (
@@ -157,10 +170,13 @@ class SettingsAudioWorker(QThread):
                 )
                 np.maximum(peaks, values, out=peaks)
                 np.maximum(input_peaks, np.max(np.abs(incoming), axis=0), out=input_peaks)
+                np.maximum(output_peaks, np.max(np.abs(outgoing), axis=0), out=output_peaks)
                 count += frames
                 if count >= rate / 20:
                     self.metered.emit(*(float(value) for value in peaks))
                     self.input_metered.emit({i + 1: float(value) for i, value in enumerate(input_peaks)})
+                    self.output_metered.emit({i + 1: float(value) for i, value in enumerate(output_peaks)})
+                    output_peaks.fill(0)
                     input_peaks.fill(0)
                     peaks.fill(0)
                     count = 0
@@ -217,6 +233,7 @@ class SettingsAudioActions:
         self.route_button.setText("Test connection")
         self._route_metered(0.0, 0.0, 0.0, 0.0)
         self._input_route_metered({})
+        self._output_route_metered({})
 
     def _sync_settings_audio(self, *, retry=False):
         from PySide6.QtWidgets import QApplication
@@ -237,7 +254,11 @@ class SettingsAudioActions:
             return
         audio = self.audio_settings()
         rate = (self.workspace.project.sample_rate if self.workspace else None) or 48000
-        key = (device, audio.model_dump_json(), rate)
+        routing = audio.model_dump()
+        routing["send_outputs"] = [dict(channel=s.channel, level_offset_db=s.level_offset_db)
+                                   for s in audio.send_outputs]
+        routing["capture_inputs"] = [dict(channel=s.channel, name=s.name) for s in audio.capture_inputs]
+        key = (device, json.dumps(routing, sort_keys=True), rate)
         if retry:
             self._settings_audio_error_key = None
         worker = getattr(self, "settings_audio_worker", None)
@@ -255,10 +276,12 @@ class SettingsAudioActions:
         worker.metered.connect(lambda *values: self._settings_metered(worker, *values))
         if hasattr(worker, "input_metered"):
             worker.input_metered.connect(lambda values: self._settings_inputs_metered(worker, values))
+        if hasattr(worker, "output_metered"):
+            worker.output_metered.connect(lambda values: self._settings_outputs_metered(worker, values))
         worker.failed.connect(lambda error: self._settings_audio_failed(worker, error))
         worker.finished.connect(lambda: self._settings_audio_finished(worker))
         self.route_status.setText(
-            "Live input peak meters · Test connection sends a 1 kHz sine to Send and Loopback."
+            "Live input peak meters · Test connection sends a 1 kHz sine to all configured Sends and Loopback."
         )
         callback, errors = worker.idle_callback()
 
@@ -273,7 +296,12 @@ class SettingsAudioActions:
             process, amplitude=lambda: worker.test_signal[1] if worker.test_signal[0] else 0.0,
             meter=worker.metered.emit,
             **({"input_meter": worker.input_metered.emit} if hasattr(worker, "input_metered") else {}),
+            **({"output_meter": worker.output_metered.emit} if hasattr(worker, "output_metered") else {}),
         )
+
+    def _settings_outputs_metered(self, worker, values):
+        if getattr(self, "settings_audio_worker", None) is worker:
+            self._output_route_metered(values)
 
     def _settings_inputs_metered(self, worker, values):
         if getattr(self, "settings_audio_worker", None) is worker:
@@ -294,6 +322,7 @@ class SettingsAudioActions:
             self.settings_audio_worker = None
             self._route_metered(0.0, 0.0, 0.0, 0.0)
             self._input_route_metered({})
+            self._output_route_metered({})
         worker.deleteLater()
 
     def test_route(self):
@@ -303,7 +332,7 @@ class SettingsAudioActions:
             if self.device.currentData() is None:
                 raise ValueError("Select your audio interface in Settings.")
             audio = self.audio_settings()
-            if audio.output_channel is None and audio.loopback_output_channel is None:
+            if audio.output_channel is None and audio.loopback_output_channel is None and not any(s.channel for s in audio.send_outputs):
                 raise ValueError(
                     "Select a Send or Loopback output before testing the connection."
                 )
@@ -316,7 +345,7 @@ class SettingsAudioActions:
             worker.set_test_signal(enabled, level)
             self.route_button.setText("Stop test" if enabled else "Test connection")
             self.route_status.setText(
-                "1 kHz sine → Send and Loopback output · Uses Output level."
+                "1 kHz sine → all configured Sends and Loopback output · Uses Output level."
                 if enabled
                 else "Test stopped · Live input meters."
             )

@@ -105,7 +105,8 @@ def test_native_callback_transfers_and_monitors_samples_without_a_python_callbac
     monkeypatch.setattr(sd, "_StreamBase", Stream)
     native = NativeDuplex(runtime, 2, 8, 4, {})
     try:
-        options = dict(settings(), monitor_output_left=3, monitor_output_right=4)
+        options = dict(settings(), monitor_output_left=3, monitor_output_right=4,
+                       send_outputs=[{"channel": 5, "name": "Send 2", "level_offset_db": -6.020599913279624}])
         send = np.arange(6, dtype=np.float32)
         pilot = send + 20
         inputs = np.arange(8, dtype=np.float32).reshape(4, 2)
@@ -127,6 +128,9 @@ def test_native_callback_transfers_and_monitors_samples_without_a_python_callbac
         assert native.input_levels() == {1: 6.0, 2: 7.0}
         assert native.input_levels() == {1: 0.0, 2: 0.0}
         np.testing.assert_allclose(outputs[:, 6], 0.1 * np.sin(np.arange(4) * np.pi / 24))
+        np.testing.assert_allclose(outputs[:, 4], outputs[:, 6] * 0.5)
+        assert native.output_levels()[5] == pytest.approx(float(np.max(np.abs(outputs[:, 4]))))
+        assert native.output_levels()[5] == 0
         levels = native.idle_levels(0)
         assert levels[1] == 6 and levels[3] == 7
         assert 0 < levels[0] == levels[2] <= 0.1
@@ -162,6 +166,7 @@ def test_native_callback_transfers_and_monitors_samples_without_a_python_callbac
         assert callback() == 0
         assert native.poll() == (False, 4, 4)
         np.testing.assert_array_equal(outputs[:, 6], send[:4])
+        np.testing.assert_array_equal(outputs[:, 4], send[:4] * 0.5)
         np.testing.assert_array_equal(outputs[:, 7], pilot[:4])
         np.testing.assert_array_equal(outputs[:, 2], inputs[:, 0])
         np.testing.assert_array_equal(outputs[:, 3], inputs[:, 0])
@@ -194,6 +199,23 @@ def test_native_callback_transfers_and_monitors_samples_without_a_python_callbac
         assert not list(native.finish(4))
     finally:
         native.close()
+
+
+def test_python_capture_callback_mirrors_compensated_sends():
+    obj = engine()
+    obj.native_asio = False
+    obj.settings = dict(settings(), blocksize=0, monitor_return_enabled=False,
+                        send_gains=((3, 10 ** (-2 / 20)),))
+    main = np.linspace(-0.2, 0.2, 64).astype(np.float32)
+    job = _BlockJob(main, None, np.zeros(64), None)
+    obj.job = job
+    outputs = np.empty((64, 8), np.float32)
+    obj._callback(np.zeros((64, 2), np.float32), outputs, 64, None,
+                  SimpleNamespace(input_overflow=False, output_underflow=False))
+    assert job.error is None
+    np.testing.assert_array_equal(outputs[:, 6], main)
+    np.testing.assert_allclose(outputs[:, 2], main * 10 ** (-2 / 20), atol=1e-7)
+    assert not outputs[:, [0, 1, 3, 4, 5, 7]].any()
 
 
 def test_requested_native_buffer_is_verified_before_playback():

@@ -483,9 +483,9 @@ class TrainingQueue:
 
     def _retrain(self, identifier):
         entry = self.get(identifier)
-        if not entry or entry["state"] not in FINISHED:
+        if not entry or entry["state"] not in FINISHED | {"queued", "starting", "running"}:
             raise ValueError(
-                "Select a stopped, paused or finished training instance; queued or active jobs cannot be retrained."
+                "Select a queued, running, stopped, paused or finished training instance."
             )
         spec = read_json(Path(entry["job"]) / "spec.json")
         if not spec or not Path(spec.get("project", "")).is_dir():

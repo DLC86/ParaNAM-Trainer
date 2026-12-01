@@ -118,7 +118,7 @@ class Exportable(_abc.ABC):
         training = self.training
         self.eval()
         with open(_Path(outdir, f"{basename}{self.FILE_EXTENSION}"), "w") as fp:
-            _json.dump(model_dict, fp)
+            _json.dump(model_dict, fp, separators=(",", ":"))
         if include_snapshot:
             x, y = self._export_input_output()
             x_path = _Path(outdir, "test_inputs.npy")

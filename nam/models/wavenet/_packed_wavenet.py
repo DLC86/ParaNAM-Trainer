@@ -171,7 +171,7 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
 
         outdir = _Path(outdir)
         with open(_Path(outdir, f"{basename}{self.FILE_EXTENSION}"), "w") as fp:
-            _json.dump(container, fp)
+            _json.dump(container, fp, separators=(",", ":"))
         if include_snapshot:
             x, y = self._export_input_output()
             _np.save(_Path(outdir, "test_inputs.npy"), x)
