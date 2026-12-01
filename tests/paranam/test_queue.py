@@ -683,12 +683,30 @@ def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypat
 
     click(0)
     qapp.processEvents()
-    original_height = table.height()
+    stable_widgets = (
+        table, window.queue_start_button, window.pause_button, window.stop_button,
+        window.resume_button, window.retrain_button, window.export_best_button,
+        window.job_up, window.job_down, window.remove_job_button, window.models_button,
+    )
+    original_geometry = [widget.geometry() for widget in stable_widgets]
     assert window.export_best_button.isEnabled()
     click(2, Qt.KeyboardModifier.ShiftModifier)
     qapp.processEvents()
-    assert table.height() == original_height
+    assert [widget.geometry() for widget in stable_widgets] == original_geometry
     assert window._selected_queue_ids() == ("0", "1", "2")
+    assert not window.job_up.isEnabled()
+    assert window.job_down.isEnabled()
+    window.job_down.click()
+    qapp.processEvents()
+    assert [e["id"] for e in controller.store.entries()] == ["3", "0", "1", "2", "4"]
+    assert window._selected_queue_ids() == ("0", "1", "2")
+    assert window.job_up.isEnabled() and window.job_down.isEnabled()
+    window.job_up.click()
+    qapp.processEvents()
+    assert [e["id"] for e in controller.store.entries()] == ["0", "1", "2", "3", "4"]
+    assert window._selected_queue_ids() == ("0", "1", "2")
+    assert [widget.geometry() for widget in stable_widgets] == original_geometry
+    assert not window.job_up.isEnabled()
     click(4, Qt.KeyboardModifier.ControlModifier)
     assert window._selected_queue_ids() == ("0", "1", "2", "4")
     assert window.training_status.isHidden() and window.training_tabs.isHidden()
@@ -731,6 +749,29 @@ def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypat
     window.show_queue_context_menu(table.visualItemRect(table.item(4, 0)).center())
     assert epochs == [("0", 4), ("1", 4), ("4", 4)]
     assert window._selected_queue_ids() == ("0", "1", "2", "4")
+
+
+def test_queue_contiguous_block_move_boundaries(tmp_path):
+    queue = TrainingQueue(tmp_path / "queue")
+    queue._edit(lambda entries: entries.extend(
+        {"id": str(i), "state": "queued"} for i in range(5)
+    ))
+
+    def order():
+        return [entry["id"] for entry in queue.entries()]
+
+    assert not queue.move_many(("0", "1"), -1)
+    assert not queue.move_many(("3", "4"), 1)
+    assert not queue.move_many(("1", "3"), 1)
+    assert not queue.move_many(("1", "missing"), -1)
+    assert order() == ["0", "1", "2", "3", "4"]
+    assert queue.move_many(("2", "1"), 1)
+    assert order() == ["0", "3", "1", "2", "4"]
+    assert queue.move_many(("1", "2"), 1)
+    assert order() == ["0", "3", "4", "1", "2"]
+    assert not queue.move_many(("1", "2"), 1)
+    assert queue.move_many(("1", "2"), -1)
+    assert order() == ["0", "3", "1", "2", "4"]
 
 
 @pytest.mark.parametrize("rows", [(32,), (32, 33)])
