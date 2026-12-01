@@ -83,6 +83,30 @@ def test_extra_send_calibration_is_remembered_per_interface(window, monkeypatch)
     assert window._send_rows[0]["field"].value() == 11
 
 
+def test_interface_change_restores_its_own_output_ceiling(window, monkeypatch):
+    from paranam import wizard
+    from paranam.audio_devices import Capabilities
+    interfaces = [DeviceInfo(i, name, "Test", 4, 6, 48000)
+                  for i, name in enumerate(("A", "B"), 1)]
+    monkeypatch.setattr(wizard, "list_devices", lambda **kw: interfaces)
+    monkeypatch.setattr(wizard, "capabilities", lambda _: Capabilities(
+        tuple(f"Input {i}" for i in range(4)), tuple(f"Output {i}" for i in range(6)), (128,)))
+    window.refresh_devices()
+    window.add_output_button.click()
+    window._apply_send_calibration(15, 0.775)
+    window._apply_selected_send_calibration(3, 13, 0.5)
+    assert window.capture_level.maximum() == window.capture_level.level() == -2
+    window.device.setCurrentIndex(2)
+    assert window.capture_level.maximum() == 0
+    window._set_capture_level(0)
+    window._apply_send_calibration(10, 0.25)
+    window.device.setCurrentIndex(1)
+    assert window.capture_level.maximum() == window.capture_level.level() == -2
+    window.device.setCurrentIndex(2)
+    assert window.capture_level.maximum() == window.capture_level.level() == 0
+    assert window.input_dbu.value() == 10
+
+
 def test_dialog_selects_physical_send_and_invalidates_other_send_measurement(qapp, monkeypatch):
     from paranam import calibration
     device = DeviceInfo(9, "Test", "Test", 4, 6, 48000)
@@ -167,23 +191,58 @@ def test_training_field_width_custom_order_and_capture_heading(window, workspace
     assert abs(window.capture_order.geometry().center().y() - window.capture_status.geometry().center().y()) <= 2
 
 
-def test_output_level_change_stops_test_if_compensation_would_clip(window, monkeypatch, qapp):
+def test_output_level_maximum_tracks_compensated_sends_without_warnings(window, monkeypatch, qapp):
     from tests.paranam.test_settings_audio import select_device
     select_device(window, monkeypatch)
-    window.show()
-    window.navigate(6)
-    qapp.processEvents()
-    worker = window.settings_audio_worker
     errors = []
     monkeypatch.setattr(window, "notify_error", errors.append)
-    def reject_clip(*args):
-        raise AudioDeviceError("Lower Output level")
-    monkeypatch.setattr(worker, "set_test_signal", reject_clip)
-    window._set_capture_level(-6)
-    assert worker.stopped
-    assert window.settings_audio_worker is None
-    assert window.route_button.text() == "Test connection"
-    assert str(errors[0]) == "Lower Output level"
+    window.add_output_button.click()
+    window.add_output_button.click()
+    window._apply_send_calibration(15, 0.775)
+    window._apply_selected_send_calibration(2, 13, 0.5)
+    assert window.capture_level.maximum() == -2
+    assert window.capture_level.level() == -2
+    assert window.input_dbu.value() == 13
+    assert window._send_rows[0]["field"].value() == 11
+    window._apply_selected_send_calibration(4, 9, 0.25)
+    assert window.capture_level.maximum() == -4
+    assert window.capture_level.level() == -4
+    for _ in range(10):
+        window.capture_level.stepUp()
+    window._set_capture_level(0)
+    assert window.capture_level.level() == -4
+    assert window.input_dbu.value() == 11
+    window._send_rows[1]["check"].setChecked(False)
+    assert window.capture_level.maximum() == -2
+    assert window.capture_level.level() == -4  # Raising the ceiling never raises audio automatically.
+    window._send_rows[0]["check"].setChecked(False)
+    assert window.capture_level.maximum() == 0
+    assert not errors
+
+
+def test_calibration_dialog_level_ceiling_updates_after_applying_a_send(window, monkeypatch, qapp):
+    from tests.paranam.test_settings_audio import select_device
+    select_device(window, monkeypatch)
+    window.add_output_button.click()
+    window._apply_send_calibration(15, 0.775)
+    dialog = LevelCalibrationDialog(window.device.currentData(), 2, 1, 128,
+        additional_outputs=window._send_outputs, output_level_max=window.capture_level.maximum())
+    window._level_calibration_dialog = dialog
+    dialog.level_changed.connect(window._set_capture_level)
+    dialog.send_output_calibrated.connect(
+        lambda channel, value: window._apply_selected_send_calibration(channel, value, dialog.volts.value()))
+    try:
+        dialog.measure_send.setCurrentIndex(1)
+        dialog.volts.setValue(0.775)  # 0 dBu versus Main's 15 dBu requires 15 dB of boost.
+        dialog.apply_send()
+        assert window.capture_level.maximum() == -15
+        assert dialog.level.maximum() == -15
+        assert window.capture_level.level() == dialog.level.level() == -15
+        dialog.level.stepUp()
+        assert dialog.level.level() == -15
+    finally:
+        window._level_calibration_dialog = None
+        dialog.reject()
 
 
 def test_scaling_calibrations_keeps_live_compensated_test_running(window, monkeypatch, qapp):
@@ -203,6 +262,55 @@ def test_scaling_calibrations_keeps_live_compensated_test_running(window, monkey
     assert window.settings_audio_worker is worker
     assert worker.test_signal[0]
     assert worker.audio.send_outputs[0].level_offset_db == -2
+
+
+def test_send_labels_show_calibration_reference_instead_of_compensated_level(window, monkeypatch):
+    from tests.paranam.test_settings_audio import select_device
+    select_device(window, monkeypatch)
+    window.add_output_button.click()
+    window._set_capture_level(-12)
+    window._apply_send_calibration(15, 0.775)
+    window._apply_selected_send_calibration(2, 17, 1)
+    row = window._send_rows[0]
+    assert window.input_calibration.text() == "Send 1 level at −12 dBFS"
+    assert row["check"].text() == "Send 2 level at −12 dBFS"  # Audio itself is sent at -14.
+    window._set_capture_level(-18)
+    assert row["check"].text() == "Send 2 level at −18 dBFS"
+    row["check"].setChecked(False)
+    window._set_capture_level(-24)
+    assert row["field"].value() == 11
+    assert row["check"].text() == "Send 2 level at −18 dBFS"
+    assert window.input_calibration.text() == "Send 1 level at −24 dBFS"
+    window._set_capture_level(None)
+    assert window.input_calibration.text() == "Send 1 level at −24 dBFS"
+    window.restore_startup_setup()
+    assert window._send_rows[0]["check"].text() == "Send 2 level at −18 dBFS"
+    assert window.input_calibration.text() == "Send 1 level at −24 dBFS"
+
+
+def test_send_correction_is_gray_and_not_part_of_the_editable_calibration(window, monkeypatch, qapp):
+    from tests.paranam.test_settings_audio import select_device
+    select_device(window, monkeypatch)
+    window.add_output_button.click()
+    window._set_capture_level(-12)
+    window._apply_send_calibration(15, 0.775)
+    window._apply_selected_send_calibration(2, 17, 1)
+    window.show()
+    window.navigate(6)
+    qapp.processEvents()
+    field = window._send_rows[0]["field"]
+    annotation = field.correction_label
+    assert annotation.text() == "(-2)"
+    assert "color: #969696" in annotation.styleSheet()
+    assert field.value() == 17 and "(-2)" not in field.text()
+    assert annotation.geometry().right() < field.lineEdit().width()
+    field.lineEdit().setText("10 dBu")
+    field.interpretText()
+    assert field.value() == 10
+    assert annotation.text() == "(+5)"
+    assert window.audio_settings().send_outputs[0].input_level_dbu == 10
+    window._send_rows[0]["check"].setChecked(False)
+    assert annotation.text() == "" and annotation.isHidden()
 
 
 @pytest.mark.parametrize("suffix", [".nam", ".pnam"])

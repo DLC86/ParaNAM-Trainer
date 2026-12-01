@@ -791,7 +791,7 @@ class WizardWindow(
         layout.addWidget(self.audio_card)
         self.calibration_card, box = card("Level calibration · optional")
         self.input_calibration, self.output_calibration = QCheckBox(
-            "Send 1 level at capture output setting"
+            "Send 1 level at 0 dBFS"
         ), QCheckBox("Return 1 level at 0 dBFS")
         self.input_dbu, self.output_dbu = QDoubleSpinBox(), QDoubleSpinBox()
         send_form, return_form = QFormLayout(), QFormLayout()
@@ -2489,6 +2489,7 @@ class WizardWindow(
             self._audio_device_key = (info.host_api, info.name)
             remembered = self.remembered_audio_route(info)
             if not same_device:
+                self.capture_level.set_level_limit(0.0)
                 self._capture_inputs = remembered.get("capture_inputs", [])
                 self._send_outputs = remembered.get("send_outputs", [])
             previous_buffer = remembered.get(
@@ -2605,6 +2606,7 @@ class WizardWindow(
     def save_audio(self, *_):
         if self._loading or self.busy():
             return
+        self._update_send_level_limit()
         self._diagram()
         self._update_return_channel_choices()
         self._update_send_channel_choices()
@@ -2628,8 +2630,9 @@ class WizardWindow(
             return
         try:
             level = self.capture_level.level()
-            if level is not None and self.input_calibration.isChecked():
+            if level is not None:
                 self._send_dbu_reference = (level, self.input_dbu.value())
+            self._update_send_level_limit()
             self.save_calibration()
             self._sync_settings_audio()
         except ValueError as error:
@@ -2656,6 +2659,7 @@ class WizardWindow(
                     with QSignalBlocker(self.input_dbu):
                         self.input_dbu.setValue(dbu + (level - measured_level))
             self._scale_send_references(level)
+            self._refresh_send_calibration_labels()
             self.remember_setup()
             self._refresh_play_calibration()
             worker = getattr(self, "settings_audio_worker", None)
@@ -2719,12 +2723,14 @@ class WizardWindow(
                 instrument_channel=self.instrument_input.currentData(),
                 instrument_name=self.instrument_input.currentText(),
                 additional_outputs=[dict(s) for s in self._send_outputs],
+                output_level_max=self.capture_level.maximum(),
                 additional_inputs=[dict(s) for s in self._capture_inputs if s.get("channel") is not None],
                 send_voltage_reference=self._send_voltage_reference,
                 recorder=self._capture_recorder,
                 rate=(self.workspace.project.sample_rate if self.workspace else None) or 48000,
             )
             dialog.level_changed.connect(self._set_capture_level)
+            self._level_calibration_dialog = dialog
             dialog.send_output_calibrated.connect(
                 lambda channel, value: self._apply_selected_send_calibration(channel, value, dialog.volts.value())
             )
@@ -2735,6 +2741,7 @@ class WizardWindow(
         except ValueError as error:
             self.notify_error(error)
         finally:
+            self._level_calibration_dialog = None
             self._calibrating = False
             self._sync_capture_audio_hold()
             self._sync_settings_audio()

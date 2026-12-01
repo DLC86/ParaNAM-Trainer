@@ -53,16 +53,17 @@ class _Overlay(QWidget):
 
 class _InputGuard(QObject):
     def __init__(self, window, overlay):
-        super().__init__()
+        super().__init__(window)
         self.window = window
         self.overlay = overlay
+        self.surface = overlay.parentWidget()
 
     def eventFilter(self, watched, event):
-        kind = event.type()
-        if watched is self.overlay.parentWidget() and kind == QEvent.Type.Resize:
-            self.overlay.setGeometry(watched.rect())
         if not self.window._foreground_calculation:
             return False
+        kind = event.type()
+        if watched is self.surface and kind == QEvent.Type.Resize:
+            self.overlay.setGeometry(watched.rect())
         if kind == QEvent.Type.Close and watched is self.window:
             event.ignore()
             return True
@@ -126,6 +127,9 @@ def foreground_operation(window, *, immediate=False):
         feedback.depth -= 1
         if feedback.depth == 0:
             window._foreground_calculation = False
+            # The fading overlay needs no application-wide filter. Release it
+            # before Qt processes unrelated widget/layout destruction events.
+            QApplication.instance().removeEventFilter(feedback.guard)
             feedback.overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             feedback.reveal.stop()
             if feedback.overlay.isHidden():

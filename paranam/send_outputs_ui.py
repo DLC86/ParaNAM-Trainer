@@ -5,7 +5,7 @@ import re
 from PySide6.QtCore import QSignalBlocker, QTimer
 from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget
 
-from .numeric import DecimalSpinBox
+from .numeric import SendCalibrationSpinBox
 
 
 class SendOutputsActions:
@@ -45,8 +45,8 @@ class SendOutputsActions:
             layout.addWidget(combo, 1)
             layout.addWidget(remove)
             self._send_routing_form.insertRow(1 + index, name, panel)
-            check = QCheckBox(f"{source['name']} level at capture output setting")
-            field = DecimalSpinBox()
+            check = QCheckBox(f"{source['name']} level")
+            field = SendCalibrationSpinBox()
             field.setMaximumWidth(260)
             field.setRange(-200, 200)
             field.setDecimals(3)
@@ -64,6 +64,7 @@ class SendOutputsActions:
             remove.clicked.connect(lambda _, row=row: self.remove_send_output(row))
         self._send_rows_key = key
         self._update_send_channel_choices()
+        self._refresh_send_calibration_labels()
 
     def _reserved_send_channels(self):
         return {self.output_channel.currentData(),
@@ -117,8 +118,9 @@ class SendOutputsActions:
         source["calibration_value_dbu"] = row["field"].value()
         source["input_level_dbu"] = row["field"].value() if row["check"].isChecked() else None
         level = self.capture_level.level()
-        if level is not None and source["input_level_dbu"] is not None:
-            source["dbu_reference"] = (level, source["input_level_dbu"])
+        if level is not None:
+            source["dbu_reference"] = (level, row["field"].value())
+        self._update_send_level_limit()
         self.save_calibration()
         self._sync_settings_audio()
 
@@ -140,6 +142,44 @@ class SendOutputsActions:
         return [dict(source, level_offset_db=(main - source["input_level_dbu"]
                      if main is not None and source.get("input_level_dbu") is not None else 0.0))
                 for source in self._send_outputs]
+
+    def _update_send_level_limit(self):
+        from nam.capture._send_outputs import maximum_output_level
+        if getattr(self, "_updating_send_level_limit", False):
+            return
+        self._updating_send_level_limit = True
+        try:
+            maximum = maximum_output_level(self._effective_send_outputs())
+            if self.capture_level.set_level_limit(maximum):
+                self.save_capture_level()
+            dialog = getattr(self, "_level_calibration_dialog", None)
+            if dialog is not None:
+                dialog.set_output_level_limit(maximum)
+            self._refresh_send_calibration_labels()
+        finally:
+            self._updating_send_level_limit = False
+
+    def _refresh_send_calibration_labels(self):
+        if not hasattr(self, "capture_level"):
+            return
+
+        def caption(name, value, reference):
+            # The field is the uncorrected calibration reference, even when
+            # playback uses a different, compensated level on this Send.
+            level = (reference[0] + value - reference[1] if reference is not None
+                     else self.capture_level.level())
+            text = f"{0.0 if level is None else level:.3f}".rstrip("0").rstrip(".")
+            if text == "-0":
+                text = "0"
+            return f"{name} level at {text.replace('-', '−')} dBFS"
+
+        self.input_calibration.setText(caption("Send 1", self.input_dbu.value(), self._send_dbu_reference))
+        for row in self._send_rows:
+            row["check"].setText(caption(row["source"]["name"], row["field"].value(), row["source"].get("dbu_reference")))
+            source = row["source"]
+            active = (self.input_calibration.isChecked() and source.get("input_level_dbu") is not None
+                      and source.get("channel") is not None)
+            row["field"].set_correction(self.input_dbu.value() - source["input_level_dbu"] if active else None)
 
     def _apply_selected_send_calibration(self, channel, value, volts):
         if channel == self.output_channel.currentData():

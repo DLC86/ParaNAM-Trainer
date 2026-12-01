@@ -268,6 +268,7 @@ class UIPreferences:
         self._loading = True
         try:
             audio = AudioSettingsModel(**setup["audio"])
+            self.capture_level.set_level_limit(0.0)
             self._capture_inputs = [s.model_dump() for s in audio.capture_inputs]
             self._send_outputs = [s.model_dump() for s in audio.send_outputs]
             self.monitor_return.setChecked(audio.monitor_return_enabled)
@@ -331,5 +332,6 @@ class UIPreferences:
         self._diagram()
         self._refresh_return_rows()
         self._refresh_send_rows()
+        self._update_send_level_limit()
         self._refresh_input_meters()
         self.remember_setup()

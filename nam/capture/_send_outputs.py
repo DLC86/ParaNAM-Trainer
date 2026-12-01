@@ -5,6 +5,12 @@ import math
 from .audio import AudioDeviceError
 
 
+def maximum_output_level(sources):
+    """Full-scale playback must fit after the largest physical Send boost."""
+    return min(0.0, -max((source.get("level_offset_db", 0.0) for source in sources
+                         if source.get("channel") is not None), default=0.0))
+
+
 def send_output_gains(sources, *, main_channel, loopback_channel, maximum=None, peak=None):
     used = {main_channel, loopback_channel}
     result = []

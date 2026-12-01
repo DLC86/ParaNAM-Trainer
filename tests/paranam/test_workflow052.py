@@ -171,8 +171,6 @@ def test_retrain_accepts_started_states_and_omits_unrecorded_suggestions(
     small_ready(workspace)
     queue = TrainingQueue(tmp_path / "Queue")
     entry = queue.add(workspace)
-    with pytest.raises(ValueError, match="queued"):
-        queue.retrain(entry["id"])
     original = Workspace(Path(read_json(Path(entry["job"]) / "spec.json")["project"]))
     captured_count = len(original.project.entries)
     original.project.entries.append(
@@ -185,10 +183,10 @@ def test_retrain_accepts_started_states_and_omits_unrecorded_suggestions(
         )
     )
     original.save()
-    queue.update(entry["id"], state="running")
-    with pytest.raises(ValueError, match="active"):
-        queue.retrain(entry["id"])
     for state in (
+        "queued",
+        "starting",
+        "running",
         "paused",
         "stopped",
         "failed",
@@ -201,6 +199,7 @@ def test_retrain_accepts_started_states_and_omits_unrecorded_suggestions(
         assert editable.training_ready()
         assert all(capture.status == "captured" for capture in editable.project.entries)
         assert len(editable.project.entries) == captured_count
+        assert queue.get(entry["id"])["state"] == state
 
 
 @pytest.mark.parametrize("dial_class", [PlayDial, ModelPlayDial])

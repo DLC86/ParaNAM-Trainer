@@ -288,10 +288,10 @@ def test_calibration_alignment_meters_and_table_resize(window, qapp):
     window.navigate(6)
     window.show()
     qapp.processEvents()
-    assert (
-        window.capture_level.mapTo(window.calibration_card, QPoint()).x()
-        == window.input_dbu.mapTo(window.calibration_card, QPoint()).x()
-    )
+    position = lambda field: field.mapTo(window.calibration_card, QPoint())
+    assert position(window.capture_level).x() < position(window.instrument_dbu).x()
+    assert position(window.input_dbu).x() < position(window.output_dbu).x()
+    assert position(window.capture_level).y() < position(window.input_dbu).y()
     window._route_metered(0.5, 0.25, 0.125, 0.0625)
     assert window.route_send_peak.text() == "-6.0 dBFS"
     assert window.route_return_peak.text() == "-12.0 dBFS"

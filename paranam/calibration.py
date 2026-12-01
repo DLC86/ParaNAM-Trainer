@@ -102,9 +102,18 @@ class OutputLevelEdit(QDoubleSpinBox):
     def set_level(self, level):
         gain_from_dbfs(level)
         # Loading older settings can have more precision than the displayed value.
-        self._level = level
+        self._level = None if level is None else min(level, self.maximum())
         with QSignalBlocker(self):
-            self.setValue(self._MUTE if level is None else level)
+            self.setValue(self._MUTE if self._level is None else self._level)
+
+    def set_level_limit(self, maximum):
+        # Round down so Qt's three decimal places cannot exceed available headroom.
+        maximum = min(0.0, math.floor((maximum + 1e-10) * 1000) / 1000)
+        previous = self.level()
+        with QSignalBlocker(self):
+            self.setMaximum(maximum)
+            self.set_level(previous)
+        return self.level() != previous
 
     def level(self):
         return self._level
@@ -266,6 +275,7 @@ class LevelCalibrationDialog(QDialog):
         rate=48000,
         additional_inputs=(),
         additional_outputs=(),
+        output_level_max=0.0,
     ):
         super().__init__(parent)
         self.setWindowTitle("Send, return and instrument level calibration")
@@ -317,6 +327,8 @@ class LevelCalibrationDialog(QDialog):
         self.frequency.setValue(frequency)
         self.frequency.setSuffix(" Hz")
         self.level = OutputLevelEdit(level)
+        self.level.set_level_limit(output_level_max)
+        level = self.level.level()
         self.volts = QDoubleSpinBox()
         self.volts.setDecimals(6)
         self.volts.setRange(0, 1000)
@@ -401,6 +413,10 @@ class LevelCalibrationDialog(QDialog):
         self.use_send.setText(f"Apply {name} calibration")
         self.status.clear()
         self.update_return()
+
+    def set_output_level_limit(self, maximum):
+        if self.level.set_level_limit(maximum):
+            self.update_tone()
 
     def change_measurement_input(self, *_):
         self.last_measurement = None
@@ -517,7 +533,7 @@ class LevelCalibrationDialog(QDialog):
                 self.send_calibrated.emit(dbu)
             name = self.measure_send.currentData(Qt.ItemDataRole.UserRole + 1)
             self.status.setText(
-                f"{name} calibrated: {dbu:.3f} dBu at this capture output setting."
+                f"{name} calibrated: {volts_to_dbu(self.volts.value()):.3f} dBu at this capture output setting."
             )
             self.update_return()
         except ValueError as error:

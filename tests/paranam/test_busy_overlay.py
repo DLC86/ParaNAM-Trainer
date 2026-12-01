@@ -1,11 +1,11 @@
 import time
 
 import pytest
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMainWindow, QPushButton
 
-from paranam.busy_overlay import _Overlay, foreground_operation, run_calculation
+from paranam.busy_overlay import _InputGuard, _Overlay, foreground_operation, run_calculation
 
 
 def test_immediate_operation_shows_overlay_before_loading(qapp):
@@ -67,3 +67,28 @@ def test_calculation_releases_input_on_error(qapp):
     with pytest.raises(ValueError, match="calculation failed"):
         run_calculation(window, fail)
     assert window.close()
+
+
+def test_finished_calculation_removes_guard_before_overlay_fades(qapp, monkeypatch):
+    calls = []
+    original = _InputGuard.eventFilter
+    def observe(guard, watched, event):
+        calls.append(event.type())
+        return original(guard, watched, event)
+    monkeypatch.setattr(_InputGuard, "eventFilter", observe)
+    window = QMainWindow()
+    button = QPushButton()
+    window.setCentralWidget(button)
+    window.show()
+    try:
+        with foreground_operation(window, immediate=True):
+            feedback = window._calculation_feedback
+            assert feedback.guard.parent() is window
+            qapp.sendEvent(button, QEvent(QEvent.Type.User))
+            assert QEvent.Type.User in calls
+        assert feedback.overlay.isVisible()
+        calls.clear()
+        qapp.sendEvent(button, QEvent(QEvent.Type.User))
+        assert calls == []
+    finally:
+        window.close()
