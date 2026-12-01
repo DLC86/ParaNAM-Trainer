@@ -776,6 +776,9 @@ class QueueActions:
             event.ignore()
             return
         if self.workspace:
+            if self._switch_edit_timer.isActive():
+                self._switch_edit_timer.stop()
+                self._finish_switch_positions_changed()
             self.workspace.save()
         self.close_audio()
         self.timer.stop()
@@ -789,9 +792,10 @@ class QueueActions:
             feedback.reveal.stop()
             feedback.dismiss.stop()
             feedback.hide()
-        # Do not leave a Python event filter installed on QApplication while
-        # closed windows await collection at interpreter shutdown.
         from PySide6.QtWidgets import QApplication
 
         QApplication.instance().removeEventFilter(self._value_wheel_guard)
+        self._settings_alignment_timer.stop()
+        for panel in (self.audio_card, self.calibration_card):
+            panel.removeEventFilter(self._settings_geometry)
         event.accept()

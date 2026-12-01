@@ -9,7 +9,7 @@ from nam.models.losses import DEFAULT_RMS_LEVEL_WEIGHT, DEFAULT_SEGMENT_ESR_MIN_
 PRESET_SOURCE = "https://github.com/phillipmself/neural-amp-modeler-parametric/tree/a3684411076be69dab53505df14922487697f2cf"
 
 FILM_PRESETS = {"FiLMA2 Neural": "neural", "FiLMA2 Linear": "linear"}
-DEFAULT_HYPERNETWORK_RANK = 4
+DEFAULT_HYPERNETWORK_RANK = 2
 
 DATASET_RATE_PRESETS = ("a2_dataset", "a2_dataset_sqrt")
 CONTROL_RATE_PRESETS = ("a2_updates", "a2_controls", "a2_slow")

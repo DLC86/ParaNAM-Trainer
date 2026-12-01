@@ -112,7 +112,7 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     ready(reopened)
     spec = read_json(training.make_job(reopened) / "spec.json")
     hyper = spec["model"]["net"]["config"]["hypernet"]
-    assert hyper["mode"] == "low_rank" and hyper["rank"] == 4
+    assert hyper["mode"] == "low_rank" and hyper["rank"] == 2
     assert hyper["selector"] == {"exclude_suffixes": ["_conv.weight"]}
     assert spec["model"]["loss"]["training_recipe"] == "a2"
     configured = _ParametricLightningModule.init_from_config(

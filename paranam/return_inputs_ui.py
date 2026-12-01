@@ -1,8 +1,8 @@
 """Inline Return routing and calibration controls shared with the guided dialog."""
 
 import re
-from PySide6.QtCore import QSignalBlocker
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel
 from .numeric import DecimalSpinBox
 
 
@@ -17,6 +17,9 @@ class ReturnInputsActions:
         key = (tuple(channels), primary, tuple((s.get("channel"), s["name"], s.get("output_level_dbu"),
                                                s.get("calibration_value_dbu")) for s in sources))
         if key == self._return_rows_key:
+            self._capture_inputs = sources
+            for row, source in zip(self._return_rows, sources):
+                row["source"] = source
             self._update_return_channel_choices()
             return
         for row in self._return_rows:
@@ -27,8 +30,7 @@ class ReturnInputsActions:
         for index, source in enumerate(sources):
             name = QLabel(source["name"])
             name.setAccessibleName("Return name")
-            panel = QWidget()
-            layout = QHBoxLayout(panel)
+            layout = QHBoxLayout()
             layout.setContentsMargins(0, 0, 0, 0)
             combo = QComboBox()
             combo.setMaximumWidth(560)
@@ -39,10 +41,12 @@ class ReturnInputsActions:
             if selected is not None and combo.findData(selected) < 0:
                 combo.addItem(f"Input {selected} (unavailable)", selected)
             combo.setCurrentIndex(max(0, combo.findData(selected)))
-            remove = QPushButton("Remove")
-            layout.addWidget(combo, 1)
-            layout.addWidget(remove)
-            self._audio_routing_form.insertRow(1 + index, name, panel)
+            remove = self._small_audio_button("Remove", lambda _, source=source: self.remove_return_input(source["name"]))
+            layout.setSpacing(12)
+            layout.addWidget(combo, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(remove, 0, Qt.AlignmentFlag.AlignVCenter)
+            layout.addStretch(1)
+            self._audio_routing_form.insertRow(1 + index, name, layout)
             check = QCheckBox(f"{source['name']} level at 0 dBFS")
             field = DecimalSpinBox()
             field.setMaximumWidth(260)
@@ -53,14 +57,14 @@ class ReturnInputsActions:
             field.setValue(reference if reference is not None else (source.get("calibration_value_dbu") if source.get("calibration_value_dbu") is not None else 12))
             check.setChecked(reference is not None)
             self._return_calibration_form.insertRow(1 + index, check, field)
-            row = dict(source=source, name=name, channel=combo, check=check, field=field)
+            row = dict(source=source, name=name, channel=combo, check=check, field=field, remove=remove)
             self._return_rows.append(row)
             combo.currentIndexChanged.connect(lambda _, row=row: self._return_channel_changed(row))
             check.toggled.connect(lambda _, row=row: self._return_reference_changed(row))
             field.valueChanged.connect(lambda _, row=row: self._return_reference_changed(row))
-            remove.clicked.connect(lambda _, row=row: self.remove_return_input(row))
         self._return_rows_key = key
         self._update_return_channel_choices()
+        self._schedule_settings_alignment()
 
     def _update_return_channel_choices(self):
         for row in self._return_rows:
@@ -87,10 +91,10 @@ class ReturnInputsActions:
         self._refresh_return_rows()
         self.save_audio()
 
-    def remove_return_input(self, row):
+    def remove_return_input(self, name):
         if self.busy():
             return
-        self._capture_inputs = [s for s in self._capture_inputs if s is not row["source"]]
+        self._capture_inputs = [s for s in self._capture_inputs if s["name"] != name]
         # The clicked button must survive its own Qt signal handler.
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, self._finish_return_removal)

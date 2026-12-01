@@ -2,8 +2,8 @@
 
 import re
 
-from PySide6.QtCore import QSignalBlocker, QTimer
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel
 
 from .numeric import SendCalibrationSpinBox
 
@@ -22,6 +22,8 @@ class SendOutputsActions:
         sources = self._send_outputs
         key = (tuple(channels), repr(sources))
         if key == self._send_rows_key:
+            for row, source in zip(self._send_rows, sources):
+                row["source"] = source
             self._update_send_channel_choices()
             return
         for row in self._send_rows:
@@ -29,8 +31,8 @@ class SendOutputsActions:
             self._send_calibration_form.removeRow(row["check"])
         self._send_rows = []
         for index, source in enumerate(sources):
-            name, panel = QLabel(source["name"]), QWidget()
-            layout = QHBoxLayout(panel)
+            name = QLabel(source["name"])
+            layout = QHBoxLayout()
             layout.setContentsMargins(0, 0, 0, 0)
             combo = QComboBox()
             combo.setMaximumWidth(560)
@@ -41,10 +43,12 @@ class SendOutputsActions:
             if selected is not None and combo.findData(selected) < 0:
                 combo.addItem(f"Output {selected} (unavailable)", selected)
             combo.setCurrentIndex(max(0, combo.findData(selected)))
-            remove = QPushButton("Remove")
-            layout.addWidget(combo, 1)
-            layout.addWidget(remove)
-            self._send_routing_form.insertRow(1 + index, name, panel)
+            remove = self._small_audio_button("Remove", lambda _, source=source: self.remove_send_output(source["name"]))
+            layout.setSpacing(12)
+            layout.addWidget(combo, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(remove, 0, Qt.AlignmentFlag.AlignVCenter)
+            layout.addStretch(1)
+            self._send_routing_form.insertRow(1 + index, name, layout)
             check = QCheckBox(f"{source['name']} level")
             field = SendCalibrationSpinBox()
             field.setMaximumWidth(260)
@@ -56,15 +60,15 @@ class SendOutputsActions:
             field.setValue(12 if value is None else value)
             check.setChecked(reference is not None)
             self._send_calibration_form.insertRow(1 + index, check, field)
-            row = dict(source=source, name=name, channel=combo, check=check, field=field)
+            row = dict(source=source, name=name, channel=combo, check=check, field=field, remove=remove)
             self._send_rows.append(row)
             combo.currentIndexChanged.connect(lambda _, row=row: self._send_channel_changed(row))
             check.toggled.connect(lambda _, row=row: self._send_reference_changed(row))
             field.valueChanged.connect(lambda _, row=row: self._send_reference_changed(row))
-            remove.clicked.connect(lambda _, row=row: self.remove_send_output(row))
         self._send_rows_key = key
         self._update_send_channel_choices()
         self._refresh_send_calibration_labels()
+        self._schedule_settings_alignment()
 
     def _reserved_send_channels(self):
         return {self.output_channel.currentData(),
@@ -91,10 +95,10 @@ class SendOutputsActions:
         self._refresh_send_rows()
         self.save_audio()
 
-    def remove_send_output(self, row):
+    def remove_send_output(self, name):
         if self.busy():
             return
-        self._send_outputs = [s for s in self._send_outputs if s is not row["source"]]
+        self._send_outputs = [s for s in self._send_outputs if s["name"] != name]
         QTimer.singleShot(0, self._finish_send_removal)
 
     def _finish_send_removal(self):
@@ -180,6 +184,7 @@ class SendOutputsActions:
             active = (self.input_calibration.isChecked() and source.get("input_level_dbu") is not None
                       and source.get("channel") is not None)
             row["field"].set_correction(self.input_dbu.value() - source["input_level_dbu"] if active else None)
+        self._schedule_settings_alignment()
 
     def _apply_selected_send_calibration(self, channel, value, volts):
         if channel == self.output_channel.currentData():

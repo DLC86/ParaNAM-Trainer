@@ -92,6 +92,7 @@ from .audio_devices import capabilities
 from .calibration import OutputLevelEdit, LevelCalibrationDialog, gain_from_dbfs
 from .return_inputs_ui import ReturnInputsActions
 from .send_outputs_ui import SendOutputsActions
+from .settings_layout import SettingsLayoutActions
 from .signals import asset_path
 from .queue_ui import QueueActions
 from .play_ui import PlayActions, HorizontalLevelMeter
@@ -102,7 +103,8 @@ from .updates import UpdateActions
 from .queue_controller import QueueController
 from .ui_preferences import UIPreferences
 from .ui_widgets import (
-    CaptureTable, PreserveSelectionTextDelegate, RecentProjectDelegate, navigation_icon
+    CaptureTable, PreserveSelectionTextDelegate, RecentProjectDelegate, navigation_icon,
+    SwitchInputOverlay, SwitchPositionDelegate, SwitchPositionsList,
 )
 
 RECENT_PROJECT_LIMIT = 100
@@ -150,6 +152,7 @@ class WizardWindow(
     UIPreferences,
     ReturnInputsActions,
     SendOutputsActions,
+    SettingsLayoutActions,
     QueueActions,
     PlayActions,
     EditorActions,
@@ -670,16 +673,18 @@ class WizardWindow(
             label("Audio routing and calibration are shared by every project.", "muted")
         )
         self.audio_card, box = card("Connect your audio interface")
-        form = QFormLayout()
+        form = self._settings_form()
+        self._interface_form = form
         self.device = QComboBox()
         device_row = QHBoxLayout()
-        device_row.addWidget(self.device, 1)
-        driver_buttons = QVBoxLayout()
-        self.asio_settings_button = button("Settings", self.open_asio_settings)
+        device_row.setSpacing(12)
+        device_row.addWidget(self.device, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.asio_settings_button = self._small_audio_button("Settings", self.open_asio_settings)
         self.asio_settings_button.setVisible(False)
-        driver_buttons.addWidget(self.asio_settings_button)
-        driver_buttons.addWidget(button("Refresh", self.refresh_devices))
-        device_row.addLayout(driver_buttons)
+        self.refresh_audio_button = self._small_audio_button("Refresh", self.refresh_devices)
+        device_row.addWidget(self.asio_settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        device_row.addWidget(self.refresh_audio_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        device_row.addStretch(1)
         form.addRow("Interface", device_row)
         self.output_channel, self.input_channel, self.loop_output, self.loop_input = [
             QComboBox() for _ in range(4)
@@ -697,7 +702,7 @@ class WizardWindow(
         self.loop_output.setCurrentIndex(self.loop_output.findData(2))
         self.loop_input.setCurrentIndex(self.loop_input.findData(2))
         box.addLayout(form)
-        form = QFormLayout()
+        form = self._settings_form()
         self._send_routing_form = form
         self._send_outputs, self._send_rows = [], []
         self._send_rows_key = None
@@ -705,7 +710,7 @@ class WizardWindow(
         self.add_output_button = button("Add output", self.add_send_output)
         form.addRow("", self.add_output_button)
         box.addLayout(form)
-        form = QFormLayout()
+        form = self._settings_form()
         form.addRow("Return 1 (Main)", self.input_channel)
         self._audio_routing_form = form
         self._capture_inputs = []
@@ -722,25 +727,27 @@ class WizardWindow(
         grid = QGridLayout()
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
-        grid.setHorizontalSpacing(20)
-        grid.addWidget(label("Instrument input"), 0, 0)
+        grid.setHorizontalSpacing(12)
+        self._routing_left_labels = [label(text) for text in ("Instrument input", "Buffer size", "Loopback send")]
+        self._routing_right_labels = [label(text) for text in ("Monitor out L", "Monitor out R", "Loopback return")]
+        grid.addWidget(self._routing_left_labels[0], 0, 0)
         grid.addWidget(self.instrument_input, 0, 1)
-        grid.addWidget(label("Monitor out L"), 0, 2)
+        grid.addWidget(self._routing_right_labels[0], 0, 2)
         grid.addWidget(self.monitor_left, 0, 3)
-        grid.addWidget(label("Monitor out R"), 1, 2)
+        grid.addWidget(self._routing_right_labels[1], 1, 2)
         grid.addWidget(self.monitor_right, 1, 3)
         self.loop_enabled = QCheckBox(
             "Use a separate clean loopback for precise alignment"
         )
         self.loop_enabled.setChecked(True)
-        grid.addWidget(self.loop_enabled, 2, 0, 1, 2)
-        grid.addWidget(label("Loopback send"), 3, 0)
+        grid.addWidget(self.loop_enabled, 2, 0, 1, 4)
+        grid.addWidget(self._routing_left_labels[2], 3, 0)
         grid.addWidget(self.loop_output, 3, 1)
-        grid.addWidget(label("Loopback return"), 3, 2)
+        grid.addWidget(self._routing_right_labels[2], 3, 2)
         grid.addWidget(self.loop_input, 3, 3)
         self.buffer = QComboBox()
         self.buffer.addItem("Driver managed", 0)
-        grid.addWidget(label("Buffer size"), 1, 0)
+        grid.addWidget(self._routing_left_labels[1], 1, 0)
         grid.addWidget(self.buffer, 1, 1)
         self._additional_audio_grid = grid
         box.addLayout(grid)
@@ -794,7 +801,7 @@ class WizardWindow(
             "Send 1 level at 0 dBFS"
         ), QCheckBox("Return 1 level at 0 dBFS")
         self.input_dbu, self.output_dbu = QDoubleSpinBox(), QDoubleSpinBox()
-        send_form, return_form = QFormLayout(), QFormLayout()
+        send_form, return_form = self._settings_form(), self._settings_form()
         self._send_calibration_form = send_form
         self._return_calibration_form = return_form
         for checkbox, spin in (
@@ -819,7 +826,8 @@ class WizardWindow(
         self.instrument_dbu.setRange(-200, 200)
         self.instrument_dbu.setDecimals(3)
         self.instrument_dbu.setSuffix(" dBu")
-        top_left, top_right = QFormLayout(), QFormLayout()
+        top_left, top_right = self._settings_form(), self._settings_form()
+        self._calibration_top_left, self._calibration_top_right = top_left, top_right
         top_left.addRow("Output level", self.capture_level)
         top_right.addRow(self.instrument_calibration, self.instrument_dbu)
         calibration_grid = QGridLayout()
@@ -857,6 +865,7 @@ class WizardWindow(
             spin.currentIndexChanged.connect(self.save_audio)
         self.loop_enabled.toggled.connect(self.save_audio)
         self.buffer.currentIndexChanged.connect(self.save_audio)
+        self._install_settings_alignment()
 
     def _controls(self, layout):
         layout.addWidget(label("DEFINE THE RANGE", "eyebrow"))
@@ -929,7 +938,11 @@ class WizardWindow(
         switch_form.addRow("Default", self.switch_default)
         switch_layout.addLayout(switch_form)
         switch_layout.addWidget(label("Positions (physical order)", "muted"))
-        self.switch_positions = QListWidget()
+        self.switch_positions = SwitchPositionsList()
+        self._switch_edit_timer = QTimer(self, singleShot=True, interval=0)
+        self._switch_edit_timer.timeout.connect(self._finish_switch_positions_changed)
+        self.switch_positions.setItemDelegate(SwitchPositionDelegate(self.switch_positions))
+        self.switch_positions.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.switch_positions.setAccessibleName("Switch positions in physical order")
         self.switch_positions.setMinimumHeight(150)
         switch_layout.addWidget(self.switch_positions)
@@ -2046,6 +2059,7 @@ class WizardWindow(
         from .recipes import FILM_PRESETS
 
         film = FILM_PRESETS.get(self.advanced_fields["hypernetwork_recipe"].currentData())
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["hypernetwork_mode"], parametric and film is None)
         for key in ("hypernetwork_mode", "condition_dilated_convolutions"):
             self.advanced_fields[key].setEnabled(parametric and film is None)
         for key in ("hypernetwork_hidden_size", "hypernetwork_hidden_layers"):
@@ -2785,6 +2799,9 @@ class WizardWindow(
 
     def showEvent(self, event):
         QApplication.instance().installEventFilter(self._value_wheel_guard)
+        for panel in (self.audio_card, self.calibration_card):
+            panel.installEventFilter(self._settings_geometry)
+        self._schedule_settings_alignment()
         super().showEvent(event)
         QTimer.singleShot(0, self._sync_capture_audio_hold)
 
@@ -2941,31 +2958,30 @@ class WizardWindow(
         primary_row("loopback_return")
 
     def _output_route_metered(self, values):
-        import math
         for channel, (meter, peak) in getattr(self, "_extra_output_meters", {}).items():
             value = float(values.get(channel, 0.0))
-            meter.set_levels([value])
-            peak.setText(f"{20 * math.log10(value):.1f} dBFS" if value > 1e-6 else "−∞ dBFS")
+            self._display_route_level(meter, peak, value)
 
     def _input_route_metered(self, values):
-        import math
         for channel, (meter, peak) in self._extra_input_meters.items():
             value = float(values.get(channel, 0.0))
+            self._display_route_level(meter, peak, value)
+
+    def _display_route_level(self, meter, peak, value):
+        if value <= 1e-6 and getattr(self, "settings_audio_worker", None) is None:
+            meter.clear_levels()
+        else:
             meter.set_levels([value])
-            peak.setText(f"{20 * math.log10(value):.1f} dBFS" if value > 1e-6 else "−∞ dBFS")
+        peak.setText(meter.peak_text())
 
     def _route_metered(self, send, returned, loopback_send=0.0, loopback_return=0.0):
-        import math
-
         for name, value in (
             ("send", send),
             ("return", returned),
             ("loopback_send", loopback_send),
             ("loopback_return", loopback_return),
         ):
-            getattr(self, f"route_{name}_meter").set_levels([value])
-            text = f"{20 * math.log10(value):.1f} dBFS" if value > 1e-6 else "−∞ dBFS"
-            getattr(self, f"route_{name}_peak").setText(text)
+            self._display_route_level(getattr(self, f"route_{name}_meter"), getattr(self, f"route_{name}_peak"), value)
 
     def _update_plan_rule_buttons(self, *_):
         selected = self.plan_rule_list.currentRow() >= 0
@@ -3156,6 +3172,12 @@ class WizardWindow(
         blocker.unblock()
 
     def _switch_positions_changed(self, *_):
+        if self.switch_positions.state() == QAbstractItemView.State.EditingState:
+            self._switch_edit_timer.start()
+            return
+        self._finish_switch_positions_changed()
+
+    def _finish_switch_positions_changed(self):
         self._refresh_switch_defaults()
         self.save_control()
         self._refresh_switch_input_map()
@@ -3203,9 +3225,6 @@ class WizardWindow(
         from .capture_inputs_ui import input_sources
         from PySide6.QtCore import QSize
         active = (self.switch_mode.currentData() == "inputs")
-        style = "QListWidget::item { padding: 2px; }" if active else ""
-        if self.switch_positions.styleSheet() != style:
-            self.switch_positions.setStyleSheet(style)
         sources = input_sources(self)
         items = self._switch_items()
         blocker = QSignalBlocker(self.switch_positions)
@@ -3217,33 +3236,23 @@ class WizardWindow(
                     self.switch_positions.removeItemWidget(item)
                     widget.hide()
                     widget.deleteLater()
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
-                item.setSizeHint(QSize())
+                if not item.flags() & Qt.ItemFlag.ItemIsEditable:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                if item.sizeHint() != QSize():
+                    item.setSizeHint(QSize())
                 continue
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            if not item.flags() & Qt.ItemFlag.ItemIsEditable:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
             channel = item.data(Qt.ItemDataRole.UserRole + 1)
             if channel is None and assign_missing:
                 channel = next((s["channel"] for s in sources if s["channel"] not in assigned), None)
                 item.setData(Qt.ItemDataRole.UserRole + 1, channel)
                 assigned.add(channel)
             if widget is None:
-                widget = QWidget()
-                widget.setObjectName("inputPosition")
-                widget.setAutoFillBackground(True)
-                widget.setStyleSheet("QWidget#inputPosition { background: #171717; }")
-                row = QHBoxLayout(widget)
-                row.setContentsMargins(4, 2, 4, 2)
-                widget.position_name = QLineEdit(item.text())
-                widget.position_name.setStyleSheet("QLineEdit { background: transparent; border: none; border-radius: 0; padding: 2px 6px; }")
-                widget.input_combo = QComboBox()
+                widget = SwitchInputOverlay()
                 widget.input_combo.setAccessibleName(f"Input for {item.text()}")
-                row.addWidget(widget.position_name, 1)
-                row.addWidget(widget.input_combo, 1)
-                widget.position_name.editingFinished.connect(lambda item=item, field=widget.position_name: self._switch_position_name_changed(item, field.text()))
-                widget.position_name.textEdited.connect(lambda _, item=item: self.switch_positions.setCurrentItem(item))
                 widget.input_combo.currentIndexChanged.connect(lambda _, item=item, combo=widget.input_combo: self._switch_input_changed(item, combo.currentData()))
                 self.switch_positions.setItemWidget(item, widget)
-                item.setSizeHint(QSize(0, 46))
             combo = widget.input_combo
             with QSignalBlocker(combo):
                 if update_choices or combo.count() == 0:
