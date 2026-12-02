@@ -1,0 +1,33 @@
+name: Sync 0.9.0 draft release notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/release-0.9.0.md
+      - .github/workflows/sync-v090-draft-notes.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-draft-notes:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update only the existing 0.9.0 draft notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: '463780384'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" > before.json
+          jq -e '.draft and .tag_name == "v0.9.0" and .name == "ParaNAM Trainer 0.9.0"' before.json
+          gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+            -f tag_name="v0.9.0" \
+            -f body="$(cat docs/release-0.9.0.md)" > after.json
+          jq -e --slurpfile before before.json '.draft and .tag_name == "v0.9.0" and .target_commitish == $before[0].target_commitish and ([.assets[].id] | sort) == ([$before[0].assets[].id] | sort)' after.json
+          jq -e --rawfile notes docs/release-0.9.0.md '(.body | rtrimstr("\n")) == ($notes | rtrimstr("\n"))' after.json
