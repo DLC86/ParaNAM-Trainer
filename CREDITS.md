@@ -26,6 +26,12 @@ attribution; this summary does not replace it.
 
 ## Training loss and numerical libraries
 
+**[Faverooo](https://github.com/Faverooo)** — source of the Dual File-normalized
+ESR objective and inspiration for the Colab-based FiLMA2 training presets. The
+[ParametricNAM-Capture project](https://github.com/Faverooo/ParametricNAM-Capture)
+also supplies the bundled CaptureStimulus. ParaNAM adapts these training ideas
+and the stimulus to its own Full/Lite training and held-out-audio protocol.
+
 **Christian J. Steinmetz and Joshua D. Reiss** created
 [auraloss](https://github.com/csteinmetz1/auraloss), used for audio-focused loss
 functions including MRSTFT. The vendored copy in `nam/_dependencies/auraloss`
@@ -69,6 +75,7 @@ its dependencies, fonts, graphics or recordings.
 
 ## Recordings, fonts and branding
 
+- **[Faverooo / ParametricNAM contributors](https://github.com/Faverooo/ParametricNAM-Capture)** supply `CaptureStimulus.wav` (MIT). ParaNAM bundles an adaptation with the standard initial 10-second and final 9-second validation regions. The pinned source and hashes are in [paranam/assets/manifest.json](paranam/assets/manifest.json); the license is in [paranam/assets/Faverooo-Capture-LICENSE.txt](paranam/assets/Faverooo-Capture-LICENSE.txt).
 - **TONE3000** supplies `T3K-sweep-v3.wav`. The fixed `validation.wav` is distributed
   through **Phillip Self's parametric trainer**. Exact download sources and hashes
   are recorded in [paranam/assets/manifest.json](paranam/assets/manifest.json).
