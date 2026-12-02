@@ -3,12 +3,16 @@
 Capture your gear, train a model, and compare it with the real rig in one desktop app.
 ParaNAM supports parametric models with knobs and switches, and batches of static models.
 
-**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases)**
+**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [0.9.0 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.0)
+
+**New in 0.9.0:** The new **Dual File-normalized ESR loss (Faverooo)** and revised default HyperWavenet A2 training recipe can substantially reduce ESR, including on unseen validation captures, compared with 0.8.5. Existing projects can adopt the new recipe using **Reset to default** in Advanced training settings. Results depend on the rig and dataset.
+
+Other highlights include simultaneous multi-input capture, calibrated multiple sends, a persistent native audio engine with improved recording-integrity checks, experimental FiLMA2 models, bundled Faverooo CaptureStimulus and bulk queue management.
 
 | Model type | Result |
 | --- | --- |
-| **Parametric** | One `.pnam` with **ParametricSlimmableContainer Full + Lite**, with the controls you defined |
-| **Static** | An independent `.nam` containing **A2 Full + Lite** for each named capture |
+| **Parametric** | One `.pnam` with **ParametricSlimmableContainer Full + Lite**, with the controls you defined; HyperWavenet A2 or experimental FiLMA2 Neural/Linear |
+| **Static** | An independent `.nam` containing **A2 Full + Lite** for each named capture and selected input |
 
 Both sizes are trained together. There is no Full/Lite choice at capture time;
 select the playback size later in a compatible player.
@@ -20,6 +24,8 @@ ParaNAM Trainer builds on **[Phillip Self](https://github.com/phillipmself)**'s
 including its capture workflow, parametric models and hypernetwork implementation,
 and **[Steven Atkinson](https://github.com/sdatkinson)**'s
 [Neural Amp Modeler](https://github.com/sdatkinson/neural-amp-modeler).
+Special thanks to **[Faverooo](https://github.com/Faverooo)** for the Dual File-normalized ESR objective, the training recipe that inspired the FiLMA2 presets, and the bundled [ParametricNAM-Capture CaptureStimulus](https://github.com/Faverooo/ParametricNAM-Capture).
+
 Native playback also derives from Phillip Self's NAM Parametric Plugin and
 NeuralAmpModelerCoreParametric. This fork's desktop application and extensions
 are maintained by [DLC86](https://github.com/DLC86).
@@ -57,13 +63,13 @@ system libraries.
 
 ## The workflow
 
-The sidebar contains **Projects → Plan → Capture → Train → Queue → Compare**.
+The sidebar contains **Projects → Plan → Capture → Train → Queue → Compare → Editor**.
 **Settings** stays at the bottom of the sidebar. You can return to earlier pages
 to edit the setup. When the capture plan changes, matching recordings are reused
 and other takes stay on disk outside the active plan.
 
-The screenshots below show the current interface with a demonstration project
-and example audio-interface labels. The Queue chart uses illustrative history,
+The screenshots below illustrate the workflow with a demonstration project
+and example audio-interface labels; some screenshots predate 0.9.0. The Queue chart uses illustrative history,
 not a model-quality or training-speed benchmark.
 
 ### Projects
@@ -71,6 +77,9 @@ not a model-quality or training-speed benchmark.
 Create a project with **+ New project**, use **Open project…**, or double-click a
 recent project. Opening a project takes you directly to **Plan**. Projects are
 saved locally as you work, and file dialogs remember the last folder you opened.
+The recent-project list retains up to 100 projects. **Clear cache** removes unused
+training instances and unreferenced audio cache files while preserving exported
+models and data required by queued jobs.
 
 **Import dataset JSON…** creates a project from parametric captures rendered by
 another application, including circuit simulators. Producers can choose their own
@@ -82,84 +91,59 @@ settings and filenames using the [capture-dataset v1 format](docs/capture-datase
 
 Choose the audio interface and its driver-reported channels:
 
-- **Output → reamp / rig** and **Input ← load box / microphone** form the capture path.
-- A separate loopback output/input pair provides the clean timing reference;
-  loopback is enabled by default.
-- **Instrument input** receives the guitar for comparison playback.
-- **Monitor out L/R** feed speakers or headphones.
+- **Send 1 (Main)** feeds the reamp/rig; **Return 1 (Main)** receives the load box or microphone.
+- **Add output** and **Add input** configure additional named sends and returns, with optional independent level calibration.
+- A separate loopback output/input pair provides the clean timing reference; loopback is enabled by default. Capture inputs must be distinct from the timing loopback.
+- **Instrument input** receives the guitar for comparison playback; **Monitor out L/R** feed speakers or headphones.
 
-Disable direct monitoring on the channels used for comparison. Capture buffer
-choices come from the driver: **2048 samples** is the default when available,
-otherwise the highest reported value is used. If the driver does not expose a
-buffer size, the app shows **Driver managed**.
+Disable direct monitoring on channels used for comparison. Capture buffer choices come from the driver: 2048 samples is the default when available, otherwise the highest reported value is used. Interfaces without a selectable buffer show **Driver managed**.
 
-Audio routing is global. Calibration values used for captures are also retained
-in the project and each training instance, so later global changes do not rewrite
-the calibration of an existing dataset or queued job.
+A persistent duplex stream serves meters, Test connection, calibration and captures, using a preallocated native C++ PortAudio callback with a Python fallback. **Test connection** sends a 1 kHz sine wave and shows live sample-peak dBFS meters for configured routes. Return monitoring and capture timing verification are global preferences.
 
-**Calibrate send and return…** provides a sine generator, initially 1 kHz at
-0 dBFS peak. Its frequency and level are adjustable. Enter the measured RMS
-voltage to calculate send dBu, then connect that measured signal directly to the
-return or instrument input to calculate its calibration from the recorded dBFS
-level. Level fields support three decimal places.
+Guided level calibration uses the shared stream. Select a physical send, measure its RMS voltage and enter it to establish the output reference; connect the measured signal directly to the selected return or Instrument input to calibrate its input reference. Frequency and level are adjustable. Output level supports three decimal places and −inf (mute); changing it scales the Send references, loopback playback and remembered measured voltage.
 
-The selected capture output level also attenuates the training and validation
-signals during recording. Instrument calibration is used in **Compare**.
+Calibrated additional sends compensate their output relative to Send 1 during capture and Test connection; uncalibrated sends apply no offset. The available output level is automatically limited to prevent compensated sends exceeding digital full scale.
+
+Routing and calibration are remembered per interface and driver, including an explicit **None** interface selection. Capture calibration is retained in each recording/project and frozen training instance, so later Settings changes do not rewrite previous captures.
+
+For simultaneous parametric captures, a missing secondary Return reference inherits the primary calibration. Training uses the highest captured calibration as the common output reference, with attenuation-only dataset compensation and unchanged original WAVs. Static models instead retain each input's own reference without applying a calibration gain; uncalibrated secondary inputs omit output calibration metadata.
+
 See the [level-calibration guide](docs/level_calibration.md) for the procedure.
 
 ![Settings — audio routing, loopback, buffer and send/return/instrument calibration](docs/screenshots/settings.png)
 
 ### Plan — model type, input signal and controls
 
-Select **Parametric** or **Static** under **Model type**. **Input signal** offers:
+Select **Parametric** or **Static** under **Model type**. The training input choices are:
 
-- **Standard — bundled TONE3000 sweep**.
-- **TTS input v11 — bundled**.
-- **Custom** — a training WAV from your computer.
+- **Standard** — bundled TONE3000 sweep.
+- **TTS input v11** — bundled.
+- **Truncated (Phillip Self)** — bundled.
+- **Faverooo CaptureStimulus** — bundled for offline use, with the standard held-out validation segments.
+- **Custom** — a mono 48 kHz WAV from your computer, with the standard initial/final validation regions.
 
-The separate validation signal is always the original bundled `validation.wav`.
-Custom inputs must be mono at 48 kHz and preserve the standard initial/final
-validation segments, as TTS v11 does. Training excludes the first 10 and final
-9 seconds of each input/recording pair.
+The separate validation signal is the bundled `validation.wav`. Gradient training excludes the initial 10 and final 9 seconds. Custom WAV import checks the sample rate, channel count and length; NAM's preceding-silence check is bypassed for custom inputs only.
 
-For parametric models, **+ Add control** lets you choose a knob or switch. Knobs
-have ranges, steps and defaults; switches have a position count, a name for each
-position and a default position. Multiple switches are supported, and the plan
-covers every combination of their positions. Up to two knobs can be marked
-**Gain/Drive**: corners cross both gain extremes with the other controls.
+For parametric models, **+ Add control** adds knobs or switches. Knobs support ranges, steps, defaults and optional linear-volume behavior; switches support named positions, defaults and Simple or Complex planning. One switch per project can use **Complex switch from different audio inputs** to assign distinct physical return channels to its positions. The assigned inputs share sampled physical controls and are captured together, with one row per physical take.
 
-**Capture plan & learning method** offers **Normal** and **Active learning**,
-training/validation capture counts, a reproducible seed and optional range-extreme
-captures. Recommendations account for the controls and switch combinations.
-New plans include the default control setting within the requested count, and
-capture order is arranged to reduce knob movement.
+The capture plan supports Standard, Maximin, Orthogonal and Near-orthogonal LHS, **Sobol** (default for new projects) and Optimized LHS. Training and validation counts are editable, with recommendations based on the control space and a default validation count of one quarter of training. Validation selection offers independent sampling or farthest-from-train (maximin). Optional corners and an additional default-setting capture improve coverage; a saved seed makes the design reproducible. **Rules** can exclude unwanted combinations (Avoid) or define silent settings (Mute), including combinations of multiple controls. Synthetic Mute captures provide zero-valued targets without requiring physical recordings.
 
-In **Static** mode, control and parametric-plan settings are hidden. Add and name
-the independent captures on the next page instead.
+Capture planning normally uses the Normal workflow. In Static mode, parametric planning and controls are hidden; add named captures and select the desired inputs on the next page.
 
 ![Plan — Parametric/Static, bundled input signals, knobs, switches and capture planning](docs/screenshots/plan.png)
 
 ### Capture — set the gear and record
 
-For a parametric project, the diagram shows the knob and switch positions for the
-selected capture. Set the real gear to match, confirm the checkbox, then choose
-**Record this setting**. Static projects show a named capture batch instead of
-control positions.
+For a parametric project, the diagram shows the knob and switch positions for the selected capture. Set the real gear to match, confirm the checkbox, then choose **Record this setting**. **Capture order** can minimize control changes or alternate high/low gain and volume settings (a scheduling heuristic, not a guarantee of reduced valve wear).
 
-The table keeps **Latency**, **Peak (dBFS)** and **Warnings** separate. Latency is
-displayed as one fractional sample value. Columns can be resized, and the table
-can still be scrolled during recording; selecting a different capture is locked
-until recording finishes.
+Simultaneous-input selectors record all assigned inputs in one duplex stream for each physical setting. The app preserves independent raw recordings, targets and quality checks. Static projects show named captures with one or more selected inputs; each input produces a separate model. Recording a new static Train take also records fresh Validation audio. If validation is interrupted, the previous take is excluded. Individual static captures can be deleted with optional WAV removal; shared and external files are protected.
 
-Each recording is aligned independently. Initial/final timing checks reject a
-capture when drift reaches 0.1 sample, including fractional-sample drift, or timing
-detection is unreliable. Rejected captures must be repeated; the app suggests a
-larger interface buffer. Differences between reamp and loopback latency, or
-latency changes between recordings, do not produce discrepancy errors. NAM's
-one-sample safety factor is already included in prepared alignment.
+The table reports latency, peak level and tags/warnings. **Mark as mute** creates a synthetic silent target; **Mark as unstable** excludes an unsuitable setting. Columns remain resizable and the list can be scrolled during recording.
+
+Each recording is aligned independently. Recording integrity checks detect malformed, incomplete or non-finite audio, stream stalls, overflow/underflow and confirmed timing discontinuities. Clean loopback PCM is checked throughout the program, including quiet/periodic passages, and clipped loopback recordings are rejected. Mixed capture routes are detected before parametric training; changing buffer size or measured per-take latency is allowed. Actual digital send and loopback references are archived with each recording. Existing captures are not silently rewritten.
 
 Once every required capture is accepted, continue to **Train**.
-See [capture timing](docs/capture_timing_margin.md) for the alignment details.
+See [capture timing](docs/capture_timing_margin.md) and [ASIO capture timing](docs/asio_capture_timing.md).
 
 ![Capture — control positions, ordered capture list and separate quality columns](docs/screenshots/capture.png)
 
@@ -171,33 +155,39 @@ For a static batch, each model's name comes from **Capture**, so the Name field 
 hidden here. Exported filenames follow the model Name, with filesystem-safe
 characters.
 
-**Advanced training settings** is collapsed by default. It contains Batch Size,
-Adam/AdamW, Learning Rate, Hypernetwork Learning Rate, separate decay cadences and
-manual decay controls for the audio network and hypernetwork, NY, Fit MRSTFT,
-MRSTFT Weight, Weight Decay and the parametric hypernetwork options. The HyperWaveNet preset uses **AdamW**. HyperA2 and static A2 use batch 16 by default; selecting the
-reference HyperWaveNet recipe initializes its batch and settings separately.
+**Advanced training settings** is collapsed by default. It includes batch size, optimizer, audio and hypernetwork learning rates, independent decay schedules, NY, MRSTFT, weight decay, waveform objective and architecture-specific controls. Decay cadence can be per epoch, per 62 optimizer updates (A2 cadence), or per 1,000 optimizer updates (Faverooo).
 
-Each learning rate has a cadence selector: **per epoch** or **per 62 optimizer
-updates (A2 cadence)**. Both decay values remain editable and independent.
-Legacy presets display an equivalent decay using these two choices. Resuming an
-existing job preserves its original frozen scheduler clocks and optimizer state;
-new jobs use the displayed cadence and equivalent average decay. The discrete
-reduction instants can differ between a legacy job and a newly retrained job.
+Parametric **Submodel architecture** choices are:
 
-New parametric projects default to **HyperA2**, **50 epochs** and batch 16.
-Static projects default to **200 epochs**. HyperA2 uses Adam, audio/hypernetwork
-LR **0.004/0.001**, decay **0.994/0.998496613** per 62 updates, rank-2 deltas,
-dilated convolution kernels excluded and summed Full/Lite losses. MRSTFT is on
-(NY 8192, weight 0.0005); weight decay is 3.17e-7. Clipping, NaN/Inf gradient
-scanning, cuDNN benchmark and deterministic training are off. HyperWaveNet is
-unchanged except that cuDNN benchmark now defaults off. Existing projects keep
-their saved settings. Hypernetwork settings are hidden in static capture mode.
-The HyperA2/HyperWaveNet recipe selector changes training settings; parametric
-exports remain **HyperA2 Full + Lite** in either case.
+| Architecture | Description |
+| --- | --- |
+| **HyperWavenet A2** (formerly HyperA2) | Default parametric architecture; configurable hypernetwork hidden size/layers, full or low-rank weight generation and optional dilated convolution conditioning. |
+| **FiLMA2 Neural** (experimental) | Shared Full/Lite audio weights with a neural affine conditioner (16 hidden units). |
+| **FiLMA2 Linear** (experimental) | Shared Full/Lite audio weights with a linear affine conditioner. |
+
+FiLMA2 jointly trains nested Full (8-channel) and Lite (3-channel) networks, with packed computation and vectorized weight folding. Compatible engines can play the models and bake exact static Full/Lite models at fixed controls without retraining. The legacy HyperWaveNet (Phillip Self) training option has been removed; saved legacy values migrate while retaining unrelated settings.
+
+**Waveform loss** offers MSE, ESR per segment, **Dual File-normalized ESR (Faverooo)** and Dual File-normalized ESR + RMS level (dB). Segment ESR normalizes each real window by its target energy. Dual File-normalized ESR combines pre-emphasized and raw waveform errors normalized by capture energies, with a configurable energy floor. The optional RMS-level term uses a robust Huber penalty on the predicted/target RMS difference in dB. Synthetic Mute captures retain separate zero-target loss; MRSTFT remains optional. These objectives change training weighting, not the definition of reported ESR.
+
+| Default recipe | HyperWavenet A2 | FiLMA2 Neural / Linear | Static A2 |
+| --- | --- | --- | --- |
+| Optimizer | Adam | Adam | Adam |
+| Audio LR | 0.004 | 0.002 | Official NAM A2 recipe |
+| Hypernetwork/conditioner LR | 0.001 | 0.002 | — |
+| Audio / conditioner decay | 0.994 / 0.998496613 per 62 updates | 0.95 / 0.95 per 1,000 updates | Official NAM A2 recipe |
+| Batch size | 16 | 12 | 16 |
+| NY | 8192 | 48000 | 8192 |
+| Waveform loss | Dual File-normalized ESR | Dual File-normalized ESR | Official NAM A2 recipe |
+| Pre-emphasis / raw weight / relative floor | 0 / 1 / 40 dB | 0.85 / 1 / 30 dB | — |
+
+New HyperWavenet A2 projects use 100 epochs, rank 2, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and no weight decay. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, no weight decay and traditional RMS/SNR weighting off.
+
+Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0, cuDNN benchmarking off and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
+
+**Reset to default** restores the selected architecture's current recipe and batch size. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
 **Train · add to queue** creates a new independent training instance. It does not
-replace an earlier run. See [training controls and presets](docs/training-controls.md)
-and the [A2 training comparison](docs/a2-training-comparison.md) for more detail.
+replace an earlier run. See the [0.9.0 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.0) for the current recipes and architecture details.
 
 ![Train — epochs, device, expandable advanced settings and model metadata](docs/screenshots/train.png)
 
@@ -208,12 +198,9 @@ Every instance keeps its own snapshot of recordings, settings and calibration.
 You can edit the open project, open another project, or make new captures while
 the training queue is processed.
 
-Use **Start queue**, **Pause selected training**, **Cancel selected training** and
-**Resume** here. All rows can be reordered; inactive jobs can be removed; removing a row keeps its files on disk. **Retrain**
-reopens the original project on **Train** with the selected stopped, paused or
-finished instance’s configuration, allowing changes before a new instance is queued.
-Other training instances continue running independently. The **Name** column uses
-the model metadata name (the first member’s name for a static batch).
+Use **Start queue**, **Pause selected training**, **Cancel selected training** and **Resume** here. Multi-select jobs to pause/resume eligible instances, remove jobs or edit total epochs in bulk. **Move up/down** moves contiguous selections as a block, keeping their internal order. Details are hidden for multiple jobs while the queue layout stays in place.
+
+Inactive jobs can be removed either from the queue only or together with their unused training data (snapshots, checkpoints and intermediate files). Original recordings and exported models are preserved. **Retrain** opens an independent editable copy of the selected job, including queued/running jobs, reusing frozen recording references until a new job snapshots the dataset. The original instance is unaffected. The **Name** column uses the model metadata name (the first member's name for a static batch).
 
 The queue shows the epoch, best Validation ESR, best Train ESR, elapsed
 time and ETA. Both best scores refer to Full. Remaining time updates from measured
@@ -239,11 +226,7 @@ an interrupted or failed run when a valid checkpoint exists. You can lower batch
 size or change the execution device before resuming, but changing optimizer
 requires a new training run.
 
-With **Active learning**, the ensemble recommends additional settings between
-rounds. Use **Capture next active-learning round**, record them, then continue
-training. Suggestions consider both Full and Lite and avoid already recorded
-settings. Capture-count recommendations are starting guidelines, not accuracy
-guarantees.
+Capture-count recommendations are starting guidelines, not accuracy guarantees. Checkpoint selection and resume behavior depend on the architecture and frozen job settings; FiLMA2 uses a shared selected checkpoint for Full and Lite.
 
 ### Compare — play the model and the real gear
 
@@ -282,6 +265,10 @@ is unavailable.
 
 ![Compare — Gear/Model switching, Full/Lite, output modes and parametric controls](docs/screenshots/compare.png)
 
+### Editor — edit existing NAM and PNAM models
+
+Open or drag and drop a `.nam` or `.pnam` into **Editor** to edit gear metadata, input/output calibration and supported parametric control names, display order and defaults without retraining. Save in place or save a separate copy. Legacy HyperA2 models migrate to ParametricSlimmableContainer when saved; unsupported legacy fields remain read-only. Exports and Editor saves use compact JSON.
+
 ## Use exported models
 
 Parametric `.pnam` files require a PNAM-compatible player, such as the
@@ -290,25 +277,18 @@ Static `.nam` files use the nested A2 Full/Lite format and need a player that
 supports that format. Developers integrating PNAM into hardware can use the
 [NeuralAudio PNAM fork](https://github.com/DLC86/NeuralAudio).
 
-Models retain gear metadata, level calibration and Full/Lite ESR information.
-Parametric training preserves level differences across control settings; it does
-not apply per-setting RMS normalization.
+Models retain gear metadata, available level calibration and Full/Lite ESR information. The training objectives can weight waveform errors by capture energy without erasing the model's physical level differences across control settings. Calibrated simultaneous inputs use the documented attenuation-only reference compensation. FiLMA2 requires a playback engine that explicitly supports its architecture.
 
 ## More information
 
-- [0.6.2 changes](docs/release-0.6.2.md)
-- [0.6.1 changes](docs/release-0.6.1.md)
-- [0.6.0 changes](docs/release-0.6.0.md)
-- [0.5.9 changes](docs/release-0.5.9.md)
-- [0.5.8 changes](docs/release-0.5.8.md)
-- [0.5.7 changes](docs/release-0.5.7.md)
-- [0.5.6 changes](docs/release-0.5.6.md)
-- [0.5.5 changes](docs/release-0.5.5.md)
-- [Training controls and presets](docs/training-controls.md)
-- [A2 architecture and training audit](docs/a2-training-comparison.md)
+- [0.9.0 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.0) — current features and training recipes
+- [All published releases](https://github.com/DLC86/ParaNAM-Trainer/releases)
+- [External capture dataset format](docs/capture-dataset.md)
 - [Level calibration](docs/level_calibration.md)
 - [Capture timing and safety margin](docs/capture_timing_margin.md)
-- [Earlier queue and comparison workflow details](docs/workflow-0.5.0.md)
+- [ASIO capture timing](docs/asio_capture_timing.md)
+- [State recovery](docs/state-recovery.md)
+- [Historical training controls and presets](docs/training-controls.md) and [A2 architecture audit](docs/a2-training-comparison.md) — some settings describe earlier versions
 - [Training performance measurements](docs/paranam-performance.md)
 
 ## Development
@@ -335,7 +315,7 @@ See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for
 credits and bundled components. The interface uses the TTS logo and title font
 from NAM On Steroids; the logo links to [The Tone Scientist](https://shop.thetonescientist.com).
 
-Advanced settings also offer cuDNN benchmark and strict deterministic training for reproducible comparisons. See [training controls](docs/training-controls.md#reproducible-comparisons) for scope and limitations.
+Advanced settings also offer cuDNN benchmark and strict deterministic training for reproducible comparisons. See [reproducible comparisons](docs/training-controls.md#reproducible-comparisons) for scope and limitations.
 
 
 Unexpected-shutdown recovery preserves damaged files, restores valid state backups,
@@ -355,4 +335,4 @@ may be requested on macOS or Debian. Linux portable updates retain the previous 
 folder. No update replaces project recordings, queue data or checkpoints.
 Every audio routing selector also offers **None**; required capture/playback routes
 must be assigned before starting those operations. Unassigned Settings meter channels
-read silence and do not receive test noise.
+read silence and do not receive the test tone.
