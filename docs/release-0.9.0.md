@@ -1,5 +1,7 @@
 # ParaNAM Trainer 0.9.0
 
+> **Major improvement in model accuracy:** ParaNAM Trainer 0.9.0 introduces the new **Dual File-normalized ESR loss (Faverooo)** and a completely revised default training recipe for **HyperWavenet A2**. Together, these improvements can substantially reduce ESR, including on unseen validation captures, compared with the previous training recipe in 0.8.5, resulting in more accurate parametric models. The new recipe is enabled by default for new projects and can be applied to existing projects using **Reset to default** in Advanced training settings. The magnitude of the improvement depends on the rig and dataset.
+
 ## What's new since 0.8.5
 
 This release includes all changes developed since 0.8.5, including the features and fixes previously prepared for the unreleased 0.8.6.
