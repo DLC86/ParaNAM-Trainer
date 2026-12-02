@@ -675,11 +675,7 @@ def test_raw_recordings_are_saved_exactly_as_recorded(tmp_path):
     assert len(recorded_main) > len(x)
 
 
-def test_the_loopback_carries_the_capture_audio(tmp_path):
-    """
-    The loopback is played the same stream the amp is, so its recording is a clean,
-    delay-bearing copy of the input as the rig actually played it.
-    """
+def test_the_loopback_carries_an_independent_timing_pilot(tmp_path):
     project_dir = _make_project_dir(tmp_path)
     project = _load_project(project_dir)
     _enable_loopback(project)
@@ -689,14 +685,18 @@ def test_the_loopback_carries_the_capture_audio(tmp_path):
     entry = project.pending_entries()[0]
     session.capture_entry(entry)
 
-    x = _np.asarray(_wav_to_np(project_dir / "input_train.wav")).squeeze()
-    _, loopback_path = _raw_paths(project_dir, entry.y_path)
-    saved = _np.asarray(_wav_to_np(loopback_path)).squeeze()
-
-    # Program material, not the silence a blips-only loopback would have recorded.
-    assert float(_np.max(_np.abs(saved[_BlipPreamble(_RATE).n_samples : _BlipPreamble(_RATE).n_samples + len(x)]))) > 0.1 * float(_np.max(_np.abs(x)))
-    # ...and the blips are still at the head of it, so the delay is still measurable.
-    assert entry.delay is not None
+    raw = project_dir / _CAPTURES_RAW_DIRNAME
+    record = _json.loads((raw / _RAW_MANIFEST_FILENAME).read_text())["captures"][0]
+    main = _wav_to_np(raw / record["main_playback"])
+    pilot = _wav_to_np(raw / record["playback"])
+    start = record["preamble_samples"]
+    end = start + record["input_samples"]
+    _np.testing.assert_array_equal(main[:start], pilot[:start])
+    _np.testing.assert_array_equal(main[end:], pilot[end:])
+    _np.testing.assert_allclose(pilot, recorder.calls[-1]["loopback_playback"], atol=_QUANTIZATION)
+    assert not _np.array_equal(main[start:end], pilot[start:end])
+    assert 0.03 < _np.std(pilot[start:end]) < 0.05
+    assert entry.delay is not None and abs(entry.qa.clock_drift_samples) < 0.05
 
 
 def test_raw_amp_return_is_saved_without_a_loopback(tmp_path):
@@ -1714,3 +1714,48 @@ def test_fresh_plan_synthetic_mutes_do_not_block_timing_margin(tmp_path):
     saved = _json.loads((root / "data.json").read_text())
     assert any(row["y_path"] == mute.y_path and row["delay"] == 0
                for row in saved["train"])
+
+
+def test_clipped_loopback_is_rejected_before_capture_is_saved(tmp_path):
+    project_dir = _make_project_dir(tmp_path)
+    project = _load_project(project_dir)
+    _enable_loopback(project)
+
+    class ClippedLoopback(_FakeRecorder):
+        def playrec(self, playback, sample_rate, **kwargs):
+            main, loopback = super().playrec(playback, sample_rate, **kwargs)
+            loopback[len(loopback) // 2] = 1.0
+            return main, loopback
+
+    entry = project.pending_entries()[0]
+    with _pytest.raises(_CaptureSessionError, match="clean loopback clipped"):
+        _CaptureSession(project, project_dir, recorder=ClippedLoopback(480)).capture_entry(entry)
+    assert entry.status == "pending"
+    assert not (project_dir / entry.y_path).exists()
+
+
+@_pytest.mark.parametrize("capture_type", ["static", "parametric"])
+def test_coreaudio_rejects_mid_program_shift_with_stable_ends(tmp_path, capture_type):
+    from nam.capture.audio import AudioDeviceError
+
+    project_dir = _make_project_dir(tmp_path)
+    x = _np.random.default_rng(42).normal(0, 0.04, 5 * _RATE).astype(_np.float32)
+    _np_to_wav(x, project_dir / "input_train.wav", rate=_RATE)
+    project = _load_project(project_dir)
+    project.capture_type = capture_type
+    project.audio.host_api = "Core Audio"
+    project.audio.verify_asio_timing = False
+    _enable_loopback(project)
+
+    class ShiftedLoopback(_FakeRecorder):
+        def playrec(self, playback, sample_rate, **kwargs):
+            main, loopback = super().playrec(playback, sample_rate, **kwargs)
+            start, end = 4 * _RATE, 6 * _RATE
+            loopback[start:end] = loopback[start + 7 : end + 7].copy()
+            return main, loopback
+
+    entry = project.pending_entries()[0]
+    with _pytest.raises(AudioDeviceError, match="timing changed"):
+        _CaptureSession(project, project_dir, recorder=ShiftedLoopback(480, noise=0)).capture_entry(entry)
+    assert entry.status == "pending"
+    assert not (project_dir / entry.y_path).exists()

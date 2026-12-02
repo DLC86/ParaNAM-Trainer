@@ -3,9 +3,9 @@
 from pathlib import Path
 import time
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QColor
-from PySide6.QtWidgets import QTableWidgetItem, QInputDialog, QMenu
+from PySide6.QtWidgets import QTableWidgetItem, QInputDialog, QMenu, QMessageBox
 
 from . import training
 from .training_queue import ACTIVE, FINISHED
@@ -13,6 +13,62 @@ from .workspace import Workspace, read_json
 
 
 class QueueActions:
+    def _selected_queue_ids(self):
+        table = self.queue_table
+        return tuple(
+            table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for index in sorted(table.selectionModel().selectedRows(), key=lambda index: index.row())
+        )
+
+    def _queue_action_entries(self, entries=None):
+        selected = self._selected_queue_ids()
+        identifiers = selected if len(selected) > 1 else (self.selected_job_id,)
+        if entries is None:
+            entries = self.queue_controller.store.entries()
+        by_id = {entry["id"]: entry for entry in entries}
+        return [by_id[identifier] for identifier in identifiers if identifier in by_id]
+
+    def _can_pause_queue_entry(self, entry):
+        return entry["state"] == "queued" or (
+            entry["id"] == self.queue_controller.active_id
+            and entry["state"] not in ("pausing", "stopping")
+        )
+
+    def _can_resume_queue_entry(self, entry, *, multiple=False):
+        from .recovery import is_blocked
+
+        state = entry["state"]
+        if (
+            state not in FINISHED - {"needs_captures"}
+            or (multiple and state == "completed")
+            or entry["id"] == self.queue_controller.active_id
+            or getattr(self, "export_worker", None) is not None
+        ):
+            return False
+        job = Path(entry["job"])
+        if is_blocked(job / "spec.json") or is_blocked(job / "progress.json"):
+            return False
+        progress = training.job_progress(job)
+        if progress.get("recovery_required"):
+            return False
+        if state != "completed":
+            return True
+        spec = self._cached_job_json(job, "spec.json")
+        return bool(spec) and int(spec["preferences"]["epochs"]) > self._queue_epoch_floor(
+            entry, spec, progress, include_started=False
+        )
+
+    @staticmethod
+    def _queue_epoch_floor(entry, spec, progress, *, include_started=True):
+        job = Path(entry["job"])
+        completed = int(progress.get("completed_epoch") or 0)
+        for member in range(int(spec.get("members", 1))):
+            done = read_json(job / f"resume-{member}.json", {})
+            completed = max(completed, int(done.get("completed_epoch") or 0))
+        if include_started and entry["state"] in ACTIVE | {"completed"}:
+            completed = max(completed, int(progress.get("epoch") or 0))
+        return completed
+
     def start_training(self):
         if not self.workspace or self.busy():
             return
@@ -41,21 +97,29 @@ class QueueActions:
         self.refresh_training()
 
     def run_queue(self):
+        multiple = len(self._selected_queue_ids()) > 1
         try:
             if self.queue_controller.enabled or self.queue_controller.active_id:
                 self.queue_controller.pause_queue()
-            else:
+            elif not multiple:
                 self.queue_controller.start()
         except Exception as error:
             self.notify_error(error)
-        if self.queue_controller.active_id:
+        if self.queue_controller.active_id and not multiple:
             self.selected_job_id = self.queue_controller.active_id
         self.refresh_training()
 
     def pause_training(self):
-        if self.selected_job_id:
-            self.queue_controller.pause(self.selected_job_id)
-            self.refresh_training()
+        errors = []
+        for entry in self._queue_action_entries():
+            if self._can_pause_queue_entry(entry):
+                try:
+                    self.queue_controller.pause(entry["id"])
+                except Exception as error:
+                    errors.append(f"{entry['name']}: {error}")
+        self.refresh_training()
+        if errors:
+            self.notify_error("\n".join(errors))
 
     def stop_training(self):
         if self.selected_job_id:
@@ -63,28 +127,81 @@ class QueueActions:
             self.refresh_training()
 
     def resume_training(self):
-        try:
-            self.queue_controller.store.prepare_resume(
-                self.selected_job_id,
-            )
-            self.queue_controller.start()
-            self.refresh_training()
-        except Exception as error:
-            self.notify_error(error)
+        resumed = False
+        errors = []
+        entries = self._queue_action_entries()
+        multiple = len(entries) > 1
+        for entry in entries:
+            if not self._can_resume_queue_entry(entry, multiple=multiple):
+                continue
+            try:
+                self.queue_controller.store.prepare_resume(entry["id"])
+                resumed = True
+            except Exception as error:
+                errors.append(f"{entry['name']}: {error}")
+        if resumed:
+            try:
+                if multiple:
+                    self.queue_controller.start(resume_paused=False)
+                else:
+                    self.queue_controller.start()
+            except Exception as error:
+                errors.append(str(error))
+        self.refresh_training()
+        if errors:
+            self.notify_error("\n".join(errors))
 
     def move_job(self, offset):
-        if self.selected_job_id:
-            self.queue_controller.store.move(self.selected_job_id, offset)
+        selected = self._selected_queue_ids()
+        if selected and self.queue_controller.store.move_many(selected, offset):
             self.refresh_training()
 
     def remove_job(self):
-        if self.selected_job_id:
+        store = self.queue_controller.store
+        entries = [entry for entry in self._queue_action_entries() if entry["state"] not in ACTIVE]
+        if not entries or self.queue_controller.preparing:
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Remove training job")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        target = entries[0]["name"] if len(entries) == 1 else f"{len(entries)} training jobs"
+        dialog.setText(f"Remove {target} from the queue?")
+        dialog.setInformativeText(
+            "Deleting training data removes the job snapshot, checkpoints and "
+            "intermediate files. Original recordings and exported models are kept."
+        )
+        only = dialog.addButton("Remove from queue only", QMessageBox.ButtonRole.AcceptRole)
+        delete = dialog.addButton(
+            "Remove from queue and delete training data", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        selected = dialog.clickedButton()
+        if selected not in (only, delete):
+            return
+        table = self.queue_table
+        scroll = [(bar, bar.value()) for bar in (table.verticalScrollBar(), table.horizontalScrollBar())]
+        row = table.currentRow()
+        errors = []
+        for entry in entries:
             try:
-                self.queue_controller.store.remove(self.selected_job_id)
-                self.selected_job_id = None
-                self.refresh_training()
+                store.remove(entry["id"], delete_training_data=selected is delete)
             except Exception as error:
-                self.notify_error(error)
+                errors.append(f"{entry['name']}: {error}")
+        remaining = store.entries()
+        if remaining and not any(entry["id"] == self.selected_job_id for entry in remaining):
+            selected_ids = set(self._selected_queue_ids())
+            nearby = remaining[min(max(0, row), len(remaining) - 1)]
+            self.selected_job_id = next(
+                (entry["id"] for entry in remaining if entry["id"] in selected_ids), nearby["id"]
+            )
+        self.refresh_training()
+        for bar, position in scroll:
+            bar.setValue(position)
+        if errors:
+            self.notify_error("\n".join(errors))
 
     def open_capture_round(self):
         try:
@@ -116,18 +233,21 @@ class QueueActions:
         entry = self.queue_controller.store.get(entry_id)
         if entry is None:
             return
-        table.selectRow(item.row())
+        if not item.isSelected():
+            table.setCurrentCell(item.row(), 0, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                 | QItemSelectionModel.SelectionFlag.Rows)
+        selected_ids = self._selected_queue_ids()
         menu = QMenu(table)
-        rename = menu.addAction("Rename…")
+        rename = menu.addAction("Rename…") if len(selected_ids) <= 1 else None
         change = menu.addAction("Change total epochs…")
         # The live worker adopts new epoch targets at batch boundaries.
         # Keep the action available for running and starting jobs too.
         change.setEnabled(True)
         selected = menu.exec(table.viewport().mapToGlobal(point))
-        if selected == rename:
+        if rename is not None and selected == rename:
             self.rename_queue_job(entry_id)
         elif selected == change:
-            self.change_queue_total_epochs(entry_id)
+            self.change_queue_total_epochs(entry_id, selected_ids=selected_ids)
 
     def rename_queue_job(self, identifier):
         """Edit the Name field of the selected job's actual model metadata."""
@@ -154,48 +274,58 @@ class QueueActions:
         except Exception as error:
             self.notify_error(error)
 
-    def change_queue_total_epochs(self, identifier):
+    def change_queue_total_epochs(self, identifier, *, selected_ids=()):
         entry = self.queue_controller.store.get(identifier)
         if not entry:
             return
+        multiple = len(selected_ids) > 1
         job = Path(entry["job"])
         spec = read_json(job / "spec.json", {})
         progress = read_json(job / "progress.json", {})
-        if not spec:
+        if not spec and not multiple:
             self.notify_error("Training specifications are unavailable.")
             return
-        current = int(spec["preferences"]["epochs"])
-        completed = int(progress.get("completed_epoch") or 0)
-        for member in range(int(spec["members"])):
-            done = read_json(job / f"resume-{member}.json", {})
-            completed = max(completed, int(done.get("completed_epoch") or 0))
-        if entry["state"] in {
-            "completed", "starting", "running", "scoring", "pausing", "stopping"
-        }:
-            # During an epoch, the worker has already started using its
-            # optimizer state. Do not offer a target below that epoch.
-            completed = max(completed, int(progress.get("epoch") or 0))
+        current = int(spec.get("preferences", {}).get("epochs", 1))
+        minimum = 1 if multiple else max(1, self._queue_epoch_floor(entry, spec, progress))
         value, accepted = QInputDialog.getInt(
             self, "Change total epochs",
-            f"Total epochs (at least {max(1, completed)} already completed):",
-            current, max(1, completed), 1000000, 1,
+            "Total epochs for eligible selected jobs:" if multiple
+            else f"Total epochs (at least {minimum} already completed):",
+            current, minimum, 1000000, 1,
         )
         if accepted:
-            try:
-                self.queue_controller.store.set_total_epochs(identifier, value)
-                self._queue_json_cache.clear()
-                self.refresh_training()
-            except Exception as error:
-                self.notify_error(error)
+            errors = []
+            store = self.queue_controller.store
+            for job_id in selected_ids if multiple else (identifier,):
+                selected = store.get(job_id)
+                if selected is None:
+                    continue
+                try:
+                    if multiple:
+                        path = Path(selected["job"])
+                        options = read_json(path / "spec.json", {})
+                        if not options or value < self._queue_epoch_floor(
+                            selected, options, training.job_progress(path)
+                        ):
+                            continue
+                    store.set_total_epochs(job_id, value)
+                except Exception as error:
+                    errors.append(f"{selected['name']}: {error}")
+            self._queue_json_cache.clear()
+            self.refresh_training()
+            if errors:
+                self.notify_error("\n".join(errors))
 
     def select_queue_job(self):
+        selected = self._selected_queue_ids()
         item = self.queue_table.item(self.queue_table.currentRow(), 0)
-        if item:
-            self.selected_job_id = item.data(Qt.ItemDataRole.UserRole)
-            self._log_content = ""
-            self.details.clear()
-            self._log_reader = None
-            self.refresh_training()
+        identifier = item.data(Qt.ItemDataRole.UserRole) if item else None
+        self._queue_selection_empty = not selected
+        self.selected_job_id = identifier if identifier in selected else (selected[0] if selected else None)
+        self._log_content = ""
+        self.details.clear()
+        self._log_reader = None
+        self.refresh_training()
 
     def refresh_queue(self):
         entries = self.queue_controller.store.entries()
@@ -205,11 +335,20 @@ class QueueActions:
             for key, value in self._queue_json_cache.items()
             if str(Path(key).parent) in live_jobs
         }
-        if not any(e["id"] == self.selected_job_id for e in entries):
+        if self.selected_job_id:
+            self._queue_selection_empty = False
+        if not getattr(self, "_queue_selection_empty", False) and not any(
+            e["id"] == self.selected_job_id for e in entries
+        ):
             self.selected_job_id = self.queue_controller.active_id or (
                 entries[-1]["id"] if entries else None
             )
         table = self.queue_table
+        previous_selection = self._selected_queue_ids()
+        selected_ids = set(previous_selection) if len(previous_selection) > 1 else set()
+        selected_ids.intersection_update(entry["id"] for entry in entries)
+        if self.selected_job_id not in selected_ids:
+            selected_ids.clear()
         table.blockSignals(True)
         row_ids = tuple(entry["id"] for entry in entries)
         rebuild = row_ids != getattr(self, "_queue_row_ids", ())
@@ -217,6 +356,7 @@ class QueueActions:
             table.clearContents()
             table.setRowCount(len(entries))
             self._queue_row_ids = row_ids
+            table.clearSelection()
         pending = 0
         selected = None
         for row, entry in enumerate(entries):
@@ -273,8 +413,19 @@ class QueueActions:
                 item.setForeground(QColor(colors.get(state, "#f0f0f0")))
             if entry["id"] == self.selected_job_id:
                 selected = entry
-                if table.currentRow() != row:
-                    table.selectRow(row)
+                if selected_ids:
+                    if table.currentRow() != row:
+                        table.selectionModel().setCurrentIndex(
+                            table.model().index(row, 0), QItemSelectionModel.SelectionFlag.NoUpdate
+                        )
+                elif table.currentRow() != row or not table.item(row, 0).isSelected():
+                    table.setCurrentCell(row, 0, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                         | QItemSelectionModel.SelectionFlag.Rows)
+            if rebuild and entry["id"] in selected_ids:
+                table.selectionModel().select(
+                    table.model().index(row, 0), QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
         table.blockSignals(False)
         # Do not auto-fit columns on polling or selection: even for idle queues
         # it forces synchronous O(rows * columns) measurements every 600 ms.
@@ -331,13 +482,16 @@ class QueueActions:
         self.queue_controller.tick()
         active_id = self.queue_controller.active_id
         previous_active = getattr(self, "_last_active_id", None)
-        if active_id and (
+        if active_id and not getattr(self, "_queue_selection_empty", False) and len(self._selected_queue_ids()) <= 1 and (
             not self.selected_job_id or self.selected_job_id == previous_active
         ):
             self.selected_job_id = active_id
         self._last_active_id = active_id
         selected = self.refresh_queue()
-        if selected:
+        if len(self._selected_queue_ids()) > 1:
+            self._elapsed_clock.update(None, 0, False)
+            self.queue_seconds_timer.stop()
+        elif selected:
             self._render_job_progress()
         else:
             self._elapsed_clock.update(None, 0, False)
@@ -392,8 +546,8 @@ class QueueActions:
         if not hasattr(self, "queue_table"):
             return
         self.refresh_recovery_notice()
+        self._sync_capture_audio_hold()
         self._sync_settings_audio()
-        self.export_status.setVisible(bool(self.export_status.text()))
         active, present = self.busy(), self.workspace is not None
         listening = getattr(self, "play_worker", None) is not None
         if hasattr(self, "play_transport_bar"):
@@ -405,6 +559,7 @@ class QueueActions:
             )
         for widget in (
             self.new_button,
+            self.import_dataset_button,
             self.open_button,
             self.recent,
             self.audio_card,
@@ -492,103 +647,90 @@ class QueueActions:
         self.train_button.setText(
             "Preparing training…" if preparing else "Train · add to queue"
         )
-        entry = (
-            self.queue_controller.store.get(self.selected_job_id)
-            if self.selected_job_id
-            else None
-        )
+        entries = self.queue_controller.store.entries()
+        entry = next((e for e in entries if e["id"] == self.selected_job_id), None)
         state = entry["state"] if entry else None
         running = bool(entry and entry["id"] == self.queue_controller.active_id)
-        self.queue_start_button.setEnabled(
-            bool(self.queue_controller.active_id)
-            or any(
-                e["state"] == "queued" for e in self.queue_controller.store.entries()
-            )
-            or bool(self.queue_controller.paused_queue_id)
-        )
+        selected = self._queue_action_entries(entries)
+        multiple = len(selected) > 1
+        queue_running = bool(self.queue_controller.enabled or self.queue_controller.active_id)
         pausing_queue = bool(
             self.queue_controller.active_id
             and not self.queue_controller.enabled
             and self.queue_controller.paused_queue_id
         )
         self.queue_start_button.setText(
-            "Pausing queue…"
-            if pausing_queue
-            else (
-                "Pause queue"
-                if self.queue_controller.enabled or self.queue_controller.active_id
-                else "Start queue"
+            "Pausing queue…" if pausing_queue else (
+                "Pause queue" if queue_running or multiple else "Start queue"
             )
         )
-        if pausing_queue:
-            self.queue_start_button.setEnabled(False)
-        self.pause_button.setEnabled(
-            state == "queued" or running and state not in ("pausing", "stopping")
-        )
+        self.queue_start_button.setEnabled(not pausing_queue and (
+            queue_running if multiple else (
+                bool(self.queue_controller.active_id)
+                or any(e["state"] == "queued" for e in entries)
+                or bool(self.queue_controller.paused_queue_id)
+            )
+        ))
+        self.pause_button.setEnabled(any(self._can_pause_queue_entry(e) for e in selected))
         self.stop_button.setEnabled(
-            state == "queued" or running and state != "stopping"
+            not multiple and (state == "queued" or running and state != "stopping")
         )
         exporting = getattr(self, "export_worker", None) is not None
         from .recovery import is_blocked
 
-        recovery_blocked = bool(
-            self.job
-            and (
-                is_blocked(self.job / "spec.json")
-                or is_blocked(self.job / "progress.json")
-                or training.job_progress(self.job).get("recovery_required")
-            )
-        )
-        spec_for_resume = (
-            read_json(self.job / "spec.json", {}, tolerate_corrupt=True)
-            if self.job else {}
-        )
-        progress_for_resume = training.job_progress(self.job) if self.job else {}
-        extended_completed = (
-            state == "completed"
-            and bool(spec_for_resume)
-            and int(spec_for_resume["preferences"]["epochs"])
-            > max(
-                [int(read_json(self.job / f"resume-{member}.json", {}).get("completed_epoch") or 0)
-                 for member in range(int(spec_for_resume.get("members", 1)))]
-                + [int(progress_for_resume.get("completed_epoch") or 0)]
-            )
-        )
-        resumable = (
-            not recovery_blocked
-            and (state in FINISHED - {"completed", "needs_captures"} or extended_completed)
-            and not running
-            and not exporting
-        )
-        self.resume_button.setText("Retry" if state == "failed" else "Resume")
+        resumable = any(self._can_resume_queue_entry(e, multiple=multiple) for e in selected)
+        self.resume_button.setText("Retry" if not multiple and state == "failed" else "Resume")
         self.resume_button.setEnabled(resumable)
         self.retrain_button.setEnabled(
-            state in FINISHED and not running and not active and not preparing
+            not multiple and state in FINISHED | {"queued", "starting", "running"} and not active and not preparing
         )
-        self.resume_batch_size.setEnabled(resumable)
-        self.resume_device.setEnabled(resumable)
+        self.resume_batch_size.setEnabled(not multiple and resumable)
+        self.resume_device.setEnabled(not multiple and resumable)
         self.resume_options_widget.hide()
-        self.remove_job_button.setEnabled(bool(entry) and state not in ACTIVE)
-        self.job_up.setEnabled(bool(entry))
-        self.job_down.setEnabled(bool(entry))
-        self.capture_round_button.setEnabled(state == "needs_captures" and not active)
-        self.capture_round_button.setVisible(state == "needs_captures")
-        self.models_button.setEnabled(bool(entry))
-        spec = (
-            read_json(self.job / "spec.json", {}, tolerate_corrupt=True)
-            if self.job
-            else {}
+        self.remove_job_button.setEnabled(
+            not preparing and any(e["state"] not in ACTIVE for e in selected)
         )
+        selected_ids = {e["id"] for e in selected}
+        rows = [i for i, e in enumerate(entries) if e["id"] in selected_ids]
+        contiguous = bool(rows) and rows[-1] - rows[0] + 1 == len(rows)
+        self.job_up.setEnabled(contiguous and rows[0] > 0)
+        self.job_down.setEnabled(contiguous and rows[-1] < len(entries) - 1)
+        capture_round = not multiple and state == "needs_captures"
+        self.capture_round_button.setEnabled(capture_round and not active)
+        self.models_button.setEnabled(not multiple and bool(entry))
+        # Keep the original layout items (including their stretch factors)
+        # participating in geometry calculation even while their contents are hidden.
+        # Conditional rows retain space only if visible before multi-selection.
+        details = (
+            (self.capture_round_button, capture_round),
+            (self.training_status, True),
+            *((card, True) for card in self.queue_metric_cards),
+            (self.train_progress, True),
+            (self.export_status, bool(self.export_status.text())),
+            (self.training_tabs, True),
+        )
+        was_multiple = getattr(self, "_queue_details_hidden", False)
+        for widget, visible in details:
+            if multiple != was_multiple:
+                policy = widget.sizePolicy()
+                policy.setRetainSizeWhenHidden(multiple and not widget.isHidden())
+                widget.setSizePolicy(policy)
+            widget.setVisible(not multiple and visible)
+        self._queue_details_hidden = multiple
+        spec = self._cached_job_json(self.job, "spec.json") if self.job else {}
         extension = training.intermediate_export_extension(spec) if spec else ".nam"
         self.export_best_button.setText(
             "Export best PNAM" if extension == ".pnam" else "Export best NAM"
         )
         request = read_json(self.job / "export-request.json", {}) if self.job else {}
         result = read_json(self.job / "export-result.json", {}) if self.job else {}
+        queued_pnam = bool(spec and state == "queued" and extension == ".pnam")
         self.export_best_button.setEnabled(
-            (running or state in FINISHED)
-            and training.job_progress(self.job).get("best_esr") is not None
-            and not exporting
+            not multiple and not exporting
+            and (queued_pnam or (
+                (running or state in FINISHED)
+                and training.job_progress(self.job).get("best_esr") is not None
+            ))
             and (not running or not request or request.get("id") == result.get("id"))
         )
         self.custom_button.setEnabled(
@@ -641,6 +783,9 @@ class QueueActions:
             event.ignore()
             return
         if self.workspace:
+            if self._switch_edit_timer.isActive():
+                self._switch_edit_timer.stop()
+                self._finish_switch_positions_changed()
             self.workspace.save()
         self.close_audio()
         self.timer.stop()
@@ -649,4 +794,15 @@ class QueueActions:
         self.settings.sync()
         if getattr(self, "_update_dialog", None) is not None:
             self._update_dialog.accept()
+        feedback = getattr(self, "_calculation_feedback", None)
+        if feedback is not None:
+            feedback.reveal.stop()
+            feedback.dismiss.stop()
+            feedback.hide()
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.instance().removeEventFilter(self._value_wheel_guard)
+        self._settings_alignment_timer.stop()
+        for panel in (self.audio_card, self.calibration_card):
+            panel.removeEventFilter(self._settings_geometry)
         event.accept()

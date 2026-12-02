@@ -14,13 +14,115 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPalette,
+    QRegion,
 )
 from PySide6.QtWidgets import (
     QTableWidget,
     QStyledItemDelegate,
     QStyle,
     QStyleOptionViewItem,
+    QWidget,
+    QComboBox,
+    QListWidget,
 )
+
+
+class SwitchInputOverlay(QWidget):
+    """Only the input selector covers the native list item and receives clicks."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("switchInputOverlay")
+        self.setStyleSheet("QWidget#switchInputOverlay { background: transparent; }")
+        self.input_combo = QComboBox(self)
+        self.input_combo.setFixedHeight(38)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = max(100, (self.width() - 12) // 2)
+        self.input_combo.setGeometry(self.width() - width - 6, max(0, (self.height() - 38) // 2), width, 38)
+        self.setMask(QRegion(self.input_combo.geometry()))
+
+
+class SwitchPositionsList(QListWidget):
+    """Keep selectors separate from Qt's own temporary rename editors."""
+
+    def __init__(self):
+        super().__init__()
+        self._input_overlays = {}
+        for signal in (self.model().dataChanged, self.model().layoutChanged, self.model().rowsInserted):
+            signal.connect(self._position_input_overlays)
+
+    def setItemWidget(self, item, widget):
+        widget.setParent(self.viewport())
+        self._input_overlays[id(item)] = item, widget
+        self._position_input_overlays()
+
+    def itemWidget(self, item):
+        entry = self._input_overlays.get(id(item))
+        return entry[1] if entry is not None else None
+
+    def removeItemWidget(self, item):
+        entry = self._input_overlays.pop(id(item), None)
+        if entry is not None:
+            entry[1].hide()
+
+    def clear(self):
+        for item, widget in self._input_overlays.values():
+            widget.hide()
+            widget.deleteLater()
+        self._input_overlays.clear()
+        super().clear()
+
+    def takeItem(self, row):
+        item = self.item(row)
+        widget = self.itemWidget(item)
+        self.removeItemWidget(item)
+        if widget is not None:
+            widget.deleteLater()
+        return super().takeItem(row)
+
+    def _position_input_overlays(self, *_):
+        for item, widget in getattr(self, "_input_overlays", {}).values():
+            bounds = self.visualItemRect(item)
+            visible = bounds.isValid() and bounds.intersects(self.viewport().rect())
+            if visible:
+                widget.setGeometry(bounds)
+            widget.setVisible(visible)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_input_overlays()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self._position_input_overlays()
+
+
+class SwitchPositionDelegate(QStyledItemDelegate):
+    """Use native item rendering/editing, reserving room for an optional input."""
+
+    def paint(self, painter, option, index):
+        view = self.parent()
+        overlay = view.itemWidget(view.item(index.row()))
+        if overlay is None:
+            return super().paint(painter, option, index)
+        styled = QStyleOptionViewItem(option)
+        self.initStyleOption(styled, index)
+        bounds = view.style().subElementRect(QStyle.SubElement.SE_ItemViewItemText, styled, view)
+        right = overlay.geometry().x() + overlay.input_combo.x() - 6
+        styled.text = styled.fontMetrics.elidedText(styled.text, Qt.TextElideMode.ElideRight,
+                                                   max(0, right - bounds.left()))
+        view.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, styled, painter, view)
+
+    def updateEditorGeometry(self, editor, option, index):
+        super().updateEditorGeometry(editor, option, index)
+        view = self.parent()
+        overlay = view.itemWidget(view.item(index.row()))
+        if overlay is not None:
+            bounds = editor.geometry()
+            bounds.setRight(overlay.geometry().x() + overlay.input_combo.x() - 6)
+            editor.setGeometry(bounds)
 
 
 class PreserveSelectionTextDelegate(QStyledItemDelegate):
@@ -173,7 +275,10 @@ class RecentProjectDelegate(QStyledItemDelegate):
 
 def navigation_icon(kind):
     icon = QIcon()
-    for state, color in ((QIcon.State.Off, "#b0b0b0"), (QIcon.State.On, "#ef3636")):
+    # Dense network nodes and the guitar's overlapping outlines need a darker
+    # optical tint to match the perceived gray of the lighter outline glyphs.
+    inactive = "#808080" if kind in (3, 5) else "#b0b0b0"
+    for state, color in ((QIcon.State.Off, inactive), (QIcon.State.On, "#ef3636")):
         pixmap = QPixmap(48, 48)
         pixmap.fill(Qt.GlobalColor.transparent)
         p = QPainter(pixmap)
@@ -265,5 +370,8 @@ def navigation_icon(kind):
             p.setBrush(QColor(color))
             p.drawPath(path)
         p.end()
-        icon.addPixmap(pixmap, QIcon.Mode.Normal, state)
+        # Supply every mode explicitly so Qt cannot brighten a glyph when
+        # applying its automatic hover/disabled palette transformations.
+        for mode in (QIcon.Mode.Normal, QIcon.Mode.Active, QIcon.Mode.Disabled, QIcon.Mode.Selected):
+            icon.addPixmap(pixmap, mode, state)
     return icon

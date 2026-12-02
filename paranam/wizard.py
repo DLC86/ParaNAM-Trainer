@@ -8,6 +8,7 @@ from html import escape
 import math
 import re
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from PySide6.QtCore import (
     QProcess,
     QProcessEnvironment,
     QSettings,
+    QSignalBlocker,
     QTimer,
     QStandardPaths,
     QUrl,
@@ -59,7 +61,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 
-from nam.capture.audio import list_devices
+from nam.capture.audio import AudioDeviceError, SounddeviceRecorder, list_devices
 from nam.capture.export import update_data_json
 from nam.capture.gui.workers import CancelToken, SessionWorker
 from nam.capture.params import (
@@ -67,7 +69,9 @@ from nam.capture.params import (
     capture_grid_limits, capture_count_maxima,
 )
 from nam.capture.planner import corner_capture_count, rule_capture_limits
-from nam.capture.project import AudioSettingsModel, CaptureProject, atomic_write_json
+from nam.capture.project import (
+    PROJECT_FILENAME, AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
+)
 from nam.capture.session import CaptureSession, timebase_problem
 from .workspace import Workspace, control_from_dict, read_json
 from .value_format import format_knob_value
@@ -86,6 +90,9 @@ from . import training
 from . import __version__
 from .audio_devices import capabilities
 from .calibration import OutputLevelEdit, LevelCalibrationDialog, gain_from_dbfs
+from .return_inputs_ui import ReturnInputsActions
+from .send_outputs_ui import SendOutputsActions
+from .settings_layout import SettingsLayoutActions
 from .signals import asset_path
 from .queue_ui import QueueActions
 from .play_ui import PlayActions, HorizontalLevelMeter
@@ -96,8 +103,11 @@ from .updates import UpdateActions
 from .queue_controller import QueueController
 from .ui_preferences import UIPreferences
 from .ui_widgets import (
-    CaptureTable, PreserveSelectionTextDelegate, RecentProjectDelegate, navigation_icon
+    CaptureTable, PreserveSelectionTextDelegate, RecentProjectDelegate, navigation_icon,
+    SwitchInputOverlay, SwitchPositionDelegate, SwitchPositionsList,
 )
+
+RECENT_PROJECT_LIMIT = 100
 
 
 def label(text, style=None):
@@ -140,6 +150,9 @@ def duration(seconds):
 
 class WizardWindow(
     UIPreferences,
+    ReturnInputsActions,
+    SendOutputsActions,
+    SettingsLayoutActions,
     QueueActions,
     PlayActions,
     EditorActions,
@@ -186,6 +199,11 @@ class WizardWindow(
         self.selected_job_id = None
         self.workspace = None
         self.session = None
+        self._capture_recorder = SounddeviceRecorder()
+        self._audio_hold_key = None
+        self._audio_disabled = False
+        self._send_dbu_reference = None
+        self._send_voltage_reference = None
         self.worker = None
         self._pending_capture_metadata = None
         self.cancel_token = None
@@ -451,7 +469,16 @@ class WizardWindow(
         self.delete_project_button = button("Delete", self.delete_selected_project)
         self.delete_project_button.setEnabled(False)
         row.addWidget(self.delete_project_button)
+        self.clear_project_cache_button = button("Clear cache", self.clear_selected_project_cache)
+        self.clear_project_cache_button.setEnabled(False)
+        row.addWidget(self.clear_project_cache_button)
         box.addLayout(row)
+        import_row = QHBoxLayout()
+        self.import_dataset_button = button("Import dataset JSON…", self.import_dataset)
+        import_row.addWidget(self.import_dataset_button)
+        import_row.addWidget(label("Use captures rendered by a circuit simulator or another tool.", "muted"))
+        import_row.addStretch()
+        box.addLayout(import_row)
         self.recent = QListWidget()
         self.recent.setItemDelegate(RecentProjectDelegate(self.recent))
         self.recent.setMinimumHeight(320)
@@ -468,6 +495,31 @@ class WizardWindow(
         self.delete_project_button.setEnabled(selected)
         self.rename_project_button.setEnabled(selected)
         self.duplicate_project_button.setEnabled(selected)
+        self.clear_project_cache_button.setEnabled(selected)
+
+    def clear_selected_project_cache(self):
+        item = self.recent.currentItem()
+        if item is None:
+            return
+        if self.busy() or self.queue_controller.preparing or getattr(self, "export_worker", None):
+            self.notify_error("Wait for the current capture, job preparation or export to finish.")
+            return
+        try:
+            project = Path(item.data(Qt.ItemDataRole.UserRole)).resolve()
+            store = self.queue_controller.store
+            removed = run_calculation(self, lambda: store.clear_cache(project))
+            instances = project / "training" / "queue-data" / "instances"
+            if (
+                self.workspace
+                and self.workspace.directory.is_relative_to(instances)
+                and not (self.workspace.directory / "capture_project.json").is_file()
+            ):
+                self._attach(run_calculation(self, lambda: Workspace(project)))
+            QMessageBox.information(
+                self, "Clear cache", f"Removed {removed} unused files. Exported models were kept."
+            )
+        except Exception as error:
+            self.notify_error(error)
 
     def rename_selected_project(self):
         self._change_selected_project(duplicate=False)
@@ -505,8 +557,6 @@ class WizardWindow(
         try:
             with foreground_operation(self):
                 current = self.workspace and self.workspace.directory == source
-                if current and not duplicate:
-                    self.close_audio()
                 store = self.queue_controller.store
                 target = run_calculation(
                     self, lambda: change_project(path, name, duplicate=duplicate, queue_store=store)
@@ -515,7 +565,7 @@ class WizardWindow(
                 paths = [paths] if isinstance(paths, str) else paths
                 if not duplicate:
                     paths = [p for p in paths if Path(p).resolve() != source]
-                self.settings.setValue("recent", [str(target), *paths][:12])
+                self.settings.setValue("recent", [str(target), *paths][:RECENT_PROJECT_LIMIT])
                 if current and not duplicate:
                     self._attach(run_calculation(self, lambda: Workspace(target)))
                 else:
@@ -551,15 +601,26 @@ class WizardWindow(
             return
 
         if delete_files.isChecked():
-            # Never follow a project-directory symlink or delete unrelated files
-            # accidentally included in the recent-projects list.
-            if (
-                project_path.is_symlink()
-                or not (project_path / "capture_project.json").is_file()
-            ):
-                self.notify_error("Cannot safely delete this project folder.")
+            manifest = project_path / PROJECT_FILENAME
+            try:
+                # lstat distinguishes a missing file from denied access and
+                # keeps a symlink from identifying an unrelated folder as a project.
+                if not stat.S_ISDIR(project_path.lstat().st_mode):
+                    self.notify_error(f"The project path is not a regular folder: {project_path}")
+                    return
+                if not stat.S_ISREG(manifest.lstat().st_mode):
+                    self.notify_error(f"The project file is not a regular file: {manifest}")
+                    return
+                target = project_path.resolve()
+            except FileNotFoundError:
+                self.notify_error(
+                    f"The folder or {PROJECT_FILENAME} is missing: {project_path}\n\n"
+                    "To remove the entry only, leave the deletion checkbox unchecked."
+                )
                 return
-            target = project_path.resolve()
+            except OSError as error:
+                self.notify_error(f"Could not inspect the project folder: {error}")
+                return
             if self.workspace and self.workspace.directory.resolve() == target:
                 self.notify_error(
                     "Open another project before deleting the currently open folder."
@@ -612,16 +673,18 @@ class WizardWindow(
             label("Audio routing and calibration are shared by every project.", "muted")
         )
         self.audio_card, box = card("Connect your audio interface")
-        form = QFormLayout()
+        form = self._settings_form()
+        self._interface_form = form
         self.device = QComboBox()
         device_row = QHBoxLayout()
-        device_row.addWidget(self.device, 1)
-        driver_buttons = QVBoxLayout()
-        self.asio_settings_button = button("Settings", self.open_asio_settings)
+        device_row.setSpacing(12)
+        device_row.addWidget(self.device, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.asio_settings_button = self._small_audio_button("Settings", self.open_asio_settings)
         self.asio_settings_button.setVisible(False)
-        driver_buttons.addWidget(self.asio_settings_button)
-        driver_buttons.addWidget(button("Refresh", self.refresh_devices))
-        device_row.addLayout(driver_buttons)
+        self.refresh_audio_button = self._small_audio_button("Refresh", self.refresh_devices)
+        device_row.addWidget(self.asio_settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        device_row.addWidget(self.refresh_audio_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        device_row.addStretch(1)
         form.addRow("Interface", device_row)
         self.output_channel, self.input_channel, self.loop_output, self.loop_input = [
             QComboBox() for _ in range(4)
@@ -638,37 +701,72 @@ class WizardWindow(
             spin.setCurrentIndex(spin.findData(1))
         self.loop_output.setCurrentIndex(self.loop_output.findData(2))
         self.loop_input.setCurrentIndex(self.loop_input.findData(2))
-        form.addRow("Output → reamp / rig", self.output_channel)
-        form.addRow("Input ← load box / microphone", self.input_channel)
+        box.addLayout(form)
+        form = self._settings_form()
+        self._send_routing_form = form
+        self._send_outputs, self._send_rows = [], []
+        self._send_rows_key = None
+        form.addRow("Send 1 (Main)", self.output_channel)
+        self.add_output_button = button("Add output", self.add_send_output)
+        form.addRow("", self.add_output_button)
+        box.addLayout(form)
+        form = self._settings_form()
+        form.addRow("Return 1 (Main)", self.input_channel)
+        self._audio_routing_form = form
+        self._capture_inputs = []
+        self._return_rows = []
+        self._return_rows_key = None
+        self.add_input_button = button("Add input", self.add_return_input)
+        form.addRow("", self.add_input_button)
         self.instrument_input, self.monitor_left, self.monitor_right = [
             QComboBox() for _ in range(3)
         ]
         for combo in (self.instrument_input, self.monitor_left, self.monitor_right):
             combo.addItem("None", None)
-        form.addRow("Instrument input ← guitar", self.instrument_input)
-        form.addRow("Monitor out L → speakers / headphones", self.monitor_left)
-        form.addRow("Monitor out R → speakers / headphones", self.monitor_right)
+        box.addLayout(form)
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        grid.setHorizontalSpacing(12)
+        self._routing_left_labels = [label(text) for text in ("Instrument input", "Buffer size", "Loopback send")]
+        self._routing_right_labels = [label(text) for text in ("Monitor out L", "Monitor out R", "Loopback return")]
+        grid.addWidget(self._routing_left_labels[0], 0, 0)
+        grid.addWidget(self.instrument_input, 0, 1)
+        grid.addWidget(self._routing_right_labels[0], 0, 2)
+        grid.addWidget(self.monitor_left, 0, 3)
+        grid.addWidget(self._routing_right_labels[1], 1, 2)
+        grid.addWidget(self.monitor_right, 1, 3)
         self.loop_enabled = QCheckBox(
             "Use a separate clean loopback for precise alignment"
         )
         self.loop_enabled.setChecked(True)
-        form.addRow(self.loop_enabled)
-        form.addRow("Loopback output → cable", self.loop_output)
-        form.addRow("Loopback input ← cable", self.loop_input)
+        grid.addWidget(self.loop_enabled, 2, 0, 1, 4)
+        grid.addWidget(self._routing_left_labels[2], 3, 0)
+        grid.addWidget(self.loop_output, 3, 1)
+        grid.addWidget(self._routing_right_labels[2], 3, 2)
+        grid.addWidget(self.loop_input, 3, 3)
         self.buffer = QComboBox()
         self.buffer.addItem("Driver managed", 0)
-        form.addRow("Buffer size", self.buffer)
-        box.addLayout(form)
+        grid.addWidget(self._routing_left_labels[1], 1, 0)
+        grid.addWidget(self.buffer, 1, 1)
+        self._additional_audio_grid = grid
+        box.addLayout(grid)
         row = QHBoxLayout()
         self.route_button = button("Test connection", self.test_route)
+        self.route_button.setFixedSize(150, 40)
+        self.route_button.setStyleSheet("QPushButton { min-width: 150px; max-width: 150px; min-height: 40px; max-height: 40px; padding: 0; }")
         self.route_status = label(
-            "Live input meters. Test connection sends white noise to Send and Loopback output.",
+            "Live input meters. Test connection sends a 1 kHz sine to all configured Sends and Loopback.",
             "muted",
         )
         row.addWidget(self.route_button)
         self.route_meter_panel = QWidget()
         self.route_meter_panel.setStyleSheet("QWidget { background: transparent; }")
         meters = QGridLayout(self.route_meter_panel)
+        self._route_meter_grid = meters
+        self._extra_input_meter_widgets = []
+        self._extra_input_meters = {}
+        self._extra_input_meter_key = None
         meters.setContentsMargins(0, 0, 0, 0)
         meters.setHorizontalSpacing(12)
         meters.setVerticalSpacing(3)
@@ -676,7 +774,8 @@ class WizardWindow(
         for index, name in enumerate(
             ("send", "return", "loopback_send", "loopback_return")
         ):
-            title = label(name.replace("_", " ").title())
+            title = label({"send": "Send 1", "return": "Return 1"}.get(name, name.replace("_", " ").title()))
+            setattr(self, f"route_{name}_title", title)
             title.setAlignment(Qt.AlignmentFlag.AlignVCenter)
             meter = HorizontalLevelMeter()
             peak = label("−∞ dBFS")
@@ -699,10 +798,12 @@ class WizardWindow(
         layout.addWidget(self.audio_card)
         self.calibration_card, box = card("Level calibration · optional")
         self.input_calibration, self.output_calibration = QCheckBox(
-            "Send level at capture output setting"
-        ), QCheckBox("Return level at 0 dBFS")
+            "Send 1 level at 0 dBFS"
+        ), QCheckBox("Return 1 level at 0 dBFS")
         self.input_dbu, self.output_dbu = QDoubleSpinBox(), QDoubleSpinBox()
-        form = QFormLayout()
+        send_form, return_form = self._settings_form(), self._settings_form()
+        self._send_calibration_form = send_form
+        self._return_calibration_form = return_form
         for checkbox, spin in (
             (self.input_calibration, self.input_dbu),
             (self.output_calibration, self.output_dbu),
@@ -711,10 +812,13 @@ class WizardWindow(
             spin.setDecimals(3)
             spin.setValue(12)
             spin.setSuffix(" dBu")
-            form.addRow(checkbox, spin)
-            checkbox.toggled.connect(self.save_calibration)
-            spin.valueChanged.connect(self.save_calibration)
-        box.addLayout(form)
+            (send_form if checkbox is self.input_calibration else return_form).addRow(checkbox, spin)
+            save = (
+                self.save_send_calibration
+                if checkbox is self.input_calibration else self.save_calibration
+            )
+            checkbox.toggled.connect(save)
+            spin.valueChanged.connect(save)
         self.capture_level = OutputLevelEdit(0.0)
         self.capture_level.setMaximumWidth(260)
         self.instrument_calibration = QCheckBox("Instrument input at 0 dBFS")
@@ -722,11 +826,24 @@ class WizardWindow(
         self.instrument_dbu.setRange(-200, 200)
         self.instrument_dbu.setDecimals(3)
         self.instrument_dbu.setSuffix(" dBu")
-        form.addRow(self.instrument_calibration, self.instrument_dbu)
+        top_left, top_right = self._settings_form(), self._settings_form()
+        self._calibration_top_left, self._calibration_top_right = top_left, top_right
+        top_left.addRow("Output level", self.capture_level)
+        top_right.addRow(self.instrument_calibration, self.instrument_dbu)
+        calibration_grid = QGridLayout()
+        calibration_grid.setColumnStretch(0, 1)
+        calibration_grid.setColumnStretch(1, 1)
+        calibration_grid.setHorizontalSpacing(24)
+        calibration_grid.addLayout(top_left, 0, 0)
+        calibration_grid.addLayout(top_right, 0, 1)
+        calibration_grid.setRowMinimumHeight(1, 18)
+        calibration_grid.addLayout(send_form, 2, 0, Qt.AlignmentFlag.AlignTop)
+        calibration_grid.addLayout(return_form, 2, 1, Qt.AlignmentFlag.AlignTop)
+        self._calibration_grid = calibration_grid
+        box.addLayout(calibration_grid)
         self.instrument_calibration.toggled.connect(self.save_instrument_calibration)
         self.instrument_dbu.valueChanged.connect(self.save_instrument_calibration)
-        self.capture_level.editingFinished.connect(self.save_capture_level)
-        form.addRow("Capture / validation output (dBFS peak)", self.capture_level)
+        self.capture_level.valueChanged.connect(self.save_capture_level)
         box.addWidget(button("Calibrate send and return…", self.calibrate_levels))
         box.addWidget(
             label(
@@ -748,6 +865,7 @@ class WizardWindow(
             spin.currentIndexChanged.connect(self.save_audio)
         self.loop_enabled.toggled.connect(self.save_audio)
         self.buffer.currentIndexChanged.connect(self.save_audio)
+        self._install_settings_alignment()
 
     def _controls(self, layout):
         layout.addWidget(label("DEFINE THE RANGE", "eyebrow"))
@@ -815,11 +933,16 @@ class WizardWindow(
         self.switch_mode.addItem("Simple Switch", "simple")
         self.switch_mode.addItem("Complex Switch", "complex")
         self.switch_default = QComboBox()
+        self.switch_mode.addItem("Complex switch from different audio inputs", "inputs")
         switch_form.addRow("Planning", self.switch_mode)
         switch_form.addRow("Default", self.switch_default)
         switch_layout.addLayout(switch_form)
         switch_layout.addWidget(label("Positions (physical order)", "muted"))
-        self.switch_positions = QListWidget()
+        self.switch_positions = SwitchPositionsList()
+        self._switch_edit_timer = QTimer(self, singleShot=True, interval=0)
+        self._switch_edit_timer.timeout.connect(self._finish_switch_positions_changed)
+        self.switch_positions.setItemDelegate(SwitchPositionDelegate(self.switch_positions))
+        self.switch_positions.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.switch_positions.setAccessibleName("Switch positions in physical order")
         self.switch_positions.setMinimumHeight(150)
         switch_layout.addWidget(self.switch_positions)
@@ -850,10 +973,11 @@ class WizardWindow(
         )
         for field in (self.control_name, self.control_min, self.control_max, self.control_step, self.control_default):
             field.editingFinished.connect(self.save_control)
-        for field in (self.control_kind, self.control_bias, self.switch_mode, self.switch_default):
+        for field in (self.control_kind, self.control_bias, self.switch_default):
             field.currentIndexChanged.connect(self.save_control)
         for field in (self.control_gain, self.control_clean_volume, self.control_mute_min, self.control_mute_max):
             field.clicked.connect(self.save_control)
+        self.switch_mode.currentIndexChanged.connect(self._switch_planning_changed)
         self.control_error = label("", "muted")
         editor.addWidget(self.control_error)
         self.control_error.hide()
@@ -888,6 +1012,7 @@ class WizardWindow(
         self.signal_mode.addItem("Standard — bundled TONE3000 sweep", "standard")
         self.signal_mode.addItem("TTS input v11 — bundled", "tts")
         self.signal_mode.addItem("Truncated (Phillip Self)", "trunc")
+        self.signal_mode.addItem("Faverooo CaptureStimulus (bundled)", "faverooo")
         self.signal_mode.addItem(
             "Custom — choose a training WAV from this computer", "custom"
         )
@@ -912,7 +1037,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom input must be mono at 48 kHz and retain the standard initial/final validation segments (as in TTS v11). Training excludes the first 10 and final 9 seconds. Validation is also captured separately.",
+                "Custom input must be mono at 48 kHz and retain the standard initial/final validation segments. The bundled Faverooo stimulus includes these validation segments automatically. Training excludes the first 10 and final 9 seconds.",
                 "muted",
             )
         )
@@ -1011,7 +1136,7 @@ class WizardWindow(
         )
         box.addWidget(
             label(
-                "Active learning trains independent HyperA2 members and compares their Full/Lite predictions to suggest new settings.\n"
+                "Active learning trains independent parametric models and compares their Full/Lite predictions to suggest new settings.\n"
                 "You return to the capture step for each new batch. Every new parametric export uses ParametricSlimmableContainer with Full + Lite.",
                 "muted",
             )
@@ -1040,19 +1165,35 @@ class WizardWindow(
 
     def _capture(self, layout):
         options = QHBoxLayout()
+        self.capture_order = QComboBox()
+        self.capture_order.addItem("Fewer control changes", "controls")
+        self.capture_order.addItem("Alternate high / low gain and volume", "alternate")
+        self.capture_order.setFixedWidth(225)
+        self.capture_order.setFixedHeight(26)
+        self.capture_order.setStyleSheet("QComboBox { min-height: 0; padding: 0 4px; }")
+        self.capture_order.setToolTip("Alternate uses normalized Gain/Drive and Volume/Master settings. It estimates levels, not valve temperature or wear.")
+        self.capture_order.currentIndexChanged.connect(self._capture_order_changed)
+        self.capture_order.setAccessibleName("Capture order")
         options.addStretch(1)
         self.monitor_return = QCheckBox("Monitor Return")
         self.monitor_return.setToolTip("Send the live Return input to the selected Monitor outputs during capture.")
         self.verify_asio_timing = QCheckBox(
             "Check timing stability before each capture"
         )
-        self.verify_asio_timing.setChecked(True)
+        defaults = AudioSettingsModel()
+        self.monitor_return.setChecked(defaults.monitor_return_enabled)
+        self.verify_asio_timing.setChecked(defaults.verify_asio_timing)
         self.verify_asio_timing.setToolTip(
-            "Check ASIO loopback timing stability before each capture. Turn off to "
-            "skip the additional probes; captured timing markers are still used for alignment."
+            "With a clean loopback, wait for stable timing and check for changes during "
+            "each take on any audio backend. The first check can take a few minutes. "
+            "Turning this off skips the extra probes."
         )
-        self.monitor_return.toggled.connect(lambda *_: self.save_audio())
-        self.verify_asio_timing.toggled.connect(lambda *_: self.save_audio())
+        self.monitor_return.toggled.connect(
+            lambda checked: self._save_capture_audio_option("monitor_return_enabled", checked)
+        )
+        self.verify_asio_timing.toggled.connect(
+            lambda checked: self._save_capture_audio_option("verify_asio_timing", checked)
+        )
         options.addWidget(self.monitor_return)
         options.addWidget(self.verify_asio_timing)
         layout.addLayout(options)
@@ -1067,6 +1208,7 @@ class WizardWindow(
         static_box.addWidget(self.static_name)
         static_actions = QHBoxLayout()
         static_actions.addWidget(button("Add static capture…", self.add_static))
+        static_actions.addWidget(button("Inputs…", self.edit_static_inputs))
         self.delete_static_button = button("Delete selected capture…", self.delete_static)
         self.delete_static_button.setEnabled(False)
         static_actions.addWidget(self.delete_static_button)
@@ -1100,7 +1242,10 @@ class WizardWindow(
             "Select a capture below. Set the real controls to match the diagram.",
             "muted",
         )
-        layout.addWidget(self.capture_status)
+        capture_heading = QHBoxLayout()
+        capture_heading.addWidget(self.capture_status, 1)
+        capture_heading.addWidget(self.capture_order, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(capture_heading)
         self.mark_mute_button = button(
             "Mark as mute", lambda: self.classify_selected_capture("mute")
         )
@@ -1229,14 +1374,23 @@ class WizardWindow(
             field.setFixedWidth(260)
             self.advanced_fields[key] = field
             advanced_form.addRow(caption, field)
-        from nam.models.losses import DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS, SEGMENT_ESR_RMS_RANGE_DBFS
+        from nam.models.losses import (
+            DEFAULT_RMS_LEVEL_WEIGHT,
+            DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
+            RMS_LEVEL_LOSS_MODE,
+            RMS_LEVEL_WEIGHT_RANGE,
+            SEGMENT_ESR_RMS_RANGE_DBFS,
+        )
 
         waveform_loss = QComboBox()
         waveform_loss.addItem("MSE", "mse")
         waveform_loss.addItem("ESR per segment", "segment_esr")
+        waveform_loss.addItem("Dual File-normalized ESR (Faverooo)", "dual_file_esr")
+        waveform_loss.addItem("Dual File-normalized ESR + RMS level (dB)", RMS_LEVEL_LOSS_MODE)
         waveform_loss.setToolTip(
-            "ESR divides each real window's squared error by its own target energy. "
-            "Synthetic Mute targets use unweighted MSE. Reported ESR stays the same."
+            "Choose the waveform objective for parametric training. The RMS level "
+            "option also matches raw RMS in dB on active windows. Synthetic Mute "
+            "targets keep their separate loss. Reported ESR stays the same."
         )
         self.advanced_fields["waveform_loss"] = waveform_loss
         advanced_form.addRow("Waveform loss", waveform_loss)
@@ -1251,6 +1405,36 @@ class WizardWindow(
         threshold.setToolTip("Skip real windows below this target RMS in the segment ESR term.")
         self.advanced_fields["segment_esr_min_rms_dbfs"] = threshold
         advanced_form.addRow("Minimum target RMS for ESR", threshold)
+        for key, caption, initial, low, high in (
+            ("dual_pre_emphasis", "Pre-emphasis coefficient", 0.85, 0.0, 1.0),
+            ("dual_raw_weight", "Raw MSE weight", 1.0, 0.0, 100.0),
+            ("dual_floor_db", "Relative energy floor (dB)", 30.0, 0.1, 199.9),
+        ):
+            field = QDoubleSpinBox()
+            field.setDecimals(4)
+            field.setRange(low, high)
+            field.setValue(initial)
+            field.setFixedWidth(260)
+            self.advanced_fields[key] = field
+            advanced_form.addRow(caption, field)
+        level_weight = QDoubleSpinBox()
+        level_weight.setDecimals(4)
+        level_weight.setRange(*RMS_LEVEL_WEIGHT_RANGE)
+        level_weight.setSingleStep(0.01)
+        level_weight.setValue(DEFAULT_RMS_LEVEL_WEIGHT)
+        level_weight.setFixedWidth(260)
+        level_weight.setToolTip("Weight of the RMS level penalty. Zero uses ordinary Dual File-normalized ESR.")
+        self.advanced_fields["rms_level_weight"] = level_weight
+        advanced_form.addRow("RMS level weight", level_weight)
+        level_threshold = QDoubleSpinBox()
+        level_threshold.setRange(*SEGMENT_ESR_RMS_RANGE_DBFS)
+        level_threshold.setDecimals(1)
+        level_threshold.setValue(DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS)
+        level_threshold.setSuffix(" dBFS")
+        level_threshold.setFixedWidth(260)
+        level_threshold.setToolTip("Skip windows below this target RMS in the level penalty.")
+        self.advanced_fields["rms_level_min_rms_dbfs"] = level_threshold
+        advanced_form.addRow("Minimum target RMS for level loss", level_threshold)
         rms = QCheckBox("RMS loss normalization")
         rms.setToolTip(
             "Weight each capture's training MSE relative to -18 dBFS RMS, "
@@ -1325,19 +1509,21 @@ class WizardWindow(
         self.advanced_fields["checkpoint_alpha"] = alpha
         advanced_form.addRow("Checkpoint alpha", alpha)
         preset = QComboBox()
-        preset.addItem("HyperA2", "HyperA2")
-        preset.addItem("HyperWaveNet (Phillip Self)", "HyperWaveNet")
+        preset.addItem("HyperWavenet A2", "HyperA2")
+        preset.addItem("FiLMA2 Neural (experimental)", "FiLMA2 Neural")
+        preset.addItem("FiLMA2 Linear (experimental)", "FiLMA2 Linear")
         preset.setToolTip(
-            "Selecting a preset resets its advanced values and batch size. You can customize them afterwards. Both presets train Full and Lite."
+            "Selecting a submodel architecture resets its advanced values and batch size. You can customize them afterwards. All architectures train Full and Lite."
         )
         self.advanced_fields["hypernetwork_recipe"] = preset
-        advanced_form.insertRow(0, "Preset", preset)
+        advanced_form.insertRow(0, "Submodel architecture", preset)
         preset.activated.connect(self.apply_training_preset)
         rate_preset = QComboBox()
         hyper_rate_preset = QComboBox()
         for field in (rate_preset, hyper_rate_preset):
             field.addItem("per epoch", "manual")
             field.addItem("per 62 optimizer updates (A2 cadence)", "a2_updates")
+            field.addItem("per 1,000 optimizer updates (Faverooo)", "fixed_1000")
             field.setToolTip(
                 "Cadence of this network's LR Decay. Legacy resumes retain the original checkpoint clock."
             )
@@ -1419,14 +1605,32 @@ class WizardWindow(
         )
         self.advanced_fields["hypernetwork_mode"] = weight_mode
         advanced_form.addRow("Hypernetwork weight mode", weight_mode)
+        for key, caption, lower, upper, value, hint in (
+            ("hypernetwork_hidden_size", "Hypernetwork hidden size", 1, 4096, 16,
+             "Neurons in each hidden hypernetwork layer. Used by the HyperWavenet A2 submodel architecture."),
+            ("hypernetwork_hidden_layers", "Hypernetwork hidden layers", 0, 16, 1,
+             "Number of hidden hypernetwork layers. Zero uses a linear map with no hidden layers."),
+        ):
+            field = QSpinBox()
+            field.setRange(lower, upper)
+            field.setMinimumWidth(120)
+            field.setValue(value)
+            field.setToolTip(hint)
+            self.advanced_fields[key] = field
+            advanced_form.addRow(caption, field)
+            field.valueChanged.connect(lambda *_: self.refresh_hypernetwork_controls())
         rank = QSpinBox()
         rank.setRange(1, 8)
-        rank.setValue(2)
+        from .recipes import DEFAULT_HYPERNETWORK_RANK
+
+        rank.setValue(DEFAULT_HYPERNETWORK_RANK)
+        rank.setMinimumWidth(100)
         rank.setToolTip(
             "Rank of generated matrix deltas, from 1 to 8. Effective rank is also limited by each matrix's dimensions."
         )
         self.advanced_fields["hypernetwork_rank"] = rank
-        advanced_form.addRow("Rank (low-rank mode)", rank)
+        advanced_form.addRow("Rank", rank)
+        advanced_form.setRowVisible(rank, False)
         dilated = QCheckBox("Condition dilated convolution kernels on knobs")
         dilated.setToolTip(
             "When disabled, dilated convolution kernel weights remain trainable and shared across settings. Their biases may still be conditioned."
@@ -1468,6 +1672,8 @@ class WizardWindow(
             if isinstance(field, (QSpinBox, QDoubleSpinBox)):
                 field.valueChanged.connect(self.save_training_numeric_preferences)
         rank.valueChanged.connect(lambda *_: self.refresh_hypernetwork_controls())
+        self.reset_advanced_button = button("Reset to default", self.reset_advanced_options)
+        advanced_form.addRow(self.reset_advanced_button)
         box.addWidget(self.advanced_panel)
         self.advanced_panel.hide()
         self.advanced_toggle.toggled.connect(self.advanced_panel.setVisible)
@@ -1524,7 +1730,7 @@ class WizardWindow(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.queue_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
+            QAbstractItemView.SelectionMode.ExtendedSelection
         )
         self.queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.queue_table.setItemDelegate(PreserveSelectionTextDelegate(self.queue_table))
@@ -1577,6 +1783,7 @@ class WizardWindow(
         layout.addWidget(self.training_status)
         grid = QGridLayout()
         self.metrics = {}
+        self.queue_metric_cards = []
         for index, (name, text) in enumerate(
             (
                 ("epoch", "EPOCH"),
@@ -1593,6 +1800,7 @@ class WizardWindow(
             metric.setStyleSheet("font-size: 22px;")
             metric_layout.addWidget(metric)
             self.metrics[name] = metric
+            self.queue_metric_cards.append(frame)
             grid.addWidget(frame, 0, index)
         layout.addLayout(grid)
         self.train_progress = QProgressBar()
@@ -1675,6 +1883,8 @@ class WizardWindow(
         self.refresh_rate_preview(kind)
 
     def refresh_loss_normalization_controls(self, parametric=None):
+        from nam.models.losses import DUAL_FILE_ESR_MODES, RMS_LEVEL_LOSS_MODE
+
         if parametric is None:
             parametric = self.capture_kind.currentData() == "parametric"
         rms = self.advanced_fields["rms_loss_normalization"]
@@ -1684,10 +1894,20 @@ class WizardWindow(
         mute_reference = self.advanced_fields["synthetic_mute_reference_rms"]
         form = self.advanced_panel.layout()
         esr = parametric and waveform_loss.currentData() == "segment_esr"
-        capture_rms = parametric and not esr
+        dual = parametric and waveform_loss.currentData() in DUAL_FILE_ESR_MODES
+        level = parametric and waveform_loss.currentData() == RMS_LEVEL_LOSS_MODE
+        capture_rms = parametric and not (esr or dual)
+        for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db"):
+            field = self.advanced_fields[key]
+            form.setRowVisible(field, dual)
+            field.setEnabled(dual)
+        for key in ("rms_level_weight", "rms_level_min_rms_dbfs"):
+            field = self.advanced_fields[key]
+            form.setRowVisible(field, level)
+            field.setEnabled(level)
         form.setRowVisible(waveform_loss, parametric)
         form.setRowVisible(threshold, esr)
-        form.setRowVisible(rms, not esr)
+        form.setRowVisible(rms, not (esr or dual))
         form.setRowVisible(exponent, capture_rms)
         form.setRowVisible(mute_reference, capture_rms)
         threshold.setEnabled(esr)
@@ -1738,6 +1958,7 @@ class WizardWindow(
             "a2_slow",
             "a2_dataset",
             "a2_dataset_sqrt",
+            "fixed_1000",
         )
         self.advanced_fields["lr_decay"].setEnabled(True)
         self.advanced_fields["lr_decay"].setToolTip(
@@ -1745,7 +1966,7 @@ class WizardWindow(
             if matched
             else "Exponential learning-rate multiplier after each epoch."
         )
-        if parametric and hyper_preset != "follow":
+        if parametric and (hyper_preset != "follow" or self.advanced_fields["rate_preset"].currentData() == "fixed_1000"):
             self.rate_preview.setVisible(True)
             try:
                 from .recipes import workspace_group_schedules
@@ -1824,7 +2045,6 @@ class WizardWindow(
             "hypernetwork_rate_preset",
             "hypernetwork_lr_decay",
             "hypernetwork_mode",
-            "hypernetwork_rank",
             "condition_dilated_convolutions",
             "branch_loss_reduction",
         ):
@@ -1836,17 +2056,26 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(
             self.hypernetwork_rate_row, parametric
         )
-        for key in (
-            "hypernetwork_mode",
-            "condition_dilated_convolutions",
-            "branch_loss_reduction",
-        ):
-            self.advanced_fields[key].setEnabled(parametric)
+        from .recipes import FILM_PRESETS
+
+        film = FILM_PRESETS.get(self.advanced_fields["hypernetwork_recipe"].currentData())
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["hypernetwork_mode"], parametric and film is None)
+        for key in ("hypernetwork_mode", "condition_dilated_convolutions"):
+            self.advanced_fields[key].setEnabled(parametric and film is None)
+        for key in ("hypernetwork_hidden_size", "hypernetwork_hidden_layers"):
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], parametric and film is None)
+            self.advanced_fields[key].setEnabled(parametric and film is None)
+        self.advanced_fields["hypernetwork_hidden_size"].setEnabled(
+            parametric and film is None and self.advanced_fields["hypernetwork_hidden_layers"].value() > 0)
+        self.advanced_fields["branch_loss_reduction"].setEnabled(parametric)
         self.preset_description.setVisible(parametric)
         low_rank = self.advanced_fields["hypernetwork_mode"].currentData() == "low_rank"
-        self.advanced_fields["hypernetwork_rank"].setEnabled(parametric and low_rank)
+        rank = self.advanced_fields["hypernetwork_rank"]
+        show_rank = parametric and low_rank and film is None
+        self.advanced_panel.layout().setRowVisible(rank, show_rank)
+        rank.setEnabled(show_rank)
         mode = (
-            f"low rank (rank {self.advanced_fields['hypernetwork_rank'].value()})"
+            f"low rank (rank {rank.value()})"
             if low_rank
             else "full"
         )
@@ -1856,6 +2085,11 @@ class WizardWindow(
             else "shared"
         )
         reduction = self.advanced_fields["branch_loss_reduction"].currentData()
+        if film is not None:
+            self.preset_description.setText(
+                f"{film.capitalize()} FiLM; shared A2 weights; Full/Lite loss: {reduction}."
+            )
+            return
         self.preset_description.setText(
             f"Weight deltas: {mode}; dilated kernels: {kernels}; Full/Lite loss: {reduction}."
             if parametric
@@ -1878,6 +2112,21 @@ class WizardWindow(
         self.batch_size.blockSignals(False)
         self.load_advanced_options("parametric")
         self.save_preferences()
+
+    def reset_advanced_options(self):
+        if not self.workspace or self.busy():
+            return
+        from .workspace import new_project_training_defaults
+
+        prefs = self.workspace.preferences
+        kind = prefs["capture_type"]
+        batch_size, options = new_project_training_defaults(kind)
+        prefs["advanced_" + kind] = options
+        prefs["static_batch_size" if kind == "static" else "batch_size"] = batch_size
+        with QSignalBlocker(self.batch_size):
+            self.batch_size.setValue(batch_size)
+        self.load_advanced_options(kind)
+        self.workspace.save()
 
     def busy(self):
         return self.worker is not None or getattr(
@@ -1904,9 +2153,11 @@ class WizardWindow(
             self._editor_return_page = self.pages.currentIndex()
         if index != 6:
             self._stop_settings_audio()
-        if index != 2 and self.session and self.worker is None:
-            self.close_audio()
         self.pages.setCurrentIndex(index)
+        if index == 1:
+            # Settings may have added or rerouted returns while this editor
+            # remained selected. Refresh choices outside any popup signal.
+            self._refresh_switch_input_map()
         if index == 4 and not self._queue_columns_autosized:
             # Queue is populated even when its polling timer has not fired yet.
             # Fit contents once on first opening; keep columns interactive from
@@ -1914,6 +2165,11 @@ class WizardWindow(
             self._queue_columns_autosized = True
             self.refresh_queue()
             self.queue_table.resizeColumnsToContents()
+            padding = self.queue_table.fontMetrics().horizontalAdvance("    ")
+            for column in range(self.queue_table.columnCount()):
+                self.queue_table.setColumnWidth(
+                    column, self.queue_table.columnWidth(column) + padding
+                )
         if index == 6:
             self._sync_settings_audio(retry=True)
         self.project_label.setVisible(index not in (6, 7))
@@ -1927,7 +2183,7 @@ class WizardWindow(
             self.refresh_play_models()
         if index == 2:
             self._update_capture_blink()
-            self._sync_capture_audio_hold()
+        self._sync_capture_audio_hold()
         for i, step in enumerate(self.steps):
             step.setChecked(i == index)
         self.back_button.setEnabled(index > 0)
@@ -1952,7 +2208,7 @@ class WizardWindow(
             if not self.apply_plan():
                 return
         if index == 2 and not self.workspace.training_ready():
-            self.notify_error("Complete every capture in the plan first.")
+            self.notify_error(self.workspace.capture_setup_problem() or "Complete every capture in the plan first.")
             return
         self.navigate(min(3, index + 1))
 
@@ -1961,13 +2217,13 @@ class WizardWindow(
         paths = self.settings.value("recent", [])
         if isinstance(paths, str):
             paths = [paths]
-        for value in paths:
+        for value in paths[:RECENT_PROJECT_LIMIT]:
             path = Path(value)
-            metadata = (
-                read_json(path / "capture_project.json", {}, tolerate_corrupt=True)
-                if path.exists()
-                else {}
-            )
+            try:
+                metadata = read_json(path / PROJECT_FILENAME, {}, tolerate_corrupt=True)
+            except OSError:
+                # macOS may deny access to a previously opened location.
+                metadata = {}
             if metadata:
                 try:
                     self.queue_controller.store.register_legacy(Workspace(path))
@@ -1998,6 +2254,27 @@ class WizardWindow(
         except Exception as error:
             self.notify_error(error)
 
+    def import_dataset(self):
+        if self.busy():
+            return
+        path, _ = self.choose_open_file("Import capture dataset", "Capture dataset JSON (*.json)")
+        if not path:
+            return
+        try:
+            from .dataset_exchange import import_dataset, read_manifest
+
+            manifest = read_manifest(path)
+            parent = self.choose_directory("Choose where to save the imported project", str(Path(path).parent))
+            if not parent:
+                return
+            safe_name = re.sub(r"[^\w .-]", "_", manifest.name).strip(" .")[:80] or "Imported dataset"
+            with foreground_operation(self, immediate=True):
+                workspace = run_calculation(self, lambda: import_dataset(path, Path(parent) / safe_name))
+                self._attach(workspace, use_last_setup=True)
+                self.navigate(3)
+        except Exception as error:
+            self.notify_error(error)
+
     def open_project_dialog(self):
         path = self.choose_directory("Open ParaNAM or NAM capture project")
         if path:
@@ -2016,7 +2293,8 @@ class WizardWindow(
             self.notify_error(error)
 
     def _attach(self, workspace, use_last_setup=False, *, register_recent=True):
-        self.close_audio()
+        self.session = None
+        self._audio_hold_key = None
         self._play_model_options_loaded = False
         self.scene.stop_blink()
         self._last_recorded_params = None
@@ -2035,18 +2313,13 @@ class WizardWindow(
             f'{escape(workspace.project.name or workspace.directory.name)}'
             '</span>  ·  Automatically saved'
         )
-        audio = workspace.project.audio
-        self.monitor_return.setChecked(audio.monitor_return_enabled)
-        self.verify_asio_timing.setChecked(audio.verify_asio_timing)
         if register_recent:
             paths = self.settings.value("recent", [])
             if isinstance(paths, str):
                 paths = [paths]
-            self.settings.setValue(
-                "recent",
-                [str(workspace.directory)]
-                + [p for p in paths if p != str(workspace.directory)][:11],
-            )
+            current = str(workspace.directory)
+            recent = [current, *(path for path in paths if path != current)]
+            self.settings.setValue("recent", recent[:RECENT_PROJECT_LIMIT])
             self._refresh_recent()
         self._loading = True
         try:
@@ -2104,7 +2377,7 @@ class WizardWindow(
                 max(0, self.signal_mode.findData(prefs["input_mode"]))
             )
             self.custom_label.setText(
-                prefs.get("custom_input") or "No custom file selected"
+                "Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected"
             )
             self.accelerator.setCurrentIndex(
                 max(0, self.accelerator.findData(prefs["device"]))
@@ -2137,10 +2410,11 @@ class WizardWindow(
             return
         self._audio_devices_dirty = False
         self._settings_audio_error_key = None
-        self.remember_setup()
         self.close_audio()
         selected = self.device.currentData()
-        wanted = (self.last_setup() or {}).get("audio", {})
+        setup = self.last_setup() or {}
+        wanted = setup.get("audio", {})
+        disabled = setup.get("audio_disabled", False)
         identity = (
             (selected.host_api, selected.name)
             if selected
@@ -2149,6 +2423,8 @@ class WizardWindow(
         self._loading = True
         try:
             self.device.clear()
+            self.device.addItem("None", None)
+            self.device.setItemData(0, True, Qt.ItemDataRole.UserRole + 1)
             self._devices = [
                 d
                 for d in list_devices(refresh=True)
@@ -2156,11 +2432,13 @@ class WizardWindow(
             ]
             for info in self._devices:
                 self.device.addItem(f"{info.name}  ·  {info.host_api}", info)
-            if identity[1]:
+            if disabled:
+                self.device.setCurrentIndex(0)
+            elif identity[1]:
                 index = next(
                     (
                         i
-                        for i, info in enumerate(self._devices)
+                        for i, info in enumerate(self._devices, start=1)
                         if (info.host_api, info.name) == identity
                     ),
                     None,
@@ -2169,6 +2447,8 @@ class WizardWindow(
                     self.device.addItem(f"Unavailable: {identity[1]}", None)
                     index = self.device.count() - 1
                 self.device.setCurrentIndex(index)
+            elif self._devices:
+                self.device.setCurrentIndex(1)
         except Exception as error:
             self.route_status.setText(str(error))
         finally:
@@ -2187,22 +2467,31 @@ class WizardWindow(
         # Refresh only after a hardware notification or an explicit click.
         # Reinitializing PortAudio on a timer repeatedly unloads ASIO drivers.
         if not self._audio_devices_dirty:
-            if sys.platform == "win32" or self.device.currentData() is not None:
+            if (sys.platform == "win32" or self.device.currentData() is not None
+                    or self.audio_interface_disabled()):
                 return
         try:
             self.refresh_devices()
         except Exception:
             pass  # A temporary driver error must not replace the saved interface.
 
-    def _device_changed(self, *_):
+    def _device_changed(self, *selection):
         if self._loading:
             return
+        if selection:
+            self._audio_disabled = bool(self.device.currentData(Qt.ItemDataRole.UserRole + 1))
         self.close_audio()
         info = self.device.currentData()
         self._play_model_options_loaded = False
         self._populate_audio_controls(info)
+        self._refresh_return_rows()
+        self._refresh_send_rows()
+        self.restore_interface_calibration(info)
         self.save_audio()
         self.asio_settings_button.setVisible(info is not None and info.host_api == "ASIO")
+
+    def audio_interface_disabled(self):
+        return self._audio_disabled
 
     def _populate_audio_controls(self, info):
         if info:
@@ -2213,6 +2502,10 @@ class WizardWindow(
             )
             self._audio_device_key = (info.host_api, info.name)
             remembered = self.remembered_audio_route(info)
+            if not same_device:
+                self.capture_level.set_level_limit(0.0)
+                self._capture_inputs = remembered.get("capture_inputs", [])
+                self._send_outputs = remembered.get("send_outputs", [])
             previous_buffer = remembered.get(
                 "blocksize", self.buffer.currentData() if same_device else None
             )
@@ -2276,6 +2569,8 @@ class WizardWindow(
             input_device=info.name if info else None,
             output_device=info.name if info else None,
             input_channel=self.input_channel.currentData(),
+            capture_inputs=self._capture_inputs,
+            send_outputs=self._effective_send_outputs(),
             instrument_input_channel=self.instrument_input.currentData(),
             monitor_output_left=self.monitor_left.currentData(),
             monitor_output_right=self.monitor_right.currentData(),
@@ -2310,17 +2605,30 @@ class WizardWindow(
         self.loop_input.setEnabled(self.loop_enabled.isChecked())
         self.loop_output.setEnabled(self.loop_enabled.isChecked())
 
+    def _save_capture_audio_option(self, name, checked):
+        if self._loading:
+            return
+        if name == "verify_asio_timing" and self.worker is not None:
+            audio = AudioSettingsModel.model_validate((self.last_setup() or {}).get("audio", {}))
+            with QSignalBlocker(self.verify_asio_timing):
+                self.verify_asio_timing.setChecked(audio.verify_asio_timing)
+            return
+        if self.session is not None:
+            setattr(self.session.project.audio, name, checked)
+        self.remember_setup()
+
     def save_audio(self, *_):
         if self._loading or self.busy():
             return
-        if self.pages.currentIndex() == 2:
-            self._stop_settings_audio()
-        else:
-            self.close_audio()
+        self._update_send_level_limit()
         self._diagram()
+        self._update_return_channel_choices()
+        self._update_send_channel_choices()
+        self._refresh_input_meters()
         self.remember_setup()
         self._refresh_play_calibration()
         self._sync_capture_audio_hold()
+        self._sync_settings_audio()
 
     def save_calibration(self, *_):
         if self._loading or self.busy():
@@ -2330,6 +2638,19 @@ class WizardWindow(
 
     def save_instrument_calibration(self, *_):
         self.save_calibration()
+
+    def save_send_calibration(self, *_):
+        if self._loading or self.busy():
+            return
+        try:
+            level = self.capture_level.level()
+            if level is not None:
+                self._send_dbu_reference = (level, self.input_dbu.value())
+            self._update_send_level_limit()
+            self.save_calibration()
+            self._sync_settings_audio()
+        except ValueError as error:
+            self.notify_error(error)
 
     def apply_instrument_calibration(self, value):
         self._apply_level_calibration(
@@ -2341,16 +2662,26 @@ class WizardWindow(
             return
         try:
             level = self.capture_level.level()
-            previous = (self.last_setup() or {}).get("capture_level_dbfs", level)
-            if level != previous:
-                self.input_calibration.blockSignals(True)
-                self.input_calibration.setChecked(False)
-                self.input_calibration.blockSignals(False)
+            if level is not None and self.input_calibration.isChecked():
+                reference = self._send_dbu_reference
+                if reference is None:
+                    previous = (self.last_setup() or {}).get("capture_level_dbfs", level)
+                    if previous is not None:
+                        reference = self._send_dbu_reference = (previous, self.input_dbu.value())
+                if reference is not None:
+                    measured_level, dbu = reference
+                    with QSignalBlocker(self.input_dbu):
+                        self.input_dbu.setValue(dbu + (level - measured_level))
+            self._scale_send_references(level)
+            self._refresh_send_calibration_labels()
             self.remember_setup()
+            self._refresh_play_calibration()
             worker = getattr(self, "settings_audio_worker", None)
             if worker is not None:
-                worker.set_noise(worker.noise[0], level)
-        except ValueError as error:
+                worker.audio = self.audio_settings()
+                worker.set_test_signal(worker.test_signal[0], level)
+        except (ValueError, AudioDeviceError) as error:
+            self._stop_settings_audio()
             self.notify_error(error)
 
     def _set_capture_level(self, level):
@@ -2364,7 +2695,14 @@ class WizardWindow(
             check.setChecked(True)
         finally:
             self._loading = False
-        self.save_calibration()
+        if check is self.input_calibration:
+            self.save_send_calibration()
+        else:
+            self.save_calibration()
+
+    def _apply_send_calibration(self, dbu, volts):
+        self._send_voltage_reference = (self.capture_level.level(), volts)
+        self._apply_level_calibration(self.input_calibration, self.input_dbu, dbu)
 
     def calibrate_levels(self):
         if not self.device.currentData():
@@ -2378,39 +2716,49 @@ class WizardWindow(
                 raise ValueError(
                     "Select a Send output and Return input before calibrating."
                 )
-            self.close_audio()
+            # Calibration owns the existing duplex stream until the modal
+            # closes. Suspend Settings noise, not the actual audio device.
+            self._stop_settings_audio()
+            self._sync_capture_audio_hold()
+            self._calibrating = True
+            selected_return = self.input_channel.currentData()
             dialog = LevelCalibrationDialog(
                 self.device.currentData(),
-                self.input_channel.currentData(),
+                selected_return,
                 self.output_channel.currentData(),
                 self.buffer.currentData() or 0,
                 self.capture_level.level(),
                 getattr(self, "_calibration_frequency", 1000.0),
                 self,
                 channel_names=(
-                    self.input_channel.currentText(),
+                    self.input_channel.itemText(self.input_channel.findData(selected_return)),
                     self.output_channel.currentText(),
                 ),
                 instrument_channel=self.instrument_input.currentData(),
                 instrument_name=self.instrument_input.currentText(),
+                additional_outputs=[dict(s) for s in self._send_outputs],
+                output_level_max=self.capture_level.maximum(),
+                additional_inputs=[dict(s) for s in self._capture_inputs if s.get("channel") is not None],
+                send_voltage_reference=self._send_voltage_reference,
+                recorder=self._capture_recorder,
+                rate=(self.workspace.project.sample_rate if self.workspace else None) or 48000,
             )
             dialog.level_changed.connect(self._set_capture_level)
-            dialog.send_calibrated.connect(
-                lambda value: self._apply_level_calibration(
-                    self.input_calibration, self.input_dbu, value
-                )
+            self._level_calibration_dialog = dialog
+            dialog.send_output_calibrated.connect(
+                lambda channel, value: self._apply_selected_send_calibration(channel, value, dialog.volts.value())
             )
-            dialog.return_calibrated.connect(
-                lambda value: self._apply_level_calibration(
-                    self.output_calibration, self.output_dbu, value
-                )
-            )
-            dialog.instrument_calibrated.connect(self.apply_instrument_calibration)
+            dialog.measurement_calibrated.connect(self._apply_measurement_calibration)
             dialog.exec()
             self._calibration_frequency = dialog.frequency.value()
             self.remember_setup()
         except ValueError as error:
             self.notify_error(error)
+        finally:
+            self._level_calibration_dialog = None
+            self._calibrating = False
+            self._sync_capture_audio_hold()
+            self._sync_settings_audio()
 
     def import_inputs(self):
         if not self.workspace or self.busy():
@@ -2422,14 +2770,14 @@ class WizardWindow(
             return
         try:
             import uuid
-            import wavio
+            import soundfile as sf
 
-            wav = wavio.read(path)
-            if wav.data.shape[1] != 1 or wav.rate != 48000:
+            info = sf.info(path)
+            if info.channels != 1 or info.samplerate != 48000:
                 raise ValueError(
                     "Custom training input must be mono at 48 kHz, matching the fixed validation file."
                 )
-            if len(wav.data) < 48000:
+            if info.frames < 48000:
                 raise ValueError(
                     "The custom training signal must be at least one second long."
                 )
@@ -2445,37 +2793,53 @@ class WizardWindow(
 
     def close_audio(self):
         self._stop_settings_audio()
-        if self.session:
-            self.session.close_audio()
-            self.session = None
+        self._capture_recorder.close()
+        self.session = None
+        self._audio_hold_key = None
+
+    def showEvent(self, event):
+        QApplication.instance().installEventFilter(self._value_wheel_guard)
+        for panel in (self.audio_card, self.calibration_card):
+            panel.installEventFilter(self._settings_geometry)
+        self._schedule_settings_alignment()
+        super().showEvent(event)
+        QTimer.singleShot(0, self._sync_capture_audio_hold)
 
     def _sync_capture_audio_hold(self):
-        """Reserve the selected interface for the entire Capture page."""
+        """Keep the selected duplex stream available across pages and projects."""
         if (
-            self.pages.currentIndex() != 2
-            or self.worker is not None
+            self.worker is not None
             or self.busy()
-            or self.workspace is None
             or not self.isVisible()
             or self._close_after_pause
+            or getattr(self, "_restoring_setup", False)
+            or getattr(self, "_calibrating", False)
+            or getattr(self, "_closing_settings_audio", False)
+            or getattr(self, "play_worker", None) is not None
         ):
+            return
+        device = self.device.currentData()
+        if device is None:
             return
         audio = self.audio_settings()
-        if self.device.currentData() is None or None in (
-            audio.input_channel, audio.output_channel
-        ):
+        rate = (self.workspace.project.sample_rate if self.workspace else None) or 48000
+        key = (device.index, audio.model_dump_json(), rate)
+        if self._audio_hold_key == key:
             return
         session = self._get_session()
+        self._audio_hold_key = key
         try:
             session.reserve_audio(
-                lambda error: self.capture_stream_failed.emit(session, error)
+                lambda error: self.capture_stream_failed.emit(session, error),
+                device_index=device.index,
             )
         except Exception as error:
             self._capture_audio_hold_failed(session, error)
 
     def _capture_audio_hold_failed(self, session, error):
-        if self.session is session and self.pages.currentIndex() == 2 and self.worker is None:
-            self.capture_status.setText(f"Audio interface unavailable: {error}")
+        if self.session is session and self.worker is None:
+            status = self.route_status if self.pages.currentIndex() == 6 else self.capture_status
+            status.setText(f"Audio interface unavailable: {error}")
 
     def _get_session(self):
         if self.session is None:
@@ -2485,6 +2849,7 @@ class WizardWindow(
                         update={"audio": self.audio_settings()}
                     ),
                     self.workspace.directory,
+                    recorder=self._capture_recorder,
                 )
             else:
                 project = CaptureProject(
@@ -2495,13 +2860,16 @@ class WizardWindow(
                         QStandardPaths.StandardLocation.CacheLocation
                     )
                 )
-                cache.mkdir(parents=True, exist_ok=True)
-                self.session = CaptureSession(project, cache)
+                self.session = CaptureSession(project, cache, recorder=self._capture_recorder)
         elif self.workspace and self.session.project is not self.workspace.project:
             # An idle reservation may predate edits made before Record was pressed.
             self.session.project = self.workspace.project.model_copy(
                 update={"audio": self.audio_settings()}
             )
+        elif self.workspace is None:
+            self.session.project.audio = self.audio_settings()
+        if self.workspace:
+            self.session.project.audio = self.audio_settings()
         return self.session
 
     def run_audio(self, operation, success):
@@ -2520,6 +2888,7 @@ class WizardWindow(
             )
         )
         self.worker.finished.connect(self._audio_finished)
+        self.verify_asio_timing.setEnabled(False)
         self.worker.start()
         self.update_enabled()
 
@@ -2529,31 +2898,90 @@ class WizardWindow(
         self.worker.deleteLater()
         self.worker = None
         self.cancel_token = None
+        self.verify_asio_timing.setEnabled(True)
         if self._pending_capture_metadata is not None:
             metadata = self._pending_capture_metadata
             self._pending_capture_metadata = None
             self.save_metadata(metadata)
         self.refresh_captures()
         self.update_enabled()
-        if self.pages.currentIndex() == 2:
-            self._sync_capture_audio_hold()
-        elif self.session:
-            self.close_audio()
+        self._audio_hold_key = None
+        self._sync_capture_audio_hold()
         if self._close_after_pause:
             self.close()
 
-    def _route_metered(self, send, returned, loopback_send=0.0, loopback_return=0.0):
-        import math
+    def _refresh_input_meters(self):
+        primary = self.input_channel.currentData()
+        loopback = self.loop_input.currentData() if self.loop_enabled.isChecked() else None
+        inputs = tuple((s["channel"], s["name"]) for s in self._capture_inputs
+                       if s.get("channel") is not None and s["channel"] not in (primary, loopback)) if self.device.currentData() else ()
+        outputs = tuple((s["channel"], s["name"]) for s in self._send_outputs
+                        if s.get("channel") is not None) if self.device.currentData() else ()
+        key = (inputs, outputs)
+        if key == self._extra_input_meter_key:
+            return
+        self._extra_input_meter_key = key
+        for widget in self._extra_input_meter_widgets:
+            self._route_meter_grid.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        self._extra_input_meter_widgets = []
+        self._extra_input_meters, self._extra_output_meters = {}, {}
+        row = 0
 
+        def primary_row(name):
+            nonlocal row
+            widgets = (getattr(self, f"route_{name}_title"), getattr(self, f"route_{name}_meter"), getattr(self, f"route_{name}_peak"))
+            for widget in widgets:
+                self._route_meter_grid.removeWidget(widget)
+            for column, widget in enumerate(widgets):
+                self._route_meter_grid.addWidget(widget, row, column)
+            row += 1
+
+        def extra_rows(channels, destination):
+            nonlocal row
+            for channel, name in channels:
+                widgets = (label(name), HorizontalLevelMeter(), label("−∞ dBFS"))
+                widgets[2].setAlignment(Qt.AlignmentFlag.AlignRight)
+                widgets[2].setMinimumWidth(82)
+                for column, widget in enumerate(widgets):
+                    self._route_meter_grid.addWidget(widget, row, column)
+                    self._extra_input_meter_widgets.append(widget)
+                destination[channel] = widgets[1:]
+                row += 1
+
+        primary_row("send")
+        extra_rows(outputs, self._extra_output_meters)
+        primary_row("return")
+        extra_rows(inputs, self._extra_input_meters)
+        primary_row("loopback_send")
+        primary_row("loopback_return")
+
+    def _output_route_metered(self, values):
+        for channel, (meter, peak) in getattr(self, "_extra_output_meters", {}).items():
+            value = float(values.get(channel, 0.0))
+            self._display_route_level(meter, peak, value)
+
+    def _input_route_metered(self, values):
+        for channel, (meter, peak) in self._extra_input_meters.items():
+            value = float(values.get(channel, 0.0))
+            self._display_route_level(meter, peak, value)
+
+    def _display_route_level(self, meter, peak, value):
+        if value <= 1e-6 and getattr(self, "settings_audio_worker", None) is None:
+            meter.clear_levels()
+        else:
+            meter.set_levels([value])
+        peak.setText(meter.peak_text())
+
+    def _route_metered(self, send, returned, loopback_send=0.0, loopback_return=0.0):
         for name, value in (
             ("send", send),
             ("return", returned),
             ("loopback_send", loopback_send),
             ("loopback_return", loopback_return),
         ):
-            getattr(self, f"route_{name}_meter").set_levels([value])
-            text = f"{20 * math.log10(value):.1f} dBFS" if value > 1e-6 else "−∞ dBFS"
-            getattr(self, f"route_{name}_peak").setText(text)
+            self._display_route_level(getattr(self, f"route_{name}_meter"), getattr(self, f"route_{name}_peak"), value)
 
     def _update_plan_rule_buttons(self, *_):
         selected = self.plan_rule_list.currentRow() >= 0
@@ -2674,12 +3102,23 @@ class WizardWindow(
             self.control_kind.setCurrentIndex(int(is_switch))
             self.control_pages.setCurrentIndex(int(is_switch))
             switch = control if is_switch else SwitchSpec(control.name, ("Position 1", "Position 2"), planning_mode="simple")
-            self.switch_mode.setCurrentIndex(self.switch_mode.findData(switch.planning_mode))
+            self.switch_mode.setCurrentIndex(self.switch_mode.findData("inputs" if switch.input_channels else switch.planning_mode))
             self.switch_positions.clear()
             positions = switch.option_indices or range(len(switch.enum_names))
             for neural_index in sorted(range(len(positions)), key=positions.__getitem__):
                 self._insert_switch_position(switch.enum_names[neural_index], neural_index)
+                self.switch_positions.item(self.switch_positions.count() - 1).setData(
+                    Qt.ItemDataRole.UserRole + 1,
+                    switch.input_channels[neural_index] if switch.input_channels else None,
+                )
             self.switch_positions.setCurrentRow(0)
+            other = next((c["name"] for i, c in enumerate(self.workspace.draft_controls)
+                          if i != self.selected_control_index and c.get("input_channels")), None)
+            inputs_index = self.switch_mode.findData("inputs")
+            self.switch_mode.model().item(inputs_index).setEnabled(other is None)
+            self.switch_mode.setItemText(inputs_index, "Complex switch from different audio inputs" + (" (already in use)" if other else ""))
+            self.switch_mode.setItemData(inputs_index, f"Already assigned to {other}" if other else "Record each position from a different return in one take.", Qt.ItemDataRole.ToolTipRole)
+            self._refresh_switch_input_map()
             self._refresh_switch_defaults(switch.default)
             self._update_switch_position_buttons()
 
@@ -2733,8 +3172,15 @@ class WizardWindow(
         blocker.unblock()
 
     def _switch_positions_changed(self, *_):
+        if self.switch_positions.state() == QAbstractItemView.State.EditingState:
+            self._switch_edit_timer.start()
+            return
+        self._finish_switch_positions_changed()
+
+    def _finish_switch_positions_changed(self):
         self._refresh_switch_defaults()
         self.save_control()
+        self._refresh_switch_input_map()
 
     def _update_switch_position_buttons(self, *_):
         row = self.switch_positions.currentRow()
@@ -2775,6 +3221,82 @@ class WizardWindow(
             self._update_switch_position_buttons()
             self._switch_positions_changed()
 
+    def _refresh_switch_input_map(self, *, assign_missing=False, update_choices=True):
+        from .capture_inputs_ui import input_sources
+        from PySide6.QtCore import QSize
+        active = (self.switch_mode.currentData() == "inputs")
+        sources = input_sources(self)
+        items = self._switch_items()
+        blocker = QSignalBlocker(self.switch_positions)
+        assigned = {item.data(Qt.ItemDataRole.UserRole + 1) for item in items}
+        for item in items:
+            widget = self.switch_positions.itemWidget(item)
+            if not active:
+                if widget is not None:
+                    self.switch_positions.removeItemWidget(item)
+                    widget.hide()
+                    widget.deleteLater()
+                if not item.flags() & Qt.ItemFlag.ItemIsEditable:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                if item.sizeHint() != QSize():
+                    item.setSizeHint(QSize())
+                continue
+            if not item.flags() & Qt.ItemFlag.ItemIsEditable:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+            channel = item.data(Qt.ItemDataRole.UserRole + 1)
+            if channel is None and assign_missing:
+                channel = next((s["channel"] for s in sources if s["channel"] not in assigned), None)
+                item.setData(Qt.ItemDataRole.UserRole + 1, channel)
+                assigned.add(channel)
+            if widget is None:
+                widget = SwitchInputOverlay()
+                widget.input_combo.setAccessibleName(f"Input for {item.text()}")
+                widget.input_combo.currentIndexChanged.connect(lambda _, item=item, combo=widget.input_combo: self._switch_input_changed(item, combo.currentData()))
+                self.switch_positions.setItemWidget(item, widget)
+            combo = widget.input_combo
+            with QSignalBlocker(combo):
+                if update_choices or combo.count() == 0:
+                    combo.clear()
+                    combo.addItem("Choose input", None)
+                    for source in sources:
+                        combo.addItem(f"{source['name']} · input {source['channel']}", source["channel"])
+                    if channel is not None and combo.findData(channel) < 0:
+                        combo.addItem(f"Input {channel} (not configured)", channel)
+                combo.setCurrentIndex(max(0, combo.findData(channel)))
+                used = {other.data(Qt.ItemDataRole.UserRole + 1) for other in items if other is not item}
+                for index in range(1, combo.count()):
+                    combo.model().item(index).setEnabled(combo.itemData(index) not in used)
+        blocker.unblock()
+
+    def _switch_position_name_changed(self, item, text):
+        with QSignalBlocker(self.switch_positions):
+            item.setText(text)
+        self._switch_positions_changed()
+
+    def _switch_input_changed(self, item, channel):
+        previous = item.data(Qt.ItemDataRole.UserRole + 1)
+        if channel is not None and any(other is not item and other.data(Qt.ItemDataRole.UserRole + 1) == channel for other in self._switch_items()):
+            widget = self.switch_positions.itemWidget(item)
+            with QSignalBlocker(widget.input_combo):
+                widget.input_combo.setCurrentIndex(max(0, widget.input_combo.findData(previous)))
+            return
+        self.switch_positions.setCurrentItem(item)
+        with QSignalBlocker(self.switch_positions):
+            item.setData(Qt.ItemDataRole.UserRole + 1, channel)
+        # Keep the popup model and its widgets stable throughout Qt's native
+        # selection signal (especially Cocoa); only update availability flags.
+        self._refresh_switch_input_map(update_choices=False)
+        self.save_control()
+
+    def _switch_planning_changed(self, _index):
+        active = self.switch_mode.currentData() == "inputs"
+        if active and self.workspace and any(c.get("input_channels") for i, c in enumerate(self.workspace.draft_controls) if i != self.selected_control_index):
+            with QSignalBlocker(self.switch_mode):
+                self.switch_mode.setCurrentIndex(self.switch_mode.findData("complex"))
+            return
+        self._refresh_switch_input_map(assign_missing=active)
+        self.save_control()
+
     def _edited_switch(self):
         visual_order = self._switch_items()
         keys = [item.data(Qt.ItemDataRole.UserRole) for item in visual_order]
@@ -2789,14 +3311,18 @@ class WizardWindow(
                     self.control_name.text(),
                     tuple(names[key] for key in range(len(keys))),
                     self.switch_default.currentData(),
-                    self.switch_mode.currentData(),
+                    "complex" if self.switch_mode.currentData() == "inputs" else self.switch_mode.currentData(),
                     previous.option_indices,
+                    tuple(item.data(Qt.ItemDataRole.UserRole + 1) for _, item in sorted(zip(keys, visual_order)))
+                    if (self.switch_mode.currentData() == "inputs") else None,
                 )
         return SwitchSpec(
             self.control_name.text(),
             tuple(item.text() for item in visual_order),
             keys.index(self.switch_default.currentData()),
-            self.switch_mode.currentData(),
+            "complex" if self.switch_mode.currentData() == "inputs" else self.switch_mode.currentData(),
+            input_channels=tuple(item.data(Qt.ItemDataRole.UserRole + 1) for item in visual_order)
+            if (self.switch_mode.currentData() == "inputs") else None,
         )
 
     def save_control(self):
@@ -2831,7 +3357,8 @@ class WizardWindow(
             validate_knobs([control_from_dict(data) for data in candidate])
             if previous["name"] != after["name"]:
                 self.workspace.rename_control(previous["name"], after["name"])
-                self.close_audio()
+                self.session = None
+                self._audio_hold_key = None
             self.workspace.draft_controls[index] = after
             if isinstance(control, SwitchSpec):
                 self.workspace.update_switch_display_order(control)
@@ -3246,6 +3773,7 @@ class WizardWindow(
             self.refresh_recommendation()
         self.refresh_rate_preview()
         self.custom_button.setEnabled(prefs["input_mode"] == "custom")
+        self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
     def apply_plan(self):
         if not self.workspace or self.busy():
@@ -3272,7 +3800,8 @@ class WizardWindow(
                                 self.workspace.preferences[key] = value
                         self.workspace.save()
                         return False
-                self.close_audio()
+                self.session = None
+                self._audio_hold_key = None
                 workspace = self.workspace
                 pending = copy(workspace)
                 pending.preferences = deepcopy(workspace.preferences)
@@ -3323,6 +3852,31 @@ class WizardWindow(
                     }
             self.workspace.save()
 
+    def edit_static_inputs(self):
+        if not self.workspace or not self._static_edit_id or self.busy():
+            return
+        from .capture_inputs_ui import CaptureInputsDialog, interface_channels, input_sources
+        entry = next(e for e in self.workspace.project.entries if e.capture_id == self._static_edit_id)
+        base_id = entry.take_group or entry.capture_id
+        capture = next(c for c in self.workspace.preferences["static_captures"] if c["id"] == base_id)
+        chosen = {s["channel"]: s for s in capture.get("inputs", [])}
+        sources = [{**s, **chosen.get(s["channel"], {}), "selected": not chosen or s["channel"] in chosen}
+                   for s in input_sources(self)]
+        dialog = CaptureInputsDialog(self, interface_channels(self), sources, select=True)
+        if dialog.exec():
+            try:
+                self.workspace.set_static_inputs(base_id, dialog.sources)
+                self.session = None
+                self.refresh_captures()
+            except Exception as error:
+                self.notify_error(error)
+
+    def _capture_order_changed(self):
+        if self.workspace and not self._loading and not self.busy():
+            self.workspace.preferences["capture_order"] = self.capture_order.currentData()
+            self.workspace.save()
+            self.refresh_captures()
+
     def add_static(self):
         if not self.workspace or self.busy():
             return
@@ -3331,9 +3885,18 @@ class WizardWindow(
         )
         if ok:
             try:
-                capture = self.workspace.add_static_capture(name)
+                from .capture_inputs_ui import CaptureInputsDialog, interface_channels, input_sources
+                sources = input_sources(self)
+                if len(sources) > 1:
+                    dialog = CaptureInputsDialog(self, interface_channels(self), sources, select=True)
+                    if not dialog.exec():
+                        return
+                    sources = dialog.sources
+                else:
+                    sources = None
+                capture = self.workspace.add_static_capture(name, inputs=sources)
                 self.refresh_captures()
-                self.select_static_id(capture["id"])
+                self.select_static_id(capture["id"] + "-in" + str(sources[0]["channel"]) if sources else capture["id"])
             except Exception as error:
                 self.notify_error(error)
 
@@ -3449,6 +4012,10 @@ class WizardWindow(
         from .capture_order import order_captures
 
         project = self.workspace.project
+        blocker = QSignalBlocker(self.capture_order)
+        self.capture_order.setCurrentIndex(max(0, self.capture_order.findData(self.workspace.preferences.get("capture_order", "controls"))))
+        blocker.unblock()
+        self.capture_order.setEnabled(self.worker is None and project.capture_type == "parametric")
         self.volume_check_button.setVisible(
             project.output_gain_state.get("screen_decision") == "warning"
         )
@@ -3484,10 +4051,14 @@ class WizardWindow(
             headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings"]
         else:
             planned_entries = tuple(project.entries)
-            controls = project.control_specs()
+            from nam.capture.input_routes import display_take_groups, input_selector
+            controls = [c for c in project.control_specs() if not getattr(c, "input_channels", None)]
             entries = run_calculation(
-                self, lambda: order_captures(planned_entries, controls)
+                self, lambda: order_captures(planned_entries, controls, self.capture_order.currentData())
             )
+            take_groups = display_take_groups(project, entries)
+            entries = [next((e for e in take if e.status != "captured"), take[0]) for take in take_groups]
+            selector = input_selector(project)
             headers = [
                 "Type",
                 "Control settings",
@@ -3570,7 +4141,7 @@ class WizardWindow(
                         else f"{name}={value}"
                     )
                     for name, value in sorted(
-                        entry.params.items(),
+                        {k: v for k, v in entry.params.items() if selector is None or k != selector.name}.items(),
                         key=lambda item: control_order.get(item[0], len(control_order)),
                     )
                 )
@@ -3580,6 +4151,16 @@ class WizardWindow(
                     entry.status.title(),
                     *(metrics := self._capture_metrics(entry)),
                 ]
+                from nam.capture.input_routes import simultaneous_entries, entry_channel
+                take = take_groups[row]
+                if len(take) > 1:
+                    columns[1] += " · " + ", ".join(
+                        f"{e.params[selector.name]} ← input {entry_channel(project, e)}" for e in take
+                    )
+                    columns[2] = "Captured" if all(e.status == "captured" for e in take) else "Pending"
+                    combined = [self._capture_metrics(e) for e in take]
+                    metrics = tuple(" | ".join(f"{e.params[selector.name]}: {values[i]}" for e, values in zip(take, combined) if values[i] not in ("—", "")) or "—" for i in range(3))
+                    columns[3:] = metrics
                 mark = project.classification_for_entry(entry)
                 if mark is not None:
                     warning = "Mute" if mark == "mute" else "Unstable"
@@ -3632,7 +4213,8 @@ class WizardWindow(
             else f"{completed} of {len(counted)} captured · {len(counted) - completed} remaining · "
             f"{sum(e.synthetic_mute for e in project.entries)} Mute captures / "
             f"{len(project.avoided_settings)} Unstable settings (still listed). "
-            "Ordered to change fewer controls and turn knobs less."
+            + ("Alternating high / low gain and volume." if self.capture_order.currentData() == "alternate"
+             else "Ordered to change fewer controls and turn knobs less.")
         )
         if entries:
             row = next(
@@ -3714,7 +4296,7 @@ class WizardWindow(
             else:
                 self._static_edit_id = None
                 self.scene.set_controls(
-                    self.workspace.project.control_specs(), entry.params
+                    [c for c in self.workspace.project.control_specs() if not getattr(c, "input_channels", None)], entry.params
                 )
             if self._confirmed_capture != (entry.y_path, entry.params):
                 self.rig_ready.setChecked(False)
@@ -3866,10 +4448,14 @@ class WizardWindow(
                 if static
                 else [entry]
             )
-            captures = (
-                group if static and any(e.validation_from_tail for e in group)
-                else [e for e in group if e.status != "captured"] or group
-            )
+            from nam.capture.input_routes import simultaneous_entries
+            if static:
+                group = [e for e in self.workspace.project.entries if
+                         (e.take_group and e.take_group == entry.take_group)
+                         or (not entry.take_group and e.capture_id == entry.capture_id)]
+            else:
+                group = simultaneous_entries(self.workspace.project, entry)
+            captures = sorted(group, key=lambda e: e.split != "train") if static else group
             if any(e.status == "captured" for e in captures):
                 backup = (
                     self.workspace.directory
@@ -3878,7 +4464,7 @@ class WizardWindow(
                 )
                 for relative in (e.y_path for e in captures):
                     source = self.workspace.directory / relative
-                    if source.exists():
+                    if not Path(relative).is_absolute() and source.exists():
                         target = backup / relative
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(source, target)
@@ -3892,23 +4478,29 @@ class WizardWindow(
             self._recorded_capture_path = entry.y_path
 
             def capture_signals(progress, cancel):
+                if static:
+                    invalidated = any(e.status == "captured" for e in captures if e.split == "validation")
+                    for validation in [e for e in captures if e.split == "validation"]:
+                        validation.status = "pending"
+                        validation.delay = validation.qa = validation.captured_at = validation.stream_config = None
+                        validation.validation_from_tail = False
+                    # Persist every invalidation before any Train take can succeed.
+                    if invalidated:
+                        save_project(session.project, session.project_dir)
+                        update_data_json(session.project, session.project_dir)
                 results = []
-                for offset, capture in enumerate(captures):
-                    self.capture_stage.emit(
-                        f"Recording {capture.split} · signal {offset + 1} / {len(captures)}"
-                    )
+                for split in dict.fromkeys(e.split for e in captures):
+                    batch = [e for e in captures if e.split == split]
+                    self.capture_stage.emit(f"Recording {split} · {len(batch)} input(s) simultaneously")
                     if progress:
                         progress(0.0)
-                    results.append(
-                        session.capture_entry(
-                            capture,
-                            progress=progress,
-                            cancel=cancel,
-                        )
-                    )
+                    if len(batch) > 1:
+                        results.extend(session.capture_entries(batch, progress=progress, cancel=cancel))
+                    else:
+                        results.append(session.capture_entry(batch[0], progress=progress, cancel=cancel))
                     if progress:
                         progress(1.0)
-                return results if static else results[0]
+                return results if static or len(results) > 1 else results[0]
 
             self.run_audio(capture_signals, self._capture_done)
             status_col = 1 if static else 2
@@ -3936,8 +4528,6 @@ class WizardWindow(
             )
             if last is not None and last.split == "gain":
                 from nam.capture.output_gain import advance_calibration
-                from nam.capture.project import save_project
-
                 try:
                     advance_calibration(
                         self.workspace.project, self.workspace.directory
@@ -4031,14 +4621,22 @@ class WizardWindow(
             self.gpu_setup_button.setVisible(not ready())
 
     def export_best_model(self):
+        entry = self.queue_controller.store.get(self.selected_job_id) if self.selected_job_id else None
         if (
             not self.job
-            or not self.selected_job_id
+            or entry is None
+            or len(self._selected_queue_ids()) > 1
             or getattr(self, "export_worker", None)
         ):
             return
         spec = read_json(self.job / "spec.json")
         extension = training.intermediate_export_extension(spec)
+        if extension == ".pnam" and entry["state"] == "queued":
+            progress = training.job_progress(self.job)
+            member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
+            if not (self.job / f"resume-{member}.ckpt").is_file():
+                self.notify_error("No completed validation epoch is available to export yet.")
+                return
         title = "Export best PNAM" if extension == ".pnam" else "Export best NAM"
         file_filter = (
             "Parametric NAM model (*.pnam)"
@@ -4074,7 +4672,7 @@ class WizardWindow(
             from .queue_controller import ExportSavedBest
 
             self.export_status.setText(
-                "Exporting the best saved Full and Lite checkpoints…"
+                "Exporting the best saved model…"
             )
             self.export_worker = ExportSavedBest(self.job, self)
             self.export_worker.finished.connect(self._saved_export_finished)

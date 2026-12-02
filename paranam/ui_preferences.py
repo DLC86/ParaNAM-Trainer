@@ -6,7 +6,8 @@ from pathlib import Path
 from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QFileDialog
 
-from nam.capture.project import AudioSettingsModel
+from nam.capture.project import AudioSettingsModel, CAPTURE_AUDIO_OPTION_FIELDS
+from .calibration import voltage_at_output
 
 
 class UIPreferences:
@@ -71,10 +72,15 @@ class UIPreferences:
         if self._loading or getattr(self, "_restoring_setup", False):
             return
         audio = self.audio_settings().model_dump()
-        if self.device.currentData() is None:
-            audio = (self.last_setup() or {}).get("audio", audio)
+        disabled = self.audio_interface_disabled()
+        if self.device.currentData() is None and not disabled:
+            audio = {
+                **(self.last_setup() or {}).get("audio", audio),
+                **{key: audio[key] for key in CAPTURE_AUDIO_OPTION_FIELDS},
+            }
         setup = dict(
             audio=audio,
+            audio_disabled=disabled,
             capture_level_dbfs=self.capture_level.level(),
             input_level_dbu=(
                 self.input_dbu.value() if self.input_calibration.isChecked() else None
@@ -88,7 +94,14 @@ class UIPreferences:
                 else None
             ),
         )
+        setup["send_dbu_reference"] = self._send_dbu_reference
+        setup["send_voltage_reference"] = self._send_voltage_reference
+        setup["send_voltage_rms"] = voltage_at_output(
+            self._send_voltage_reference, setup["capture_level_dbfs"]
+        )
         setup["instrument_dbu_value"] = self.instrument_dbu.value()
+        setup["input_dbu_value"] = self.input_dbu.value()
+        setup["output_dbu_value"] = self.output_dbu.value()
         setup["calibration_frequency"] = getattr(self, "_calibration_frequency", 1000.0)
         setup["playback_blocksize"] = getattr(self, "_playback_blocksize", 128)
         self.settings.setValue("last_audio_setup", json.dumps(setup))
@@ -109,10 +122,46 @@ class UIPreferences:
                 )
             }
             routes[self.audio_device_identity(info)].update(
+                capture_inputs=self._capture_inputs,
+                send_outputs=self._send_outputs,
+                calibration={key: value for key, value in setup.items()
+                             if key not in ("audio", "audio_disabled", "playback_blocksize")},
                 loopback_enabled=self.loop_enabled.isChecked(),
                 playback_blocksize=setup["playback_blocksize"],
             )
             self.settings.setValue("audio_device_routes", json.dumps(routes))
+
+    def restore_interface_calibration(self, info):
+        """Restore this interface's fields; a new interface inherits the display."""
+        if info is None:
+            return
+        calibration = self.remembered_audio_route(info).get("calibration")
+        if not calibration:
+            return
+        loading = self._loading
+        self._loading = True
+        try:
+            for check, field, key, raw in (
+                (self.input_calibration, self.input_dbu, "input_level_dbu", "input_dbu_value"),
+                (self.output_calibration, self.output_dbu, "output_level_dbu", "output_dbu_value"),
+                (self.instrument_calibration, self.instrument_dbu, "instrument_level_dbu", "instrument_dbu_value"),
+            ):
+                if key in calibration:
+                    check.setChecked(calibration[key] is not None)
+                    value = calibration.get(raw, calibration[key])
+                    if value is not None:
+                        field.setValue(value)
+            if "capture_level_dbfs" in calibration:
+                self.capture_level.set_level(calibration["capture_level_dbfs"])
+            for key, attribute in (
+                ("send_dbu_reference", "_send_dbu_reference"),
+                ("send_voltage_reference", "_send_voltage_reference"),
+                ("calibration_frequency", "_calibration_frequency"),
+            ):
+                if key in calibration:
+                    setattr(self, attribute, calibration[key])
+        finally:
+            self._loading = loading
 
     def last_setup(self):
         value = self.settings.value("last_audio_setup", "")
@@ -127,7 +176,7 @@ class UIPreferences:
                 workspace = Workspace(Path(recent[0]))
                 pending = workspace.preferences.get("pending_calibration", {})
                 return dict(
-                    audio=workspace.project.audio.model_dump(),
+                    audio=workspace.project.audio.model_dump(exclude=CAPTURE_AUDIO_OPTION_FIELDS),
                     capture_level_dbfs=workspace.preferences["capture_level_dbfs"],
                     input_level_dbu=pending.get(
                         "input_level_dbu", workspace.project.input_level_dbu
@@ -152,7 +201,7 @@ class UIPreferences:
             return
         pending = workspace.preferences.get("pending_calibration", {})
         setup = dict(
-            audio=workspace.project.audio.model_dump(),
+            audio=workspace.project.audio.model_dump(exclude=CAPTURE_AUDIO_OPTION_FIELDS),
             input_level_dbu=pending.get(
                 "input_level_dbu", workspace.project.input_level_dbu
             ),
@@ -219,10 +268,19 @@ class UIPreferences:
         self._loading = True
         try:
             audio = AudioSettingsModel(**setup["audio"])
+            self.capture_level.set_level_limit(0.0)
+            self._capture_inputs = [s.model_dump() for s in audio.capture_inputs]
+            self._send_outputs = [s.model_dump() for s in audio.send_outputs]
+            self.monitor_return.setChecked(audio.monitor_return_enabled)
+            self.verify_asio_timing.setChecked(audio.verify_asio_timing)
             matched = False
+            self._audio_disabled = setup.get("audio_disabled", False)
+            if self._audio_disabled:
+                self.device.setCurrentIndex(0)
+                matched = True
             for index in range(self.device.count()):
                 device = self.device.itemData(index)
-                if device and (device.name, device.host_api) == (
+                if not matched and device and (device.name, device.host_api) == (
                     audio.input_device,
                     audio.host_api,
                 ):
@@ -246,6 +304,8 @@ class UIPreferences:
                 index = field.findData(value)
                 if index >= 0:
                     field.setCurrentIndex(index)
+            self._capture_inputs = [s.model_dump() for s in audio.capture_inputs]
+            self._send_outputs = [s.model_dump() for s in audio.send_outputs]
             self.loop_enabled.setChecked(audio.loopback_enabled)
             self.capture_level.set_level(setup.get("capture_level_dbfs", 0))
             for check, field, key in (
@@ -258,12 +318,20 @@ class UIPreferences:
                 ),
             ):
                 check.setChecked(setup.get(key) is not None)
-                field.setValue(setup[key] if setup.get(key) is not None else 12)
+                field.setValue(setup.get(key.replace("level_dbu", "dbu_value"),
+                                         setup[key] if setup.get(key) is not None else 12))
             if "instrument_dbu_value" in setup:
                 self.instrument_dbu.setValue(setup["instrument_dbu_value"])
         finally:
             self._loading = False
         self._calibration_frequency = setup.get("calibration_frequency", 1000.0)
         self._playback_blocksize = setup.get("playback_blocksize", 128)
+        self._send_dbu_reference = setup.get("send_dbu_reference")
+        self._send_voltage_reference = setup.get("send_voltage_reference")
         self.settings.setValue("last_audio_setup", json.dumps(setup))
         self._diagram()
+        self._refresh_return_rows()
+        self._refresh_send_rows()
+        self._update_send_level_limit()
+        self._refresh_input_meters()
+        self.remember_setup()

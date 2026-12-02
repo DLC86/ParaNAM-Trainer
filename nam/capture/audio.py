@@ -10,6 +10,7 @@ user action, and the GUI must be able to start even if PortAudio is unhappy.
 from __future__ import annotations
 
 import contextlib as _contextlib
+import math as _math
 import os as _os
 import sys as _sys
 import time as _time
@@ -129,38 +130,63 @@ class _CallbackTimingGuard:
         self.sample_rate = float(sample_rate)
         self.position = 0
         self.previous = {}
+        self.suspect = {}
 
     def check(self, frames: int, timing) -> None:
         if frames <= 0:
             raise AudioDropoutError("The audio driver delivered an empty callback block.")
         position = self.position
         self.position += frames
+        discontinuity = None
         for field in self._FIELDS:
             value = getattr(timing, field, None)
             if value is None:
                 continue
             current = float(value)
-            if not _np.isfinite(current):
-                raise AudioDropoutError(
-                    f"The audio driver returned an invalid {field} timestamp."
-                )
-            # Some host APIs report zero when a hardware timestamp is unavailable.
-            if current == 0:
+            # Zero, missing and repeated values can be stale driver metadata.
+            if current == 0 or not _math.isfinite(current):
                 continue
             previous = self.previous.get(field)
             if previous is not None:
                 old_time, old_position = previous
                 delta = current - old_time
-                # Count the frames in callbacks with missing timestamps as well.
                 expected = (position - old_position) / self.sample_rate
-                # Allow scheduling jitter and reject clock resets and large gaps.
-                tolerance = max(0.02, expected * 2.0)
-                if delta <= 0 or delta > expected + tolerance:
-                    raise AudioDropoutError(
-                        f"The audio driver's {field} timestamp jumped by {delta:.6f} "
-                        f"seconds (expected about {expected:.6f}). The capture was not saved."
-                    )
+                # Keep the last trusted anchor until a later callback confirms
+                # the jump or returns to the original sample timeline.
+                pending = self.suspect.get(field)
+                if pending is not None:
+                    suspect_time, suspect_position = pending
+                    hop = current - suspect_time
+                    if hop == 0:
+                        continue
+                    hop_expected = (position - suspect_position) / self.sample_rate
+                    hop_error = abs(hop - hop_expected)
+                    if (
+                        hop > 0
+                        and hop_error <= max(0.002, hop_expected * 0.25)
+                        and hop_error < abs(delta - expected)
+                    ):
+                        jump = suspect_time - old_time
+                        jump_expected = (suspect_position - old_position) / self.sample_rate
+                        if discontinuity is None or suspect_position < discontinuity.frame:
+                            discontinuity = _CallbackTimestampJump(
+                                f"Consecutive callbacks confirmed that the audio driver's "
+                                f"{field} timestamp jumped by {jump:.6f} seconds "
+                                f"(expected about {jump_expected:.6f}).",
+                                position, suspect_position, frames, self.sample_rate,
+                            )
+                        self.suspect.pop(field, None)
+                        self.previous[field] = (current, position)
+                        continue
+                if delta == 0:
+                    continue
+                if delta < 0 or delta > expected + max(0.02, expected * 2.0):
+                    self.suspect[field] = (current, position)
+                    continue
+                self.suspect.pop(field, None)
             self.previous[field] = (current, position)
+        if discontinuity is not None:
+            raise discontinuity
 
 
 def validate_recording(recording, expected_shape, *, label="recording"):
@@ -204,6 +230,20 @@ class AudioDropoutError(AudioDeviceError):
     """
 
     pass
+
+
+class _CallbackTimestampJump(AudioDropoutError):
+    """A discontinuity in callback metadata, with no dropout flag required."""
+
+    def __init__(
+        self, message: str, frames_played: int, frame: int, blocksize: int, rate: float
+    ):
+        super().__init__(f"{message} The capture was not saved.")
+        self.detail = message
+        self.frames_played = frames_played
+        self.frame = frame
+        self.blocksize = blocksize
+        self.seconds = frame / rate
 
 
 # A dB value low enough to stand in for silence without producing -inf, which would
@@ -458,12 +498,14 @@ class PlaybackRecorder(_Protocol):
         output_device: _Optional[int] = None,
         input_device: _Optional[int] = None,
         output_channel: int = 1,
+        send_outputs=(),
         input_channel: int = 1,
+        input_channels: _Optional[tuple[int, ...]] = None,
         loopback_output_channel: _Optional[int] = None,
         loopback_input_channel: _Optional[int] = None,
         loopback_playback: _Optional[_np.ndarray] = None,
         verify_asio_timing: bool = True,
-        monitor_return_enabled: bool = False,
+        monitor_return_enabled: bool | _Callable[[], bool] = False,
         monitor_output_left: _Optional[int] = None,
         monitor_output_right: _Optional[int] = None,
         blocksize: int = 0,
@@ -564,6 +606,20 @@ class SounddeviceRecorder:
             self._persistent_host = host_api
         self._asio.reserve(on_error, **settings)
 
+    def set_idle_callback(self, callback, *, amplitude=None, meter=None, input_meter=None, output_meter=None):
+        if self._asio is not None:
+            self._asio.idle_callback = callback
+            self._asio.native_idle = (
+                (amplitude, meter, input_meter, output_meter) if amplitude is not None and meter is not None else None
+            )
+
+    def set_calibration(self, worker):
+        if self._asio is None or not self._asio.thread.is_alive():
+            if worker is not None:
+                raise AudioDeviceError("The persistent audio stream is unavailable.")
+            return
+        self._asio.calibration = worker
+
     _POLL_MS = 50
 
     def playrec(
@@ -574,12 +630,14 @@ class SounddeviceRecorder:
         output_device: _Optional[int] = None,
         input_device: _Optional[int] = None,
         output_channel: int = 1,
+        send_outputs=(),
         input_channel: int = 1,
+        input_channels: _Optional[tuple[int, ...]] = None,
         loopback_output_channel: _Optional[int] = None,
         loopback_input_channel: _Optional[int] = None,
         loopback_playback: _Optional[_np.ndarray] = None,
         verify_asio_timing: bool = True,
-        monitor_return_enabled: bool = False,
+        monitor_return_enabled: bool | _Callable[[], bool] = False,
         monitor_output_left: _Optional[int] = None,
         monitor_output_right: _Optional[int] = None,
         blocksize: int = 0,
@@ -596,20 +654,34 @@ class SounddeviceRecorder:
                 "Select a Send output and Return input before capturing audio."
             )
         playback = _np.asarray(playback, dtype=_np.float32)
-        if host_api == "ASIO" or (
+        from ._send_outputs import send_output_gains
+        sends = send_output_gains(send_outputs, main_channel=output_channel,
+                                  loopback_channel=loopback_output_channel,
+                                  peak=float(_np.max(_np.abs(playback))) if playback.size else 0.0)
+        use_verified_loopback = (
+            verify_asio_timing
+            and loopback_playback is not None
+            and loopback_input_channel is not None
+            and loopback_output_channel is not None
+        )
+        if host_api == "ASIO" or use_verified_loopback or (
             self._asio is not None and self._persistent_host == host_api
         ):
             from ._asio_stream import AsioRecorder
 
-            if self._asio is None:
-                self._asio = AsioRecorder()
+            if self._asio is None or self._persistent_host != host_api:
+                self.close()
+                self._asio = AsioRecorder(native_asio=host_api == "ASIO")
+                self._persistent_host = host_api
             main, loopback = self._asio.playrec(
                 playback=playback,
                 sample_rate=sample_rate,
                 input_device=input_device,
                 output_device=output_device,
                 input_channel=input_channel,
+                **({"input_channels": input_channels} if input_channels is not None else {}),
                 output_channel=output_channel,
+                **({"send_outputs": send_outputs} if send_outputs else {}),
                 loopback_input_channel=loopback_input_channel,
                 loopback_output_channel=loopback_output_channel,
                 loopback_playback=loopback_playback,
@@ -651,16 +723,16 @@ class SounddeviceRecorder:
         # rather than physical output 1, so "output on channel 1" would land
         # elsewhere. Addressing full-width buffers keeps channel numbers literal.
         output_channels = _device_channels(output_device, kind="output")
-        input_channels = _device_channels(input_device, kind="input")
+        input_channels_count = _device_channels(input_device, kind="input")
         if not 1 <= output_channel <= output_channels:
             raise AudioDeviceError(
                 f"Output channel {output_channel} is out of range for a device with "
                 f"{output_channels} output channels."
             )
-        if not 1 <= input_channel <= input_channels:
+        if not 1 <= input_channel <= input_channels_count:
             raise AudioDeviceError(
                 f"Input channel {input_channel} is out of range for a device with "
-                f"{input_channels} input channels."
+                f"{input_channels_count} input channels."
             )
         if monitor_return_enabled:
             monitors = [
@@ -673,7 +745,7 @@ class SounddeviceRecorder:
                 )
             if any(not 1 <= channel <= output_channels for channel in monitors):
                 raise AudioDeviceError("Monitor output is outside the device's channel range.")
-            reserved = {output_channel}
+            reserved = {output_channel, *(channel for channel, _ in sends)}
             if use_loopback:
                 reserved.add(loopback_output_channel)
             if len(set(monitors)) != len(monitors) or any(
@@ -688,10 +760,10 @@ class SounddeviceRecorder:
                     f"Loopback output channel {loopback_output_channel} is out of range "
                     f"for a device with {output_channels} output channels."
                 )
-            if not 1 <= loopback_input_channel <= input_channels:
+            if not 1 <= loopback_input_channel <= input_channels_count:
                 raise AudioDeviceError(
                     f"Loopback input channel {loopback_input_channel} is out of range "
-                    f"for a device with {input_channels} input channels."
+                    f"for a device with {input_channels_count} input channels."
                 )
             if loopback_output_channel == output_channel:
                 raise AudioDeviceError(
@@ -706,51 +778,69 @@ class SounddeviceRecorder:
 
         playback_frame = _np.zeros((len(playback), output_channels), dtype=_np.float32)
         playback_frame[:, output_channel - 1] = playback
+        sends = send_output_gains(send_outputs, main_channel=output_channel,
+                                  loopback_channel=loopback_output_channel, maximum=output_channels)
+        for channel, gain in sends:
+            playback_frame[:, channel - 1] = playback * gain
         if use_loopback:
             playback_frame[:, loopback_output_channel - 1] = loopback_playback
 
-        recording = _np.empty((len(playback), input_channels), dtype=_np.float32)
+        if input_channels is not None:
+            if (not input_channels or len(set(input_channels)) != len(input_channels)
+                    or any(type(c) is not int or not 1 <= c <= input_channels_count
+                           for c in input_channels)):
+                raise AudioDeviceError("Select distinct available capture input channels")
+            if use_loopback and loopback_input_channel in input_channels:
+                raise AudioDeviceError("The clean loopback cannot also be a capture input")
+        recording = _np.empty((len(playback), input_channels_count), dtype=_np.float32)
         position = 0
         dropout = None
         timing_guard = _CallbackTimingGuard(sample_rate)
 
         def callback(incoming, outgoing, frames, timing, status):
             nonlocal position, dropout
-            outgoing.fill(0)
-            if status.input_overflow or status.output_underflow:
-                dropout = status
-                raise sd.CallbackAbort
             try:
+                outgoing.fill(0)
+                if status.input_overflow or status.output_underflow:
+                    dropout = status
+                    raise sd.CallbackAbort
                 timing_guard.check(frames, timing)
-            except AudioDropoutError as exc:
-                dropout = exc
-                raise sd.CallbackAbort
-            if incoming.shape[0] < frames or outgoing.shape[0] < frames:
-                dropout = AudioDropoutError(
-                    "The audio driver supplied an incomplete callback block. The capture was not saved."
+                if incoming.shape[0] < frames or outgoing.shape[0] < frames:
+                    raise AudioDropoutError(
+                        "The audio driver supplied an incomplete callback block. The capture was not saved."
+                    )
+                count = min(frames, len(playback) - position)
+                end = position + count
+                outgoing[:count] = playback_frame[position:end]
+                monitoring = (
+                    monitor_return_enabled() if callable(monitor_return_enabled)
+                    else monitor_return_enabled
                 )
-                raise sd.CallbackAbort
-            count = min(frames, len(playback) - position)
-            end = position + count
-            outgoing[:count] = playback_frame[position:end]
-            if monitor_return_enabled:
-                # CoreAudio/non-ASIO uses this callback, not AsioRecorder.
-                # Monitor the live Return directly on the chosen physical
-                # outputs, never on Send or the clean loopback.
-                returned = incoming[:count, input_channel - 1]
-                if monitor_output_left is not None:
-                    outgoing[:count, monitor_output_left - 1] = returned
-                if monitor_output_right is not None:
-                    outgoing[:count, monitor_output_right - 1] = returned
-            recording[position:end] = incoming[:count]
-            position = end
+                if monitoring:
+                    # CoreAudio/non-ASIO uses this callback, not AsioRecorder.
+                    # Monitor the live Return directly on the chosen physical
+                    # outputs, never on Send or the clean loopback.
+                    returned = incoming[:count, input_channel - 1]
+                    if monitor_output_left is not None:
+                        outgoing[:count, monitor_output_left - 1] = returned
+                    if monitor_output_right is not None:
+                        outgoing[:count, monitor_output_right - 1] = returned
+                recording[position:end] = incoming[:count]
+                position = end
+            except sd.CallbackAbort:
+                raise
+            except Exception as exc:
+                dropout = exc if isinstance(exc, AudioDeviceError) else AudioDropoutError(
+                    f"Capture callback failed ({type(exc).__name__}): {exc}"
+                )
+                raise sd.CallbackAbort from exc
             if position == len(playback):
                 raise sd.CallbackStop
 
         with sd.Stream(
             samplerate=sample_rate,
             device=(input_device, output_device),
-            channels=(input_channels, output_channels),
+            channels=(input_channels_count, output_channels),
             dtype="float32",
             blocksize=blocksize,
             latency=latency,
@@ -767,10 +857,11 @@ class SounddeviceRecorder:
                         previous = end
                         last_frame = _time.monotonic()
                     elif end < len(playback) and _time.monotonic() - last_frame > 2:
-                        raise AudioDropoutError(
-                            "The audio stream stopped delivering samples. Increase the buffer "
-                            "or reconnect the interface, then record again."
-                        )
+                        if position == end and stream.active:
+                            raise AudioDropoutError(
+                                f"The audio stream is active but recording did not advance "
+                                f"for 2 seconds ({end}/{len(playback)} samples recorded)."
+                            )
                     if progress is not None:
                         progress(end / len(playback))
                     if meter is not None and end > metered:
@@ -783,20 +874,20 @@ class SounddeviceRecorder:
                         )
                         metered = end
                     sd.sleep(self._POLL_MS)
-                if isinstance(dropout, AudioDropoutError):
+                if isinstance(dropout, AudioDeviceError):
                     raise dropout
                 _raise_on_dropout(dropout, latency=latency, blocksize=blocksize)
                 if position != len(playback):
                     raise AudioDropoutError(
-                        "The audio stream stopped before recording completed. "
-                        "Increase the interface buffer and record again."
+                        f"The audio stream became inactive before recording completed "
+                        f"({position}/{len(playback)} samples recorded)."
                     )
             except BaseException:
                 stream.abort()
                 raise
         if progress is not None:
             progress(1.0)
-        main = recording[:, input_channel - 1].copy()
+        main = recording[:, [c - 1 for c in input_channels]].copy() if input_channels is not None else recording[:, input_channel - 1].copy()
         loopback = (
             recording[:, loopback_input_channel - 1].copy()
             if use_loopback

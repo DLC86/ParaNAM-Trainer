@@ -14,7 +14,16 @@ reported device default; refresh devices after changing a driver's control panel
 or select an explicit supported size. Other audio APIs retain their existing
 buffer/latency controls.
 
-With a clean loopback enabled, the first operation sends a low-level calibration
+The packaged Trainer copies playback and capture blocks in a native PortAudio
+callback. It preallocates audio and timing storage before recording. Python
+reads the progress and meters and verifies the timing off the audio thread.
+
+The direct loopback plays a low-level broadband pilot throughout the program,
+including quiet or periodic passages. The amp still receives the original
+stimulus. Both paths keep their timing blips, and the raw manifest identifies
+the exact playback files for each path.
+
+With a clean loopback and the optional timing checks enabled, the first operation sends a low-level calibration
 signal only through that loopback, leaving the pedal output silent. It observes
 startup for at least 20 seconds and requires repeated agreeing timing measurements;
 it fails if it cannot establish a reliable reference within the calibration limit.

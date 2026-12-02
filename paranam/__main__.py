@@ -164,10 +164,12 @@ def main():
         import torch
         import scipy.signal
         import sounddevice
+        from nam.capture._native_duplex import capture_runtime
         from PySide6.QtWidgets import QApplication
         from .wizard import WizardWindow
         import paranam.wizard as wizard
 
+        capture_runtime()
         wizard.list_devices = lambda **kwargs: []
         os.environ["PARANAM_QUEUE_ROOT"] = str(
             Path(args[1]).resolve().parent / "self-test-queue"

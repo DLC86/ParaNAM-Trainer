@@ -7,7 +7,7 @@ from contextlib import nullcontext
 import numpy as np
 import pytest
 import soundfile as sf
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt
 from PySide6.QtTest import QTest
 
 from nam.capture.audio import DeviceInfo
@@ -142,6 +142,14 @@ def test_mouse_wheel_cannot_change_form_values(window, qapp):
     # Scrollbar motion must not be swallowed by the general-purpose filter.
     scrollbar = QScrollBar(window)
     assert not window._value_wheel_guard.eventFilter(scrollbar, wheel_event(scrollbar))
+
+    # Closing releases the application filter; reopening must restore the
+    # protection against accidentally editing form values while scrolling.
+    assert window.close()
+    window.show()
+    qapp.processEvents()
+    qapp.sendEvent(spin, wheel_event(spin))
+    assert spin.value() == 5
 
 
 def test_tts_logo_uses_exact_unmodified_256px_artwork():
@@ -280,10 +288,10 @@ def test_calibration_alignment_meters_and_table_resize(window, qapp):
     window.navigate(6)
     window.show()
     qapp.processEvents()
-    assert (
-        window.capture_level.mapTo(window.calibration_card, QPoint()).x()
-        == window.input_dbu.mapTo(window.calibration_card, QPoint()).x()
-    )
+    position = lambda field: field.mapTo(window.calibration_card, QPoint())
+    assert position(window.capture_level).x() < position(window.instrument_dbu).x()
+    assert position(window.input_dbu).x() < position(window.output_dbu).x()
+    assert position(window.capture_level).y() < position(window.input_dbu).y()
     window._route_metered(0.5, 0.25, 0.125, 0.0625)
     assert window.route_send_peak.text() == "-6.0 dBFS"
     assert window.route_return_peak.text() == "-12.0 dBFS"
@@ -544,3 +552,79 @@ def test_pause_queue_prevents_successors_and_resumes_current_first(
     assert [
         entry["id"] for entry in restarted.store.entries() if entry["state"] == "queued"
     ] == [e["id"] for e in entries]
+
+
+@pytest.mark.parametrize("legacy_key", ["verify_asio_timing", "prewarm_enabled"])
+def test_capture_audio_options_are_global_across_legacy_and_new_projects(
+    window, workspace, tmp_path, monkeypatch, legacy_key
+):
+    from paranam import wizard
+    from paranam.workspace import Workspace, read_json
+    from nam.capture.project import atomic_write_json, load_project
+
+    path = workspace.directory / "capture_project.json"
+    original = read_json(path)
+    legacy = dict(original, audio=dict(original["audio"], **{
+        legacy_key: True, "monitor_return_enabled": False,
+    }))
+    atomic_write_json(path, legacy)
+    legacy_project = load_project(workspace.directory)
+    assert legacy_project.audio.verify_asio_timing
+    assert not legacy_project.audio.monitor_return_enabled
+    window._attach(Workspace(workspace.directory))
+    assert not window.verify_asio_timing.isChecked()
+    assert window.monitor_return.isChecked()
+    saved = read_json(path)
+    assert saved["audio"] == original["audio"]
+    assert saved["entries"] == original["entries"]
+
+    window.verify_asio_timing.setChecked(True)
+    window.monitor_return.setChecked(False)
+    monkeypatch.setattr(wizard.QInputDialog, "getText", lambda *args: ("Fresh capture", True))
+    monkeypatch.setattr(window, "choose_directory", lambda *args: str(tmp_path))
+
+    window.new_project()
+
+    assert window.verify_asio_timing.isChecked()
+    assert not window.monitor_return.isChecked()
+    audio = read_json(tmp_path / "Fresh capture" / "capture_project.json")["audio"]
+    assert not (audio.keys() & {"verify_asio_timing", "monitor_return_enabled"})
+
+
+def test_capture_options_update_the_reserved_session_without_navigation(window, workspace):
+    from nam.capture.project import save_project
+    from paranam.workspace import read_json
+
+    window.verify_asio_timing.setChecked(True)
+    assert window.last_setup()["audio"]["verify_asio_timing"]
+
+    window._attach(workspace)
+    session = window._get_session()
+    assert window.monitor_return.isChecked()
+    assert window.verify_asio_timing.isChecked()
+    assert session.project.audio.verify_asio_timing
+    project_file = workspace.directory / "capture_project.json"
+    before = project_file.read_bytes()
+
+    window.worker = object()
+    try:
+        window.verify_asio_timing.setChecked(False)
+        assert window.verify_asio_timing.isChecked()
+        assert session.project.audio.verify_asio_timing
+
+        window.monitor_return.setChecked(False)
+        assert not session.project.audio.monitor_return_enabled
+        assert not window.last_setup()["audio"]["monitor_return_enabled"]
+        assert project_file.read_bytes() == before
+    finally:
+        window.worker = None
+
+    save_project(session.project, session.project_dir)
+    audio = read_json(project_file)["audio"]
+    assert not (audio.keys() & {"verify_asio_timing", "monitor_return_enabled"})
+    with QSignalBlocker(window.monitor_return), QSignalBlocker(window.verify_asio_timing):
+        window.monitor_return.setChecked(True)
+        window.verify_asio_timing.setChecked(False)
+    window.restore_startup_setup()
+    assert not window.monitor_return.isChecked()
+    assert window.verify_asio_timing.isChecked()

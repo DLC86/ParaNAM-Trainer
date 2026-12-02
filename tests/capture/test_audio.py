@@ -318,8 +318,9 @@ def test_callback_timing_guard_rejects_clock_reset_or_large_gap(second):
 
     guard = _CallbackTimingGuard(48000)
     guard.check(480, SimpleNamespace(inputBufferAdcTime=1.0))
+    guard.check(480, SimpleNamespace(inputBufferAdcTime=second))
     with _pytest.raises(_AudioDropoutError, match="timestamp jumped"):
-        guard.check(480, SimpleNamespace(inputBufferAdcTime=second))
+        guard.check(480, SimpleNamespace(inputBufferAdcTime=second + 0.01))
 
 
 def test_callback_timing_guard_ignores_unavailable_zero_timestamps():
@@ -338,5 +339,30 @@ def test_callback_timing_guard_counts_frames_without_timestamps():
     guard.check(960, SimpleNamespace(inputBufferAdcTime=0.0))
     guard.check(1920, SimpleNamespace())
     guard.check(480, SimpleNamespace(inputBufferAdcTime=-0.01))
+    guard.check(480, SimpleNamespace(inputBufferAdcTime=0.1))
     with _pytest.raises(_AudioDropoutError, match="timestamp jumped"):
-        guard.check(480, SimpleNamespace(inputBufferAdcTime=0.1))
+        guard.check(480, SimpleNamespace(inputBufferAdcTime=0.11))
+
+
+@_pytest.mark.parametrize("recovers", [True, False])
+def test_large_buffer_timestamp_jump_needs_confirmation(recovers):
+    from types import SimpleNamespace
+
+    guard = _CallbackTimingGuard(48000)
+    interval = 2048 / 48000
+    guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0))
+    guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.15))
+    if recovers:
+        guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0 + 2 * interval))
+    else:
+        with _pytest.raises(_AudioDropoutError, match="0.150000"):
+            guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.15 + interval))
+
+
+def test_duplicate_timestamp_does_not_discard_contiguous_audio():
+    from types import SimpleNamespace
+
+    guard = _CallbackTimingGuard(48000)
+    guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0))
+    guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0))
+    guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0 + 4096 / 48000))

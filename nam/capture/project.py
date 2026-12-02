@@ -28,6 +28,8 @@ import numpy as _np
 from pydantic import BaseModel as _BaseModel
 from pydantic import AliasChoices as _AliasChoices
 from pydantic import Field as _Field
+from pydantic import PrivateAttr as _PrivateAttr
+from pydantic import model_validator as _model_validator
 
 from . import CAPTURE_APP_VERSION as _CAPTURE_APP_VERSION
 from .params import DEFAULT_KNOB_STEP
@@ -40,6 +42,7 @@ from .planner import plan_captures as _plan_captures
 from .planner import plan_corner_captures as _plan_corner_captures
 
 PROJECT_FILENAME = "capture_project.json"
+CAPTURE_AUDIO_OPTION_FIELDS = {"monitor_return_enabled", "verify_asio_timing"}
 DATA_FILENAME = "data.json"
 MODEL_CONFIG_FILENAME = "model.json"
 LEARNING_CONFIG_FILENAME = "learning.json"
@@ -154,8 +157,11 @@ def atomic_write_json(path: _Path, payload: _Any) -> None:
     backup_tmp = None
     try:
         with _os.fdopen(fd, "w", encoding="utf-8") as fp:
-            _json.dump(payload, fp, indent=4)
-            fp.write("\n")
+            if path.suffix.lower() in (".nam", ".pnam"):
+                _json.dump(payload, fp, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+            else:
+                _json.dump(payload, fp, indent=4)
+                fp.write("\n")
             fp.flush()
             if not live_progress:
                 _os.fsync(fp.fileno())
@@ -236,11 +242,13 @@ class SwitchModel(_BaseModel):
     default: int = 0
     planning_mode: str = "complex"
     option_indices: _Optional[list[int]] = None
+    input_channels: _Optional[list[int]] = None
 
     def to_knob_spec(self) -> SwitchSpec:
         return SwitchSpec(
             self.name, tuple(self.enum_names), self.default, self.planning_mode,
-            None if self.option_indices is None else tuple(self.option_indices)
+            None if self.option_indices is None else tuple(self.option_indices),
+            None if self.input_channels is None else tuple(self.input_channels),
         )
 
 
@@ -256,6 +264,30 @@ class WindowModel(_BaseModel):
     ny: _Optional[int] = _DEFAULT_NY
 
 
+class CaptureInputModel(_BaseModel):
+    channel: _Optional[int] = _Field(default=None, ge=1, strict=True)
+    name: str = _Field(min_length=1)
+    output_level_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
+    calibration_value_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
+
+    @_model_validator(mode="after")
+    def clean_name(self):
+        self.name = self.name.strip()
+        if not self.name:
+            raise ValueError("Use a non-empty capture input name")
+        return self
+
+
+class SendOutputModel(_BaseModel):
+    channel: _Optional[int] = _Field(default=None, ge=1, strict=True)
+    name: str = _Field(min_length=1)
+    input_level_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
+    calibration_value_dbu: _Optional[float] = _Field(default=None, ge=-200, le=200, allow_inf_nan=False)
+    dbu_reference: _Optional[tuple[float, float]] = None
+    voltage_reference: _Optional[tuple[float, float]] = None
+    level_offset_db: float = _Field(default=0.0, ge=-400, le=400, allow_inf_nan=False)
+
+
 class AudioSettingsModel(_BaseModel):
     """
     Devices are stored by name (not index): indices shift as devices come and go, so
@@ -268,16 +300,18 @@ class AudioSettingsModel(_BaseModel):
     input_device: _Optional[str] = None
     output_channel: _Optional[int] = 1
     input_channel: _Optional[int] = 1
+    capture_inputs: list[CaptureInputModel] = _Field(default_factory=list)
+    send_outputs: list[SendOutputModel] = _Field(default_factory=list)
     instrument_input_channel: _Optional[int] = None
     monitor_output_left: _Optional[int] = None
     monitor_output_right: _Optional[int] = None
-    monitor_return_enabled: bool = False
+    monitor_return_enabled: bool = True
     verify_asio_timing: bool = _Field(
-        default=True,
+        default=False,
         validation_alias=_AliasChoices("verify_asio_timing", "prewarm_enabled"),
     )
-    # Optional second I/O pair (on the same devices) wired as a direct loopback: a copy
-    # of the capture playback (timing blips and input audio alike) goes out
+    # Optional second I/O pair (on the same devices) wired as a direct loopback: a timing
+    # reference (the original timing blips and a broadband pilot) goes out
     # ``loopback_output_channel`` and is patched straight back into
     # ``loopback_input_channel``. It stays undistorted no
     # matter how hard the amp is driven, so the delay is measured from it instead of the
@@ -317,6 +351,16 @@ class AudioSettingsModel(_BaseModel):
     # nam.capture.session untouched.
     latency: _Union[float, Literal["low", "high"]] = "low"
 
+    @_model_validator(mode="after")
+    def unique_capture_inputs(self):
+        if (len({s.channel for s in self.capture_inputs if s.channel is not None}) != sum(s.channel is not None for s in self.capture_inputs)
+                or len({s.name.casefold() for s in self.capture_inputs}) != len(self.capture_inputs)):
+            raise ValueError("Use distinct capture input channels and names")
+        channels = [s.channel for s in self.send_outputs if s.channel is not None]
+        if len(set(channels)) != len(channels) or len({s.name.casefold() for s in self.send_outputs}) != len(self.send_outputs):
+            raise ValueError("Use distinct send output channels and names")
+        return self
+
     def stream_fingerprint(self) -> str:
         """
         Identifies the stream configuration a capture was recorded through. Captures
@@ -328,6 +372,8 @@ class AudioSettingsModel(_BaseModel):
             f"|in{self.input_channel}|out{self.output_channel}"
             f"|lb{self.loopback_input_channel}>{self.loopback_output_channel}"
             f"|bs{self.blocksize}|lat{self.latency}"
+            + ("|sends" + ",".join(f"{s.channel}@{s.level_offset_db:.6g}" for s in self.send_outputs if s.channel is not None)
+               if any(s.channel is not None for s in self.send_outputs) else "")
         )
 
     @property
@@ -377,6 +423,12 @@ class CaptureEntryModel(_BaseModel):
     index: int
     capture_id: _Optional[str] = None
     capture_name: _Optional[str] = None
+    input_channel: _Optional[int] = _Field(default=None, ge=1)
+    input_name: _Optional[str] = None
+    take_group: _Optional[str] = None
+    # Physical ADC reference at capture time. An empty mapping records an
+    # explicitly uncalibrated take; None identifies a legacy recording.
+    return_calibration: _Optional[dict[str, float]] = None
     validation_from_tail: bool = False  # Static WAV import reserves the last 9 seconds.
     user_metadata: dict[str, _Any] = _Field(default_factory=dict)
     split: Literal["train", "validation", "gain"]
@@ -404,6 +456,8 @@ class CaptureEntryModel(_BaseModel):
 
 
 class CaptureProject(_BaseModel):
+    # Trainer workspaces use the user's profile for these two switches.
+    _global_capture_audio_options: bool = _PrivateAttr(default=False)
     version: int = _PROJECT_VERSION
     name: str = ""
     capture_type: Literal["parametric", "static"] = "parametric"
@@ -898,7 +952,10 @@ def classify_capture(
 
 def save_project(project: CaptureProject, project_dir: _Path) -> _Path:
     path = _Path(project_dir) / PROJECT_FILENAME
-    atomic_write_json(path, project.model_dump(mode="json"))
+    exclude = (
+        {"audio": CAPTURE_AUDIO_OPTION_FIELDS} if project._global_capture_audio_options else None
+    )
+    atomic_write_json(path, project.model_dump(mode="json", exclude=exclude))
     return path
 
 
@@ -1028,7 +1085,8 @@ def clear_captures(project: CaptureProject, project_dir: _Path) -> list[str]:
     for entry in find_clearable_entries(project, project_dir):
         wav_path = project_dir / entry.y_path
         try:
-            wav_path.unlink(missing_ok=True)
+            if wav_path.resolve().is_relative_to(project_dir.resolve()):
+                wav_path.unlink(missing_ok=True)
         except OSError as exc:
             notes.append(f"{entry.y_path}: could not delete ({exc}); left as is.")
             continue

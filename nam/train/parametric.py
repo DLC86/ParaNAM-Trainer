@@ -31,11 +31,16 @@ from nam.data import apply_joint_dataset_hooks as _apply_joint_dataset_hooks
 from nam.data import get_joint_dataset_hooks as _get_joint_dataset_hooks
 from nam.data import init_dataset as _init_dataset
 from nam.models.losses import segment_esr as _segment_esr
+from nam.models.losses import dual_file_esr as _dual_file_esr, dual_file_energies as _dual_file_energies, dual_file_esr_settings as _dual_file_esr_settings
+from nam.models.losses import DUAL_FILE_ESR_MODES as _DUAL_FILE_ESR_MODES
+from nam.models.losses import RMS_LEVEL_LOSS_MODE as _RMS_LEVEL_LOSS_MODE
+from nam.models.losses import rms_level_loss as _rms_level_loss, rms_level_loss_settings as _rms_level_loss_settings
 from nam.models.losses import waveform_loss_settings as _waveform_loss_settings
 from nam.models.exportable import Exportable as _Exportable
 from nam.models.metadata import UserMetadata as _UserMetadata
 from nam.models.parametric import HyperWaveNet as _HyperWaveNet
 from nam.models.parametric import HyperA2 as _HyperA2
+from nam.models.parametric import FiLMA2 as _FiLMA2
 from nam.models.parametric import ParametricDataset as _ParametricDataset
 from nam.models.parametric import ParametricNet as _ParametricNet
 from nam.models.parametric._anchors import anchor_output as _anchor_output
@@ -303,7 +308,7 @@ def _enable_training_fast_paths(
     dataloaders, so `_release_training_fast_paths` takes it back once fitting is over and
     later calls (bake, export checks) go through the general path.
     """
-    if isinstance(net, (_HyperWaveNet, _HyperA2)):
+    if isinstance(net, (_HyperWaveNet, _HyperA2, _FiLMA2)):
         net.set_uniform_batch_params(
             all(
                 isinstance(dataloader.batch_sampler, _CaptureBatchSampler)
@@ -316,7 +321,7 @@ def _enable_training_fast_paths(
 
 
 def _release_training_fast_paths(net: _ParametricNet) -> None:
-    if isinstance(net, (_HyperWaveNet, _HyperA2)):
+    if isinstance(net, (_HyperWaveNet, _HyperA2, _FiLMA2)):
         net.set_uniform_batch_params(False)
     net.set_compiled(False)
     net.set_validate_params(True)
@@ -748,8 +753,8 @@ class _ParametricLightningModule(_LightningModule):
         )
         if not _isfinite(hypernet_lr_scale) or hypernet_lr_scale <= 0:
             raise ValueError("hypernet_lr_scale must be finite and positive")
-        if hypernet_lr_scale != 1.0 and not isinstance(net, _HyperA2):
-            raise ValueError("hypernet_lr_scale requires HyperA2")
+        if hypernet_lr_scale != 1.0 and not isinstance(net, (_HyperA2, _FiLMA2)):
+            raise ValueError("hypernet_lr_scale requires a slimmable A2 model")
         if output_gain is not None:
             from ..capture.output_gain import OutputGainExportHook
 
@@ -810,6 +815,9 @@ class _ParametricLightningModule(_LightningModule):
         self._val_capture_sampler: _Optional[_CaptureBatchSampler] = None
         self._capture_mse_scales: tuple[float, ...] = ()
         self._segment_esr_min_power: _Optional[float] = None
+        self._rms_level_settings: _Optional[tuple[float, float]] = None
+        self._dual_settings = None
+        self._dual_energies = ()
         self._capture_mrstft_scales: tuple[float, ...] = ()
         self._synthetic_train_indices: frozenset[int] = frozenset()
         self._synthetic_val_indices: frozenset[int] = frozenset()
@@ -833,6 +841,8 @@ class _ParametricLightningModule(_LightningModule):
     def on_save_checkpoint(self, checkpoint):
         super().on_save_checkpoint(checkpoint)
         checkpoint["hypernet_lr_scale"] = self._hypernet_lr_scale
+        if isinstance(self.net, _FiLMA2):
+            checkpoint["output_scale"] = getattr(self, "_output_scale", None)
         mute = self._loss_config.mute_anchor
         checkpoint["mute_anchor_settings"] = mute.settings() if mute is not None else None
         checkpoint["mute_training_mode"] = (
@@ -987,6 +997,12 @@ class _ParametricLightningModule(_LightningModule):
 
     def set_waveform_loss(self, learning_config):
         mode, min_rms_dbfs = _waveform_loss_settings(learning_config)
+        self._dual_settings = _dual_file_esr_settings(learning_config) if mode in _DUAL_FILE_ESR_MODES else None
+        self._rms_level_settings = None
+        if mode == _RMS_LEVEL_LOSS_MODE:
+            weight, threshold = _rms_level_loss_settings(learning_config)
+            if weight > 0.0:
+                self._rms_level_settings = weight, 10.0 ** (threshold / 10.0)
         self._segment_esr_min_power = (
             10.0 ** (min_rms_dbfs / 10.0) if mode == "segment_esr" else None
         )
@@ -1130,11 +1146,15 @@ class _ParametricLightningModule(_LightningModule):
         if self._hypernet_lr_scale != 1.0 or independent_rates:
             # A readout coefficient affects many conditioned audio weights. The
             # static A2 LR is not an equivalent step in this parameter space.
-            hyper = [
-                p
-                for branch in self.net._branches.values()
-                for p in branch._hypernet.parameters()
-            ]
+            hyper = (
+                list(self.net._conditioner.parameters())
+                if isinstance(self.net, _FiLMA2)
+                else [
+                    p
+                    for branch in self.net._branches.values()
+                    for p in branch._hypernet.parameters()
+                ]
+            )
             hyper_ids = {id(p) for p in hyper}
             base = [p for p in self.parameters() if id(p) not in hyper_ids]
             lr = self._optimizer_config.get("lr", 0.001)
@@ -1210,7 +1230,7 @@ class _ParametricLightningModule(_LightningModule):
                 self._log_bucket({"Mute RMS dBFS": dbfs}, f"{bucket}/{size}")
 
     def _size_steps(self, batch, *, synthetic_mute=False):
-        if isinstance(self.net, _HyperA2):
+        if isinstance(self.net, (_HyperA2, _FiLMA2)):
             predictions = self.net.forward_sizes(*batch[:-1], pad_start=False)
             for index, size in enumerate(self.net.sizes):
                 with self.net.using_size(size):
@@ -1310,7 +1330,7 @@ class _ParametricLightningModule(_LightningModule):
         audio = x.index_select(0, indices)[:, -(net.receptive_field - 1 + ny):].contiguous()
         setting = self._mute_anchor_setting(net, config, target_index, x.device)
         setting = setting.expand(count, -1)
-        if isinstance(net, _HyperA2):
+        if isinstance(net, (_HyperA2, _FiLMA2)):
             outputs = net.forward_sizes(audio, setting, pad_start=False)
             return outputs.abs().mean(dim=(0, 2))
         return net(audio, setting, pad_start=False).abs().mean().unsqueeze(0)
@@ -1326,7 +1346,7 @@ class _ParametricLightningModule(_LightningModule):
         x = batch[0]
         setting = self._mute_anchor_setting(net, config, target_index, x.device)
         settings = setting.expand(x.shape[0], -1)
-        if isinstance(net, _HyperA2):
+        if isinstance(net, (_HyperA2, _FiLMA2)):
             outputs = net.forward_sizes(x, settings, pad_start=False)
             errors = outputs.square().mean(dim=(0, 2))
             reduced = (errors.sum() if self._loss_config.training_recipe == "a2"
@@ -1382,7 +1402,16 @@ class _ParametricLightningModule(_LightningModule):
         for size, (preds, targets, loss_dict) in steps:
             loss = _torch.zeros((), device=preds.device)
             segment_esr = self._segment_esr_min_power is not None
-            if segment_esr and not synthetic_mute:
+            dual = self._dual_settings is not None
+            if dual and not synthetic_mute:
+                if capture_index is None or not self._dual_energies:
+                    raise RuntimeError("Dual file ESR requires capture-grouped training")
+                pre, raw_weight, _ = self._dual_settings
+                loss = mse_scale * _dual_file_esr(preds, targets, self._dual_energies[capture_index], pre, raw_weight)
+                if self._rms_level_settings is not None:
+                    level_weight, min_power = self._rms_level_settings
+                    loss = loss + level_weight * _rms_level_loss(preds, targets, min_power)
+            elif segment_esr and not synthetic_mute:
                 loss = _segment_esr(preds, targets, self._segment_esr_min_power)
             for name, v in loss_dict.items():
                 if v.weight is not None and v.weight > 0.0:
@@ -1392,9 +1421,9 @@ class _ParametricLightningModule(_LightningModule):
                         )
                     weight = v.weight
                     if name in ("MSE", "MSE_FFT"):
-                        if segment_esr and not synthetic_mute:
+                        if (segment_esr or dual) and not synthetic_mute:
                             continue  # MSE remains available for logging.
-                        if not segment_esr:
+                        if not (segment_esr or dual):
                             weight *= mse_scale
                     elif name in ("MRSTFT", "Pre-emphasized MRSTFT"):
                         weight *= mrstft_scale
@@ -1526,7 +1555,7 @@ class _ParametricModelCheckpoint(_ModelCheckpoint):
                 _bake(net, net.nominal_params, output_scale=self._output_scale).export(
                     outdir, basename=basename, user_metadata=self._user_metadata
                 )
-            elif isinstance(net, _HyperA2):
+            elif isinstance(net, (_HyperA2, _FiLMA2)):
                 net.bake(net.nominal_params, output_scale=self._output_scale).export(
                     outdir, basename=basename, user_metadata=self._user_metadata
                 )
@@ -1759,6 +1788,7 @@ def main(
     net.sample_rate = getattr(dataset_train, "sample_rate", None)
     _handshake_datasets(model, dataset_train, dataset_validation)
     output_scale = _output_scale_from_datasets((dataset_train, dataset_validation))
+    model._output_scale = output_scale
 
     train_dataloader = _make_parametric_dataloader(
         dataset_train, learning_config["train_dataloader"]
@@ -1790,7 +1820,15 @@ def main(
     rms = learning_config.get("rms_loss_normalization", True)
     if not isinstance(rms, bool):
         raise ValueError("rms_loss_normalization must be a boolean")
-    rms = rms and model._segment_esr_min_power is None
+    rms = rms and model._segment_esr_min_power is None and model._dual_settings is None
+    if model._dual_settings is not None:
+        if not isinstance(train_dataloader.batch_sampler, _CaptureBatchSampler):
+            raise ValueError("Dual file ESR requires capture-grouped batches")
+        pre, _, floor = model._dual_settings
+        model._dual_energies = _dual_file_energies(
+            (capture.y for capture in _iter_inner_datasets(dataset_train)),
+            model._synthetic_train_indices, pre, floor,
+        )
     rms_exponent = learning_config.get("rms_loss_normalization_exponent", 2.0)
     if isinstance(rms_exponent, bool) or not isinstance(rms_exponent, (float, int)) or not _isfinite(rms_exponent) or not 0.01 <= rms_exponent <= 2.0:
         raise ValueError("RMS loss normalization exponent must be between 0.01 and 2")
@@ -1900,7 +1938,7 @@ def main(
                 net.nominal_params,
                 output_scale=output_scale,
             ).export(outdir, user_metadata=user_metadata)
-        elif isinstance(net, _HyperA2):
+        elif isinstance(net, (_HyperA2, _FiLMA2)):
             net.bake(net.nominal_params, output_scale=output_scale).export(
                 outdir, user_metadata=user_metadata
             )

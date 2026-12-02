@@ -1,19 +1,27 @@
 name: ParaNAM 0.8.6 draft release
 on:
   push:
-    branches: [feature/capture-recording-integrity-086]
+    branches: [feature/capture-recording-integrity-086, feature/filma2-slimmable-086]
     paths:
       - .github/workflows/release-v086-draft.yml
       - paranam/**
       - pyproject.toml
       - nam/**
       - tests/capture/**
+      - tests/parametric/test_film_a2.py
+      - native/**
+      - external/playback-runtime
       - packaging/**
   workflow_dispatch:
+    inputs:
+      replace_draft:
+        description: Replace verified assets in the existing 0.8.6 draft
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: paranam-v086-draft-release
+  group: paranam-v086-draft-release-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   targets:
@@ -80,14 +88,29 @@ jobs:
       - name: Targeted capture and HyperA2 regression checks (Windows)
         if: runner.os == 'Windows'
         run: python -m pytest tests/paranam/test_control_dialog_knob.py tests/paranam/test_plan_rules.py tests/capture/test_switch_controls.py tests/parametric/test_hyper_a2_packed.py -q -o addopts= --basetemp .test-temp
+      - name: Verify FiLMA2 training, baking and native playback
+        if: github.ref == 'refs/heads/feature/filma2-slimmable-086'
+        run: python -m pytest tests/parametric/test_film_a2.py -q -o addopts= --basetemp .test-temp
       - name: Model Editor migration tests
         run: python -m pytest tests/paranam/test_model_editor.py -q -o addopts= --basetemp .test-temp
       - name: Model Editor UI regression tests
         run: python tests/run_pytest_isolated.py tests/paranam/test_model_editor_ui.py -q -o addopts= --basetemp .test-temp
       - name: Capture stream integrity regression tests
+        env:
+          PARANAM_REQUIRE_NATIVE_CAPTURE: '1'
         run: python -m pytest tests/capture/test_audio.py tests/capture/test_asio_stream.py -q -o addopts= --basetemp .test-temp
-      - name: Segment ESR regression tests
-        run: python -m pytest tests/parametric/test_train.py tests/paranam/test_advanced_training.py -k segment_esr -q -o addopts= --basetemp .test-temp
+      - name: Verify static pairing, capture levels, and loopback timing
+        run: >-
+          python -m pytest -q -o addopts= --basetemp .test-temp
+          tests/capture/test_capture_gain.py
+          tests/capture/test_session.py::test_the_loopback_carries_an_independent_timing_pilot
+          tests/capture/test_session.py::test_clipped_loopback_is_rejected_before_capture_is_saved
+          tests/capture/test_session.py::test_coreaudio_rejects_mid_program_shift_with_stable_ends
+          tests/paranam/test_static.py::test_static_plan_keeps_validation_only_with_the_active_train_take
+          tests/paranam/test_workflow052.py::test_static_progress_reaches_one_for_each_recording
+          tests/paranam/test_workspace.py::test_parametric_training_rejects_mixed_routes_but_allows_buffer_changes
+      - name: Waveform loss regression tests
+        run: python -m pytest tests/parametric/test_train.py tests/paranam/test_advanced_training.py -k "segment_esr or rms_level_loss or dual_file_esr_level" -q -o addopts= --basetemp .test-temp
       - name: Verify static capture removal, ESR defaults and ASIO metering
         run: >-
           python -m pytest -q -o addopts= --basetemp .test-temp
@@ -96,6 +119,18 @@ jobs:
           tests/paranam/test_static.py::test_static_capture_removal_preserves_shared_and_external_wavs
           tests/paranam/test_hypera2_defaults059.py::test_new_projects_use_requested_preset_and_old_projects_keep_settings
           tests/paranam/test_workflow057.py::test_asio_meter_reports_send_return_and_loopback_without_touching_recording
+      - name: Verify persistent interface and queue storage
+        run: |
+          python tests/run_pytest_isolated.py tests/paranam/test_settings_audio.py -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_training_controls.py::test_generation_controls_persist_and_presets_reset_visible_values -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_calibration.py::test_capture_level_scales_send_and_preserves_last_voltage -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_calibration.py::test_calibration_dialog_prefills_and_scales_the_last_measured_voltage -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_workflow056.py::test_interface_routes_survive_disconnect_other_device_and_new_indices -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_retrain_restores_original_job_plan_into_independent_editable_copy -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_multiselection_actions_and_epoch_menu -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_removal_keeps_scroll_position -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_projects_metadata073.py -q -o addopts= --basetemp .test-temp
+          python -m pytest -q -o addopts= --basetemp .test-temp tests/paranam/test_queue.py::test_delete_training_data_preserves_models_and_prunes_only_unused_audio tests/paranam/test_queue.py::test_clear_cache_removes_unused_retrain_and_removed_jobs
       - name: Freeze application and package installer
         run: python packaging/build.py --flavor ${{ matrix.flavor }}
       - name: Upload installer
@@ -107,6 +142,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   draft-release:
+    if: github.ref == 'refs/heads/feature/capture-recording-integrity-086'
     needs: build
     runs-on: ubuntu-22.04
     permissions:
@@ -146,3 +182,24 @@ jobs:
             jq -e --arg name "${package##*/}" --arg digest "$digest" \
               '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' <<< "$updated"
           done
+  refresh-existing-draft:
+    if: github.ref == 'refs/heads/feature/filma2-slimmable-086' && github.event_name == 'workflow_dispatch' && inputs.replace_draft
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ParaNAM-*
+          path: installers
+          merge-multiple: true
+      - name: Replace and verify the five draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python packaging/refresh_086_draft.py installers

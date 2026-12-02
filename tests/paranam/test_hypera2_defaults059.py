@@ -23,18 +23,26 @@ def requested_settings():
         "hypernetwork_rate_preset": "a2_updates",
         "hypernetwork_learning_rate": 0.001,
         "hypernetwork_lr_decay": 0.998496613,
+        "hypernetwork_rank": 2,
+        "hypernetwork_hidden_size": 16,
+        "hypernetwork_hidden_layers": 1,
         "branch_loss_reduction": "sum",
         "snr_weighted_loss_normalization": False,
         "gradient_clipping": True,
         "rms_loss_normalization": True,
         "rms_loss_normalization_exponent": 2.0,
         "waveform_loss": "mse",
+        "dual_pre_emphasis": 0.85,
+        "dual_raw_weight": 1.0,
+        "dual_floor_db": 30.0,
+        "rms_level_weight": 0.01,
+        "rms_level_min_rms_dbfs": -58.0,
         "segment_esr_min_rms_dbfs": -58.0,
         "synthetic_mute_reference_rms": False,
     }
 
 
-def test_hypera2_preset_preserves_historical_fields_except_new_normalization_defaults():
+def test_hypera2_preset_uses_current_defaults():
     assert training_preset("HyperA2") == requested_settings()
 
 
@@ -42,10 +50,10 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace = Workspace.create(tmp_path / "New rig", "New rig")
     expected = dict(
         requested_settings(),
-        waveform_loss="segment_esr",
-        hypernetwork_learning_rate=0.004,
-        hypernetwork_lr_decay=0.994,
-        segment_esr_min_rms_dbfs=-60.0,
+        waveform_loss="dual_file_esr",
+        dual_pre_emphasis=0.0,
+        dual_floor_db=40.0,
+        weight_decay=0.0,
     )
     assert Workspace(workspace.directory).training_options() == expected
     assert workspace.preferences["epochs"] == 100
@@ -55,19 +63,30 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     ready(workspace)
     spec = read_json(training.make_job(workspace) / "spec.json")
     model = spec["model"]
-    assert model["optimizer"]["lr"] * model["hypernet_lr_scale"] == 0.004
-    assert model["lr_scheduler"]["kwargs"]["hypernetwork"] == {
-        "interval": "step", "step_size": 62, "gamma": 0.994,
+    assert model["optimizer"]["lr"] == 0.004
+    assert model["optimizer"]["weight_decay"] == 0.0
+    assert model["optimizer"]["lr"] * model["hypernet_lr_scale"] == 0.001
+    assert model["lr_scheduler"]["kwargs"] == {
+        "audio": {"interval": "step", "step_size": 62, "gamma": 0.994},
+        "hypernetwork": {"interval": "step", "step_size": 62, "gamma": 0.998496613},
     }
-    assert spec["learning"]["waveform_loss"] == "segment_esr"
-    assert spec["learning"]["segment_esr_min_rms_dbfs"] == -60.0
+    learning = spec["learning"]
+    assert learning["waveform_loss"] == "dual_file_esr"
+    assert learning["dual_pre_emphasis"] == 0.0
+    assert learning["dual_raw_weight"] == 1.0
+    assert learning["dual_floor_db"] == 40.0
 
-    legacy = training_preset("HyperWaveNet")
+    from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset
+    from paranam.recipes import normalize_training_architecture
+    legacy = legacy_hyperwavenet_preset()
     workspace.preferences["advanced_parametric"] = {
         key: value for key, value in legacy.items() if key != "waveform_loss"
     }
     workspace.save()
-    assert Workspace(workspace.directory).training_options() == legacy
+    assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1))
+    workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2
+    workspace.save()
+    assert Workspace(workspace.directory).training_options()["hypernetwork_rank"] == 2
 
 
 def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspace):

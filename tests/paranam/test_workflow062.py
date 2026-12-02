@@ -273,12 +273,12 @@ def test_new_recipe_and_independent_epoch_budgets(window, workspace):
     assert recipe["hypernetwork_lr_decay"] == 0.998496613
     assert recipe["branch_loss_reduction"] == "sum"
     assert recipe["rate_preset"] == recipe["hypernetwork_rate_preset"] == "a2_updates"
-    assert not training_preset("HyperWaveNet")["cudnn_benchmark"]
+    assert not recipe["cudnn_benchmark"]
     window._attach(workspace)
     window.epochs.setValue(57)
     window.save_preferences()
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
-    assert window.epochs.value() == 200
+    assert window.epochs.value() == 100
     window.epochs.setValue(210)
     window.save_preferences()
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
@@ -288,6 +288,7 @@ def test_new_recipe_and_independent_epoch_budgets(window, workspace):
         assert [selector.itemData(i) for i in range(selector.count())] == [
             "manual",
             "a2_updates",
+            "fixed_1000",
         ]
 
 

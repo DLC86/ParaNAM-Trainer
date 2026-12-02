@@ -140,15 +140,14 @@ def test_hyperwavenet_architecture_is_not_migrated_by_editor():
     assert edited["config"] == legacy["config"]
 
 
-def test_editor_json_export_is_indented_and_keeps_final_newline(tmp_path):
+def test_editor_json_export_is_minified_without_final_newline(tmp_path):
     source = tmp_path / "source.nam"
     source.write_text('{"architecture":"WaveNet","config":{},"weights":[1],"metadata":{}}')
     destination = tmp_path / "pretty.nam"
     document = load_model_file(source)
     write_model_file(source, destination, document)
     payload = destination.read_text(encoding="utf-8")
-    assert "\n  \"architecture\"" in payload
-    assert payload.endswith("\n")
+    assert payload == json.dumps(document, ensure_ascii=False, separators=(",", ":"))
     assert json.loads(payload) == document
 
 

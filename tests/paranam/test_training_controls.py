@@ -98,12 +98,12 @@ def test_controls_reach_training_and_disabling_scan_avoids_work(
 def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     window._attach(workspace)
     selector = window.advanced_fields["hypernetwork_recipe"]
-    selector.setCurrentIndex(selector.findData("HyperWaveNet"))
+    selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
-    assert window.batch_size.value() == 32
-    assert window.advanced_fields["learning_rate"].value() == 0.002
-    assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.002
-    assert window.advanced_fields["optimizer"].currentData() == "AdamW"
+    assert window.batch_size.value() == 16
+    assert window.advanced_fields["learning_rate"].value() == 0.004
+    assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
+    assert window.advanced_fields["optimizer"].currentData() == "Adam"
     window.advanced_fields["hypernetwork_learning_rate"].setValue(0.0013)
     window.advanced_fields["learning_rate"].setValue(0.003)
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.0013
@@ -114,14 +114,14 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     hyper = spec["model"]["net"]["config"]["hypernet"]
     assert hyper["mode"] == "low_rank" and hyper["rank"] == 2
     assert hyper["selector"] == {"exclude_suffixes": ["_conv.weight"]}
-    assert spec["model"]["loss"]["training_recipe"] == "legacy"
+    assert spec["model"]["loss"]["training_recipe"] == "a2"
     configured = _ParametricLightningModule.init_from_config(
         spec["model"]
     ).configure_optimizers()
     optimizers, schedules = configured
     assert optimizers[0].param_groups[-1]["lr"] == pytest.approx(0.0013)
     assert len(schedules) == 2
-    assert all(schedule["interval"] == "epoch" for schedule in schedules)
+    assert all(schedule["interval"] == "step" for schedule in schedules)
     selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
     assert window.batch_size.value() == 16
@@ -421,17 +421,46 @@ def test_weight_generation_and_loss_controls_are_independent(
         )
 
 
+@pytest.mark.parametrize("kind", ["static", "parametric"])
+def test_reset_advanced_settings_matches_a_new_project(window, workspace, tmp_path, kind):
+    fresh = Workspace.create(tmp_path / "Fresh defaults", "Fresh defaults")
+    window._attach(workspace)
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData(kind))
+    window.batch_size.setValue(3)
+    window.epochs.setValue(42)
+    window.advanced_fields["ny"].setValue(570)
+    window.advanced_fields["weight_decay"].setValue(0.023)
+    other = "parametric" if kind == "static" else "static"
+    previous_other = workspace.training_options(other)
+    assert workspace.training_options(kind) != fresh.training_options(kind)
+
+    window.reset_advanced_button.click()
+
+    restored = Workspace(workspace.directory)
+    assert restored.training_options(kind) == fresh.training_options(kind)
+    assert restored.training_options(other) == previous_other
+    batch_key = "static_batch_size" if kind == "static" else "batch_size"
+    assert restored.preferences[batch_key] == window.batch_size.value() == fresh.preferences[batch_key]
+    assert window.epochs.value() == restored.preferences["epochs"] == 42
+    assert window.advanced_fields["ny"].value() == 8192
+
+
 def test_generation_controls_persist_and_presets_reset_visible_values(
     window, workspace
 ):
     window._attach(workspace)
     fields = window.advanced_fields
-    assert not fields["hypernetwork_rank"].isEnabled()
+    rank = fields["hypernetwork_rank"]
+    form = window.advanced_panel.layout()
+    assert form.labelForField(rank).text() == "Rank"
+    assert not form.isRowVisible(rank)
+    assert not rank.isEnabled()
     fields["hypernetwork_mode"].setCurrentIndex(
         fields["hypernetwork_mode"].findData("low_rank")
     )
-    assert fields["hypernetwork_rank"].isEnabled()
-    fields["hypernetwork_rank"].setValue(3)
+    assert form.isRowVisible(rank)
+    assert rank.isEnabled()
+    rank.setValue(3)
     fields["condition_dilated_convolutions"].setChecked(False)
     fields["branch_loss_reduction"].setCurrentIndex(
         fields["branch_loss_reduction"].findData("mean")
@@ -445,10 +474,14 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
     fields["hypernetwork_mode"].setCurrentIndex(
         fields["hypernetwork_mode"].findData("full")
     )
-    assert not fields["hypernetwork_rank"].isEnabled()
+    assert not form.isRowVisible(rank)
+    assert not rank.isEnabled()
     assert not fields["condition_dilated_convolutions"].isChecked()
     assert fields["branch_loss_reduction"].currentData() == "mean"
-    for preset in ("HyperWaveNet", "HyperA2"):
+    fields["hypernetwork_mode"].setCurrentIndex(fields["hypernetwork_mode"].findData("low_rank"))
+    assert form.isRowVisible(rank)
+    assert rank.value() == 3
+    for preset in ("HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"):
         fields["hypernetwork_recipe"].setCurrentIndex(
             fields["hypernetwork_recipe"].findData(preset)
         )
@@ -464,9 +497,11 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
         assert not fields[key].isEnabled()
 
 
-@pytest.mark.parametrize("preset", ["HyperA2", "HyperWaveNet"])
-def test_existing_044_job_resumes_only_with_matching_generation(workspace, preset):
-    workspace.preferences["advanced_parametric"] = training_preset(preset)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_existing_044_job_resumes_only_with_matching_generation(workspace, legacy):
+    from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset
+    recipe = legacy_hyperwavenet_preset() if legacy else training_preset("HyperA2")
+    workspace.preferences["advanced_parametric"] = recipe
     ready(workspace)
     job = training.make_job(workspace)
     spec = read_json(job / "spec.json")
@@ -484,10 +519,10 @@ def test_existing_044_job_resumes_only_with_matching_generation(workspace, prese
     for key, value in dict(
         hypernetwork_mode="full",
         condition_dilated_convolutions=True,
-        branch_loss_reduction="mean" if preset == "HyperA2" else "sum",
+        branch_loss_reduction="sum" if legacy else "mean",
     ).items():
         workspace.preferences["advanced_parametric"] = {
-            **training_preset(preset),
+            **recipe,
             key: value,
         }
         assert not training.job_can_resume(workspace, job)

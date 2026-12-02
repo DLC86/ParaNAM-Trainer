@@ -41,15 +41,15 @@ def test_instrument_voltage_calibration_is_separate_from_return(qapp):
     dialog.measured(
         dict(valid=True, clipping=False, dbfs=-20.0, frequency=1000.0, level=0.0)
     )
-    assert dialog.use_instrument.isEnabled() and not dialog.use_return.isEnabled()
-    dialog.apply_return()
+    assert dialog.use_input.isEnabled()
+    assert dialog.use_input.text() == "Apply instrument calibration"
+    dialog.apply_selected_input()
     assert not returned
-    dialog.apply_instrument()
     assert measured == pytest.approx([20.0])
     dialog.measured(
         dict(valid=True, clipping=True, dbfs=0.0, frequency=1000.0, level=0.0)
     )
-    assert not dialog.use_instrument.isEnabled()
+    assert not dialog.use_input.isEnabled()
     dialog.worker = None
     dialog.close()
 

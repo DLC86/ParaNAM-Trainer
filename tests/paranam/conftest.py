@@ -46,30 +46,36 @@ def window(qapp, monkeypatch, tmp_path):
 
     class FakeSettingsAudio(QObject):
         metered = Signal(float, float, float, float)
+        input_metered = Signal(object)
+        output_metered = Signal(object)
         failed = Signal(str)
         finished = Signal()
 
         def __init__(self, device, audio, rate, parent):
             super().__init__(parent)
             self.device, self.audio, self.rate = device, audio, rate
-            self.noise = (False, 0.0)
+            self.test_signal = (False, 0.0)
             self.stopped = False
 
         def start(self):
             pass
 
-        def set_noise(self, enabled, level):
-            self.noise = (enabled, level)
+        def idle_callback(self):
+            return (lambda *_: None), []
+
+        def set_test_signal(self, enabled, level):
+            self.test_signal = (enabled, level)
 
         def stop(self):
             self.stopped = True
-            self.noise = (False, 0.0)
+            self.test_signal = (False, 0.0)
 
         def wait(self, timeout):
             return True
 
     # GUI tests use synthetic interface indices; never open the user's hardware.
     monkeypatch.setattr(settings_audio, "SettingsAudioWorker", FakeSettingsAudio)
+    monkeypatch.setattr(wizard.SounddeviceRecorder, "reserve", lambda *_args, **_kw: None)
 
     monkeypatch.setattr(wizard, "list_devices", lambda **kwargs: [])
     settings = QSettings(str(tmp_path / "preferences.ini"), QSettings.Format.IniFormat)

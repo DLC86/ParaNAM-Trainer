@@ -1,0 +1,392 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "CaptureDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "split": {
+          "enum": [
+            "train",
+            "validation"
+          ],
+          "title": "Split",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Params",
+          "type": "object"
+        },
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "delay": {
+          "default": 0,
+          "title": "Delay",
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "split",
+        "params",
+        "path"
+      ],
+      "title": "CaptureDefinition",
+      "type": "object"
+    },
+    "KnobDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "knob",
+          "title": "Type",
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "min": {
+          "title": "Min",
+          "type": "number"
+        },
+        "max": {
+          "title": "Max",
+          "type": "number"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step"
+        },
+        "default": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default"
+        },
+        "is_gain": {
+          "default": false,
+          "title": "Is Gain",
+          "type": "boolean"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "min",
+        "max"
+      ],
+      "title": "KnobDefinition",
+      "type": "object"
+    },
+    "SwitchDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "switch",
+          "title": "Type",
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "positions": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 2,
+          "title": "Positions",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "default": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "title": "Default"
+        },
+        "planning_mode": {
+          "default": "complex",
+          "enum": [
+            "simple",
+            "complex"
+          ],
+          "title": "Planning Mode",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "positions"
+      ],
+      "title": "SwitchDefinition",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "input_signal": {
+          "enum": [
+            "standard",
+            "trunc",
+            "tts",
+            "faverooo"
+          ]
+        },
+        "train_input": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "input_signal"
+      ]
+    },
+    {
+      "properties": {
+        "train_input": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "input_signal": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "train_input"
+      ]
+    }
+  ],
+  "properties": {
+    "format": {
+      "const": "paranam.capture-dataset",
+      "title": "Format",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "name": {
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "sample_rate": {
+      "const": 48000,
+      "default": 48000,
+      "title": "Sample Rate",
+      "type": "integer"
+    },
+    "input_signal": {
+      "anyOf": [
+        {
+          "enum": [
+            "standard",
+            "trunc",
+            "tts",
+            "faverooo"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Input Signal"
+    },
+    "train_input": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Train Input"
+    },
+    "validation_input": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Validation Input"
+    },
+    "controls": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "knob": "#/$defs/KnobDefinition",
+            "switch": "#/$defs/SwitchDefinition"
+          },
+          "propertyName": "type"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/KnobDefinition"
+          },
+          {
+            "$ref": "#/$defs/SwitchDefinition"
+          }
+        ]
+      },
+      "minItems": 1,
+      "title": "Controls",
+      "type": "array"
+    },
+    "captures": {
+      "allOf": [
+        {
+          "contains": {
+            "properties": {
+              "split": {
+                "const": "train"
+              }
+            },
+            "required": [
+              "split"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "split": {
+                "const": "validation"
+              }
+            },
+            "required": [
+              "split"
+            ],
+            "type": "object"
+          }
+        }
+      ],
+      "items": {
+        "$ref": "#/$defs/CaptureDefinition"
+      },
+      "minItems": 2,
+      "title": "Captures",
+      "type": "array"
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "title": "Metadata",
+      "type": "object"
+    },
+    "input_level_dbu": {
+      "anyOf": [
+        {
+          "maximum": 200,
+          "minimum": -200,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Input Level Dbu"
+    },
+    "output_level_dbu": {
+      "anyOf": [
+        {
+          "maximum": 200,
+          "minimum": -200,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Output Level Dbu"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "name",
+    "controls",
+    "captures"
+  ],
+  "title": "DatasetManifest",
+  "type": "object"
+}

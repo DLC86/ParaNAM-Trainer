@@ -70,8 +70,8 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     window.refresh_devices()
     assert window.device.currentData() is None
     window.device.setCurrentIndex(
-        0
-    )  # Selecting the fallback is an explicit user choice.
+        1
+    )  # Selecting Interface B, after None, is an explicit user choice.
     window.input_channel.setCurrentIndex(window.input_channel.findData(3))
     window.buffer.setCurrentIndex(window.buffer.findData(128))
     available.clear()
@@ -82,7 +82,7 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     window.refresh_devices()
     assert window.device.currentData().name == "Interface B"
     assert window.input_channel.currentData() == 3
-    window.device.setCurrentIndex(0)
+    window.device.setCurrentIndex(1)
     assert window.input_channel.currentData() == 5
     assert window.output_channel.currentData() == 6
     assert window.loop_input.currentData() == 7
@@ -93,7 +93,7 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     assert window.buffer.currentData() == 512
     assert window._playback_blocksize == 64
     assert not window.loop_enabled.isChecked()
-    window.device.setCurrentIndex(1)
+    window.device.setCurrentIndex(2)
     assert window.input_channel.currentData() == 3
     assert window.buffer.currentData() == 128
     window.settings.sync()
@@ -101,7 +101,7 @@ def test_interface_routes_survive_disconnect_other_device_and_new_indices(
     try:
         assert restarted.input_channel.currentData() == 3
         assert restarted.buffer.currentData() == 128
-        restarted.device.setCurrentIndex(0)
+        restarted.device.setCurrentIndex(1)
         assert restarted.input_channel.currentData() == 5
         assert restarted.output_channel.currentData() == 6
         assert restarted.buffer.currentData() == 512
@@ -447,18 +447,24 @@ def test_new_project_defaults_and_existing_saved_settings_are_preserved(
     assert options["hypernetwork_mode"] == "low_rank"
     assert not options["condition_dilated_convolutions"]
     assert options["learning_rate"] == 0.004
-    assert options["hypernetwork_learning_rate"] == 0.004
-    assert options["hypernetwork_lr_decay"] == 0.994
-    assert options["waveform_loss"] == "segment_esr"
-    assert options["segment_esr_min_rms_dbfs"] == -60.0
+    assert options["hypernetwork_learning_rate"] == 0.001
+    assert options["hypernetwork_lr_decay"] == 0.998496613
+    assert options["waveform_loss"] == "dual_file_esr"
+    assert options["dual_pre_emphasis"] == 0.0
+    assert options["dual_raw_weight"] == 1.0
+    assert options["dual_floor_db"] == 40.0
+    assert options["weight_decay"] == 0.0
     window._attach(fresh)
     assert window.epochs.value() == 100
     assert window.advanced_fields["hypernetwork_recipe"].currentData() == "HyperA2"
     assert window.advanced_fields["rate_preset"].currentData() == "a2_updates"
-    assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.004
-    assert window.advanced_fields["hypernetwork_lr_decay"].value() == 0.994
-    assert window.advanced_fields["waveform_loss"].currentData() == "segment_esr"
-    assert window.advanced_fields["segment_esr_min_rms_dbfs"].value() == -60.0
+    assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
+    assert window.advanced_fields["hypernetwork_lr_decay"].value() == 0.998496613
+    assert window.advanced_fields["waveform_loss"].currentData() == "dual_file_esr"
+    assert window.advanced_fields["dual_pre_emphasis"].value() == 0.0
+    assert window.advanced_fields["dual_raw_weight"].value() == 1.0
+    assert window.advanced_fields["dual_floor_db"].value() == 40.0
+    assert window.advanced_fields["weight_decay"].value() == 0.0
     fresh.preferences.update(
         epochs=250,
         batch_size=16,

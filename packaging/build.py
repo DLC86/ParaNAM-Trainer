@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,6 +19,19 @@ VERSION = runpy.run_path(str(ROOT / "paranam" / "__init__.py"))["__version__"]
 
 def run(*args):
     subprocess.run([str(arg) for arg in args], cwd=ROOT, check=True)
+
+
+def smoke_test(executable, report, environment):
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise RuntimeError(f"Packaged executable is missing or cannot be executed: {executable}")
+    report.unlink(missing_ok=True)
+    result = subprocess.run(
+        [str(executable), "--self-test", str(report)], env=environment, timeout=180
+    )
+    if report.exists():
+        print(report.read_text(encoding="utf-8"), flush=True)
+    if result.returncode != 0 or not report.exists() or not json.loads(report.read_text())["ok"]:
+        raise RuntimeError(f"Frozen application smoke test failed: {executable}")
 
 
 def main():
@@ -119,19 +133,7 @@ def main():
     )
 
     environment = clean_environment()
-    result = subprocess.run(
-        [str(executable), "--self-test", str(smoke)],
-        env=environment,
-        timeout=180,
-    )
-    if smoke.exists():
-        print(smoke.read_text(encoding="utf-8"), flush=True)
-    if (
-        result.returncode != 0
-        or not smoke.exists()
-        or not json.loads(smoke.read_text())["ok"]
-    ):
-        raise RuntimeError("Frozen application smoke test failed")
+    smoke_test(executable, smoke, environment)
     validate_installer_configuration(executable, ROOT / "build")
     validate_training(executable, ROOT / "build")
     validate_static(executable, ROOT / "build")
@@ -201,6 +203,25 @@ def main():
                     flush=True,
                 )
                 time.sleep(delay)
+        # Exercise the app inside the actual read-only image sent to users.
+        with TemporaryDirectory(prefix="verify-dmg-", dir=ROOT / "build") as temporary:
+            temp = Path(temporary)
+            mount = temp / "volume"
+            mount.mkdir()
+            run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg)
+            try:
+                packaged_app = mount / app.name
+                with (packaged_app / "Contents" / "Info.plist").open("rb") as stream:
+                    packaged_metadata = plistlib.load(stream)
+                if packaged_metadata["CFBundleExecutable"] != executable.name:
+                    raise RuntimeError("The DMG bundle points Finder at the wrong executable")
+                smoke_test(
+                    packaged_app / "Contents" / "MacOS" / executable.name,
+                    temp / "smoke.json",
+                    environment,
+                )
+            finally:
+                run("hdiutil", "detach", mount)
     else:
         package = ROOT / "build" / ("deb-" + args.flavor.lower())
         target = package / "opt" / "paranam-trainer"

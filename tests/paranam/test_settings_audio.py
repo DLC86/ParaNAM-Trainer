@@ -44,7 +44,7 @@ def test_settings_live_meters_one_stream_and_noise_toggle(window, monkeypatch, q
     qapp.processEvents()
     worker = window.settings_audio_worker
     assert worker is not None
-    assert not worker.noise[0]
+    assert not worker.test_signal[0]
     worker.metered.emit(0.0, 0.5, 0.0, 0.25)
     assert window.route_return_peak.text() == "-6.0 dBFS"
     assert window.route_loopback_return_peak.text() == "-12.0 dBFS"
@@ -58,17 +58,20 @@ def test_settings_live_meters_one_stream_and_noise_toggle(window, monkeypatch, q
     monkeypatch.setattr(
         window,
         "_get_session",
-        lambda: pytest.fail("No alignment/capture session for noise"),
+        lambda: pytest.fail("No alignment/capture session for tone"),
     )
+    button_size = window.route_button.size()
     window.test_route()
-    assert worker.noise == (True, -12)
+    qapp.processEvents()
+    assert window.route_button.size() == button_size
+    assert worker.test_signal == (True, -12)
     assert window.route_button.text() == "Stop test"
     window.capture_level.set_level(-18)
     window.save_capture_level()
     assert window.settings_audio_worker is worker
-    assert worker.noise == (True, -18)
+    assert worker.test_signal == (True, -18)
     window.test_route()
-    assert worker.noise[0] is False
+    assert worker.test_signal[0] is False
     assert window.settings_audio_worker is worker
     window.navigate(0)
     assert worker.stopped
@@ -90,6 +93,27 @@ def test_settings_driver_error_is_not_retried_by_timer(window, monkeypatch, qapp
     assert "Driver unavailable" in window.route_status.text()
     window.test_route()  # Explicit retry is allowed.
     assert window.settings_audio_worker is not None
+
+
+def test_device_is_held_across_pages_and_none_is_remembered(window, monkeypatch, qapp):
+    select_device(window, monkeypatch)
+    recorder = window._capture_recorder
+    calls = []
+    monkeypatch.setattr(recorder, "reserve", lambda **kwargs: calls.append("open"))
+    monkeypatch.setattr(recorder, "close", lambda: calls.append("close"))
+    window.show()
+    qapp.processEvents()
+    assert calls == ["open"]
+    window.navigate(6)
+    window.navigate(0)
+    window.navigate(4)
+    assert "close" not in calls
+    window.device.setCurrentIndex(0)
+    assert window.device.currentText() == "None"
+    assert calls[-1] == "close"
+    window.refresh_devices()
+    assert window.audio_interface_disabled()
+    assert window.last_setup()["audio_disabled"]
 
 
 def test_route_changes_close_old_stream_and_ignore_retired_signals(
@@ -132,7 +156,7 @@ def test_hardware_change_refreshes_once_instead_of_periodically(
 @pytest.mark.parametrize(
     "level,amplitude", [(-12, 10 ** (-12 / 20)), (0, 1.0), (None, 0.0)]
 )
-def test_worker_noise_routing_level_passive_metering_and_stop(
+def test_worker_tone_routing_level_passive_metering_and_stop(
     monkeypatch, qapp, level, amplitude
 ):
     import sounddevice as sd
@@ -150,6 +174,8 @@ def test_worker_noise_routing_level_passive_metering_and_stop(
     )
     worker = SettingsAudioWorker(device, audio)
     received, blocks, settings = [], [], []
+    inputs_received = []
+    worker.input_metered.connect(inputs_received.append)
     worker.metered.connect(lambda *values: received.append(values))
     monkeypatch.setattr(settings_audio, "asio_com_apartment", nullcontext)
 
@@ -164,7 +190,7 @@ def test_worker_noise_routing_level_passive_metering_and_stop(
             incoming = np.zeros((4800, 4), np.float32)
             incoming[:, 1], incoming[:, 2] = 0.5, -0.25
             for enabled in (False, True, False):
-                worker.set_noise(enabled, level)
+                worker.set_test_signal(enabled, level)
                 outgoing = np.full((4800, 6), np.nan, np.float32)
                 self.callback(incoming, outgoing, 4800, None, SimpleNamespace())
                 blocks.append(outgoing.copy())
@@ -187,15 +213,19 @@ def test_worker_noise_routing_level_passive_metering_and_stop(
     assert settings[0]["blocksize"] == 0
     assert settings[0]["channels"] == (4, 6)
     assert not np.any(blocks[0]) and not np.any(blocks[2]) and not np.any(blocks[3])
-    noise = blocks[1][:, 0]
-    np.testing.assert_array_equal(noise, blocks[1][:, 3])
+    tone = blocks[1][:, 0]
+    np.testing.assert_array_equal(tone, blocks[1][:, 3])
     assert not np.any(blocks[1][:, [1, 2, 4, 5]])
-    assert np.max(np.abs(noise)) <= amplitude + 1e-7
+    np.testing.assert_allclose(
+        tone, amplitude * np.sin(np.arange(len(tone)) * np.pi / 24), atol=1e-7
+    )
+    assert np.max(np.abs(tone)) <= amplitude + 1e-7
     if amplitude:
-        assert np.max(np.abs(noise)) > amplitude * 0.99
-        assert noise.std() == pytest.approx(amplitude / np.sqrt(3), rel=0.06)
+        assert np.max(np.abs(tone)) > amplitude * 0.99
+        assert tone.std() == pytest.approx(amplitude / np.sqrt(2), rel=1e-6)
     assert received[0] == (0.0, 0.5, 0.0, 0.25)
-    assert received[1][0] == pytest.approx(float(np.max(np.abs(noise))))
+    assert inputs_received[0] == {1: 0.0, 2: 0.5, 3: 0.25, 4: 0.0}
+    assert received[1][0] == pytest.approx(float(np.max(np.abs(tone))))
     assert received[1][2] == received[1][0]
 
 

@@ -192,12 +192,13 @@ def test_retrain_restores_original_job_plan_into_independent_editable_copy(
     assert training.current_job(editable.directory) is None
     assert len(queue.entries()) == 1
     window.epochs.setValue(5)
-    (editable.directory / editable.project.entries[0].y_path).write_bytes(
-        b"new capture"
-    )
+    assert not list(editable.directory.rglob("*.wav"))
+    assert Path(editable.project.entries[0].y_path) == old_audio.resolve()
     assert old_audio.read_bytes() == audio_before
     new = queue.add(editable)
     new_spec = read_json(Path(new["job"]) / "spec.json")
+    new_snapshot = Workspace(Path(new_spec["project"]))
+    assert (new_snapshot.directory / new_snapshot.project.entries[0].y_path).is_file()
     assert new_spec["preferences"]["epochs"] == 5
     assert new_spec["round"] == 0
     assert (
@@ -206,8 +207,29 @@ def test_retrain_restores_original_job_plan_into_independent_editable_copy(
     assert (job / "spec.json").read_bytes() == spec_before
     assert workspace.project.user_metadata == {"modeled_by": "Later project edits"}
     assert queue.get(entry["id"])["state"] == "completed"
-    with pytest.raises(ValueError, match="queued"):
-        queue.retrain(new["id"])
+    another = queue.retrain(new["id"])
+    assert another.directory != editable.directory
+    assert queue.get(new["id"])["state"] == "queued"
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_retrain_queued_or_running_job_keeps_original_instance(window, workspace, state, monkeypatch):
+    small_ready(workspace)
+    queue = window.queue_controller.store
+    entry = queue.add(workspace)
+    queue.update(entry["id"], state=state)
+    original_spec = (Path(entry["job"]) / "spec.json").read_bytes()
+    window._attach(workspace)
+    window.selected_job_id = entry["id"]
+    window.navigate(4)
+    window.refresh_training()
+    assert window.retrain_button.isEnabled()
+    window.retrain_button.click()
+    assert window.pages.currentIndex() == 3
+    assert window.workspace.directory != workspace.directory
+    assert window.workspace.training_ready()
+    assert queue.get(entry["id"])["state"] == state
+    assert (Path(entry["job"]) / "spec.json").read_bytes() == original_spec
 
 
 def test_retrain_uses_original_captures_after_source_plan_changes(
@@ -232,6 +254,84 @@ def test_retrain_uses_original_captures_after_source_plan_changes(
     assert not editable.plan_changed()
     assert workspace.project.n_train_lhs == 2
     assert [(e.split, dict(e.params)) for e in frozen.project.entries] == original_plan
+
+
+def test_delete_training_data_preserves_models_and_prunes_only_unused_audio(workspace, tmp_path):
+    small_ready(workspace)
+    queue = TrainingQueue(tmp_path / "queue")
+    first = queue.add(workspace)
+    second = queue.add(workspace)
+    job = Path(first["job"])
+    spec = read_json(job / "spec.json")
+    model = Path(spec["models_directory"]) / "export.pnam"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"external model")
+    nested_export = job / "final" / "legacy.nam"
+    nested_export.parent.mkdir()
+    nested_export.write_bytes(b"embedded export")
+    atomic_write_json(job / "progress.json", {"exports": [str(nested_export)]})
+    (job / "resume-0.ckpt").write_bytes(b"checkpoint")
+    cache = queue.snapshot_root(workspace) / "audio"
+    original = workspace.directory / workspace.project.entries[0].y_path
+    payload = original.read_bytes()
+    queue.remove(first["id"], delete_training_data=True)
+    assert not (job / "project").exists()
+    assert not (job / "resume-0.ckpt").exists()
+    assert nested_export.read_bytes() == b"embedded export"
+    assert model.read_bytes() == b"external model"
+    assert list(cache.glob("*.wav"))
+    queue.remove(second["id"], delete_training_data=True)
+    assert not list(cache.glob("*.wav"))
+    assert original.read_bytes() == payload
+
+
+def test_clear_cache_removes_unused_retrain_and_removed_jobs(workspace, tmp_path):
+    small_ready(workspace)
+    queue = TrainingQueue(tmp_path / "queue")
+    keep = queue.add(workspace)
+    queue.update(keep["id"], state="completed")
+    removed = queue.add(workspace)
+    removed_job = Path(removed["job"])
+    export = removed_job / "final" / "model.pnam"
+    export.parent.mkdir()
+    export.write_bytes(b"exported model")
+    intermediate = removed_job / "member-0" / "model_parametric.pnam"
+    intermediate.parent.mkdir()
+    intermediate.write_bytes(b"temporary model")
+    (removed_job / "resume-0.ckpt").write_bytes(b"checkpoint")
+    queue.remove(removed["id"])
+    assert intermediate.is_file()
+
+    retrain = queue.retrain(keep["id"])
+    duplicate = retrain.directory / "input_custom.wav"
+    duplicate.write_bytes(b"legacy retrain copy")
+    referenced = queue.retrain(keep["id"])
+    referenced_audio = referenced.directory / "input_custom.wav"
+    referenced_audio.write_bytes(b"referenced by a queued job")
+    keep_job = Path(keep["job"])
+    spec = read_json(keep_job / "spec.json")
+    spec["data"]["train"][0]["x_path"] = str(referenced_audio)
+    atomic_write_json(keep_job / "spec.json", spec)
+
+    cache = queue.snapshot_root(workspace) / "audio"
+    cache_wavs = set(cache.glob("*.wav"))
+    unused = cache / ("0" * 64 + ".wav")
+    unused.write_bytes(b"unused")
+    original = workspace.directory / workspace.project.train_input
+    original_bytes = original.read_bytes()
+    count = queue.clear_cache(workspace.directory)
+    assert count > 2
+    assert not retrain.directory.parent.exists()
+    assert not (removed_job / "project").exists()
+    assert not (removed_job / "resume-0.ckpt").exists()
+    assert not intermediate.exists()
+    assert export.read_bytes() == b"exported model"
+    assert queue.get(keep["id"]) is not None
+    assert (keep_job / "project" / "capture_project.json").is_file()
+    assert referenced_audio.is_file()
+    assert set(cache.glob("*.wav")) == cache_wavs
+    assert original.read_bytes() == original_bytes
+    assert queue.clear_cache(workspace.directory) == 0
 
 
 def test_queue_view_and_project_editing_are_independent(
@@ -525,6 +625,12 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     # The initial visit auto-fits after the rows are populated, exactly once.
     window.navigate(4)
     assert window._queue_columns_autosized
+    widths = [table.columnWidth(column) for column in range(table.columnCount())]
+    table.resizeColumnsToContents()
+    padding = table.fontMetrics().horizontalAdvance("    ")
+    assert widths == [
+        table.columnWidth(column) + padding for column in range(table.columnCount())
+    ]
     table.setColumnWidth(0, 237)
     for _ in range(5):
         window.refresh_training()
@@ -542,6 +648,169 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     window.navigate(4)
     assert table.columnWidth(1) == 181
 
+
+def _queue_entries(window, tmp_path, states):
+    entries = [dict(
+        id=str(index), job=str(tmp_path / f"job-{index}"), project=str(tmp_path),
+        name=f"Job {index}", kind="parametric", created_at=0.0, state=state,
+    ) for index, state in enumerate(states)]
+    window.queue_controller.store._edit(lambda saved: saved.extend(entries))
+    return entries
+
+
+def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypatch, request, qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    import paranam.queue_ui as ui
+
+    entries = _queue_entries(window, tmp_path, ("queued", "paused", "completed", "running", "failed"))
+    for index, entry in enumerate(entries):
+        path = Path(entry["job"])
+        atomic_write_json(path / "spec.json", {"members": 1, "preferences": {"epochs": 10}})
+        atomic_write_json(path / "resume-0.json", {"completed_epoch": (0, 3, 10, 11, 4)[index]})
+    controller = window.queue_controller
+    controller.active_id = "3"
+    request.addfinalizer(lambda: setattr(controller, "active_id", None))
+    monkeypatch.setattr(controller, "tick", lambda: None)
+    window.show()
+    window.navigate(4)
+    table = window.queue_table
+
+    def click(row, modifier=Qt.KeyboardModifier.NoModifier):
+        table.scrollToItem(table.item(row, 0))
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, modifier,
+                         table.visualItemRect(table.item(row, 0)).center())
+
+    click(0)
+    qapp.processEvents()
+    stable_widgets = (
+        table, window.queue_start_button, window.pause_button, window.stop_button,
+        window.resume_button, window.retrain_button, window.export_best_button,
+        window.job_up, window.job_down, window.remove_job_button, window.models_button,
+    )
+    original_geometry = [widget.geometry() for widget in stable_widgets]
+    assert window.export_best_button.isEnabled()
+    click(2, Qt.KeyboardModifier.ShiftModifier)
+    qapp.processEvents()
+    assert [widget.geometry() for widget in stable_widgets] == original_geometry
+    assert window._selected_queue_ids() == ("0", "1", "2")
+    assert not window.job_up.isEnabled()
+    assert window.job_down.isEnabled()
+    window.job_down.click()
+    qapp.processEvents()
+    assert [e["id"] for e in controller.store.entries()] == ["3", "0", "1", "2", "4"]
+    assert window._selected_queue_ids() == ("0", "1", "2")
+    assert window.job_up.isEnabled() and window.job_down.isEnabled()
+    window.job_up.click()
+    qapp.processEvents()
+    assert [e["id"] for e in controller.store.entries()] == ["0", "1", "2", "3", "4"]
+    assert window._selected_queue_ids() == ("0", "1", "2")
+    assert [widget.geometry() for widget in stable_widgets] == original_geometry
+    assert not window.job_up.isEnabled()
+    click(4, Qt.KeyboardModifier.ControlModifier)
+    assert window._selected_queue_ids() == ("0", "1", "2", "4")
+    assert window.training_status.isHidden() and window.training_tabs.isHidden()
+    assert all(card.isHidden() for card in window.queue_metric_cards)
+    assert window.train_progress.isHidden() and window.export_status.isHidden()
+    assert not any(button.isEnabled() for button in (
+        window.stop_button, window.retrain_button, window.export_best_button,
+        window.models_button, window.job_up, window.job_down,
+    ))
+    assert all(button.isEnabled() for button in (
+        window.queue_start_button, window.pause_button, window.resume_button, window.remove_job_button,
+    ))
+
+    paused, resumed, started, epochs = [], [], [], []
+    monkeypatch.setattr(controller, "pause", paused.append)
+    monkeypatch.setattr(controller.store, "prepare_resume", resumed.append)
+    monkeypatch.setattr(controller, "start", lambda **options: started.append(options))
+    monkeypatch.setattr(controller.store, "set_total_epochs", lambda *args: epochs.append(args))
+    window.pause_training()
+    window.resume_training()
+    assert paused == ["0"]
+    assert resumed == ["1", "4"]
+    assert started == [{"resume_paused": False}]
+
+    class Menu:
+        def __init__(self, parent):
+            self.actions = []
+
+        def addAction(self, label):
+            action = type("Action", (), {"label": label, "setEnabled": lambda *args: None})()
+            self.actions.append(action)
+            return action
+
+        def exec(self, point):
+            assert [action.label for action in self.actions] == ["Change total epochs…"]
+            return self.actions[0]
+
+    monkeypatch.setattr(ui, "QMenu", Menu)
+    monkeypatch.setattr(ui.QInputDialog, "getInt", lambda *args: (4, True))
+    window.show_queue_context_menu(table.visualItemRect(table.item(4, 0)).center())
+    assert epochs == [("0", 4), ("1", 4), ("4", 4)]
+    assert window._selected_queue_ids() == ("0", "1", "2", "4")
+
+
+def test_queue_contiguous_block_move_boundaries(tmp_path):
+    queue = TrainingQueue(tmp_path / "queue")
+    queue._edit(lambda entries: entries.extend(
+        dict(id=str(i), job=str(tmp_path / f"job-{i}"),
+             project=str(tmp_path), name=f"Job {i}", kind="parametric",
+             state="queued", created_at=0.0)
+        for i in range(5)
+    ))
+
+    def order():
+        return [entry["id"] for entry in queue.entries()]
+
+    assert not queue.move_many(("0", "1"), -1)
+    assert not queue.move_many(("3", "4"), 1)
+    assert not queue.move_many(("1", "3"), 1)
+    assert not queue.move_many(("1", "missing"), -1)
+    assert order() == ["0", "1", "2", "3", "4"]
+    assert queue.move_many(("2", "1"), 1)
+    assert order() == ["0", "3", "1", "2", "4"]
+    assert queue.move_many(("1", "2"), 1)
+    assert order() == ["0", "3", "4", "1", "2"]
+    assert not queue.move_many(("1", "2"), 1)
+    assert queue.move_many(("1", "2"), -1)
+    assert order() == ["0", "3", "1", "2", "4"]
+
+
+@pytest.mark.parametrize("rows", [(32,), (32, 33)])
+def test_queue_removal_keeps_scroll_position(window, tmp_path, monkeypatch, rows, request):
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtWidgets import QMessageBox
+    import paranam.queue_ui as ui
+
+    _queue_entries(window, tmp_path, ["running", *(["queued"] * 49)])
+    controller = window.queue_controller
+    controller.active_id = "0"
+    request.addfinalizer(lambda: setattr(controller, "active_id", None))
+    monkeypatch.setattr(controller, "tick", lambda: None)
+    window.show()
+    window.navigate(4)
+    table = window.queue_table
+    table.clearSelection()
+    for row in rows:
+        table.selectionModel().select(table.model().index(row, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    table.scrollToItem(table.item(rows[0], 0))
+    before = table.verticalScrollBar().value()
+    assert before > 0
+
+    class Confirm(QMessageBox):
+        def exec(self):
+            self._choose = next(b for b in self.buttons() if b.text() == "Remove from queue only")
+
+        def clickedButton(self):
+            return self._choose
+
+    monkeypatch.setattr(ui, "QMessageBox", Confirm)
+    window.remove_job()
+    assert all(controller.store.get(str(row)) is None for row in rows)
+    assert controller.store.get("0")["state"] == "running"
+    assert table.verticalScrollBar().value() == before
 
 
 def test_completed_training_can_extend_epoch_target_without_new_instance(workspace, tmp_path):

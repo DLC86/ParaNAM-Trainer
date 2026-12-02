@@ -196,6 +196,8 @@ class LatencyResult:
     # one blip arriving late is a specific fault (a stream glitch during the preamble),
     # and the pair of readings is what makes it recognisable.
     blip_delays: tuple[int, ...] = ()
+    # Estimated standard error of the interpolated peak, in samples.
+    peak_delay_error: float = 0.0
 
     @property
     def ok(self) -> bool:
@@ -235,7 +237,9 @@ def _coarse_bulk_delay(recording: _np.ndarray, preamble: _Preamble) -> int:
     return d
 
 
-def _peak_delay(scan: _np.ndarray, preamble: _Preamble) -> _Optional[float]:
+def _peak_delay(
+    scan: _np.ndarray, preamble: _Preamble, noise_interval: tuple[int, int]
+) -> tuple[_Optional[float], float]:
     """
     Sub-sample arrival time of the blip response, from the continuous position of its
     energy peak. ``scan`` must already be coarse-aligned, as it is for the calibrator.
@@ -252,8 +256,8 @@ def _peak_delay(scan: _np.ndarray, preamble: _Preamble) -> _Optional[float]:
     varies between captures -- and what this exists to remove -- is the fractional part.
     See :meth:`nam.capture.session.CaptureSession._subsample_shift`.
 
-    Both blips are averaged, as in the calibrator: they are exact-integer impulses through
-    the same LTI path, so they share a sub-sample phase and averaging halves the noise.
+    Blips are averaged, as in the calibrator: they are exact-integer impulses through
+    the same LTI path, so they share a sub-sample phase and averaging reduces the noise.
 
     The peak is located by sinc interpolation on a fine grid, not by fitting a parabola to
     the three samples around it. A converter round trip's impulse response is bandlimited,
@@ -270,14 +274,14 @@ def _peak_delay(scan: _np.ndarray, preamble: _Preamble) -> _Optional[float]:
         start = location - _CALIBRATOR_LOOKAHEAD
         stop = location + _CALIBRATOR_LOOKBACK
         if start < 0 or stop > len(section):
-            return None
+            return None, 0.0
         windows.append(section[start:stop])
     response = _np.mean(_np.stack(windows), axis=0).astype(_np.float64)
 
     peak = int(_np.argmax(response**2))
     half = (_PEAK_INTERPOLATION_TAPS - 1) // 2
     if peak - half < 0 or peak + half + 1 > len(response) or response[peak] == 0.0:
-        return None
+        return None, 0.0
     neighbourhood = response[peak - half : peak + half + 1]
 
     # Interpolated value at a continuous offset `t` from the peak sample. The response is
@@ -292,7 +296,24 @@ def _peak_delay(scan: _np.ndarray, preamble: _Preamble) -> _Optional[float]:
         ]
     )
     fraction = float(offsets[int(_np.argmax(_np.abs(interpolated)))])
-    return float(peak - _CALIBRATOR_LOOKAHEAD + fraction)
+    # Near the maximum, noise in the slope moves the estimated peak by roughly
+    # slope noise / curvature. Measure that noise in the quiet section with the
+    # same filter, which also accounts for noise coloured by the hardware.
+    error = 0.0
+    start, stop = noise_interval
+    noise = section[start:stop].astype(_np.float64)
+    if len(noise) >= _PEAK_INTERPOLATION_TAPS and _np.any(noise):
+        step = 0.125
+        left, middle, right = (
+            _kernel(fraction + offset, taps=_PEAK_INTERPOLATION_TAPS)
+            for offset in (-step, 0.0, step)
+        )
+        curvature = abs((right - 2 * middle + left) @ neighbourhood) / step**2
+        slope = (right - left) / (2 * step)
+        slope_noise = _np.std(_np.correlate(noise, slope, mode="valid"))
+        if curvature > 0:
+            error = float(slope_noise / (curvature * _np.sqrt(len(windows))))
+    return float(peak - _CALIBRATOR_LOOKAHEAD + fraction), error
 
 
 def measure_delay(recording: _np.ndarray, preamble: _Preamble) -> LatencyResult:
@@ -322,8 +343,9 @@ def measure_delay(recording: _np.ndarray, preamble: _Preamble) -> LatencyResult:
     else:
         scan = recording
 
+    info = preamble._data_info()
     calibration = _core._calibrate_latency_v_all(
-        preamble._data_info(),
+        info,
         scan,
         manual_available=True,
         show_plots=False,
@@ -331,7 +353,9 @@ def measure_delay(recording: _np.ndarray, preamble: _Preamble) -> LatencyResult:
     )
     recommended = calibration.recommended
     detected = not calibration.warnings.not_detected
-    peak = _peak_delay(scan, preamble) if detected else None
+    peak, error = (None, 0.0)
+    if detected:
+        peak, error = _peak_delay(scan, preamble, info.noise_interval)
     return LatencyResult(
         delay=None if recommended is None else int(recommended) + coarse,
         detected=detected,
@@ -339,4 +363,5 @@ def measure_delay(recording: _np.ndarray, preamble: _Preamble) -> LatencyResult:
         safety_factor=int(calibration.safety_factor),
         peak_delay=None if peak is None else peak + coarse,
         blip_delays=tuple(int(d) + coarse for d in calibration.delays),
+        peak_delay_error=error,
     )

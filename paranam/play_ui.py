@@ -287,21 +287,54 @@ class LevelMeter(QWidget):
         super().__init__(parent)
         self.channels = channels
         self.levels = [-60.0] * channels
+        self._display_db = [-120.0] * channels
+        self._targets = [-120.0] * channels
+        self._hold_until = [0.0] * channels
+        self._last_update = None
+        self._last_decay = time.monotonic()
         self.setFixedSize(25 if channels == 1 else 44, 92)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.decay)
         self.timer.start(50)
 
     def decay(self):
-        self.levels = [max(-60.0, level - 1.5) for level in self.levels]
+        now = time.monotonic()
+        elapsed = max(0.0, now - self._last_decay)
+        self._last_decay = now
+        fresh = self._last_update is not None and now - self._last_update <= 0.35
+        for channel in range(self.channels):
+            if now < self._hold_until[channel]:
+                continue
+            target = self._targets[channel] if fresh else -120.0
+            self._display_db[channel] = max(target, self._display_db[channel] - 30.0 * elapsed)
+        self.levels = [max(-60.0, level) for level in self._display_db]
         self.update()
 
     def set_levels(self, values):
-        self.levels = [
-            max(old, 20 * math.log10(max(float(value), 1e-6)))
-            for old, value in zip(self.levels, values)
-        ]
+        now = time.monotonic()
+        self._last_update = now
+        for channel, value in enumerate(values):
+            if channel >= self.channels:
+                break
+            target = 20 * math.log10(max(float(value), 1e-6))
+            self._targets[channel] = target
+            if target >= self._display_db[channel] - 0.02:
+                self._hold_until[channel] = now + 0.25
+            self._display_db[channel] = max(self._display_db[channel], target)
+        self.levels = [max(-60.0, level) for level in self._display_db]
         self.update()
+
+    def clear_levels(self):
+        self._display_db = [-120.0] * self.channels
+        self._targets = [-120.0] * self.channels
+        self._hold_until = [0.0] * self.channels
+        self._last_update = None
+        self.levels = [-60.0] * self.channels
+        self.update()
+
+    def peak_text(self, channel=0):
+        value = self._display_db[channel]
+        return f"{value:.1f} dBFS" if value > -120.0 else "−∞ dBFS"
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1278,7 +1311,6 @@ class PlayActions:
             validate_route(
                 device, self.audio_settings(), require_instrument=not recorded
             )
-            self.close_audio()
             project = self.playback_project()
             if self.ir_loader:
                 self.play_status.setText("Wait for the IR to finish loading.")
@@ -1291,6 +1323,7 @@ class PlayActions:
                     )
                     return
                 self._ir_processor = IRProcessor(self._ir_kernel)
+            self.close_audio()
             self._playback_blocksize = project.audio.blocksize
             self.remember_setup()
             self.play_worker = PlayWorker(

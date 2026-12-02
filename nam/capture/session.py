@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json as _json
 import math as _math
+import hashlib as _hashlib
 import os as _os
 import tempfile as _tempfile
 import time as _time
@@ -76,8 +77,8 @@ CLIPPING_THRESHOLD = 0.999
 # Matches the ensemble-disagreement threshold inside the wrapped NAM calibration.
 DELAY_DISAGREEMENT_SAMPLES = 10
 # A fixed per-capture offset can be corrected; changing latency during a capture
-# cannot. The peak estimator resolves about 0.008 samples, so this allows a small
-# measurement-noise margin while rejecting relevant sub-sample clock drift.
+# cannot. Keep sub-sample sensitivity for clean timing marks and allow for the
+# estimated measurement error when their peaks are harder to locate.
 MAX_CAPTURE_DRIFT_SAMPLES = 0.1
 # When a clean loopback is used to measure the delay, the amp-return blip is still
 # detected as a cross-check. On a correctly patched rig the two travel the same route and
@@ -335,11 +336,20 @@ def audit_captures(
     return audits
 
 
+def _check_loopback_program(playback, recorded, rate, preamble, peak_delay, cancel):
+    from ._asio_stream import check_timing, transfer
+
+    delay = int(round(peak_delay))
+    reference = transfer(playback[:preamble], recorded[delay : delay + preamble], rate)
+    check_timing(
+        playback, recorded, rate, delay, reference, require_measurable=False, cancel=cancel
+    )
+
+
 def _audit_stream_timing(project_dir, y_path, latency, cancel=None):
     """Check the program, not only the preamble, in a preserved raw loopback."""
     from ..data import wav_to_np
     from .audio import AudioDeviceError
-    from ._asio_stream import check_timing, transfer
 
     try:
         manifest = _json.loads(
@@ -352,18 +362,8 @@ def _audit_stream_timing(project_dir, y_path, latency, cancel=None):
         playback, info = wav_to_np(base / record["playback"], info=True)
         recorded = wav_to_np(base / record["raw_loopback"])
         preamble = int(record["preamble_samples"])
-        delay = int(round(latency.peak_delay))
-        reference = transfer(
-            playback[:preamble], recorded[delay : delay + preamble], info.rate
-        )
-        check_timing(
-            playback,
-            recorded,
-            info.rate,
-            delay,
-            reference,
-            require_measurable=False,
-            cancel=cancel,
+        _check_loopback_program(
+            playback, recorded, info.rate, preamble, latency.peak_delay, cancel,
         )
     except AudioDeviceError as exc:
         return (
@@ -598,18 +598,17 @@ def build_playback(
     return playback, preamble
 
 
-def _wav_frame_count(path: _Path) -> _Optional[int]:
-    """
-    Frames in a WAV from its header, without decoding it, or ``None`` if it cannot be
-    read at all.
-    """
-    import wave
-
-    try:
-        with wave.open(str(path)) as fp:
-            return fp.getnframes()
-    except (OSError, wave.Error):
-        return None
+def _build_timing_loopback(main_playback, preamble_samples, input_samples):
+    """Keep the timing blips and send a broadband reference on the clean cable."""
+    playback = main_playback.copy()
+    program = playback[preamble_samples:preamble_samples + input_samples]
+    # Uniquely identify short blocks even across silences or periodic passages in
+    # the amp's stimulus. Bounded, with the same RMS as the standalone timing probe.
+    rng = _np.random.default_rng(918)
+    program[:] = rng.random(len(program), dtype=_np.float32)
+    program -= 0.5
+    program *= 0.04 * _math.sqrt(12)
+    return playback
 
 
 def playback_input_path(
@@ -626,7 +625,7 @@ def playback_input_path(
     return (
         _Path(project_dir)
         / _CAPTURES_RAW_DIRNAME
-        / f"{stem}{_PLAYBACK_INPUT_SUFFIX}-timing-v2.wav"
+        / f"{stem}{_PLAYBACK_INPUT_SUFFIX}-timing-v3.wav"
     )
 
 
@@ -742,7 +741,28 @@ class CaptureSession:
         if close is not None:
             close()
 
-    def reserve_audio(self, on_error):
+    def _monitor_return_enabled(self):
+        return self.project.audio.monitor_return_enabled
+
+    def _monitor_settings(self):
+        audio = self.project.audio
+        reserved = {None, audio.output_channel}
+        reserved.update(s.channel for s in audio.send_outputs)
+        if audio.loopback_enabled:
+            reserved.add(audio.loopback_output_channel)
+        left = audio.monitor_output_left
+        right = audio.monitor_output_right
+        left = None if left in reserved else left
+        right = None if right in reserved or right == left else right
+        return dict(
+            # Resolve the route once, but read the switch on every audio block.
+            # With no free monitor output, the ON preference is harmless.
+            monitor_return_enabled=self._monitor_return_enabled if left or right else False,
+            monitor_output_left=left,
+            monitor_output_right=right,
+        )
+
+    def reserve_audio(self, on_error, *, device_index=None):
         """Keep the capture recorder open and silent between takes."""
         audio = self.project.audio
         self._recorder.reserve(
@@ -751,18 +771,20 @@ class CaptureSession:
             sample_rate=self.project.sample_rate or 48000,
             input_channel=audio.input_channel,
             output_channel=audio.output_channel,
+            **({"send_outputs": [s.model_dump() for s in audio.send_outputs]} if audio.send_outputs else {}),
             loopback_input_channel=(
                 audio.loopback_input_channel if audio.loopback_enabled else None
             ),
             loopback_output_channel=(
                 audio.loopback_output_channel if audio.loopback_enabled else None
             ),
-            monitor_return_enabled=audio.monitor_return_enabled,
-            monitor_output_left=audio.monitor_output_left,
-            monitor_output_right=audio.monitor_output_right,
+            **self._monitor_settings(),
             blocksize=audio.blocksize,
             latency=audio.latency,
-            **self._resolve_devices(),
+            **(
+                self._resolve_devices() if device_index is None
+                else dict(input_device=device_index, output_device=device_index)
+            ),
         )
 
     def load_inputs(self) -> int:
@@ -802,32 +824,19 @@ class CaptureSession:
 
     def _write_playback_inputs(self, sample_rate: int) -> None:
         """
-        Save each input WAV as it will actually be played -- preamble, input, tail -- into
-        ``captures_raw/``.
-
-        This is the reference a raw recording is recovered against: correlating a return
-        against the exact stream that produced it gives the delay whether or not the
-        blips survived the chain, which is what a capture reamped in a DAW (or an input
-        file with no blips in it) will need. Written here rather than when the inputs are
-        chosen because this is the one place that has both the audio and the validated
-        sample rate, and it runs before any route test or capture; inputs dropped into
-        the project folder by hand are covered for free.
-
-        Rewritten only when what is on disk is not the right length, so replacing an
-        input WAV regenerates it and an unchanged project does no work.
+        Export preview WAVs for reamping outside the app. Capture manifest entries
+        refer to immutable snapshots of the arrays passed to the recorder.
         """
         for split in ("train", "validation"):
             x_path = self.project.input_for_split(split)
             playback, _ = build_playback(self._inputs[split], sample_rate)
             path = playback_input_path(self.project_dir, x_path)
-            if _wav_frame_count(path) != len(playback):
-                self._write_wav(path, playback, sample_rate)
+            self._write_wav(path, playback, sample_rate)
             if self.project.capture_level_dbfs:
-                path = playback_input_path(
+                send_path = playback_input_path(
                     self.project_dir, x_path, self.project.capture_level_dbfs
                 )
-                if _wav_frame_count(path) != len(playback):
-                    self._write_wav(path, playback * self._send_gain(), sample_rate)
+                self._write_wav(send_path, playback * self._send_gain(), sample_rate)
 
     def _input_for_split(self, split: str) -> tuple[_np.ndarray, int]:
         split = "validation" if split == "gain" else split
@@ -852,22 +861,6 @@ class CaptureSession:
             )
         return resolved
 
-    @staticmethod
-    def _loopback_playback(playback: _np.ndarray) -> _np.ndarray:
-        """
-        The signal for the loopback output channel: the same playback the amp gets,
-        blips and all.
-
-        It used to be the blips alone, on the grounds that the loopback only had to
-        carry timing. Sending the program material too costs the measurement nothing --
-        detection and the sub-sample peak both look only inside the blip section, which
-        is silent either way (see :mod:`nam.capture.latency`) -- and it makes the
-        recorded loopback a clean, delay-bearing copy of the input as the rig actually
-        played it, which is what makes a session recoverable from ``captures_raw/``
-        rather than only re-recordable.
-        """
-        return _np.asarray(playback, dtype=_np.float32)
-
     def _playrec(
         self,
         playback: _np.ndarray,
@@ -878,12 +871,21 @@ class CaptureSession:
         meter=None,
     ) -> tuple[_np.ndarray, _Optional[_np.ndarray]]:
         audio = self.project.audio
+        channel = getattr(self, "_capture_input_channel", None) or audio.input_channel
+        batch = getattr(self, "_simultaneous_batch", None)
+        if batch is not None and batch.get("recorded") is not None:
+            if not _np.array_equal(batch["playback"], playback):
+                raise CaptureSessionError("Simultaneous captures must use the same playback signal")
+            main, loopback = batch["recorded"]
+            return main[:, batch["channels"].index(channel)], loopback
         use_loopback = audio.loopback_enabled and loopback_playback is not None
         main, loopback = self._recorder.playrec(
             playback,
             sample_rate,
             output_channel=audio.output_channel,
-            input_channel=audio.input_channel,
+            **({"send_outputs": [s.model_dump() for s in audio.send_outputs]} if audio.send_outputs else {}),
+            input_channel=channel,
+            **({"input_channels": batch["channels"]} if batch is not None else {}),
             loopback_output_channel=(
                 audio.loopback_output_channel if use_loopback else None
             ),
@@ -892,9 +894,7 @@ class CaptureSession:
             ),
             loopback_playback=loopback_playback if use_loopback else None,
             verify_asio_timing=audio.verify_asio_timing,
-            monitor_return_enabled=audio.monitor_return_enabled,
-            monitor_output_left=audio.monitor_output_left,
-            monitor_output_right=audio.monitor_output_right,
+            **self._monitor_settings(),
             blocksize=audio.blocksize,
             latency=audio.latency,
             host_api=audio.host_api,
@@ -904,8 +904,9 @@ class CaptureSession:
             **self._resolve_devices(),
         )
         main = _validate_recording(
-            _np.asarray(main, dtype=_np.float32).squeeze(),
-            playback.shape,
+            (_np.asarray(main, dtype=_np.float32) if batch is not None
+             else _np.asarray(main, dtype=_np.float32).squeeze()),
+            (len(playback), len(batch["channels"])) if batch is not None else playback.shape,
             label="return recording",
         )
         if loopback is not None:
@@ -914,6 +915,10 @@ class CaptureSession:
                 playback.shape,
                 label="loopback recording",
             )
+        if batch is not None:
+            batch["playback"] = playback
+            batch["recorded"] = main, loopback
+            return main[:, batch["channels"].index(channel)], loopback
         return main, loopback
 
     def _resolve_latency(
@@ -1186,6 +1191,7 @@ class CaptureSession:
         Play just the blip preamble through the configured route and check that the
         impulses come back. Verifies routing and measures delay without a full pass.
         """
+        self._capture_input_channel = None
         if sample_rate is None:
             sample_rate = (
                 self.project.sample_rate
@@ -1195,13 +1201,10 @@ class CaptureSession:
         playback, preamble = build_playback(
             _np.zeros(0, dtype=_np.float32), sample_rate
         )
-        loopback_playback = (
-            self._loopback_playback(playback)
-            if self.project.audio.loopback_enabled
-            else None
-        )
+        send = playback * self._send_gain()
+        loopback_playback = send if self.project.audio.loopback_enabled else None
         main, loopback = self._playrec(
-            playback * self._send_gain(),
+            send,
             sample_rate,
             progress,
             cancel,
@@ -1220,6 +1223,25 @@ class CaptureSession:
             loopback_failed=loopback_failed,
             effective_buffer_size=getattr(self._recorder, "actual_blocksize", None),
         )
+
+    def capture_entries(self, entries, progress=None, cancel=None):
+        """Play once and process each return with its own QA and raw recording."""
+        from .input_routes import entry_channel, simultaneous_entries
+        entries = list(entries)
+        if not entries:
+            return []
+        compatible = simultaneous_entries(self.project, entries[0])
+        if any(not any(e is candidate for candidate in compatible) for e in entries):
+            raise CaptureSessionError("Choose captures at the same physical setting and split")
+        channels = tuple(entry_channel(self.project, e) for e in entries)
+        if len(set(channels)) != len(channels) or None in channels:
+            raise CaptureSessionError("Choose distinct capture input channels")
+        self._simultaneous_batch = {"channels": channels, "recorded": None}
+        try:
+            return [self.capture_entry(e, progress=progress, cancel=cancel) for e in entries]
+        finally:
+            self._simultaneous_batch = None
+            self._capture_input_channel = None
 
     def capture_entry(
         self,
@@ -1241,6 +1263,8 @@ class CaptureSession:
         # honoured is refused now rather than after the user has sat through a capture.
         from .output_gain import volume_control
 
+        from .input_routes import entry_channel
+        self._capture_input_channel = entry_channel(self.project, entry)
         volume = volume_control(self.project)
         if (
             entry.split != "gain"
@@ -1267,19 +1291,23 @@ class CaptureSession:
             if volume_reference else x
         )
         playback, preamble = build_playback(played_input, sample_rate)
+        main_playback = playback * self._send_gain()
         loopback_playback = (
-            self._loopback_playback(playback)
-            if self.project.audio.loopback_enabled
-            else None
+            _build_timing_loopback(main_playback, preamble.n_samples, len(played_input))
+            if self.project.audio.loopback_enabled else None
         )
-
         main, loopback = self._playrec(
-            playback * self._send_gain(),
+            main_playback,
             sample_rate,
             progress,
             cancel,
             loopback_playback,
         )
+
+        if loopback is not None and _np.max(_np.abs(loopback)) >= CLIPPING_THRESHOLD:
+            raise CaptureSessionError(
+                "The clean loopback clipped. Lower the loopback input level and record again."
+            )
 
         latency, crosscheck, loopback_disagreement, loopback_failed = (
             self._resolve_latency(main, loopback, preamble)
@@ -1302,11 +1330,14 @@ class CaptureSession:
 
         ending_offset = preamble.n_samples + len(played_input)
         ending_preamble = _PlayedPreamble.from_playback(
-            playback[ending_offset:], preamble.n_samples, sample_rate
+            main_playback[ending_offset:], preamble.n_samples, sample_rate
         )
         timing_recording = loopback if loopback_used else main
         end_latency = _measure_delay(timing_recording[ending_offset:], ending_preamble)
 
+        # Allow for imprecise fractional timing, but never waive a whole-sample shift.
+        marker_error = _math.hypot(latency.peak_delay_error, end_latency.peak_delay_error)
+        drift_limit = min(1.0, max(MAX_CAPTURE_DRIFT_SAMPLES, 3 * marker_error))
         qa = self._qa(
             entry,
             y,
@@ -1317,6 +1348,7 @@ class CaptureSession:
             alignment_shift=shift,
             delay=delay,
             end_latency=end_latency,
+            drift_limit=drift_limit,
         )
 
         # Test-signal absence is determined from the amp return's timing blips,
@@ -1343,8 +1375,9 @@ class CaptureSession:
             not latency.ok
             or not end_latency.ok
             or qa.clock_drift_samples is None
-            or abs(qa.clock_drift_samples) >= MAX_CAPTURE_DRIFT_SAMPLES - 1e-9
+            or abs(qa.clock_drift_samples) >= drift_limit - 1e-9
         ):
+            self._use_local_capture_path(entry)
             self._write_raw_recordings(
                 entry,
                 main,
@@ -1352,8 +1385,8 @@ class CaptureSession:
                 sample_rate,
                 preamble_samples=preamble.n_samples,
                 input_samples=len(played_input),
-                playback_override=playback * self._send_gain() if volume_reference else None,
-                loopback_playback_override=loopback_playback if volume_reference else None,
+                main_playback=main_playback,
+                loopback_playback=loopback_playback,
             )
             target = (self.project_dir / entry.y_path).resolve()
             root = self.project_dir.resolve()
@@ -1382,10 +1415,25 @@ class CaptureSession:
             )
             raise CaptureSessionError(
                 f"Capture discarded: timing {drift} between the beginning and end "
-                f"(allowed variation is below {MAX_CAPTURE_DRIFT_SAMPLES:g} sample). "
+                f"(allowed variation is below {drift_limit:.3f} samples). "
                 "Increase the audio-interface buffer and record this capture again."
             )
 
+        audio = self.project.audio
+        if (
+            audio.host_api is not None
+            and loopback is not None
+            and loopback_playback is not None
+            and latency.peak_delay is not None
+            and not audio.verify_asio_timing
+        ):
+            # With extra probes disabled, use this take's preamble as the reference.
+            _check_loopback_program(
+                loopback_playback, loopback, sample_rate,
+                preamble.n_samples, latency.peak_delay, cancel,
+            )
+
+        self._use_local_capture_path(entry)
         self._write_raw_recordings(
             entry,
             main,
@@ -1393,8 +1441,8 @@ class CaptureSession:
             sample_rate,
             preamble_samples=preamble.n_samples,
             input_samples=len(played_input),
-            playback_override=playback * self._send_gain() if volume_reference else None,
-            loopback_playback_override=loopback_playback if volume_reference else None,
+            main_playback=main_playback,
+            loopback_playback=loopback_playback,
         )
         if repeat_y is not None:
             if not _np.isfinite(repeat_y).all():
@@ -1416,12 +1464,15 @@ class CaptureSession:
             # Re-recording a previously muted position must invalidate its
             # silence marker; only the current recording may suppress warnings.
             entry.user_metadata.get("output_gain", {}).pop("silent_minimum", None)
+        from .input_calibration import channel_reference
+        reference = channel_reference(self.project, self._capture_input_channel)
+        entry.return_calibration = {} if reference is None else {"output_level_dbu": reference}
         entry.validation_from_tail = False
         _mark_captured(
             entry,
             delay=delay,
             qa=qa,
-            stream_config=self.project.audio.stream_fingerprint(),
+            stream_config=self._capture_fingerprint(),
         )
         # Unmark only after a successful capture; a failed attempt retains
         # its Mute/Unstable warning and never enters the dataset.
@@ -1464,6 +1515,7 @@ class CaptureSession:
         backup = root / "history" / ("wav-import-" + str(_time.time_ns()))
         stale = []
         for entry in group.values():
+            self._use_local_capture_path(entry)
             target = root / entry.y_path
             if not target.resolve().is_relative_to(root):
                 raise CaptureSessionError("Capture path is outside the project")
@@ -1480,11 +1532,21 @@ class CaptureSession:
         for source in stale:
             source.unlink()
         entry.validation_from_tail = True
+        from .input_calibration import channel_reference
+        from .input_routes import entry_channel
+        reference = channel_reference(self.project, entry_channel(self.project, entry))
+        entry.return_calibration = {} if reference is None else {"output_level_dbu": reference}
         _mark_captured(entry, delay=-1, qa=qa)
         validation.status = "pending"
         validation.delay = validation.qa = validation.captured_at = validation.stream_config = None
         _save_project(self.project, root)
         _update_data_json(self.project, root)
+
+    def _capture_fingerprint(self):
+        audio = self.project.audio
+        return audio.model_copy(update={
+            "input_channel": getattr(self, "_capture_input_channel", None) or audio.input_channel,
+        }).stream_fingerprint()
 
     def _silent_volume_minimum(self, entry, amp_latency):
         """Identify a muted minimum by the absence of the played timing blips.
@@ -1506,7 +1568,7 @@ class CaptureSession:
             e.split == "gain"
             and e.status == "captured"
             and e.params.get(volume.name) == volume.max
-            and e.stream_config == self.project.audio.stream_fingerprint()
+            and e.stream_config == self._capture_fingerprint()
             and all(
                 e.params.get(k) == v
                 for k, v in entry.params.items()
@@ -1613,7 +1675,7 @@ class CaptureSession:
         are used only when nothing matches the current one, so an existing project keeps
         its delay check on the next capture instead of silently losing it.
         """
-        current = self.project.audio.stream_fingerprint()
+        current = self._capture_fingerprint()
         others = [
             other
             for other in self.project.captured_entries()
@@ -1635,6 +1697,7 @@ class CaptureSession:
         alignment_shift: float = 0.0,
         delay: _Optional[int] = None,
         end_latency: _Optional[_LatencyResult] = None,
+        drift_limit: float = MAX_CAPTURE_DRIFT_SAMPLES,
     ) -> _QAModel:
         messages: list[str] = []
         if self.project.audio.host_api == "ASIO" and not loopback_used:
@@ -1737,9 +1800,14 @@ class CaptureSession:
                 )
                 if start_delay is not None and end_delay is not None:
                     clock_drift = end_delay - start_delay
-                    if abs(clock_drift) >= MAX_CAPTURE_DRIFT_SAMPLES - 1e-9:
+                    if abs(clock_drift) >= drift_limit - 1e-9:
                         messages.append(
                             f"Timing changed by {clock_drift:+.2f} samples between the beginning and end of this recording. Check the audio clock/dropouts and record this capture again."
+                        )
+                    elif abs(clock_drift) >= MAX_CAPTURE_DRIFT_SAMPLES - 1e-9:
+                        messages.append(
+                            f"Estimated timing change of {clock_drift:+.2f} samples "
+                            f"is within the timing marks' uncertainty ({drift_limit:.2f} samples)."
                         )
 
         return _QAModel(
@@ -1775,8 +1843,8 @@ class CaptureSession:
         *,
         preamble_samples: int,
         input_samples: int,
-        playback_override: _Optional[_np.ndarray] = None,
-        loopback_playback_override: _Optional[_np.ndarray] = None,
+        main_playback: _np.ndarray,
+        loopback_playback: _Optional[_np.ndarray],
     ) -> None:
         """
         Save the recordings as they came off the interface: the whole stream, blips and
@@ -1797,29 +1865,10 @@ class CaptureSession:
             self._write_wav(loopback_path, loopback, sample_rate)
 
         x_path = self.project.input_for_split(entry.split)
-        playback_name = playback_input_path(
-            self.project_dir, x_path,
-            0.0 if loopback is not None else self.project.capture_level_dbfs,
-        ).name
-        main_playback_name = playback_input_path(
-            self.project_dir, x_path, self.project.capture_level_dbfs,
-        ).name
-        if playback_override is not None:
-            # Standard input playbacks contain only one pass. Preserve the
-            # actual double-length stream for raw timing audit/recovery.
-            stem = _Path(entry.y_path).stem
-            main_playback_name = stem + "-repeat-playback-main.wav"
-            self._write_wav(
-                self.project_dir / _CAPTURES_RAW_DIRNAME / main_playback_name,
-                playback_override, sample_rate,
-            )
-            playback_name = main_playback_name
-            if loopback_playback_override is not None:
-                playback_name = stem + "-repeat-playback-loopback.wav"
-                self._write_wav(
-                    self.project_dir / _CAPTURES_RAW_DIRNAME / playback_name,
-                    loopback_playback_override, sample_rate,
-                )
+        main_playback_name = self._archive_playback(main_playback, sample_rate)
+        playback_name = main_playback_name
+        if loopback is not None and loopback_playback is not None:
+            playback_name = self._archive_playback(loopback_playback, sample_rate)
         update_raw_manifest(
             self.project_dir,
             {
@@ -1838,10 +1887,40 @@ class CaptureSession:
             note=_predates_raw_recording_note(self.project),
         )
 
+    def _archive_playback(self, playback: _np.ndarray, sample_rate: int) -> str:
+        # Many takes send the same samples. Share their WAV by content while
+        # keeping older manifest references valid if the input is replaced.
+        samples = _np.ascontiguousarray(playback, dtype="<f4")
+        digest = _hashlib.sha256(samples).hexdigest()
+        filename = f"played-{sample_rate}-{digest}.wav"
+        path = self.project_dir / _CAPTURES_RAW_DIRNAME / filename
+        if not path.is_file():
+            self._write_wav(path, samples, sample_rate)
+        return filename
+
     def _write_capture_wav(
         self, entry: _CaptureEntryModel, y: _np.ndarray, sample_rate: int
     ) -> None:
         self._write_wav(self.project_dir / entry.y_path, y, sample_rate)
+
+    def _use_local_capture_path(self, entry):
+        """Record over project-owned paths only; Retrain may reference frozen audio."""
+        stored = _Path(entry.y_path)
+        root = self.project_dir.resolve()
+        if not stored.is_absolute():
+            if not (root / stored).resolve().is_relative_to(root):
+                raise CaptureSessionError("Capture path is outside the project")
+            return
+        path = _Path("captures") / stored.name
+        stem = path.stem
+        suffix = 1
+        occupied = {row.y_path for row in self.project.entries if row is not entry}
+        while path.as_posix() in occupied or (root / path).exists():
+            path = path.with_stem(f"{stem}-take{suffix}")
+            suffix += 1
+        if not (root / path).resolve().is_relative_to(root):
+            raise CaptureSessionError("Capture path is outside the project")
+        entry.y_path = path.as_posix()
 
     @staticmethod
     def _write_wav(path: _Path, y: _np.ndarray, sample_rate: int) -> None:

@@ -110,13 +110,15 @@ def _refine(route, points, anchor, knob_mask, budget=25000):
     return route
 
 
-def order_captures(entries, controls):
+def order_captures(entries, controls, mode="controls"):
     """Completed captures first; pending captures start at the last recorded state.
 
     Identical settings stay together even across train/validation or AL rounds.
     Return the original entry objects in display order. Never mutate project data,
     filenames, dataset ordering, checkpoints, or the caller's list.
     """
+    if mode not in ("controls", "alternate"):
+        raise ValueError("Unknown capture order")
     entries, controls = list(entries), tuple(controls)
     completed = sorted(
         (e for e in entries if e.status == "captured"),
@@ -134,8 +136,8 @@ def order_captures(entries, controls):
     ]
     if screening and len(screening) < len(pending):
         paths = {e.y_path for e in screening}
-        return order_captures(completed + screening, controls) + order_captures(
-            [e for e in pending if e.y_path not in paths], controls
+        return order_captures(completed + screening, controls, mode) + order_captures(
+            [e for e in pending if e.y_path not in paths], controls, mode
         )
     volume = next((c for c in controls if getattr(c, "clean_volume", False)), None)
     if volume is not None:
@@ -143,12 +145,12 @@ def order_captures(entries, controls):
         if references and len(references) < len(pending):
             reference_paths = {e.y_path for e in references}
             rest = [e for e in pending if e.y_path not in reference_paths]
-            return order_captures(completed + references, controls) + order_captures(
-                rest, controls
+            return order_captures(completed + references, controls, mode) + order_captures(
+                rest, controls, mode
             )
     if gain and normal:
-        return order_captures(completed + gain, controls) + order_captures(
-            normal, controls
+        return order_captures(completed + gain, controls, mode) + order_captures(
+            normal, controls, mode
         )
     anchor = _point(completed[-1].params, controls) if completed else None
     knob_mask = tuple(not isinstance(c, SwitchSpec) for c in controls)
@@ -156,6 +158,26 @@ def order_captures(entries, controls):
     for entry in pending:
         groups.setdefault(_point(entry.params, controls), []).append(entry)
     points = list(groups)
+    level_controls = [c for c in controls if not isinstance(c, SwitchSpec) and (
+        c.is_gain or getattr(c, "clean_volume", False)
+        or any(word in c.name.casefold() for word in ("volume", "master", "gain", "drive"))
+    )]
+    if mode == "alternate" and level_controls and not gain:
+        dimensions = [controls.index(c) for c in level_controls]
+        levels = [sum(p[d] for d in dimensions) / len(dimensions) for p in points]
+        remaining = set(range(len(points)))
+        high = True
+        if anchor is not None:
+            high = sum(anchor[d] for d in dimensions) / len(dimensions) <= sum(levels) / len(levels)
+        route, previous = [], anchor
+        while remaining:
+            extreme = (max if high else min)(levels[i] for i in remaining)
+            tied = [i for i in sorted(remaining) if levels[i] == extreme]
+            chosen = min(tied, key=lambda i: (_edge(previous, points[i], knob_mask) if previous is not None else (0, 0, 0), i))
+            route.append(chosen)
+            remaining.remove(chosen)
+            previous, high = points[chosen], not high
+        return completed + [e for i in route for e in groups[points[i]]]
     original = list(range(len(points)))
     nearest = _nearest(points, anchor, knob_mask)
     route = min(

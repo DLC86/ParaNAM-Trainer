@@ -24,7 +24,13 @@ from nam.capture.project import (
     reconcile_with_disk,
     save_project,
 )
-from nam.models.losses import DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS, waveform_loss_settings
+from nam.models.losses import (
+    DEFAULT_RMS_LEVEL_WEIGHT,
+    DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
+    DUAL_FILE_ESR_MODES,
+    RMS_LEVEL_LOSS_MODE,
+    waveform_loss_settings,
+)
 
 DEFAULTS = {
     "capture_level_dbfs": 0.0,
@@ -51,7 +57,22 @@ DEFAULTS = {
 
 def recommended_epochs(kind: str, input_mode: str) -> int:
     """Suggested budget for a fresh run, not a mandatory training limit."""
-    return 200 if kind == "static" else 100
+    return 100
+
+
+def new_project_training_defaults(kind):
+    """Return the batch size and advanced settings for a fresh project."""
+    if kind == "static":
+        return DEFAULTS["static_batch_size"], {"cudnn_benchmark": False, "ny": 8192}
+    from .recipes import preset_batch_size, training_preset
+
+    return preset_batch_size("HyperA2"), dict(
+        training_preset("HyperA2"),
+        waveform_loss="dual_file_esr",
+        dual_pre_emphasis=0.0,
+        dual_floor_db=40.0,
+        weight_decay=0.0,
+    )
 
 
 def read_json(path: Path, default=None, *, tolerate_corrupt=False):
@@ -94,6 +115,7 @@ def control_from_dict(data):
             data.get("default", 0),
             data.get("planning_mode", "complex"),
             tuple(data["option_indices"]) if data.get("option_indices") is not None else None,
+            tuple(data["input_channels"]) if data.get("input_channels") is not None else None,
         )
     return KnobSpec.from_dict(data)
 
@@ -143,6 +165,7 @@ class Workspace:
         self.directory = Path(directory).resolve()
         read_json(self.directory / "capture_project.json")
         self.project = load_project(self.directory)
+        self.project._global_capture_audio_options = True
         stored = read_json(self.directory / "paranam.json", {})
         self.preferences = {**DEFAULTS, **stored}
         if ("include_default_as_additional_capture" not in stored
@@ -165,14 +188,11 @@ class Workspace:
                     if kind == current_kind else default_mode
                 )
         if "epochs" not in stored:
-            self.preferences["epochs"] = (
-                200 if current_kind == "static"
-                else recommended_epochs("parametric", self.preferences["input_mode"])
+            self.preferences["epochs"] = recommended_epochs(
+                current_kind, self.preferences["input_mode"]
             )
-        for kind, epochs in (
-            ("parametric", recommended_epochs("parametric", self.preferences["input_mode"])),
-            ("static", 200),
-        ):
+        for kind in ("parametric", "static"):
+            epochs = recommended_epochs(kind, self.preferences[kind + "_input_mode"])
             self.preferences.setdefault(
                 kind + "_epochs",
                 stored.get("epochs", epochs) if kind == current_kind else epochs,
@@ -288,31 +308,28 @@ class Workspace:
 
         install_signals(directory, include_trunc=True)
         project.train_input = "input_trunc.wav"
+        project._global_capture_audio_options = True
         save_project(project, directory)
         workspace = cls(directory)
-        from .recipes import training_preset, preset_batch_size
-
         from nam.capture.params import capture_recommendations
 
         suggested_train, suggested_val, _ = capture_recommendations(
             controls, include_default_as_additional_capture=True,
             lhs_method="sobol",
         )
+        batch_size, advanced_parametric = new_project_training_defaults("parametric")
+        static_batch_size, advanced_static = new_project_training_defaults("static")
         workspace.preferences.update(
             n_train=suggested_train,
             n_validation=suggested_val,
             lhs_method="sobol",
             epochs=100,
             parametric_epochs=100,
-            static_epochs=200,
-            batch_size=preset_batch_size("HyperA2"),
-            advanced_parametric=dict(
-                training_preset("HyperA2"),
-                waveform_loss="segment_esr",
-                hypernetwork_learning_rate=0.004,
-                hypernetwork_lr_decay=0.994,
-                segment_esr_min_rms_dbfs=-60.0,
-            ),
+            static_epochs=recommended_epochs("static", "standard"),
+            batch_size=batch_size,
+            static_batch_size=static_batch_size,
+            advanced_static=advanced_static,
+            advanced_parametric=advanced_parametric,
         )
         workspace.save()
         return workspace
@@ -320,14 +337,16 @@ class Workspace:
     def save(self):
         self.preferences["draft_controls"] = self.draft_controls
         atomic_write_json(self.directory / "paranam.json", self.preferences)
+        self.project._global_capture_audio_options = True
         save_project(self.project, self.directory)
 
     def capture_calibration(self):
         """Historical references used by this dataset, independent of Settings."""
         snapshot = dict(self.preferences.get("capture_calibration", {}))
+        from nam.capture.input_calibration import common_reference
         snapshot.update(
             input_level_dbu=self.project.input_level_dbu,
-            output_level_dbu=self.project.output_level_dbu,
+            output_level_dbu=common_reference(self.project),
             capture_level_dbfs=self.project.capture_level_dbfs,
         )
         snapshot.setdefault(
@@ -377,6 +396,25 @@ class Workspace:
             if entry.capture_id:
                 groups.setdefault(entry.capture_id, []).append(entry)
         return list(groups.values())
+
+    def static_model_captures(self):
+        """Expand simultaneous takes into the independent static training members."""
+        captures = []
+        for capture in self.preferences["static_captures"]:
+            if not capture.get("inputs"):
+                captures.append(dict(capture))
+                continue
+            for source in capture["inputs"]:
+                member = {**capture, "id": capture["id"] + "-in" + str(source["channel"]),
+                          "name": capture["name"] + " - " + source["name"]}
+                member.pop("inputs", None)
+                from nam.capture.input_calibration import entry_reference, channel_reference
+                entries = [e for e in self.project.entries if e.capture_id == member["id"]]
+                reference = (entry_reference(self.project, entries[0]) if entries
+                             else channel_reference(self.project, source["channel"]))
+                member["metadata"] = {**member.get("metadata", {}), "output_level_dbu": reference}
+                captures.append(member)
+        return captures
 
     def rename_control(self, old_name, new_name):
         """Change parameter keys without moving audio or modifying frozen jobs."""
@@ -486,7 +524,7 @@ class Workspace:
                 )
                 atomic_write_json(path, config)
 
-    def add_static_capture(self, name):
+    def add_static_capture(self, name, inputs=None):
         name = str(name).strip()
         if not name or any(
             c["name"].casefold() == name.casefold()
@@ -494,6 +532,15 @@ class Workspace:
         ):
             raise ValueError("Use a non-empty, unique capture name")
         capture = {"id": uuid.uuid4().hex, "name": name}
+        if inputs:
+            from nam.capture.project import CaptureInputModel
+            sources = [CaptureInputModel(**i).model_dump() for i in inputs]
+            if any(s["channel"] is None for s in sources):
+                raise ValueError("Choose a channel for each capture input")
+            if (len({i["channel"] for i in sources}) != len(sources)
+                    or len({i["name"].strip().casefold() for i in sources}) != len(sources)):
+                raise ValueError("Use distinct input channels and names")
+            capture["inputs"] = sources
         self.preferences["static_captures"].append(capture)
         if self.project.capture_type == "static":
             self.project.entries.extend(
@@ -505,6 +552,20 @@ class Workspace:
 
     @staticmethod
     def _static_pair(capture, offset):
+        inputs = capture.get("inputs")
+        if inputs:
+            entries = []
+            for source in inputs:
+                member = {**capture, "id": capture["id"] + "-in" + str(source["channel"]),
+                          "name": capture["name"] + " - " + source["name"]}
+                member.pop("inputs", None)
+                pair = Workspace._static_pair(member, offset + len(entries))
+                for entry in pair:
+                    entry.input_channel = source["channel"]
+                    entry.input_name = source["name"]
+                    entry.take_group = capture["id"]
+                entries.extend(pair)
+            return entries
         return [
             CaptureEntryModel(
                 index=offset + i,
@@ -518,7 +579,32 @@ class Workspace:
             for i, split in enumerate(("train", "validation"))
         ]
 
+    def set_static_inputs(self, capture_id, inputs):
+        from nam.capture.project import CaptureInputModel
+        sources = [CaptureInputModel(**s).model_dump() for s in inputs]
+        if any(s["channel"] is None for s in sources):
+            raise ValueError("Choose a channel for each capture input")
+        if not sources or len({s["channel"] for s in sources}) != len(sources) or len({s["name"].casefold() for s in sources}) != len(sources):
+            raise ValueError("Select inputs with distinct channels and names")
+        capture = next(c for c in self.preferences["static_captures"] if c["id"] == capture_id)
+        affected = [e for e in self.project.entries if (e.take_group or e.capture_id) == capture_id]
+        if any(e.status == "captured" for e in affected):
+            raise ValueError("This take has recordings. Add a new static capture to use a different input selection.")
+        capture["inputs"] = sources
+        insertion = next((i for i, e in enumerate(self.project.entries) if e in affected), len(self.project.entries))
+        self.project.entries = [e for e in self.project.entries if (e.take_group or e.capture_id) != capture_id]
+        self.project.entries[insertion:insertion] = self._static_pair(capture, insertion)
+        for i, entry in enumerate(self.project.entries):
+            entry.index = i
+        self.save()
+
     def rename_static_capture(self, capture_id, name):
+        selected = next((e for e in self.project.entries if e.capture_id == capture_id), None)
+        if selected is not None and selected.take_group:
+            capture_id = selected.take_group
+            suffix = " - " + selected.input_name
+            if name.endswith(suffix):
+                name = name[:-len(suffix)]
         name = str(name).strip()
         if not name or any(
             c["id"] != capture_id and c["name"].casefold() == name.casefold()
@@ -529,8 +615,8 @@ class Workspace:
             if capture["id"] == capture_id:
                 capture["name"] = name
         for entry in self.project.entries:
-            if entry.capture_id == capture_id:
-                entry.capture_name = name
+            if (entry.take_group or entry.capture_id) == capture_id:
+                entry.capture_name = name + (" - " + entry.input_name if entry.input_name else "")
         self.save()
 
     def remove_static_capture(self, capture_id, *, delete_wavs=False):
@@ -547,9 +633,13 @@ class Workspace:
         project.entries = [entry for entry in project.entries if entry.capture_id != capture_id]
         for index, entry in enumerate(project.entries):
             entry.index = index
+        for capture in self.preferences["static_captures"]:
+            for entry in removed:
+                if entry.take_group == capture["id"]:
+                    capture["inputs"] = [s for s in capture.get("inputs", []) if s["channel"] != entry.input_channel]
         self.preferences["static_captures"] = [
             capture for capture in self.preferences["static_captures"]
-            if capture["id"] != capture_id
+            if capture["id"] != capture_id and capture.get("inputs") != []
         ]
         project.n_train_lhs = len(self.static_groups())
         if not delete_wavs:
@@ -596,6 +686,11 @@ class Workspace:
         self.save()
 
     def desired_train_input(self):
+        referenced = Path(self.project.train_input)
+        stock = {"standard": "input_standard.wav", "tts": "input_tts_v11.wav",
+                 "trunc": "input_trunc.wav", "faverooo": "input_faverooo.wav"}
+        if referenced.is_absolute() and referenced.name == stock.get(self.preferences["input_mode"]):
+            return str(referenced)
         if self.preferences["input_mode"] == "standard":
             return "input_standard.wav"
         if self.preferences["input_mode"] == "tts":
@@ -610,6 +705,15 @@ class Workspace:
             if not (self.directory / "input_trunc.wav").is_file():
                 install_signals(self.directory, include_trunc=True)
             return "input_trunc.wav"
+        if self.preferences["input_mode"] == "faverooo":
+            # Retain explicit imported sources for existing projects/snapshots.
+            legacy = self.preferences.get("faverooo_input")
+            if legacy and (self.directory / legacy).is_file():
+                return legacy
+            from .signals import install_signals
+            if not (self.directory / "input_faverooo.wav").is_file():
+                install_signals(self.directory, include_faverooo=True)
+            return "input_faverooo.wav"
         relative = self.preferences.get("custom_input")
         if not relative or not (self.directory / relative).is_file():
             raise ValueError(
@@ -628,7 +732,7 @@ class Workspace:
         if self.preferences["capture_type"] != self.project.capture_type:
             return True
         if self.preferences["capture_type"] == "static":
-            actual = [g[0].capture_id for g in self.static_groups()]
+            actual = list(dict.fromkeys(g[0].take_group or g[0].capture_id for g in self.static_groups()))
             return (
                 self.desired_train_input() != self.project.train_input
                 or not self.validation_matches()
@@ -683,16 +787,24 @@ class Workspace:
                     "entry": entry.model_dump(mode="json"), "context": context,
                 }
 
-        def key(entry, context):
-            return (tuple(context), entry.split, entry.capture_id, tuple(sorted(entry.params.items())))
+        def key(entry, context, channel):
+            return (tuple(context), entry.split, entry.capture_id, channel, tuple(sorted(entry.params.items())))
 
+        static = replacement.capture_type == "static"
+        active_paths = {entry.y_path for entry in previous.captured_entries()}
+        reused_static_train = set()
         available = {}
         for path, record in pool.items():
             if record["context"] is not None and (self.directory / path).is_file():
                 entry = CaptureEntryModel.model_validate(record["entry"])
+                if static and entry.split == "validation" and path not in active_paths:
+                    continue
                 if entry.validation_from_tail and not validation_matches:
                     continue
-                signature = key(entry, record["context"])
+                import re
+                route = re.search(r"\|in(\d+)\|", entry.stream_config or "")
+                channel = int(route[1]) if route else entry.input_channel or previous.audio.input_channel
+                signature = key(entry, record["context"], channel)
                 prior = available.get(signature)
                 if prior is None or (entry.captured_at or "") >= (prior.captured_at or ""):
                     available[signature] = entry
@@ -710,12 +822,19 @@ class Workspace:
                 pool.pop(entry.y_path, None)
                 continue
             context = self._recording_context(replacement, entry.split, validation_matches=True)
-            recorded = available.pop(key(entry, context), None)
+            from nam.capture.input_routes import entry_channel
+            recorded = available.pop(key(entry, context, entry_channel(replacement, entry)), None)
+            if static:
+                if entry.split == "train" and recorded is not None and recorded.y_path in active_paths:
+                    reused_static_train.add(entry.capture_id)
+                elif entry.split == "validation" and entry.capture_id not in reused_static_train:
+                    # A different Train take needs a new, paired validation.
+                    recorded = None
             if recorded is not None:
                 if entry.split == "train" and entry.is_corner is None:
                     entry.is_corner = False
                 for field in ("y_path", "status", "delay", "captured_at", "qa",
-                              "stream_config", "validation_from_tail"):
+                              "stream_config", "validation_from_tail", "return_calibration"):
                     setattr(entry, field, getattr(recorded, field))
                 if entry.split == "gain":
                     entry.user_metadata = dict(recorded.user_metadata)
@@ -773,7 +892,7 @@ class Workspace:
                 capture_level_dbfs=prefs["capture_level_dbfs"],
                 user_metadata=dict(self.project.user_metadata),
                 train_input=self.desired_train_input(),
-                validation_input="input_validation.wav",
+                validation_input=self._planned_validation_input(),
                 sample_rate=self.project.sample_rate,
                 audio=self.project.audio.model_copy(deep=True),
                 input_level_dbu=calibration.get(
@@ -823,7 +942,7 @@ class Workspace:
             validation_method=prefs["validation_method"],
             name=self.project.name,
             train_input=self.desired_train_input(),
-            validation_input="input_validation.wav",
+            validation_input=self._planned_validation_input(),
             plan_rules=planning_rules,
             include_default_as_additional_capture=(
                 prefs["include_default_as_additional_capture"]
@@ -853,6 +972,9 @@ class Workspace:
                 )
                 for e in planned
             )
+        from nam.capture.input_routes import input_selector
+        if input_selector(replacement) is not None:
+            prefs["n_validation"] = len(replacement.entries_for_split("validation"))
         replacement.audio = self.project.audio.model_copy(deep=True)
         replacement.capture_level_dbfs = prefs["capture_level_dbfs"]
         replacement.user_metadata = dict(self.project.user_metadata)
@@ -998,11 +1120,14 @@ class Workspace:
 
         path = self.directory / self.project.validation_input
         return (
-            self.project.validation_input == "input_validation.wav"
+            Path(self.project.validation_input).name == "input_validation.wav"
             and path.is_file()
             and hashlib.sha256(path.read_bytes()).digest()
             == hashlib.sha256(asset_path("validation.wav").read_bytes()).digest()
         )
+
+    def _planned_validation_input(self):
+        return self.project.validation_input if self.validation_matches() else "input_validation.wav"
 
     def training_capture_entries(self):
         entries = self.project.entries
@@ -1020,6 +1145,34 @@ class Workspace:
             e for e in entries if e.split != "validation" or e.capture_id not in imported
         ]
 
+    def capture_setup_problem(self):
+        if self.project.capture_type != "parametric":
+            return None
+
+        entries = self.training_capture_entries() + self.project.entries_for_split("gain")
+        first_by_route = {}
+        for entry in entries:
+            if entry.status != "captured" or entry.synthetic_mute:
+                continue
+            if entry.qa and entry.qa.clipping:
+                return f"Capture {entry.y_path} clipped. Lower the return level and record it again."
+            if not entry.stream_config:
+                continue
+            # The last fields hold buffer size and latency. Each take has its own delay.
+            route = entry.stream_config.rsplit("|", 2)[0]
+            from nam.capture.input_routes import input_selector, entry_channel
+            if input_selector(self.project) is not None:
+                expected = entry_channel(self.project, entry)
+                route = route.replace(f"|in{expected}|", "|in-selector|")
+            first_by_route.setdefault(route, entry.y_path)
+        if len(first_by_route) > 1:
+            first, second = list(first_by_route.values())[:2]
+            return (
+                "Captures use different audio devices, drivers, or channels "
+                f"({first} and {second}). Record the affected takes with a single audio route before training."
+            )
+        return None
+
     def training_ready(self):
         from nam.capture.output_gain import volume_control
 
@@ -1030,7 +1183,7 @@ class Workspace:
             return False
         if self.preferences["capture_level_dbfs"] != self.project.capture_level_dbfs:
             return False
-        if not self.project.entries or not self.validation_matches():
+        if self.capture_setup_problem() or not self.project.entries or not self.validation_matches():
             return False
         required = self.training_capture_entries()
         if not any(e.split == "train" for e in required):
@@ -1078,6 +1231,11 @@ class Workspace:
             rms_loss_normalization=(kind == "parametric"),
             rms_loss_normalization_exponent=2.0,
             waveform_loss="mse",
+            dual_pre_emphasis=0.85,
+            dual_raw_weight=1.0,
+            dual_floor_db=30.0,
+            rms_level_weight=DEFAULT_RMS_LEVEL_WEIGHT,
+            rms_level_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
@@ -1103,9 +1261,13 @@ class Workspace:
         options.setdefault("hypernetwork_learning_rate", options["learning_rate"] * 0.1)
         options.setdefault("hypernetwork_rate_preset", "follow")
         options.setdefault("hypernetwork_lr_decay", options["lr_decay"])
+        from .recipes import normalize_training_architecture
+        options = normalize_training_architecture(options)
         hyper_a2 = options["hypernetwork_recipe"] == "HyperA2"
         options.setdefault("hypernetwork_mode", "full" if hyper_a2 else "low_rank")
         options.setdefault("hypernetwork_rank", 2)
+        options.setdefault("hypernetwork_hidden_size", 16)
+        options.setdefault("hypernetwork_hidden_layers", 1)
         options.setdefault("condition_dilated_convolutions", hyper_a2)
         options.setdefault("branch_loss_reduction", "sum" if hyper_a2 else "mean")
         if options["deterministic_training"] is True:
@@ -1164,6 +1326,10 @@ class Workspace:
                 if self.project.capture_type == "static"
                 else None
             ),
+            **({"return_calibrations": {
+                e.y_path: e.return_calibration for e in self.project.captured_entries()
+                if e.return_calibration is not None
+            }} if any(e.return_calibration is not None for e in self.project.captured_entries()) else {}),
             "metadata": self.project.user_metadata,
             "controls": [c.to_dict() for c in self.project.control_specs()],
             **(
@@ -1210,23 +1376,41 @@ class Workspace:
             if not options["synthetic_mute_reference_rms"]:
                 options.pop("synthetic_mute_reference_rms", None)
             static = self.project.capture_type == "static"
+            # Default depth/width preserve fingerprints of existing jobs.
+            # FiLM uses its fixed conditioner; static models have no hypernetwork.
+            from .recipes import FILM_PRESETS
+            unused_trunk = static or options["hypernetwork_recipe"] in FILM_PRESETS
+            if unused_trunk or options["hypernetwork_hidden_size"] == 16 or options["hypernetwork_hidden_layers"] == 0:
+                options.pop("hypernetwork_hidden_size", None)
+            if unused_trunk or options["hypernetwork_hidden_layers"] == 1:
+                options.pop("hypernetwork_hidden_layers", None)
             segment_esr = not static and options["waveform_loss"] == "segment_esr"
+            dual = not static and options["waveform_loss"] in DUAL_FILE_ESR_MODES
+            if static or options["waveform_loss"] != RMS_LEVEL_LOSS_MODE:
+                options.pop("rms_level_weight", None)
+                options.pop("rms_level_min_rms_dbfs", None)
+            if not dual:
+                for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db"):
+                    options.pop(key, None)
             if segment_esr:
                 _, threshold = waveform_loss_settings(options)
                 options["segment_esr_min_rms_dbfs"] = threshold
                 # These switches are retained in the editor for switching back to MSE.
+                options.pop("synthetic_mute_reference_rms", None)
+            elif dual:
+                options.pop("segment_esr_min_rms_dbfs")
                 options.pop("synthetic_mute_reference_rms", None)
             else:
                 # Preserve fingerprints of existing MSE jobs and presets.
                 options.pop("waveform_loss")
                 options.pop("segment_esr_min_rms_dbfs")
             rms_enabled = options["rms_loss_normalization"]
-            if static or segment_esr or not rms_enabled or options["rms_loss_normalization_exponent"] == 2.0:
+            if static or segment_esr or dual or not rms_enabled or options["rms_loss_normalization_exponent"] == 2.0:
                 options.pop("rms_loss_normalization_exponent")
             # SNR is independent of RMS: preserve its setting even when RMS is off.
             if static or not options["snr_weighted_loss_normalization"]:
                 options.pop("snr_weighted_loss_normalization")
-            if static or segment_esr or rms_enabled:
+            if static or segment_esr or dual or rms_enabled:
                 options.pop("rms_loss_normalization")
             method = data["settings"]["advanced_training"].get("checkpoint_method")
             # Preserve legacy fingerprints when only the new default options

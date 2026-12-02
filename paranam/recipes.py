@@ -3,10 +3,13 @@
 import math
 from pathlib import Path
 
-from nam.models.losses import DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS
+from nam.models.losses import DEFAULT_RMS_LEVEL_WEIGHT, DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS
 
 
 PRESET_SOURCE = "https://github.com/phillipmself/neural-amp-modeler-parametric/tree/a3684411076be69dab53505df14922487697f2cf"
+
+FILM_PRESETS = {"FiLMA2 Neural": "neural", "FiLMA2 Linear": "linear"}
+DEFAULT_HYPERNETWORK_RANK = 2
 
 DATASET_RATE_PRESETS = ("a2_dataset", "a2_dataset_sqrt")
 CONTROL_RATE_PRESETS = ("a2_updates", "a2_controls", "a2_slow")
@@ -32,46 +35,65 @@ def rate_cadence_multiplier(project, preset):
     return factor / math.sqrt(2) if preset == "a2_slow" else factor
 
 
+def normalize_training_architecture(options):
+    """Retire the old preset label while preserving its effective settings."""
+    options = dict(options)
+    if options.get("hypernetwork_recipe") == "HyperWaveNet":
+        # Fill only fields omitted by older projects; never apply a new preset.
+        options.setdefault("hypernetwork_mode", "low_rank")
+        options.setdefault("hypernetwork_rank", 2)
+        options.setdefault("condition_dilated_convolutions", False)
+        options.setdefault("branch_loss_reduction", "mean")
+        options["hypernetwork_recipe"] = "HyperA2"
+    return options
+
 def training_preset(name):
-    if name not in ("HyperA2", "HyperWaveNet"):
+    if name not in ("HyperA2", *FILM_PRESETS):
         raise ValueError(f"Unknown training preset: {name}")
     # Each recipe is explicit; frozen jobs keep their own effective options.
-    hyper_a2 = name == "HyperA2"
+    film = name in FILM_PRESETS
     return dict(
-        rate_preset="a2_updates" if hyper_a2 else "manual",
-        cudnn_benchmark=False,
+        rate_preset="fixed_1000" if film else "a2_updates",
+        cudnn_benchmark=film,
         deterministic_training=False,
-        hypernetwork_rate_preset="a2_updates" if hyper_a2 else "manual",
-        hypernetwork_lr_decay=0.998496613 if hyper_a2 else 0.994,
+        hypernetwork_rate_preset="fixed_1000" if film else "a2_updates",
+        hypernetwork_lr_decay=0.95 if film else 0.998496613,
         hypernetwork_recipe=name,
         hypernetwork_mode="low_rank",
-        hypernetwork_rank=2,
+        hypernetwork_rank=DEFAULT_HYPERNETWORK_RANK,
+        hypernetwork_hidden_size=16,
+        hypernetwork_hidden_layers=1,
         condition_dilated_convolutions=False,
-        branch_loss_reduction="sum" if hyper_a2 else "mean",
-        optimizer="Adam" if hyper_a2 else "AdamW",
+        branch_loss_reduction="sum",
+        optimizer="Adam",
         checkpoint_method="validation",
         checkpoint_alpha=0.75,
-        learning_rate=0.004 if hyper_a2 else 0.002,
-        hypernetwork_learning_rate=0.001 if hyper_a2 else 0.002,
-        lr_decay=0.994,
-        ny=8192,
+        learning_rate=0.004 if not film else 0.002,
+        hypernetwork_learning_rate=0.001 if not film else 0.002,
+        lr_decay=0.95 if film else 0.994,
+        ny=48000 if film else 8192,
         fit_mrstft=True,
-        rms_loss_normalization=True,
+        rms_loss_normalization=not film,
         rms_loss_normalization_exponent=2.0,
-        waveform_loss="mse",
+        waveform_loss="dual_file_esr" if film else "mse",
+        dual_pre_emphasis=0.85,
+        dual_raw_weight=1.0,
+        dual_floor_db=30.0,
+        rms_level_weight=DEFAULT_RMS_LEVEL_WEIGHT,
+        rms_level_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         snr_weighted_loss_normalization=False,
         mrstft_weight=0.0005,
-        weight_decay=3.17e-7,
+        weight_decay=0.0 if film else 3.17e-7,
         gradient_clipping=True,
         gradient_clip_val=1.0,
-        check_nonfinite_gradients=not hyper_a2,
+        check_nonfinite_gradients=False,
         synthetic_mute_reference_rms=False,
     )
 
 
 def preset_batch_size(name):
-    return 16 if name == "HyperA2" else 32
+    return 12 if name in FILM_PRESETS else 16
 
 
 def a2_update_schedule(
@@ -267,6 +289,14 @@ def rate_group_schedule(
             final_learning_rate=rate * gamma**epochs,
             reductions=epochs,
         )
+    if preset == "fixed_1000":
+        accounting = a2_update_schedule(
+            data, directory, batch_size, options["ny"], epochs, rate, rate, gamma
+        )
+        reductions = accounting["steps_per_epoch"] * epochs // 1000
+        return dict(preset=preset, interval="step", step_size=1000, gamma=gamma,
+                    initial_learning_rate=rate, final_learning_rate=rate * gamma**reductions,
+                    reductions=reductions)
     if preset not in UPDATE_RATE_PRESETS:
         raise ValueError("Choose a listed learning-rate preset")
     schedule = a2_update_schedule(

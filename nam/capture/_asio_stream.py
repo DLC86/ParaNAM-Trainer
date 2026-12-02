@@ -1,4 +1,4 @@
-"""A single COM-owning audio thread and a verified timebase for ASIO captures."""
+"""Persistent duplex recording and loopback-based timing verification."""
 
 import queue
 import threading
@@ -11,13 +11,95 @@ from .audio import (
     AudioDeviceError,
     AudioDropoutError,
     CaptureCancelled,
+    _CallbackTimestampJump,
     _CallbackTimingGuard,
+    _device_channels,
     asio_com_apartment,
 )
+from ._native_duplex import NativeDuplex, capture_runtime
 
 
 class _UnstableReference(AudioDeviceError):
     pass
+
+
+def _timestamp_failure(exc, phase):
+    return AudioDeviceError(
+        f"Audio timing could not be verified {exc.seconds:.3f} seconds into {phase}. "
+        f"{exc.detail} The capture was not saved."
+    )
+
+
+def _verify_timestamp_jumps(playback, recorded, rate, jumps, cancel):
+    """Check the waveform at each timestamp jump using the actual loopback response."""
+    from scipy.signal import fftconvolve
+
+    from .latency import BlipPreamble
+
+    first, second = BlipPreamble(rate).blip_locations
+    error = _timestamp_failure(jumps[0], "the recording")
+    search = rate // 2
+    if len(recorded) < second + search or not playback[first] or not playback[second]:
+        raise error
+    # The startup markers are isolated impulses. Their recorded shapes predict the
+    # actual converter response, including fractional delay and frequency coloration.
+    responses = []
+    for marker in (first, second):
+        silence = playback[marker - search // 2:marker + search]
+        if np.count_nonzero(silence) != 1:
+            raise error
+        response = recorded[marker:marker + search].astype(np.float64)
+        response /= playback[marker]
+        responses.append(response)
+    delay = int(np.argmax(np.abs(responses[0])))
+    taps = delay + max(8, rate // 50)
+    if taps >= search or delay != np.argmax(np.abs(responses[1])):
+        raise error
+    first_response, second_response = (x[:taps] for x in responses)
+    impulse = (first_response + second_response) / 2
+    energy = np.linalg.norm(impulse)
+    if (
+        not np.isfinite(energy)
+        or energy < 1e-5
+        or np.linalg.norm(first_response - second_response) > 0.12 * energy
+    ):
+        raise error
+    fade = max(2, rate // 200)
+    impulse[-fade:] *= np.linspace(1, 0, fade)
+    for jump in jumps:
+        if cancel is not None and cancel():
+            raise CaptureCancelled()
+        # Cover both input and output at the suspect callback. An output gap can
+        # reach the recorded clean input later, after the round-trip delay.
+        block = jump.blocksize
+        start = jump.frame - block
+        end = jump.frames_played + delay + 2 * block
+        width = max(128, block // 2)
+        end += (start - end) % width
+        if start < taps or end + 1 >= len(recorded):
+            raise _timestamp_failure(jump, "the recording")
+        source = playback[start - taps:end + 1].astype(np.float64)
+        predicted = fftconvolve(source, impulse)[taps - 1:taps + end - start + 1]
+        # Check short contiguous regions so a dropout followed by a compensating
+        # jump cannot disappear into an aggregate timing measurement.
+        for offset in range(0, end - start, width):
+            actual = recorded[start + offset:start + offset + width].astype(np.float64)
+            actual -= actual.mean()
+            expected = predicted[offset:offset + width + 2]
+            nominal = expected[1:-1]
+            power = np.linalg.norm(nominal - nominal.mean())
+            residuals = []
+            for shift in range(3):
+                candidate = expected[shift:shift + width]
+                residuals.append(np.linalg.norm(actual - (candidate - candidate.mean())))
+            early, aligned, late = residuals
+            if (
+                not np.isfinite(residuals).all()
+                or power < 1e-5 * np.sqrt(width)
+                or aligned > 0.12 * power
+                or 2 * aligned >= min(early, late)
+            ):
+                raise _timestamp_failure(jump, "the recording")
 
 
 def transfer(x, y, rate):
@@ -63,20 +145,66 @@ def relative_delay(current, reference, rate):
     return float(shifts[i])
 
 
+def _coarse_loopback_offset(playback_window, recorded, expected_start, rate):
+    """Find an unambiguous integer offset when a jump destroys local coherence."""
+    from scipy.signal import correlate
+
+    margin = rate // 20
+    width = len(playback_window)
+    left = max(0, expected_start - margin)
+    right = min(len(recorded), expected_start + margin + width)
+    if right - left < width:
+        return None
+    template = playback_window.astype(np.float64)
+    template -= template.mean()
+    actual = recorded[left:right].astype(np.float64)
+    dots = correlate(actual, template, mode="valid", method="fft")
+    sums = np.r_[0., np.cumsum(actual)]
+    squares = np.r_[0., np.cumsum(actual ** 2)]
+    local_sums = sums[width:] - sums[:-width]
+    energy = squares[width:] - squares[:-width] - local_sums ** 2 / width
+    normalizer = np.sqrt(np.maximum(energy * np.dot(template, template), 1e-20))
+    scores = np.abs(dots) / normalizer
+    peak = int(np.argmax(scores))
+    score = scores[peak]
+    scores[max(0, peak - 8):peak + 9] = 0
+    if score >= 0.55 and score >= 1.12 * scores.max():
+        return left + peak - expected_start
+    return None
+
+
 def check_timing(
     playback, recorded, rate, delay, reference, require_measurable=True, cancel=None
 ):
     """Reject an inconsistent recording before it can be labelled or exported."""
     end = min(len(playback), len(recorded) - delay)
     measured = 0
-    for start in range(0, end - rate + 1, rate):
+    # Overlap windows so a step close to a boundary is also measured inside a window.
+    for start in range(0, end - rate + 1, rate // 2):
         if cancel is not None and cancel():
             raise CaptureCancelled()
         x = playback[start : start + rate]
         y = recorded[start + delay : start + delay + rate]
         if np.mean(x.astype(np.float64) ** 2) < 1e-10:
             continue
-        shift = relative_delay(transfer(x, y, rate), reference, rate)
+        try:
+            shift = relative_delay(transfer(x, y, rate), reference, rate)
+            if shift is None:
+                # A large sample slip can make every frequency fail the coherence
+                # gate. Recenter before measuring phase so it cannot vanish as a
+                # skipped window, even if the end markers later match again.
+                offset = _coarse_loopback_offset(x, recorded, start + delay, rate)
+                if offset:
+                    aligned_start = start + delay + offset
+                    aligned = recorded[aligned_start:aligned_start + rate]
+                    residual = relative_delay(transfer(x, aligned, rate), reference, rate)
+                    if residual is not None:
+                        shift = offset + residual
+        except _UnstableReference as exc:
+            raise _UnstableReference(
+                f"Clean loopback timing could not be verified near "
+                f"{start / rate:.1f} seconds. {exc}"
+            ) from exc
         if shift is None:
             continue
         measured += 1
@@ -104,10 +232,15 @@ class _BlockJob:
     error: object = None
     cancelled: bool = False
     timing_guard: object = None
+    timestamp_jumps: list | None = None
+    first_signal: int = 0
 
 
 class AsioRecorder:
-    """All stream operations stay on one long-lived COM thread, across GUI workers."""
+    """Keep one duplex stream on its owning thread across capture jobs."""
+
+    _STABILIZATION_WINDOW = 20
+    _STABILIZATION_TIMEOUT = 210
 
     def __init__(self, *, native_asio=True):
         self.native_asio = native_asio
@@ -118,6 +251,10 @@ class AsioRecorder:
         self.stream = None
         self.config = None
         self.job = None
+        self.idle_callback = None
+        self.native_idle = None
+        self.calibration = None
+        self.native = None
         self.reference = None
         self.actual_blocksize = None
         self.last_status = None
@@ -150,7 +287,36 @@ class AsioRecorder:
         with asio_com_apartment():
             try:
                 while True:
-                    command = self.commands.get()
+                    try:
+                        command = self.commands.get(timeout=0.05)
+                    except queue.Empty:
+                        if self.native is not None:
+                            self.actual_blocksize = self.native.poll()[2] or None
+                            tone = self.calibration
+                            self.native.calibration_tick(tone)
+                            idle = self.native_idle
+                            if tone is not None or idle is None:
+                                self.native.idle_levels(0)
+                            else:
+                                amplitude, meter, *input_meter = idle
+                                levels = self.native.idle_levels(amplitude())
+                                if self.native_idle is idle:
+                                    try:
+                                        meter(*levels)
+                                        if input_meter and input_meter[0] is not None:
+                                            input_meter[0](self.native.input_levels())
+                                        if len(input_meter) > 1 and input_meter[1] is not None:
+                                            input_meter[1](self.native.output_levels())
+                                    except RuntimeError:
+                                        # The Qt receiver can be destroyed while leaving Settings.
+                                        if self.native_idle is idle:
+                                            self.native_idle = None
+                        tone = self.calibration
+                        if tone is not None and (
+                            self.stream is None or not self.stream.active
+                        ):
+                            tone.audio_failed.set()
+                        continue
                     if command is None:
                         return
                     settings, done, result = command
@@ -158,10 +324,16 @@ class AsioRecorder:
                         if done is None:
                             self._open(settings)
                         else:
+                            if self.calibration is not None:
+                                raise AudioDeviceError("Stop calibration before capturing.")
+                            if self.native is not None:
+                                self.native.calibration_tick(None)
                             result.append(self._capture(**settings))
                     except BaseException as exc:
                         self.reference = None
-                        if isinstance(exc, AudioDropoutError):
+                        if isinstance(exc, AudioDropoutError) and not isinstance(
+                            exc, _CallbackTimestampJump
+                        ):
                             try:
                                 self._close_stream()
                             except Exception:
@@ -184,7 +356,12 @@ class AsioRecorder:
             try:
                 self.stream.stop()
             finally:
-                self.stream.close()
+                native = getattr(self, "native", None)
+                if native is None:
+                    self.stream.close()
+                else:
+                    native.close()
+                    self.native = None
                 self.stream = None
         self.config = None
         self.reference = None
@@ -201,7 +378,9 @@ class AsioRecorder:
             "input_device",
             "output_device",
             "input_channel",
+            "input_channels",
             "output_channel",
+            "send_outputs",
             "loopback_input_channel",
             "loopback_output_channel",
             "monitor_return_enabled",
@@ -210,18 +389,18 @@ class AsioRecorder:
             "blocksize",
             "latency",
         )
-        config = tuple(
-            settings.get(k, False if k == "monitor_return_enabled" else None)
-            for k in keys
-        )
-        if self.stream is not None and self.config == config and self.stream.active:
-            return
-        self._close_stream()
+        configured = {
+            key: settings.get(key, False if key == "monitor_return_enabled" else None)
+            for key in keys
+        }
+        config = tuple(configured[key] for key in (
+            "sample_rate", "input_device", "output_device", "blocksize", "latency",
+        ))
         rate = settings["sample_rate"]
         requested = settings["blocksize"]
         native_asio = getattr(self, "native_asio", True)
-        ins = int(sd.query_devices(settings["input_device"])["max_input_channels"])
-        outs = int(sd.query_devices(settings["output_device"])["max_output_channels"])
+        ins = _device_channels(settings["input_device"], kind="input")
+        outs = _device_channels(settings["output_device"], kind="output")
         for name, maximum in (
             ("input_channel", ins),
             ("loopback_input_channel", ins),
@@ -233,10 +412,17 @@ class AsioRecorder:
             value = settings.get(name)
             if value is not None and not 1 <= value <= maximum:
                 raise AudioDeviceError(f"{name} is outside the device's channel range.")
-        self.settings = {
-            key: settings.get(key, False if key == "monitor_return_enabled" else None)
-            for key in keys
-        }
+        from ._send_outputs import send_output_gains
+        sends = send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
+                                  loopback_channel=settings.get("loopback_output_channel"), maximum=outs)
+        configured["send_gains"] = sends
+        selected = settings.get("input_channels")
+        if selected is not None and (
+            not selected or len(set(selected)) != len(selected)
+            or any(type(c) is not int or not 1 <= c <= ins for c in selected)
+            or settings.get("loopback_input_channel") in selected
+        ):
+            raise AudioDeviceError("Select distinct available capture inputs, separate from loopback")
         if settings.get("monitor_return_enabled", False):
             monitors = [
                 channel
@@ -251,18 +437,28 @@ class AsioRecorder:
                     "Select at least one Monitor output in Audio settings to monitor Return."
                 )
             if len(set(monitors)) != len(monitors) or any(
-                channel in (settings.get("output_channel"), settings.get("loopback_output_channel"))
+                channel in {settings.get("output_channel"), settings.get("loopback_output_channel"), *(c for c, _ in sends)}
                 for channel in monitors
             ):
                 raise AudioDeviceError(
                     "Monitor outputs must be distinct from Send and loopback outputs."
                 )
+        if self.stream is not None and self.config == config and self.stream.active:
+            loopback_keys = ("loopback_input_channel", "loopback_output_channel")
+            if any(self.settings[key] != configured[key] for key in loopback_keys):
+                self.reference = None
+            self.settings = configured
+            if getattr(self, "native", None) is not None:
+                self.native.configure_idle(configured)
+            return
+        self._close_stream()
+        self.settings = configured
         self.actual_blocksize = None
         self.last_status = None
         # With ASIO and no software block adapter, callback frames expose the native
         # host buffer. The explicit latency requests the selected native size, even
         # if PortAudio's cached default latency predates a control-panel change.
-        self.stream = sd.Stream(
+        options = dict(
             samplerate=rate,
             device=(settings["input_device"], settings["output_device"]),
             channels=(ins, outs),
@@ -273,28 +469,62 @@ class AsioRecorder:
                 if native_asio
                 else settings.get("latency", "low")
             ),
-            callback=self._callback,
         )
+        runtime = (
+            capture_runtime()
+            if isinstance(sd.Stream, type) and issubclass(sd.Stream, sd._StreamBase)
+            else None
+        )
+        if runtime is None:
+            self.stream = sd.Stream(**options, callback=self._callback)
+        else:
+            self.native = NativeDuplex(runtime, ins, outs, (requested or 0) if native_asio else 0, options)
+            self.native.configure_idle(configured)
+            self.stream = self.native.stream
         self.config = config
         self.opened = time.monotonic()
-        self.stream.start()
+        try:
+            self.stream.start()
+        except BaseException:
+            try:
+                self._close_stream()
+            except Exception:
+                pass
+            raise
 
     def _callback(self, incoming, outgoing, frames, timing, status):
-        outgoing.fill(0)
-        self.actual_blocksize = frames
         job = self.job
-        if job is None:
-            return
-        if status.input_overflow or status.output_underflow:
-            self.last_status = str(status)
-        if job.cancelled:
-            self.job = None
-            job.done.set()
-            return
         try:
+            outgoing.fill(0)
+            self.actual_blocksize = frames
+            if job is None:
+                calibration = getattr(self, "calibration", None)
+                if calibration is not None:
+                    calibration.process(incoming, outgoing, frames, status)
+                    return
+                idle = getattr(self, "idle_callback", None)
+                if idle is not None:
+                    idle(incoming, outgoing, frames, timing, status)
+                return
+            if job.cancelled:
+                self.job = None
+                job.done.set()
+                return
+            if status.input_overflow or status.output_underflow:
+                self.last_status = str(status)
+            if self.last_status:
+                backend = "ASIO" if getattr(self, "native_asio", True) else "Capture"
+                raise AudioDropoutError(
+                    f"{backend} lost audio: {self.last_status}. Increase the buffer and record again."
+                )
             requested = self.settings["blocksize"]
             if job.timing_guard is not None:
-                job.timing_guard.check(frames, timing)
+                try:
+                    job.timing_guard.check(frames, timing)
+                except _CallbackTimestampJump as exc:
+                    if job.timestamp_jumps is None or job.position <= job.first_signal:
+                        raise
+                    job.timestamp_jumps.append(exc)
             if incoming.shape[0] < frames or outgoing.shape[0] < frames:
                 raise AudioDropoutError(
                     "The audio driver supplied an incomplete callback block. The capture was not saved."
@@ -303,16 +533,16 @@ class AsioRecorder:
                 raise AudioDeviceError(
                     f"ASIO requested {requested} samples but the driver uses {frames}. Choose a supported native buffer size."
                 )
-            if self.last_status:
-                backend = "ASIO" if getattr(self, "native_asio", True) else "Capture"
-                raise AudioDropoutError(
-                    f"{backend} lost audio: {self.last_status}. Increase the buffer and record again."
-                )
             start = job.position
             n = min(frames, len(job.main) - start)
             stop = start + n
             outgoing[:n, self.settings["output_channel"] - 1] = job.main[start:stop]
-            if self.settings["monitor_return_enabled"]:
+            for channel, gain in self.settings.get("send_gains", ()):
+                outgoing[:n, channel - 1] = job.main[start:stop] * gain
+            monitoring = self.settings["monitor_return_enabled"]
+            if callable(monitoring):
+                monitoring = monitoring()
+            if monitoring:
                 returned = incoming[:n, self.settings["input_channel"] - 1]
                 for channel in (
                     self.settings["monitor_output_left"],
@@ -320,7 +550,10 @@ class AsioRecorder:
                 ):
                     if channel is not None:
                         outgoing[:n, channel - 1] = returned
-            job.recorded[start:stop] = incoming[:n, self.settings["input_channel"] - 1]
+            selected = self.settings.get("input_channels")
+            job.recorded[start:stop] = (incoming[:n, [c - 1 for c in selected]]
+                                       if selected is not None else
+                                       incoming[:n, self.settings["input_channel"] - 1])
             if job.loop is not None:
                 outgoing[:n, self.settings["loopback_output_channel"] - 1] = job.loop[
                     start:stop
@@ -332,23 +565,49 @@ class AsioRecorder:
             if stop == len(job.main):
                 self.job = None
                 job.done.set()
-        except BaseException as exc:
-            outgoing.fill(0)
-            job.error = exc
+        except Exception as exc:
+            if job is None:
+                raise
+            job.error = exc if isinstance(exc, AudioDeviceError) else AudioDropoutError(
+                f"Capture callback failed ({type(exc).__name__}): {exc}"
+            )
             self.job = None
             job.done.set()
+            outgoing.fill(0)
 
-    def _exchange(self, main, loop, cancel, progress=None, meter=None):
+    def _exchange(
+        self, main, loop, cancel, progress=None, meter=None, *, timestamp_jumps=None
+    ):
+        if cancel is not None and cancel():
+            raise CaptureCancelled()
+        from ._send_outputs import send_output_gains
+        settings = getattr(self, "settings", None) or {}
+        send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
+                          loopback_channel=settings.get("loopback_output_channel"),
+                          peak=float(np.max(np.abs(main))) if len(main) else 0.0)
+        if getattr(self, "native", None) is not None:
+            return self._exchange_native(main, loop, cancel, progress, meter, timestamp_jumps)
         settings = getattr(self, "settings", None) or {}
         sample_rate = settings.get("sample_rate")
+        first_signal = 0
+        if timestamp_jumps is not None:
+            first_signal = len(main)
+            for signal in (main, loop):
+                active = signal != 0
+                index = int(np.argmax(active))
+                if active[index]:
+                    first_signal = min(first_signal, index)
         job = _BlockJob(
             main,
             loop,
-            np.zeros_like(main),
+            (np.zeros((len(main), len(settings["input_channels"])), dtype=np.float32)
+             if settings.get("input_channels") is not None else np.zeros_like(main)),
             None if loop is None else np.zeros_like(loop),
             timing_guard=(
                 _CallbackTimingGuard(sample_rate) if sample_rate else None
             ),
+            timestamp_jumps=timestamp_jumps,
+            first_signal=first_signal,
         )
         self.job = job
         metered = 0
@@ -385,19 +644,82 @@ class AsioRecorder:
             if position != previous:
                 previous = position
                 last_frame = time.monotonic()
-            if not self.stream.active or time.monotonic() - last_frame > 2:
-                job.cancelled = True
-                self.job = None
-                raise AudioDropoutError(
-                    "ASIO stopped delivering audio. Increase the interface buffer "
-                    "or reconnect the device, then record again."
-                )
+            active = self.stream.active
+            if not active or time.monotonic() - last_frame > 2:
+                if job.done.is_set():
+                    break
+                # A callback could have advanced while the worker was checking.
+                if not active or job.position == position:
+                    job.cancelled = True
+                    self.job = None
+                    backend = "ASIO" if getattr(self, "native_asio", True) else "Audio"
+                    detail = (
+                        "stream is active but recording did not advance for 2 seconds"
+                        if active else "stream became inactive before recording completed"
+                    )
+                    raise AudioDropoutError(
+                        f"{backend} {detail} ({job.position}/{len(main)} samples recorded)."
+                    )
             if progress is not None:
                 progress(position / len(main))
         if job.error is not None:
             raise job.error
         report_meter()
         return job.recorded, job.loop_recorded
+
+    def _exchange_native(self, main, loop, cancel, progress, meter, timestamp_jumps):
+        native = self.native
+        settings = self.settings
+        monitoring = settings["monitor_return_enabled"]
+        expected = settings["blocksize"] if self.native_asio else 0
+        native.idle_levels(0)
+        native.monitor(monitoring() if callable(monitoring) else monitoring)
+        returned, recorded = native.start(main, loop, settings)
+        previous = 0
+        last_frame = time.monotonic()
+        try:
+            while True:
+                done, position, self.actual_blocksize = native.poll()
+                if position > previous:
+                    if meter is not None:
+                        meter(*(float(np.max(np.abs(signal[previous:position])))
+                                if signal is not None else 0.0
+                                for signal in (main, returned, loop, recorded)))
+                    if progress is not None:
+                        progress(position / len(main))
+                    previous = position
+                    last_frame = time.monotonic()
+                if done:
+                    break
+                if cancel is not None and cancel():
+                    raise CaptureCancelled()
+                if not self.stream.active or time.monotonic() - last_frame > 2:
+                    raise AudioDropoutError(f"The stream stopped delivering samples ({position}/{len(main)} recorded).")
+                if callable(monitoring):
+                    native.monitor(monitoring())
+                time.sleep(0.025)
+        except BaseException:
+            native.cancel()
+            deadline = time.monotonic() + 0.25
+            while self.stream.active and time.monotonic() < deadline:
+                if native.poll()[0]:
+                    native.finish(expected)
+                    raise
+                time.sleep(0.005)
+            self._close_stream()
+            raise
+
+        guard = _CallbackTimingGuard(settings["sample_rate"])
+        for block in native.finish(expected):
+            try:
+                guard.check(block.frames, block)
+            except _CallbackTimestampJump as exc:
+                if timestamp_jumps is None:
+                    # The full buffer has already played in the native callback.
+                    exc.frames_played = position
+                    raise
+                timestamp_jumps.append(exc)
+        return returned, recorded
 
     def _probe(self, cancel):
         from scipy.signal import correlate
@@ -412,7 +734,7 @@ class AsioRecorder:
         lag = int(np.argmax(abs(corr))) - len(pilot) + 1
         if not 0 <= lag < rate // 2:
             raise _UnstableReference(
-                "The clean ASIO loopback was not detected. Check its channels and cable."
+                "The clean loopback was not detected. Check its channels and cable."
             )
         x = pilot[: 2 * rate]
         y = returned[lag : lag + len(x)]
@@ -426,55 +748,65 @@ class AsioRecorder:
             or np.count_nonzero(reference[3][band] > 0.98) < np.count_nonzero(band) // 2
         ):
             raise _UnstableReference(
-                "The ASIO loopback is not a reliable clean reference. Check routing and levels."
+                "The loopback is not a reliable clean reference. Check routing and levels."
             )
         return lag, reference
 
     def _stabilize(self, cancel):
-        # A short initially stable interval is insufficient: the reproduced FM9
-        # transition happened after ~14 s. This observation floor is paired with
-        # measured stability and per-capture verification, not treated as a guarantee.
-        stable = 0
-        previous = None
-        deadline = time.monotonic() + 75
+        # Compare against a fixed anchor across the whole observation window.
+        # Comparing adjacent probes can miss a small, cumulative delay change.
+        anchor = None
+        stable_since = None
+        timestamp_errors = 0
+        deadline = time.monotonic() + self._STABILIZATION_TIMEOUT
         while time.monotonic() < deadline:
             try:
                 lag, current = self._probe(cancel)
-            except _UnstableReference:
-                previous = None
-                stable = 0
+            except _CallbackTimestampJump as exc:
+                anchor = None
+                timestamp_errors += 1
+                if timestamp_errors == 3:
+                    raise _timestamp_failure(exc, "the pre-capture loopback probe") from exc
                 continue
-            if previous is not None:
-                old_lag, old = previous
+            except _UnstableReference:
+                anchor = None
+                continue
+            timestamp_errors = 0
+            now = time.monotonic()
+            delta = None
+            if anchor is not None:
                 try:
-                    residual = relative_delay(
-                        current, old, self.settings["sample_rate"]
-                    )
+                    delta = self._probe_delta(anchor, (lag, current))
                 except _UnstableReference:
-                    residual = None
-                stable = (
-                    stable + 1
-                    if residual is not None and abs(lag - old_lag + residual) <= 0.125
-                    else 0
-                )
-            previous = lag, current
-            if time.monotonic() - self.opened >= 20 and stable >= 3:
-                self.reference = previous
+                    pass
+            if delta is None or abs(delta) > 0.125:
+                anchor = lag, current
+                stable_since = now
+            elif now - stable_since >= self._STABILIZATION_WINDOW:
+                self.reference = lag, current
                 return
         raise AudioDeviceError(
-            "ASIO timing did not stabilize. Check the clean loopback and retry."
+            "Audio timing did not stabilize. Check the clean loopback and retry."
         )
+
+    def _probe_delta(self, baseline, probe):
+        old_lag, old = baseline
+        lag, current = probe
+        residual = relative_delay(current, old, self.settings["sample_rate"])
+        return None if residual is None else lag - old_lag + residual
 
     def _capture(self, **settings):
         main = settings["playback"]
         loop = settings["loopback_playback"]
         if main.ndim != 1 or not len(main):
-            raise AudioDeviceError("ASIO playback must be non-empty mono audio.")
-        verify_timing = getattr(self, "native_asio", True) and settings.get(
-            "verify_asio_timing", True
-        )
+            raise AudioDeviceError("Playback must be non-empty mono audio.")
+        from ._send_outputs import send_output_gains
+        send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
+                          loopback_channel=settings.get("loopback_output_channel"), peak=float(np.max(np.abs(main))))
+        verify_timing = loop is not None and settings.get("verify_asio_timing", True)
         if loop is not None:
-            if np.shape(loop) != np.shape(main):
+            loop = np.asarray(loop, dtype=np.float32)
+            if loop.shape != main.shape:
                 raise AudioDeviceError(
                     "Loopback playback must have the same shape as playback."
                 )
@@ -492,29 +824,65 @@ class AsioRecorder:
                 )
         self._open(settings)
         cancel = settings["cancel"]
-        if loop is not None and verify_timing:
+        if verify_timing:
             if self.reference is None or self.last_status:
                 self.last_status = None
                 self._stabilize(cancel)
             else:
-                lag, current = self._probe(cancel)
-                old_lag, old = self.reference
                 try:
-                    shift = relative_delay(current, old, settings["sample_rate"])
-                except _UnstableReference:
+                    shift = self._probe_delta(self.reference, self._probe(cancel))
+                except (_UnstableReference, _CallbackTimestampJump):
                     shift = None
-                if shift is None or abs(lag - old_lag + shift) > 0.125:
+                if shift is None or abs(shift) > 0.125:
                     self.reference = None
                     self._stabilize(cancel)
-        main, recorded = self._exchange(
+        exchange_args = (
             settings["playback"],
             loop,
             cancel,
             settings["progress"],
             settings.get("meter"),
         )
-        if loop is not None and verify_timing:
+        timestamp_jumps = []
+        exchange_options = (
+            {"timestamp_jumps": timestamp_jumps} if loop is not None else {}
+        )
+        try:
+            main, recorded = self._exchange(*exchange_args, **exchange_options)
+        except _CallbackTimestampJump as exc:
+            # Restart the silent lead-in once on the same stream. Once a marker
+            # or other signal has been sent, a retry would replay it into the DUT.
+            played = exc.frames_played
+            if np.any(main[:played]) or (loop is not None and np.any(loop[:played])):
+                raise _timestamp_failure(exc, "the recording") from exc
+            if verify_timing:
+                self.reference = None
+                self._stabilize(cancel)
+            if settings["progress"] is not None:
+                settings["progress"](0.0)
+            try:
+                main, recorded = self._exchange(*exchange_args, **exchange_options)
+            except _CallbackTimestampJump as retry_exc:
+                raise _timestamp_failure(retry_exc, "the recording after retry") from retry_exc
+        if timestamp_jumps:
+            _verify_timestamp_jumps(
+                loop, recorded, settings["sample_rate"], timestamp_jumps, cancel
+            )
+        if verify_timing:
             lag, reference = self.reference
+            try:
+                end_probe = self._probe(cancel)
+            except _CallbackTimestampJump:
+                try:
+                    end_probe = self._probe(cancel)
+                except _CallbackTimestampJump as exc:
+                    raise _timestamp_failure(exc, "the post-capture loopback probe") from exc
+            shift = self._probe_delta(self.reference, end_probe)
+            if shift is None or abs(shift) > 0.25:
+                raise AudioDeviceError(
+                    "Clean loopback timing changed by the end of the capture. "
+                    "This capture was not saved. Keep the stream open and retry."
+                )
             check_timing(
                 loop, recorded, settings["sample_rate"], lag, reference, cancel=cancel
             )

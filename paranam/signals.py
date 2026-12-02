@@ -24,7 +24,7 @@ def verify_assets():
     return records
 
 
-def install_signals(directory, include_tts=False, include_trunc=False):
+def install_signals(directory, include_tts=False, include_trunc=False, include_faverooo=False):
     verify_assets()
     signals = [
         ("standard.wav", "input_standard.wav"),
@@ -34,6 +34,8 @@ def install_signals(directory, include_tts=False, include_trunc=False):
         signals.append(("tts-input-v11.wav", "input_tts_v11.wav"))
     if include_trunc:
         signals.append(("input-trunc-with-validation.wav", "input_trunc.wav"))
+    if include_faverooo:
+        signals.append(("faverooo-input-with-validation.wav", "input_faverooo.wav"))
     for asset, target in signals:
         destination = Path(directory) / target
         source = asset_path(asset)
@@ -45,3 +47,29 @@ def install_signals(directory, include_tts=False, include_trunc=False):
             temporary = destination.with_suffix(".pending.wav")
             shutil.copy2(source, temporary)
             temporary.replace(destination)
+
+
+def prepare_faverooo_input(source, destination):
+    """Adapt the upstream stimulus to ParaNAM's existing 10s/9s split.
+
+    Preserve the original samples inside the
+    training region and use bundled standard audio for the held-out regions.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    audio, rate = sf.read(source, dtype="float64", always_2d=True)
+    if rate != 48000 or audio.shape[1] != 1 or not np.isfinite(audio).all():
+        raise ValueError("Faverooo input must be finite mono audio at 48 kHz")
+    if len(audio) < rate or np.max(np.abs(audio)) > 1.0 or not np.any(audio):
+        raise ValueError("Invalid or silent Faverooo stimulus")
+    with sf.SoundFile(asset_path("standard.wav")) as standard:
+        lead = standard.read(10 * rate, dtype="float64", always_2d=True)
+        standard.seek(len(standard) - 9 * rate)
+        tail = standard.read(9 * rate, dtype="float64", always_2d=True)
+    temporary = Path(destination).with_suffix(".pending.wav")
+    try:
+        sf.write(temporary, np.concatenate((lead, audio, tail)), rate, subtype="PCM_24")
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)

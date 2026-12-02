@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox
 
@@ -86,7 +87,22 @@ def test_project_delete_requires_confirmation_and_defaults_to_keep_files(
     assert len(Confirmation.dialogs) == 2
 
 
-def test_project_delete_explicit_opt_in_removes_directory(window, workspace, monkeypatch):
+def test_recent_project_stays_listed_when_access_is_denied(window, workspace, monkeypatch):
+    window.settings.setValue("recent", [str(workspace.directory)])
+
+    def read_denied(*args, **kwargs):
+        raise PermissionError("Access to Downloads denied")
+
+    monkeypatch.setattr(wizard, "read_json", read_denied)
+    window._refresh_recent()
+    assert window.recent.count() == 1
+    assert window.recent.item(0).data(Qt.ItemDataRole.UserRole) == str(workspace.directory)
+
+
+@pytest.mark.parametrize("manifest_state", ["present", "missing", "access_denied"])
+def test_project_delete_explicit_opt_in_removes_directory(
+    window, workspace, monkeypatch, manifest_state
+):
     window.settings.setValue("recent", [str(workspace.directory)])
     window._refresh_recent()
     window.recent.setCurrentRow(0)
@@ -129,9 +145,35 @@ def test_project_delete_explicit_opt_in_removes_directory(window, workspace, mon
 
     monkeypatch.setattr(wizard, "QMessageBox", Confirmation)
     monkeypatch.setattr(wizard, "QCheckBox", FakeCheckBox)
+    errors = []
+    monkeypatch.setattr(window, "notify_error", errors.append)
+    manifest = workspace.directory / "capture_project.json"
+    if manifest_state == "missing":
+        manifest.unlink()
+    if manifest_state == "access_denied":
+        real_lstat = Path.lstat
+
+        def check_access(path):
+            if path == manifest:
+                raise PermissionError("Access to Downloads denied")
+            return real_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", check_access)
+
     window.delete_selected_project()
-    assert not workspace.directory.exists()
-    assert not window.settings.value("recent", [])
+    if manifest_state == "present":
+        assert not errors
+        assert not workspace.directory.exists()
+        assert not window.settings.value("recent", [])
+    else:
+        assert workspace.directory.is_dir()
+        assert str(workspace.directory) in window.settings.value("recent", [])
+        expected = {
+            "missing": "capture_project.json is missing",
+            "access_denied": "Access to Downloads denied",
+        }
+        assert len(errors) == 1
+        assert expected[manifest_state] in errors[0]
 
 
 def test_model_dbu_fields_only_change_export_metadata(window, workspace):

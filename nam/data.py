@@ -408,6 +408,7 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
         require_input_pre_silence: _Optional[
             float
         ] = _DEFAULT_REQUIRE_INPUT_PRE_SILENCE,
+        require_unclipped_raw_output: bool = False,
     ):
         """
         :param x: The input signal. A 1D array.
@@ -471,6 +472,8 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
         if delay is not None and delay != 0:
             x, y = self._apply_delay(x, y, delay)
         x_scale = 10.0 ** (input_gain / 20.0)
+        if require_unclipped_raw_output and _torch.abs(y).max() >= 1.0:
+            raise ValueError(f"Output clipped before calibration compensation. Source is {y_path}")
         x = x * x_scale
         y = y * y_scale
         self._x_path = x_path

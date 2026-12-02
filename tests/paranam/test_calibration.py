@@ -64,29 +64,86 @@ def test_tone_send_and_return_share_capture_attenuation(qapp):
     dialog.measured(
         dict(valid=True, clipping=False, dbfs=-18.0, frequency=1000.0, level=-12.0)
     )
-    assert dialog.use_return.isEnabled()
-    dialog.apply_return()
+    assert dialog.use_input.isEnabled()
+    dialog.apply_selected_input()
     assert returns == [18.0]
     dialog.measured(
         dict(valid=True, clipping=True, dbfs=0.0, frequency=1000.0, level=-12.0)
     )
-    assert not dialog.use_return.isEnabled()
+    assert not dialog.use_input.isEnabled()
     assert "lower" in dialog.meter.text().lower()
     dialog.worker = None
     dialog.reject()
 
 
 def test_level_edit_supports_silence_and_rejects_amplification(qapp):
+    from PySide6.QtCore import QLocale
+    from PySide6.QtGui import QValidator
+
     edit = OutputLevelEdit()
+    edit.setLocale(QLocale("it_IT"))
     assert edit.level() == 0.0
-    edit.setText("-12,345")
+    assert edit.text() == "0,000 dBFS"
+    edit.set_level(-6.0001)
+    assert edit.text() == "-6,000 dBFS"
+    assert edit.level() == -6.0001
+    for text in ("-12,345 dBFS", "-12.345 dBFS"):
+        edit.lineEdit().setText(text)
+        edit.interpretText()
+        assert edit.level() == -12.345
+    edit.stepUp()
+    assert edit.text() == "-11,345 dBFS"
+    edit.stepDown()
     assert edit.level() == -12.345
-    edit.setText("-inf")
+    edit.lineEdit().setText("-inf")
+    edit.interpretText()
     assert edit.level() is None and gain_from_dbfs(edit.level()) == 0.0
     for invalid in ("1", "nan", "inf", "abc"):
-        edit.setText(invalid)
-        with pytest.raises(ValueError):
-            edit.level()
+        assert edit.validate(invalid, len(invalid))[0] != QValidator.State.Acceptable
+
+
+def test_capture_level_scales_send_and_preserves_last_voltage(window, workspace):
+    window._attach(workspace)
+    voltage = round(0.775 * 10 ** (15 / 20), 6)
+    window._apply_send_calibration(15, voltage)
+    window._apply_level_calibration(window.output_calibration, window.output_dbu, 6)
+    window.apply_instrument_calibration(3)
+    window._set_capture_level(-6.0)
+    window.capture_level.stepDown()
+    assert window.input_dbu.value() == 8.0
+    assert window.last_setup()["send_voltage_rms"] == pytest.approx(voltage * 10 ** (-7 / 20))
+    window.capture_level.stepUp()
+
+    assert window.input_calibration.isChecked()
+    assert window.input_dbu.value() == 9.0
+    assert window.output_dbu.value() == 6.0
+    assert window.instrument_dbu.value() == 3.0
+    setup = window.last_setup()
+    assert setup["send_voltage_reference"] == [0.0, voltage]
+    assert setup["send_voltage_rms"] == pytest.approx(voltage * 10 ** (-6 / 20))
+
+    # The original measurement remains available after a restart, even if muted.
+    window._set_capture_level(None)
+    assert window.last_setup()["send_voltage_rms"] == 0.0
+    window._send_voltage_reference = window._send_dbu_reference = None
+    window.restore_startup_setup()
+    window._set_capture_level(0.0)
+    assert window.input_calibration.isChecked()
+    assert window.input_dbu.value() == 15.0
+    assert window.last_setup()["send_voltage_rms"] == pytest.approx(voltage)
+
+
+def test_calibration_dialog_prefills_and_scales_the_last_measured_voltage(qapp):
+    dialog = LevelCalibrationDialog(DEVICE, 1, 2, 512, -6.0, send_voltage_reference=(0, 2.0))
+    assert dialog.volts.value() == pytest.approx(2.0 * 10 ** (-6 / 20), abs=5e-7)
+    dialog.level.set_level(-12.0)
+    dialog.update_tone()
+    assert dialog.volts.value() == pytest.approx(2.0 * 10 ** (-12 / 20), abs=5e-7)
+    dialog.apply_send()
+    dialog.level.set_level(0)
+    dialog.update_tone()
+    assert dialog.volts.value() == pytest.approx(2.0, abs=2e-6)
+    dialog.reject()
 
 
 def test_driver_controls_show_names_supported_buffers_and_defaults(window, monkeypatch):
@@ -136,37 +193,58 @@ def test_level_change_requires_new_plan_and_keeps_old_calibration_history(
         workspace.generate_plan()
 
 
-def test_calibration_tone_routes_only_selected_output_with_peak_amplitude(
-    qapp, monkeypatch
-):
+def test_calibration_tone_routes_only_selected_output_with_peak_amplitude(qapp, monkeypatch):
     import sounddevice as sd
 
+    monkeypatch.setattr(sd, "Stream", lambda **kwargs: pytest.fail("Must reuse stream"))
     worker = ToneWorker(DEVICE, 1, 2, 2048, 1000.0, -6.0)
     output = []
-
-    class Stream:
-        def __init__(self, **kwargs):
-            self.callback = kwargs["callback"]
-            assert kwargs["device"] == (3, 3)
-
-        def __enter__(self):
-            for _ in range(8):
-                block = np.zeros((2048, 2), np.float32)
-                self.callback(np.zeros_like(block), block, 2048, None, False)
-                output.append(block.copy())
-            worker.stopping.set()
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    monkeypatch.setattr(sd, "Stream", Stream)
-    worker.run()
+    for _ in range(8):
+        block = np.zeros((2048, 2), np.float32)
+        worker.process(np.zeros_like(block), block, len(block), False)
+        output.append(block.copy())
     samples = np.concatenate(output)
     assert not samples[:, 0].any()
     assert np.max(np.abs(samples[:, 1])) == pytest.approx(
         gain_from_dbfs(-6.0), abs=1e-6
     )
+    worker.stopping.set()
+    block = np.ones((2048, 2), np.float32)
+    worker.process(np.zeros_like(block), block, len(block), False)
+    assert worker.audio_stopped.is_set()
+    assert not block[-100:].any()
+
+
+def test_calibration_uses_recorder_and_waits_for_stop_ramp(qapp, monkeypatch):
+    import sounddevice as sd
+
+    monkeypatch.setattr(sd, "Stream", lambda **kwargs: pytest.fail("Must reuse stream"))
+    calls = []
+
+    class Recorder:
+        def set_calibration(self, tone):
+            calls.append(tone)
+            if tone is not None:
+                tone.stopping.set()
+                tone.audio_stopped.set()
+
+    worker = ToneWorker(DEVICE, 1, 2, 2048, 1000.0, -6.0, recorder=Recorder())
+    worker.run()
+    assert calls == [worker, None]
+
+
+
+def test_calibration_modal_blocks_capture_stream_reopen(window, monkeypatch):
+    window._audio_hold_key = None
+    monkeypatch.setattr(window, "isVisible", lambda: True)
+    monkeypatch.setattr(window.device, "currentData", lambda: DEVICE)
+    monkeypatch.setattr(window, "audio_settings",
+                        lambda: pytest.fail("Calibration owns the stream"))
+    window._calibrating = True
+    try:
+        window._sync_capture_audio_hold()
+    finally:
+        window._calibrating = False
 
 
 def test_asio_metadata_uses_driver_labels_and_buffer_granularity(monkeypatch):
@@ -214,3 +292,24 @@ def test_training_log_keeps_epoch_progress_visible(window, workspace):
     text = window.details.toPlainText()
     assert "Epoch 0: 50%" in text
     assert "\x1b" not in text and "\r" not in text
+
+
+def test_additional_returns_share_input_selector_and_single_apply_button(qapp):
+    dialog = LevelCalibrationDialog(DEVICE, 1, 2, 128, instrument_channel=4,
+        additional_inputs=[{"channel": 3, "name": "Return 2"}])
+    results = []
+    dialog.measurement_calibrated.connect(lambda *values: results.append(values))
+    dialog.volts.setValue(0.775)
+    dialog.apply_send()
+    for index, kind, channel, name in [(0, "return", 1, "Return 1"), (1, "return", 3, "Return 2"), (2, "instrument", 4, "instrument")]:
+        dialog.measure_input.setCurrentIndex(index)
+        assert not dialog.use_input.isEnabled()
+        assert dialog.use_input.text() == f"Apply {name} calibration"
+        dialog.direct.setChecked(True)
+        dialog.worker = SimpleNamespace(stopping=threading.Event())
+        dialog.measured(dict(valid=True, clipping=False, dbfs=-17.0, frequency=1000.0, level=0.0))
+        dialog.apply_selected_input()
+        assert results[-1] == (kind, channel, 17.0)
+        dialog.worker = None
+    assert not hasattr(dialog, "use_instrument") and not hasattr(dialog, "use_return")
+    dialog.reject()

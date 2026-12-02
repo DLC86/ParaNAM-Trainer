@@ -72,6 +72,10 @@ Create a project with **+ New project**, use **Open project…**, or double-clic
 recent project. Opening a project takes you directly to **Plan**. Projects are
 saved locally as you work, and file dialogs remember the last folder you opened.
 
+**Import dataset JSON…** creates a project from parametric captures rendered by
+another application, including circuit simulators. Producers can choose their own
+settings and filenames using the [capture-dataset v1 format](docs/capture-dataset.md).
+
 ![Projects — create, open and return to recent projects](docs/screenshots/projects.png)
 
 ### Settings — routing and level calibration

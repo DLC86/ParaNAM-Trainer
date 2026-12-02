@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from nam.capture.project import atomic_write_json
+from nam.capture.project import CAPTURE_AUDIO_OPTION_FIELDS, atomic_write_json
 
 
 def project_path(source, name):
@@ -65,6 +65,10 @@ def _project_updates(root, source, target, name):
         updated = rebase_paths(original, source, target)
         if path == project_file:
             updated["name"] = name
+            audio = updated.get("audio")
+            if isinstance(audio, dict):
+                for key in CAPTURE_AUDIO_OPTION_FIELDS | {"prewarm_enabled"}:
+                    audio.pop(key, None)
         if updated != original:
             yield path.relative_to(root), original, updated
 
