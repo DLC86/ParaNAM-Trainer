@@ -1,9 +1,9 @@
-name: ParaNAM 0.9.0 draft release
+name: ParaNAM 0.9.1 draft release
 on:
   push:
     branches: [main]
     paths:
-      - .github/workflows/release-v090-draft.yml
+      - .github/workflows/release-v091-draft.yml
       - paranam/**
       - pyproject.toml
       - nam/**
@@ -16,13 +16,13 @@ on:
   workflow_dispatch:
     inputs:
       replace_draft:
-        description: Replace verified assets in the existing 0.9.0 draft
+        description: Replace verified assets in the existing 0.9.1 draft
         type: boolean
         default: false
 permissions:
   contents: read
 concurrency:
-  group: paranam-v090-draft-release-${{ github.ref }}
+  group: paranam-v091-draft-release-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   targets:
@@ -157,7 +157,7 @@ jobs:
           pattern: ParaNAM-*
           path: installers
           merge-multiple: true
-      - name: Create 0.9.0 draft after exact-source tests and all native builds
+      - name: Create 0.9.1 draft after exact-source tests and all native builds
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -176,21 +176,21 @@ jobs:
           done
           test "$conclusion" = success
           packages=(
-            installers/ParaNAM-Trainer-0.9.0-Windows-x64-Setup.exe
-            installers/ParaNAM-Trainer-0.9.0-Linux-amd64.deb
-            installers/ParaNAM-Trainer-0.9.0-Linux-x86_64.tar.gz
-            installers/ParaNAM-Trainer-0.9.0-macOS-arm64.dmg
-            installers/ParaNAM-Trainer-0.9.0-macOS-x86_64.dmg
+            installers/ParaNAM-Trainer-0.9.1-Windows-x64-Setup.exe
+            installers/ParaNAM-Trainer-0.9.1-Linux-amd64.deb
+            installers/ParaNAM-Trainer-0.9.1-Linux-x86_64.tar.gz
+            installers/ParaNAM-Trainer-0.9.1-macOS-arm64.dmg
+            installers/ParaNAM-Trainer-0.9.1-macOS-x86_64.dmg
           )
           for package in "${packages[@]}"; do test -s "$package"; done
-          if gh release view v0.9.0 --json isDraft,targetCommitish > existing.json; then
+          if gh release view v0.9.1 --json isDraft,targetCommitish > existing.json; then
             jq -e '.isDraft' existing.json
-            gh release edit v0.9.0 --target "$GITHUB_SHA" --notes-file docs/release-0.9.0.md
-            gh release upload v0.9.0 "${packages[@]}" --clobber
+            gh release edit v0.9.1 --target "$GITHUB_SHA" --notes-file docs/release-0.9.1.md
+            gh release upload v0.9.1 "${packages[@]}" --clobber
           else
-            gh release create v0.9.0 "${packages[@]}" --target "$GITHUB_SHA" --draft --prerelease --title "ParaNAM Trainer 0.9.0" --notes-file docs/release-0.9.0.md
+            gh release create v0.9.1 "${packages[@]}" --target "$GITHUB_SHA" --draft --title "ParaNAM Trainer 0.9.1" --notes-file docs/release-0.9.1.md
           fi
-          gh release view v0.9.0 --json isDraft,targetCommitish,assets > verified.json
+          gh release view v0.9.1 --json isDraft,targetCommitish,assets > verified.json
           jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha and (.assets | length == 5)' verified.json
           for package in "${packages[@]}"; do
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
