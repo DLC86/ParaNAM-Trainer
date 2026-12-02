@@ -17,6 +17,7 @@ import tempfile
 
 from nam.models.parametric._spec import ParamSpec
 from nam.models.metadata import UserMetadata
+from nam.models.exportable import _compact_model_weights
 
 USER_FIELDS = (
     "modeled_by", "gear_make", "gear_model", "gear_type", "tone_type",
@@ -287,7 +288,10 @@ def write_model_file(source, destination, model):
     if destination.exists() and not destination.is_file():
         raise ValueError("Destination is not a regular file")
     # Preflight serialization/finite values before touching any file.
-    payload = json.dumps(model, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    payload = json.dumps(
+        _compact_model_weights(model, include_untagged=True),
+        ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+    )
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{destination.name}.editor.", suffix=".tmp",
         dir=destination.parent,

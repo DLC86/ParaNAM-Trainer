@@ -7,5 +7,6 @@
 - In a benchmark with one million sampled float32 weights, compact JSON shrank from 20.64 MB to 11.91 MB (42.3%). Actual savings depend on the model and its weights.
 - Float64 model weights, configuration, metadata, and higher precision values introduced by export hooks retain their precision.
 - Added bitwise round-trip, file-size, nested-model, dtype, and export-hook regression checks to CI.
+- The Model Editor also compacts long float32 weight decimals when using **Save** or **Save copy**, including imported NAM/PNAM files and nested models. Values with additional precision are preserved, as are metadata, configuration, and the original-file backup on overwrite.
 
-The optimization applies to newly exported files. Existing models remain compatible and are not rewritten automatically.
+Existing models remain compatible and are not rewritten automatically. To reduce an existing file, open it in the Model Editor and save it again, or use **Save copy** to keep the original file.

@@ -50,7 +50,9 @@ class _Float32Weights(list):
     """JSON-compatible weight list retaining the source array's float32 dtype."""
 
 
-def _compact_model_weights(value: _JsonDumpable) -> _JsonDumpable:
+def _compact_model_weights(
+    value: _JsonDumpable, *, include_untagged: bool = False
+) -> _JsonDumpable:
     """Copy model dictionaries with shorter, lossless float32 weight decimals.
 
     ``tolist()`` widens float32 weights to Python floats. Their default JSON
@@ -61,12 +63,21 @@ def _compact_model_weights(value: _JsonDumpable) -> _JsonDumpable:
     Only lists tagged by the float32 exporter are compacted. Float64 models,
     configuration and metadata retain full precision. Values changed by hooks
     that are no longer exactly representable in float32 also retain precision.
+
+    Imported JSON has no dtype tags. ``include_untagged`` opts in to compacting
+    its model weight lists too, still keeping every value that is not exactly
+    representable in float32 at its original precision.
     """
     if isinstance(value, dict):
         is_model = all(key in value for key in ("architecture", "config", "weights"))
         result = {}
         for key, item in value.items():
-            if is_model and key == "weights" and isinstance(item, _Float32Weights):
+            if (
+                is_model
+                and key == "weights"
+                and isinstance(item, list)
+                and (include_untagged or isinstance(item, _Float32Weights))
+            ):
                 with _np.errstate(over="ignore", invalid="ignore"):
                     weights32 = _np.asarray(item, dtype=_np.float32)
                 result[key] = [
@@ -84,10 +95,15 @@ def _compact_model_weights(value: _JsonDumpable) -> _JsonDumpable:
             elif key == "metadata":
                 result[key] = item
             else:
-                result[key] = _compact_model_weights(item)
+                result[key] = _compact_model_weights(
+                    item, include_untagged=include_untagged
+                )
         return result
     if isinstance(value, list):
-        return [_compact_model_weights(item) for item in value]
+        return [
+            _compact_model_weights(item, include_untagged=include_untagged)
+            for item in value
+        ]
     return value
 
 

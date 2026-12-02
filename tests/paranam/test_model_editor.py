@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+import numpy as np
 
 from nam.models.parametric._spec import ParamSpec
 from paranam.model_editor_core import (
@@ -266,3 +267,132 @@ def test_editor_rejects_bad_model_files_and_invalid_metadata(tmp_path):
     path.write_text(json.dumps(sample_pnam()), encoding="utf-8")
     with pytest.raises(ValueError, match="ValidationError|greater"):
         apply_model_edits(load_model_file(path), {"input_z": -1})
+
+
+@pytest.mark.parametrize("extension", [".nam", ".pnam"])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_editor_compacts_imported_float32_weights_on_save(
+    tmp_path, extension, overwrite
+):
+    weights = np.random.default_rng(42).standard_normal(4096).astype(np.float32)
+    document = (
+        sample_pnam()
+        if extension == ".pnam"
+        else {
+            "architecture": "WaveNet",
+            "config": {},
+            "metadata": {},
+        }
+    )
+    document["weights"] = weights.tolist()
+    document["config"]["head_scale"] = 1.2345678901234567
+    document["metadata"]["measurement"] = 0.12345678901234567
+    source = tmp_path / ("original" + extension)
+    original_bytes = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    source.write_bytes(original_bytes)
+    loaded = load_model_file(source)
+    original = copy.deepcopy(loaded)
+    destination = source if overwrite else tmp_path / ("compact" + extension)
+
+    write_model_file(source, destination, loaded)
+    payload = destination.read_bytes()
+    decoded = json.loads(payload)
+    assert len(payload) < 0.7 * len(original_bytes)
+    np.testing.assert_array_equal(
+        np.asarray(decoded["weights"], dtype=np.float32).view(np.uint32),
+        weights.view(np.uint32),
+    )
+    assert {k: v for k, v in decoded.items() if k != "weights"} == {
+        k: v for k, v in original.items() if k != "weights"
+    }
+    assert loaded == original
+    if overwrite:
+        assert source.with_suffix(extension + ".bak").read_bytes() == original_bytes
+    else:
+        assert source.read_bytes() == original_bytes
+    # A second save keeps the already compact decimals stable.
+    write_model_file(destination, destination, load_model_file(destination))
+    assert destination.read_bytes() == payload
+
+
+def test_editor_preserves_extra_precision_and_float32_edge_bits(tmp_path):
+    weights = np.array(
+        [
+            0,
+            0x80000000,
+            1,
+            0x80000001,
+            0x007FFFFF,
+            0x00800000,
+            0x7F7FFFFF,
+            0xFF7FFFFF,
+            0x3F800001,
+            0x3F7FFFFF,
+        ],
+        dtype=np.uint32,
+    ).view(np.float32)
+    extra_precision = [np.pi, 1e-100, 1e100]
+    document = {
+        "architecture": "WaveNet",
+        "config": {},
+        "metadata": {},
+        "weights": weights.tolist() + extra_precision,
+    }
+    source = tmp_path / "edges.nam"
+    source.write_text(json.dumps(document))
+    write_model_file(source, source, load_model_file(source))
+    saved = load_model_file(source)
+    np.testing.assert_array_equal(
+        np.asarray(saved["weights"][: len(weights)], dtype=np.float32).view(np.uint32),
+        weights.view(np.uint32),
+    )
+    assert saved["weights"][len(weights) :] == extra_precision
+
+
+@pytest.mark.parametrize("architecture", ["SlimmableContainer", "Sequential"])
+def test_editor_compacts_nested_models_without_touching_metadata(
+    tmp_path, architecture
+):
+    child = {
+        "architecture": "WaveNet",
+        "config": {},
+        "weights": [float(np.float32(0.1))],
+    }
+    document = {
+        "architecture": architecture,
+        "weights": [],
+        "config": (
+            {"submodels": [{"model": child}]}
+            if architecture == "SlimmableContainer"
+            else {"models": [child]}
+        ),
+        "metadata": {"reference": copy.deepcopy(child)},
+    }
+    source = tmp_path / "nested.nam"
+    source.write_text(json.dumps(document))
+    write_model_file(source, source, load_model_file(source))
+    saved = load_model_file(source)
+    saved_child = (
+        saved["config"]["submodels"][0]["model"]
+        if architecture == "SlimmableContainer"
+        else saved["config"]["models"][0]
+    )
+    assert saved_child["weights"] == [0.1]
+    assert saved["metadata"] == document["metadata"]
+
+
+@pytest.mark.parametrize("invalid_weight", [float("nan"), float("inf"), -float("inf")])
+def test_editor_weight_compaction_keeps_finite_preflight_atomic(
+    tmp_path, invalid_weight
+):
+    source = tmp_path / "valid.nam"
+    source.write_text('{"architecture":"WaveNet","config":{},"weights":[1]}')
+    original_bytes = source.read_bytes()
+    backup = source.with_suffix(".nam.bak")
+    backup.write_bytes(b"previous backup")
+    document = load_model_file(source)
+    document["weights"] = [float(np.float32(0.1)), invalid_weight]
+    with pytest.raises(ValueError, match="JSON compliant"):
+        write_model_file(source, source, document)
+    assert source.read_bytes() == original_bytes
+    assert backup.read_bytes() == b"previous backup"
