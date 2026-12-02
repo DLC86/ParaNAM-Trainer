@@ -60,6 +60,7 @@ class TestExportable(object):
         (
             (None, None),
             (metadata.UserMetadata(), None),
+            (metadata.UserMetadata(input_z=1_000_000.0), None),
             (
                 metadata.UserMetadata(
                     name="My Model",
@@ -174,7 +175,11 @@ class TestExportable(object):
             assert metadata_key in model_dict
             model_dict_metadata = model_dict[metadata_key]
             if user_metadata is not None:
-                assert_metadata(model_dict_metadata, user_metadata.model_dump())
+                expected_metadata = user_metadata.model_dump()
+                # Unspecified input impedance is intentionally omitted from exports.
+                if expected_metadata.get("input_z") is None:
+                    expected_metadata.pop("input_z", None)
+                assert_metadata(model_dict_metadata, expected_metadata)
             if other_metadata is not None:
                 assert training_key in model_dict_metadata
                 assert_metadata(model_dict_metadata, other_metadata)

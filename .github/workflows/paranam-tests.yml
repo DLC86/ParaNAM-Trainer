@@ -30,7 +30,13 @@ jobs:
       - name: Use verified Eigen GitHub mirror instead of overloaded GitLab
         run: git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
       - name: Validate switch schema and parametric model exports
-        run: python -m pytest tests/parametric/test_spec.py tests/parametric/test_export.py tests/capture/test_switch_controls.py -q -o addopts=
+        run: >-
+          python -m pytest
+          tests/test_nam/test_models/test_export_json.py
+          tests/test_nam/test_models/test_exportable.py
+          tests/test_nam/test_models/test_packed_wavenet.py
+          tests/parametric/test_spec.py tests/parametric/test_export.py
+          tests/capture/test_switch_controls.py -q -o addopts=
       - name: Verify parametric capture loss normalization
         run: >-
           python -m pytest -q -o addopts=

@@ -2,7 +2,6 @@
 Packed WaveNet public wrapper implementation.
 """
 
-import json as _json
 from collections.abc import Mapping as _Mapping
 from pathlib import Path as _Path
 from typing import Dict as _Dict
@@ -16,6 +15,7 @@ from .._abc import ImportsWeights as _ImportsWeights
 from .._constants import MODEL_VERSION as _MODEL_VERSION
 from ..base import BaseNet as _BaseNet
 from ..exportable import _cast_enums
+from ..exportable import _dump_model_json
 from ..metadata import UserMetadata as _UserMetadata
 from ._packed import PackedWaveNetSpec as _PackedWaveNetSpec
 from ._packed import build_packed_wavenet_config as _build_packed_wavenet_config
@@ -171,7 +171,7 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
 
         outdir = _Path(outdir)
         with open(_Path(outdir, f"{basename}{self.FILE_EXTENSION}"), "w") as fp:
-            _json.dump(container, fp, separators=(",", ":"))
+            container = _dump_model_json(container, fp)
         if include_snapshot:
             x, y = self._export_input_output()
             _np.save(_Path(outdir, "test_inputs.npy"), x)
