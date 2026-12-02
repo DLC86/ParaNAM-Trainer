@@ -68,9 +68,11 @@ The sidebar contains **Projects → Plan → Capture → Train → Queue → Com
 to edit the setup. When the capture plan changes, matching recordings are reused
 and other takes stay on disk outside the active plan.
 
-The screenshots below illustrate the workflow with a demonstration project
-and example audio-interface labels; some screenshots predate 0.9.0. The Queue chart uses illustrative history,
-not a model-quality or training-speed benchmark.
+All screenshots below were captured from the real **ParaNAM Trainer 0.9.0** Qt interface,
+using the same **Studio Amp Demo** project, dark theme and 1800 × 1440 window.
+Interface labels, calibration values and synthetic captures are demonstration data.
+The loaded model is an untrained demonstration export; the Queue history is illustrative,
+not a model-quality or training-speed benchmark. See the [screenshot capture notes](docs/screenshots/README.md).
 
 ### Projects
 
@@ -85,7 +87,7 @@ models and data required by queued jobs.
 another application, including circuit simulators. Producers can choose their own
 settings and filenames using the [capture-dataset v1 format](docs/capture-dataset.md).
 
-![Projects — create, open and return to recent projects](docs/screenshots/projects.png)
+![Projects — v0.9.0 project management, dataset import and Clear cache](docs/screenshots/projects.png)
 
 ### Settings — routing and level calibration
 
@@ -110,7 +112,9 @@ For simultaneous parametric captures, a missing secondary Return reference inher
 
 See the [level-calibration guide](docs/level_calibration.md) for the procedure.
 
-![Settings — audio routing, loopback, buffer and send/return/instrument calibration](docs/screenshots/settings.png)
+![Settings — v0.9.0 two sends, two returns, separate loopback and independent calibration](docs/screenshots/settings.png)
+
+*The demo routes DI and Mic to inputs 1 and 3, with separate timing loopback on input/output 2. Send 2 shows its calibrated −2 dB correction.*
 
 ### Plan — model type, input signal and controls
 
@@ -130,7 +134,14 @@ The capture plan supports Standard, Maximin, Orthogonal and Near-orthogonal LHS,
 
 Capture planning normally uses the Normal workflow. In Static mode, parametric planning and controls are hidden; add named captures and select the desired inputs on the next page.
 
-![Plan — Parametric/Static, bundled input signals, knobs, switches and capture planning](docs/screenshots/plan.png)
+![Plan — v0.9.0 Gain/Tone controls and Source switch mapped to simultaneous DI/Mic inputs](docs/screenshots/plan.png)
+
+<details>
+<summary>Faverooo CaptureStimulus and reproducible Sobol capture plan</summary>
+
+![Plan — bundled Faverooo CaptureStimulus, Sobol sampling, validation and seed 42](docs/screenshots/plan-sampling.png)
+
+</details>
 
 ### Capture — set the gear and record
 
@@ -145,7 +156,9 @@ Each recording is aligned independently. Recording integrity checks detect malfo
 Once every required capture is accepted, continue to **Train**.
 See [capture timing](docs/capture_timing_margin.md) and [ASIO capture timing](docs/asio_capture_timing.md).
 
-![Capture — control positions, ordered capture list and separate quality columns](docs/screenshots/capture.png)
+![Capture — v0.9.0 paired DI/Mic inputs in each physical take, with independent latency and peak columns](docs/screenshots/capture.png)
+
+*The synthetic demo contains 22 logical captures grouped into 11 simultaneous DI/Mic takes; its zero latency is fixture data, not a hardware measurement.*
 
 ### Train — metadata and training setup
 
@@ -189,7 +202,16 @@ Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0, c
 **Train · add to queue** creates a new independent training instance. It does not
 replace an earlier run. See the [0.9.0 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.0) for the current recipes and architecture details.
 
-![Train — epochs, device, expandable advanced settings and model metadata](docs/screenshots/train.png)
+![Train — v0.9.0 model metadata, CPU training and independent queue submission](docs/screenshots/train.png)
+
+<details>
+<summary>HyperWavenet A2 / Faverooo loss and experimental FiLMA2 recipe</summary>
+
+![Train — default HyperWavenet A2 recipe with Dual File-normalized ESR (Faverooo) and independent LR schedules](docs/screenshots/train-loss.png)
+
+![Train — experimental FiLMA2 Neural preset with Faverooo loss and per-1000-update schedules](docs/screenshots/train-film.png)
+
+</details>
 
 ### Queue — manage jobs, progress and exports
 
@@ -217,7 +239,14 @@ and the legend show that epoch's Validation and Train ESR values.
 **Export best PNAM/NAM** is available once a suitable checkpoint exists, including
 paused or stopped jobs. The button caption follows the selected job's model type.
 
-![Queue — independent jobs, Full/Lite ESR charts and training controls; illustrative history](docs/screenshots/queue.png)
+![Queue — v0.9.0 independent HyperWavenet/FiLMA2 jobs, Full/Lite ESR tabs and Retrain; illustrative history](docs/screenshots/queue.png)
+
+<details>
+<summary>Multiple-job selection and bulk controls</summary>
+
+![Queue — two selected jobs, bulk pause/resume/removal and block reordering; details hidden by the app](docs/screenshots/queue-bulk.png)
+
+</details>
 
 Pause takes effect at the next train/validation batch boundary. Resume restores
 the last complete checkpoint and restarts the incomplete epoch; it is tied to the
@@ -263,11 +292,15 @@ disconnecting/reconnecting the device or restarting the app. **Output mode** off
 and Normalized fall back to Raw when the required calibration or loudness data
 is unavailable.
 
-![Compare — Gear/Model switching, Full/Lite, output modes and parametric controls](docs/screenshots/compare.png)
+![Compare — v0.9.0 native-loaded Full/Lite demo, Gear/Model switching, calibrated output and matching Gain/Tone/Source controls](docs/screenshots/compare.png)
+
+*The same demonstration PNAM is loaded in Compare and Editor. Audio playback is stopped.*
 
 ### Editor — edit existing NAM and PNAM models
 
 Open or drag and drop a `.nam` or `.pnam` into **Editor** to edit gear metadata, input/output calibration and supported parametric control names, display order and defaults without retraining. Save in place or save a separate copy. Legacy HyperA2 models migrate to ParametricSlimmableContainer when saved; unsupported legacy fields remain read-only. Exports and Editor saves use compact JSON.
+
+![Editor — v0.9.0 metadata, calibration, control display order and DI/Mic switch defaults without retraining](docs/screenshots/editor.png)
 
 ## Use exported models
 
