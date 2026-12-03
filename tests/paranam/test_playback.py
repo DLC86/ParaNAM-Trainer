@@ -416,3 +416,31 @@ def test_compare_uses_plugin_weight_update_cadence_while_controls_move(tmp_path)
         np.testing.assert_allclose(early, scheduled, atol=3e-6, rtol=3e-5)
         assert abs(early[movement] - stationary[movement]) < 5e-5
         assert np.max(np.abs(early - stationary)) > 1e-4
+
+
+@pytest.mark.parametrize("lite", [False, True])
+def test_native_static_a2_matches_python_at_irregular_block_sizes(tmp_path, lite):
+    require_native()
+    from nam.models.parametric import bake
+
+    torch.set_num_threads(1)
+    torch.manual_seed(321)
+    model = HyperA2.init_from_config(dict(
+        sample_rate=48000,
+        params=[dict(name="Gain", type="continuous", min=0, max=10, default=5)],
+        hypernet=dict(hidden_sizes=[4], mode="full"),
+    )).eval()
+    size = "lite" if lite else "full"
+    fixed = bake(model.branch(size), [5.0]).eval()
+    fixed.export(tmp_path, basename="static")
+    x = np.random.default_rng(38).normal(0, 0.1, 997).astype(np.float32)
+    native = NativeModel(tmp_path / "static.nam", block_size=73)
+    try:
+        # Non-aligned blocks exercise the vector tails, too.
+        chunks = [x[:1], x[1:32], x[32:129], x[129:]]
+        actual = np.concatenate([native.process(chunk) for chunk in chunks])
+        with torch.no_grad():
+            expected = fixed(torch.from_numpy(x)).numpy()
+        np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-5)
+    finally:
+        native.close()

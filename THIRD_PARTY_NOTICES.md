@@ -52,7 +52,8 @@ TTS input v11.wav is bundled at the repository owner's request. Its exact origin
 bytes and SHA-256 are recorded in paranam/assets/manifest.json.
 
 The bundled native playback library uses the NAM Parametric Plugin DSP engine
-at commit 03b423f336dbfb4f86308e65445f468e2e00ad46, its pinned parametric NAM Core,
+at commit 573106c73df41953f12020a2522b74809b2432e4, its shared parametric NAM Core
+(7c7ad6e59e2bd6a94ecbc15486e0d6d14a87a873),
 AudioDSPTools and Eigen dependencies. Their license files are included in the
 application's licenses/playback-* folders. The library does not link JUCE; the
 desktop interface and audio streaming use Qt and PortAudio as before.
@@ -242,3 +243,35 @@ iPlug 2 includes the following 3rd party libraries (see each license info):
 ## Faverooo CaptureStimulus
 
 CaptureStimulus.wav from [ParametricNAM-Capture](https://github.com/Faverooo/ParametricNAM-Capture/tree/c162cfafa606ab008b8ca8f51977125741ee13a2), copyright (c) 2026 ParametricNAM contributors, MIT license. The bundled adaptation preserves the original stimulus and prepends/appends ParaNAM standard validation segments. The complete license is included in `paranam/assets/Faverooo-Capture-LICENSE.txt`; provenance and checksums are recorded in the asset manifest.
+
+
+## A2 SIMD kernel optimization
+
+Inspired by [nam-runtime-x86-turbo](https://github.com/MihirShrivastav/nam-runtime-x86-turbo),
+by Mihir Shrivastava. Adapted in the shared NAM Core fork to static and parametric
+A2 inference, with mutable weights and sample-wise smoothing. The original MIT
+notice is retained below and in the pinned core.
+
+```text
+MIT License
+
+Copyright (c) 2026 Mihir Shrivastava
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

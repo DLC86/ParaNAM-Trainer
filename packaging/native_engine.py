@@ -11,8 +11,11 @@ def build():
     def run(*args):
         subprocess.run([str(a) for a in args], cwd=ROOT, check=True)
 
+    run("git", "submodule", "sync", "--", "external/playback-runtime")
     run("git", "submodule", "update", "--init", "external/playback-runtime")
     runtime = ROOT / "external" / "playback-runtime"
+    # Existing worktrees may still have the former upstream core URL in git config.
+    run("git", "-C", runtime, "submodule", "sync", "--", "external/nam_core_parametric", "external/AudioDSPTools")
     run(
         "git",
         "-C",

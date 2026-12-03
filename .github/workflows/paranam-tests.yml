@@ -58,5 +58,20 @@ jobs:
             sleep 15
           done
           exit 1
+      - name: Verify stationary and moving A2 SIMD kernel parity
+        run: |
+          cmake --build build/playback --config Release --target compare_a2_simd_parity
+          ctest --test-dir build/playback -C Release --output-on-failure -R '^compare_a2_simd_parity tests/test_nam/test_data.py tests/parametric/test_dataset.py tests/parametric/test_a2_recipe.py tests/parametric/test_hyper_a2.py tests/parametric/test_hyper_a2_packed.py tests/parametric/test_film_a2.py -v -o addopts= --basetemp .test-temp
+
+
+      - name: Verify native Compare with SIMD disabled
+        env:
+          NAM_DISABLE_A2_TURBO: '1'
+        run: >-
+          python -m pytest -q -o addopts=
+          tests/paranam/test_playback.py::test_native_static_a2_matches_python_at_irregular_block_sizes
+          tests/paranam/test_playback.py::test_native_full_lite_multiple_switch_combinations_and_calibration
+          tests/paranam/test_playback.py::test_compare_uses_plugin_weight_update_cadence_while_controls_move
+          tests/parametric/test_film_a2.py::test_native_playback_matches_scaled_python_bake
       - run: python -m pytest tests/paranam tests/capture tests/test_nam/test_data.py tests/parametric/test_dataset.py tests/parametric/test_a2_recipe.py tests/parametric/test_hyper_a2.py tests/parametric/test_hyper_a2_packed.py tests/parametric/test_film_a2.py -v -o addopts= --basetemp .test-temp
 

@@ -24,6 +24,8 @@ The exact playback-runtime revision is pinned by the Git submodule
 with the application. Upstream commit history retains additional contributor
 attribution; this summary does not replace it.
 
+**[Mihir Shrivastava](https://github.com/MihirShrivastav)** — [nam-runtime-x86-turbo](https://github.com/MihirShrivastav/nam-runtime-x86-turbo) inspired the shared A2 SIMD inference kernels used in Compare. The original MIT notice is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Training loss and numerical libraries
 
 **[Faverooo](https://github.com/Faverooo)** — source of the Dual File-normalized
