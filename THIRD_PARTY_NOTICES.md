@@ -52,7 +52,7 @@ TTS input v11.wav is bundled at the repository owner's request. Its exact origin
 bytes and SHA-256 are recorded in paranam/assets/manifest.json.
 
 The bundled native playback library uses the NAM Parametric Plugin DSP engine
-at commit 573106c73df41953f12020a2522b74809b2432e4, its shared parametric NAM Core
+at commit 510d5989b07bae4ca9f68c972557786c51ff990a, its shared parametric NAM Core
 (7c7ad6e59e2bd6a94ecbc15486e0d6d14a87a873),
 AudioDSPTools and Eigen dependencies. Their license files are included in the
 application's licenses/playback-* folders. The library does not link JUCE; the

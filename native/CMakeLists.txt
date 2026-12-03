@@ -21,7 +21,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # Preserve the 100/100 ms single-network smoothing; accelerate only the
 # conditioned delta convolution using the 0.5.2 plugin's preallocated GEMM.
 execute_process(
-  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/apply-gemm-delta-kernel.py" "${CORE}"
+  COMMAND "${Python3_EXECUTABLE}" "${RUNTIME}/patches/apply-gemm-delta-kernel.py" "${CORE}"
   RESULT_VARIABLE GEMM_RESULT OUTPUT_VARIABLE GEMM_OUTPUT ERROR_VARIABLE GEMM_ERROR)
 if(NOT GEMM_RESULT EQUAL 0)
   message(FATAL_ERROR "Playback GEMM delta-kernel smoothing patch: ${GEMM_ERROR}")
