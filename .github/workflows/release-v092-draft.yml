@@ -48,21 +48,61 @@ jobs:
           jq '{id,name,tag_name,draft,target_commitish,html_url}' draft.json
   targets:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
+      reuse_previous: ${{ steps.select.outputs.reuse_previous }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Check release version
         run: |
           test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.2
           grep -Fx 'version = "0.9.2"' pyproject.toml
       - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, subprocess
           targets = json.load(open('packaging/targets.json'))
+          previous = '6cb502f9b936b562a70db5f48c7c6edafae254da'
+          required = {
+              'ParaNAM-linux': 15766167772,
+              'ParaNAM-macos-arm64': 15766751124,
+              'ParaNAM-macos-intel': 15766753741,
+          }
+          # Reuse only the three successful artifacts of the exact prior
+          # source tree; any application/dependency change triggers all builds.
+          unchanged = subprocess.run([
+              'git', 'diff', '--quiet', previous, os.environ['GITHUB_SHA'],
+              '--', '.', ':!.github/workflows/release-v092-draft.yml'
+          ]).returncode == 0
+          reuse = False
+          if unchanged:
+              try:
+                  result = json.loads(subprocess.check_output([
+                      'gh', 'api',
+                      f"repos/{os.environ['GH_REPO']}/actions/runs/47184643946/artifacts"
+                  ]))
+                  available = {
+                      a['name']: a['id'] for a in result['artifacts']
+                      if not a['expired']
+                      and a['workflow_run']['head_sha'] == previous
+                  }
+                  reuse = all(available.get(name) == id for name, id in required.items())
+              except (subprocess.CalledProcessError, KeyError, ValueError):
+                  print('Previous artifacts unavailable; rebuild all platforms.')
+          if reuse:
+              targets = [t for t in targets if t['id'] == 'windows']
+              print('Reusing the verified Linux and macOS installers from run 47184643946.')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('matrix=' + json.dumps(targets) + '\n')
+              output.write('reuse_previous=' + str(reuse).lower() + '\n')
           PY
   build:
     needs: targets
@@ -71,7 +111,9 @@ jobs:
       max-parallel: 4
       matrix:
         include: ${{ fromJSON(needs.targets.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
+    # windows-latest now selects VS 2026/MSVC 19.52, which crashed in code generation.
+    # Keep the existing dependency constraints key, but use the stable VS 2022 image.
+    runs-on: ${{ matrix.id == 'windows' && 'windows-2022' || matrix.os }}
     timeout-minutes: 90
     env:
       QT_QPA_PLATFORM: offscreen
@@ -178,7 +220,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   draft-release:
-    needs: [build, prepare-draft]
+    needs: [targets, build, prepare-draft]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
@@ -190,6 +232,15 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
+          pattern: ParaNAM-*
+          path: installers
+          merge-multiple: true
+      - name: Restore previously verified Linux and macOS installers
+        if: needs.targets.outputs.reuse_previous == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47184643946
           pattern: ParaNAM-*
           path: installers
           merge-multiple: true
