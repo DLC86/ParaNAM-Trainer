@@ -19,8 +19,19 @@ must also be on a ROCm GPU; validation/inference without gradients and all other
 backends use the original convolution.
 """
 
+from functools import partial as _partial
+
 import torch as _torch
 import torch.nn.functional as _F
+
+# PyTorch 2.2 (the macOS Intel bundle) exposes the older CUDA AMP API.
+# ROCm also uses the CUDA autocast API, independent of the operating system.
+if hasattr(_torch.amp, "custom_fwd"):
+    _custom_fwd = _partial(_torch.amp.custom_fwd, device_type="cuda")
+    _custom_bwd = _partial(_torch.amp.custom_bwd, device_type="cuda")
+else:
+    _custom_fwd = _torch.cuda.amp.custom_fwd
+    _custom_bwd = _torch.cuda.amp.custom_bwd
 
 _enabled = False
 
@@ -123,7 +134,7 @@ class _Conv1dFastBackward(_torch.autograd.Function):
     # Under mixed precision the backward runs with the forward's autocast state, so
     # the gradient convs and matmuls see consistent dtypes.
     @staticmethod
-    @_torch.amp.custom_fwd(device_type="cuda")
+    @_custom_fwd
     def forward(ctx, x, weight, bias, dilation: int):
         x = x.contiguous()
         ctx.save_for_backward(x, weight)
@@ -134,7 +145,7 @@ class _Conv1dFastBackward(_torch.autograd.Function):
         return _native_conv(x, weight, bias, dilation)
 
     @staticmethod
-    @_torch.amp.custom_bwd(device_type="cuda")
+    @_custom_bwd
     def backward(ctx, grad):
         x, weight = ctx.saved_tensors
         d = ctx.dilation
