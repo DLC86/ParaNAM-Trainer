@@ -14,9 +14,9 @@ spent ~440 of its ~490 ms in the backward pass. With this path it takes ~170 ms.
 The result is the same convolution (float32 rounding aside). Only stride 1, padding 0,
 groups 1 are rewritten -- the WaveNet case; anything else goes to `F.conv1d` unchanged.
 
-The path is off unless the trainer turns it on for the duration of `fit` (see
-`fast_conv_backward` in the learning config), so inference, export and validation never
-see it.
+The fast path is scoped to fitting on an AMD ROCm GPU. The actual input tensor
+must also be on a ROCm GPU; validation/inference without gradients and all other
+backends use the original convolution.
 """
 
 import torch as _torch
@@ -37,6 +37,39 @@ def set_enabled(enabled: bool) -> None:
 
 def is_enabled() -> bool:
     return _enabled
+
+
+def _is_amd_gpu(device) -> bool:
+    # ROCm intentionally exposes AMD GPUs via the torch.cuda API and "cuda"
+    # device type. A HIP build alone is insufficient if training uses the CPU.
+    return _torch.version.hip is not None and getattr(device, "type", None) == "cuda"
+
+
+def resolve_enabled(setting, compile_enabled: bool, device) -> bool:
+    """Resolve the opt-in, but never activate on a non-ROCm device."""
+    if setting != "auto" and not isinstance(setting, bool):
+        raise ValueError(
+            f'fast_conv_backward must be true, false or "auto"; got {setting!r}'
+        )
+    if not _is_amd_gpu(device):
+        return False
+    return not compile_enabled if setting == "auto" else setting
+
+
+def fit(trainer, learning_config, *args, **kwargs):
+    """Scope the AMD convolution path to the actual Lightning fit call."""
+    device = getattr(getattr(trainer, "strategy", None), "root_device", None)
+    enabled = resolve_enabled(
+        learning_config.get("fast_conv_backward", "auto"),
+        bool(learning_config.get("torch_compile", {}).get("enabled", False)),
+        device,
+    )
+    previous = is_enabled()
+    set_enabled(enabled)
+    try:
+        return trainer.fit(*args, **kwargs)
+    finally:
+        set_enabled(previous)
 
 
 def _native_conv(x, w, b, dilation: int):
@@ -134,6 +167,7 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     d = _single(dilation)
     if (
         _enabled
+        and _is_amd_gpu(input.device)
         and _torch.is_grad_enabled()
         and (input.requires_grad or weight.requires_grad)
         and input.dim() == 3
@@ -148,5 +182,5 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
 
 
 def conv1d_fast_backward(input, weight, bias, dilation: int):
-    """The rewritten op regardless of the switch (for tests and benchmarks)."""
+    """Direct test/benchmark helper; bypasses the production device guard."""
     return _Conv1dFastBackward.apply(input, weight, bias, dilation)

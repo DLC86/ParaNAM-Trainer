@@ -292,29 +292,10 @@ def _make_parametric_dataloader(dataset, loader_config: dict) -> _DataLoader:
     return _DataLoader(dataset, batch_sampler=batch_sampler, **loader_config)
 
 
-def _resolve_fast_conv_backward(setting, compile_enabled: bool) -> bool:
-    """
-    ``fast_conv_backward`` in learning.json: true, false or "auto" (the default).
-
-    "auto" turns it on for ROCm builds of PyTorch, where MIOpen's and the native weight
-    gradients of the small dilated convs dominate the step (~3x faster HyperA2 steps on an
-    RX 7600). It stays off on CUDA, where cuDNN has not been measured as slow, and when
-    `torch_compile` is on, which fuses the step its own way.
-    """
-    if setting == "auto":
-        return _torch.version.hip is not None and not compile_enabled
-    if isinstance(setting, bool):
-        return setting
-    raise ValueError(
-        f'fast_conv_backward must be true, false or "auto"; got {setting!r}'
-    )
-
-
 def _enable_training_fast_paths(
     net: _ParametricNet,
     dataloaders: _Sequence[_DataLoader],
     compile_config: dict,
-    fast_conv_backward="auto",
 ) -> None:
     """
     Turn on the HyperWaveNet step optimizations that are only valid during `fit`.
@@ -339,9 +320,6 @@ def _enable_training_fast_paths(
     compile_enabled = bool(compile_config.pop("enabled", False))
     net.set_compiled(compile_enabled, **compile_config)
     net.set_validate_params(False)
-    _fast_conv1d.set_enabled(
-        _resolve_fast_conv_backward(fast_conv_backward, compile_enabled)
-    )
 
 
 def _release_training_fast_paths(net: _ParametricNet) -> None:
@@ -349,7 +327,6 @@ def _release_training_fast_paths(net: _ParametricNet) -> None:
         net.set_uniform_batch_params(False)
     net.set_compiled(False)
     net.set_validate_params(True)
-    _fast_conv1d.set_enabled(False)
 
 
 def _get_parametric_net(model: _LightningModule) -> _ParametricNet:
@@ -1876,7 +1853,6 @@ def main(
         net,
         (train_dataloader, val_dataloader),
         learning_config.get("torch_compile", {}),
-        learning_config.get("fast_conv_backward", "auto"),
     )
     callbacks = _create_parametric_callbacks(
         learning_config, output_scale, user_metadata
@@ -1891,7 +1867,9 @@ def main(
     try:
         try:
             with _filter_warnings("ignore", category=_PossibleUserWarning):
-                trainer.fit(
+                _fast_conv1d.fit(
+                    trainer,
+                    learning_config,
                     model,
                     train_dataloader,
                     val_dataloader,

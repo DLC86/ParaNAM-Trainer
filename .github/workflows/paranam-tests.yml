@@ -37,6 +37,12 @@ jobs:
           tests/test_nam/test_models/test_packed_wavenet.py
           tests/parametric/test_spec.py tests/parametric/test_export.py
           tests/capture/test_switch_controls.py -q -o addopts=
+      - name: Verify AMD-only convolution dispatch and backward parity
+        run: >-
+          python -m pytest -q -o addopts=
+          tests/test_nam/test_models/test_fast_conv1d.py
+          tests/test_nam/test_train/test_full_packed.py
+          tests/parametric/test_hyper_a2_packed.py
       - name: Verify parametric capture loss normalization
         run: >-
           python -m pytest -q -o addopts=

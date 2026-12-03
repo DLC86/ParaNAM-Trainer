@@ -1116,41 +1116,6 @@ def test_fast_paths_follow_capture_grouped_batching():
     assert not net._uniform_batch_params
 
 
-@_pytest.mark.parametrize(
-    "setting,hip,compile_enabled,expected",
-    [
-        ("auto", "7.0", False, True),
-        ("auto", None, False, False),
-        ("auto", "7.0", True, False),
-        (True, None, True, True),
-        (False, "7.0", False, False),
-    ],
-)
-def test_fast_conv_backward_setting(monkeypatch, setting, hip, compile_enabled, expected):
-    from nam.models import _fast_conv1d
-    from nam.train.parametric import _resolve_fast_conv_backward
-
-    monkeypatch.setattr(_torch.version, "hip", hip)
-    assert _resolve_fast_conv_backward(setting, compile_enabled) is expected
-
-    net = _hyperwavenet_for_fast_paths()
-    loaders = (_capture_grouped_loader(), _capture_grouped_loader())
-    compile_config = {"enabled": True, "backend": "eager"} if compile_enabled else {}
-    _enable_training_fast_paths(net, loaders, compile_config, setting)
-    try:
-        assert _fast_conv1d.is_enabled() is expected
-    finally:
-        _release_training_fast_paths(net)
-    assert not _fast_conv1d.is_enabled()
-
-
-def test_fast_conv_backward_rejects_unknown_values():
-    from nam.train.parametric import _resolve_fast_conv_backward
-
-    with _pytest.raises(ValueError, match="fast_conv_backward"):
-        _resolve_fast_conv_backward("yes", False)
-
-
 def test_fast_paths_stay_off_when_a_loader_is_not_capture_grouped():
     net = _hyperwavenet_for_fast_paths()
 

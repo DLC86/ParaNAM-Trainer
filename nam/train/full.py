@@ -25,6 +25,7 @@ from nam.data import Split as _Split
 from nam.data import apply_joint_dataset_hooks as _apply_joint_dataset_hooks
 from nam.data import get_joint_dataset_hooks as _get_joint_dataset_hooks
 from nam.data import init_dataset as _init_dataset
+from nam.models import _fast_conv1d
 from nam.train import lightning_module as _lightning_module
 from nam.train import util as _util
 from nam.util import filter_warnings as _filter_warnings
@@ -250,7 +251,9 @@ def main(
 
     try:
         with _filter_warnings("ignore", category=_PossibleUserWarning):
-            trainer.fit(
+            _fast_conv1d.fit(
+                trainer,
+                learning_config,
                 model,
                 train_dataloader,
                 val_dataloader,

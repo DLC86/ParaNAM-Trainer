@@ -42,6 +42,7 @@ from nam.data import apply_joint_dataset_hooks as _apply_joint_dataset_hooks
 from nam.data import get_joint_dataset_hooks as _get_joint_dataset_hooks
 from nam.data import init_dataset as _init_dataset
 from nam.data import wav_to_tensor as _wav_to_tensor
+from nam.models import _fast_conv1d
 from nam.models.parametric import abbreviate_param_names as _abbreviate_param_names
 from nam.models.parametric import assemble_raw_params as _assemble_raw_params
 from nam.models.parametric import data_config_from_model as _data_config_from_model
@@ -907,7 +908,9 @@ def _train_single_member(
             **trainer_kwargs,
         )
         with _filter_warnings("ignore", category=_PossibleUserWarning):
-            trainer.fit(
+            _fast_conv1d.fit(
+                trainer,
+                learning_config,
                 model,
                 train_dataloader,
                 val_dataloader,

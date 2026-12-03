@@ -46,7 +46,7 @@ def test_joint_execution_matches_independent_outputs_gradients_and_state(mode):
             )
 
 
-def test_fast_conv_backward_matches_default_gradients():
+def test_fast_conv_backward_matches_default_gradients(monkeypatch):
     from nam.models import _fast_conv1d
 
     torch.manual_seed(0)
@@ -63,6 +63,8 @@ def test_fast_conv_backward_matches_default_gradients():
 
     expected = model.forward_sizes(x, params)
     expected.square().mean().backward()
+    # Exercise the custom operation on CPU for numerical comparison only.
+    monkeypatch.setattr(_fast_conv1d, "_is_amd_gpu", lambda device: True)
     _fast_conv1d.set_enabled(True)
     try:
         actual = fast.forward_sizes(x, params)

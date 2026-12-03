@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -6,7 +8,9 @@ from nam.models import _fast_conv1d
 
 
 @pytest.fixture
-def enabled():
+def enabled(monkeypatch):
+    # The mathematical test deliberately exercises the GPU path on CPU.
+    monkeypatch.setattr(_fast_conv1d, "_is_amd_gpu", lambda device: True)
     _fast_conv1d.set_enabled(True)
     yield
     _fast_conv1d.set_enabled(False)
@@ -74,3 +78,76 @@ def test_off_by_default_and_falls_back_on_unsupported_arguments(enabled, mocker)
     _fast_conv1d.set_enabled(False)
     _fast_conv1d.conv1d(x, w)
     assert spy.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "setting,hip,device,compile_enabled,expected",
+    [
+        ("auto", "7.0", "cuda", False, True),
+        ("auto", "7.0", "cuda", True, False),
+        (True, "7.0", "cuda", True, True),
+        (False, "7.0", "cuda", False, False),
+        ("auto", "7.0", "cpu", False, False),
+        (True, "7.0", "cpu", False, False),
+        (True, None, "cuda", False, False),
+        ("auto", None, "cuda", False, False),
+        (True, None, "mps", False, False),
+        (True, None, "cpu", False, False),
+    ],
+)
+def test_resolve_enabled(monkeypatch, setting, hip, device, compile_enabled, expected):
+    monkeypatch.setattr(torch.version, "hip", hip)
+    assert (
+        _fast_conv1d.resolve_enabled(setting, compile_enabled, torch.device(device))
+        is expected
+    )
+
+
+def test_invalid_setting(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None)
+    with pytest.raises(ValueError, match="fast_conv_backward"):
+        _fast_conv1d.resolve_enabled("yes", False, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("device,expected", [("cuda", True), ("cpu", False)])
+@pytest.mark.parametrize("fail", [False, True])
+def test_fit_scope(monkeypatch, device, expected, fail):
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    _fast_conv1d.set_enabled(False)
+    calls = []
+
+    def fit(*args, **kwargs):
+        assert _fast_conv1d.is_enabled() is expected
+        calls.append((args, kwargs))
+        if fail:
+            raise RuntimeError("interrupted fit")
+        return 42
+
+    trainer = SimpleNamespace(
+        strategy=SimpleNamespace(root_device=torch.device(device)), fit=fit
+    )
+    if fail:
+        with pytest.raises(RuntimeError, match="interrupted fit"):
+            _fast_conv1d.fit(trainer, {}, "model", "loader", ckpt_path="resume.ckpt")
+    else:
+        assert (
+            _fast_conv1d.fit(trainer, {}, "model", "loader", ckpt_path="resume.ckpt")
+            == 42
+        )
+    assert calls == [(("model", "loader"), {"ckpt_path": "resume.ckpt"})]
+    assert not _fast_conv1d.is_enabled()
+
+
+def test_cpu_fallback_even_if_forced_on(monkeypatch, mocker):
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    spy = mocker.spy(_fast_conv1d._Conv1dFastBackward, "apply")
+    x = torch.randn(1, 2, 50, requires_grad=True)
+    w = torch.randn(2, 2, 3, requires_grad=True)
+    _fast_conv1d.set_enabled(True)
+    try:
+        actual = _fast_conv1d.conv1d(x, w)
+        torch.testing.assert_close(actual, F.conv1d(x, w))
+        actual.sum().backward()
+        assert spy.call_count == 0
+    finally:
+        _fast_conv1d.set_enabled(False)

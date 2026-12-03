@@ -40,6 +40,7 @@ from ..data import get_joint_dataset_hooks as _get_joint_dataset_hooks
 from ..data import init_dataset as _init_dataset
 from ..data import wav_to_np as _wav_to_np
 from ..data import wav_to_tensor as _wav_to_tensor
+from ..models import _fast_conv1d
 from ..models.exportable import Exportable as _Exportable
 from ..models.losses import esr as _ESR
 from ..models.metadata import UserMetadata as _UserMetadata
@@ -1476,7 +1477,9 @@ def train(
     try:
         # Suppress the PossibleUserWarning about num_workers (Issue 345)
         with _filter_warnings("ignore", category=_PossibleUserWarning):
-            trainer.fit(model, train_dataloader, val_dataloader)
+            _fast_conv1d.fit(
+                trainer, learning_config, model, train_dataloader, val_dataloader
+            )
     except KeyboardInterrupt:
         print("\nTraining interrupted by user.")
     finally:

@@ -28,6 +28,7 @@ def train(data_config, model_config, learning, output, callback):
         get_joint_dataset_hooks,
     )
     from nam.train.lightning_module import LightningModule, PackedLightningModule
+    from nam.models import _fast_conv1d
     from nam.models.parametric._export import output_scale_from_datasets
     from .training import epoch_checkpoint
 
@@ -100,7 +101,9 @@ def train(data_config, model_config, learning, output, callback):
             default_root_dir=output,
             **learning["trainer"],
         )
-        trainer.fit(model, *loaders, **learning.get("trainer_fit_kwargs", {}))
+        _fast_conv1d.fit(
+            trainer, learning, model, *loaders, **learning.get("trainer_fit_kwargs", {})
+        )
         if best.best_model_path:
             model = module_class.load_from_checkpoint(
                 best.best_model_path, **module_class.parse_config(model_config)
