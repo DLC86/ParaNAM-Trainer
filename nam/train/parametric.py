@@ -30,6 +30,7 @@ from nam.data import Split as _Split
 from nam.data import apply_joint_dataset_hooks as _apply_joint_dataset_hooks
 from nam.data import get_joint_dataset_hooks as _get_joint_dataset_hooks
 from nam.data import init_dataset as _init_dataset
+from nam.models import _fast_conv1d
 from nam.models.losses import segment_esr as _segment_esr
 from nam.models.losses import dual_file_esr as _dual_file_esr, dual_file_energies as _dual_file_energies, dual_file_esr_settings as _dual_file_esr_settings
 from nam.models.losses import DUAL_FILE_ESR_MODES as _DUAL_FILE_ESR_MODES
@@ -291,10 +292,29 @@ def _make_parametric_dataloader(dataset, loader_config: dict) -> _DataLoader:
     return _DataLoader(dataset, batch_sampler=batch_sampler, **loader_config)
 
 
+def _resolve_fast_conv_backward(setting, compile_enabled: bool) -> bool:
+    """
+    ``fast_conv_backward`` in learning.json: true, false or "auto" (the default).
+
+    "auto" turns it on for ROCm builds of PyTorch, where MIOpen's and the native weight
+    gradients of the small dilated convs dominate the step (~3x faster HyperA2 steps on an
+    RX 7600). It stays off on CUDA, where cuDNN has not been measured as slow, and when
+    `torch_compile` is on, which fuses the step its own way.
+    """
+    if setting == "auto":
+        return _torch.version.hip is not None and not compile_enabled
+    if isinstance(setting, bool):
+        return setting
+    raise ValueError(
+        f'fast_conv_backward must be true, false or "auto"; got {setting!r}'
+    )
+
+
 def _enable_training_fast_paths(
     net: _ParametricNet,
     dataloaders: _Sequence[_DataLoader],
     compile_config: dict,
+    fast_conv_backward="auto",
 ) -> None:
     """
     Turn on the HyperWaveNet step optimizations that are only valid during `fit`.
@@ -316,8 +336,12 @@ def _enable_training_fast_paths(
             )
         )
     compile_config = dict(compile_config)
-    net.set_compiled(bool(compile_config.pop("enabled", False)), **compile_config)
+    compile_enabled = bool(compile_config.pop("enabled", False))
+    net.set_compiled(compile_enabled, **compile_config)
     net.set_validate_params(False)
+    _fast_conv1d.set_enabled(
+        _resolve_fast_conv_backward(fast_conv_backward, compile_enabled)
+    )
 
 
 def _release_training_fast_paths(net: _ParametricNet) -> None:
@@ -325,6 +349,7 @@ def _release_training_fast_paths(net: _ParametricNet) -> None:
         net.set_uniform_batch_params(False)
     net.set_compiled(False)
     net.set_validate_params(True)
+    _fast_conv1d.set_enabled(False)
 
 
 def _get_parametric_net(model: _LightningModule) -> _ParametricNet:
@@ -1851,6 +1876,7 @@ def main(
         net,
         (train_dataloader, val_dataloader),
         learning_config.get("torch_compile", {}),
+        learning_config.get("fast_conv_backward", "auto"),
     )
     callbacks = _create_parametric_callbacks(
         learning_config, output_scale, user_metadata

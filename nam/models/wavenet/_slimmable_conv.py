@@ -12,6 +12,7 @@ import numpy as _np
 import torch as _torch
 import torch.nn as _nn
 
+from .. import _fast_conv1d
 from . import _conv
 from ._slimmable import Slimmable as _Slimmable
 
@@ -175,7 +176,7 @@ class SlimmableConv1dBase(_conv.Conv1d, _Slimmable):
             if self._slimming_value is None
             else self._get_adjusted_weight_and_bias()
         )
-        return _nn.functional.conv1d(
+        return _fast_conv1d.conv1d(
             input, w, b, self.stride, self.padding, self.dilation, self.groups
         )
 
