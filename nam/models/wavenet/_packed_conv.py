@@ -8,6 +8,7 @@ from typing import Tuple as _Tuple
 import torch as _torch
 import torch.nn as _nn
 
+from .. import _fast_conv1d
 from . import _conv
 
 _Segment = _Tuple[int, int]
@@ -88,7 +89,7 @@ class PackedConv1dBase(_conv.Conv1d):
         )
 
     def forward(self, input: _torch.Tensor) -> _torch.Tensor:
-        return _nn.functional.conv1d(
+        return _fast_conv1d.conv1d(
             input,
             self.weight * self._weight_mask,
             self.bias,

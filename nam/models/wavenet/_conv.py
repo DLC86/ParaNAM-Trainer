@@ -8,6 +8,7 @@ from typing import Sequence as _Sequence
 import torch as _torch
 import torch.nn as _nn
 
+from .. import _fast_conv1d
 from .._abc import ImportsWeights as _ImportsWeights
 
 
@@ -15,6 +16,13 @@ class Conv1d(_nn.Conv1d, _ImportsWeights):
     """
     Adds in NAM functionality to export and import weights.
     """
+
+    def _conv_forward(self, input, weight, bias):
+        if self.padding_mode != "zeros":
+            return super()._conv_forward(input, weight, bias)
+        return _fast_conv1d.conv1d(
+            input, weight, bias, self.stride, self.padding, self.dilation, self.groups
+        )
 
     def export_weights(self) -> _torch.Tensor:
         tensors = []
