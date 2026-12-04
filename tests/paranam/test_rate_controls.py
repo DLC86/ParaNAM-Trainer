@@ -175,6 +175,56 @@ def test_independent_presets_preview_and_edits_are_saved(window, workspace):
     assert window.advanced_fields["lr_decay"].isEnabled()
 
 
+def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(window, qapp, workspace):
+    from PySide6.QtCore import QPoint
+    from paranam.recipes import LR_DECAY_FACTORS, training_preset
+
+    ready_audio(workspace)
+    workspace.preferences["advanced_parametric"] = training_preset("HyperA2")
+    window._attach(workspace)
+    fields = window.advanced_fields
+    fields["hypernetwork_rate_preset"].setCurrentIndex(
+        fields["hypernetwork_rate_preset"].findData("fixed_1000")
+    )
+    window.pages.setCurrentIndex(3)
+    window.advanced_toggle.setChecked(True)
+    window.resize(1222, 1098)
+    window.show()
+    qapp.processEvents()
+
+    def x(key):
+        return fields[key].mapTo(window.advanced_panel, QPoint()).x()
+
+    assert x("learning_rate") == x("lr_decay") == x("hypernetwork_lr_decay")
+    assert x("lr_decay_factor") == x("hypernetwork_lr_decay_factor")
+    assert x("rate_preset") == x("hypernetwork_rate_preset")
+    assert x("lr_decay") < x("lr_decay_factor") < x("rate_preset")
+    for key, factor in (("lr_decay", 0.5), ("hypernetwork_lr_decay", 2)):
+        selector = fields[key + "_factor"]
+        assert [selector.itemData(i) for i in range(selector.count())] == list(LR_DECAY_FACTORS)
+        assert selector.currentData() == 1
+        assert fields[key].suffix() == ""
+        selector.setCurrentIndex(selector.findData(factor))
+    assert fields["lr_decay"].value() == 0.994
+    assert fields["lr_decay"].suffix() == "⁰·⁵"
+    assert fields["hypernetwork_lr_decay"].suffix() == "²"
+    saved = Workspace(workspace.directory)
+    options = saved.training_options()
+    assert options["lr_decay_factor"] == 0.5
+    assert options["hypernetwork_lr_decay_factor"] == 2
+    spec = read_json(training.make_job(saved) / "spec.json")
+    schedule = spec["model"]["lr_scheduler"]["kwargs"]
+    assert schedule == {
+        "audio": {"interval": "step", "step_size": 62, "gamma": 0.994**0.5},
+        "hypernetwork": {"interval": "step", "step_size": 1000, "gamma": 0.998496613**2},
+    }
+    assert "0.996995486" in window.rate_preview.text()
+    window.reset_advanced_options()
+    assert fields["lr_decay_factor"].currentData() == 1
+    assert fields["hypernetwork_lr_decay_factor"].currentData() == 1
+    assert fields["lr_decay"].suffix() == ""
+
+
 @pytest.mark.parametrize("old_presets", [False, True])
 @pytest.mark.parametrize("zeroed_progress", [False, True])
 def test_real_training_restores_two_lightning_scheduler_states(

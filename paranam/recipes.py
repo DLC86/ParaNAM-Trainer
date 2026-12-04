@@ -10,6 +10,7 @@ PRESET_SOURCE = "https://github.com/phillipmself/neural-amp-modeler-parametric/t
 
 FILM_PRESETS = {"FiLMA2 Neural": "neural", "FiLMA2 Linear": "linear"}
 DEFAULT_HYPERNETWORK_RANK = 2
+LR_DECAY_FACTORS = (0.1, 0.125, 0.25, 0.5, 1, 2, 4, 8, 10)
 
 DATASET_RATE_PRESETS = ("a2_dataset", "a2_dataset_sqrt")
 CONTROL_RATE_PRESETS = ("a2_updates", "a2_controls", "a2_slow")
@@ -33,6 +34,17 @@ def rate_cadence_multiplier(project, preset):
         return 1
     factor = control_cadence_multiplier(project)
     return factor / math.sqrt(2) if preset == "a2_slow" else factor
+
+
+def effective_lr_decay(options, *, hypernetwork=False):
+    key = "hypernetwork_lr_decay" if hypernetwork else "lr_decay"
+    base = options.get(key, options["lr_decay"])
+    factor = options.get(key + "_factor", 1)
+    if not math.isfinite(base) or not 0 <= base <= 1:
+        raise ValueError(f"{'Hypernetwork LR Decay' if hypernetwork else 'LR Decay'} must be between 0 and 1")
+    if isinstance(factor, bool) or factor not in LR_DECAY_FACTORS:
+        raise ValueError("Choose a listed LR decay speed factor")
+    return base ** factor
 
 
 def normalize_training_architecture(options):
@@ -251,7 +263,7 @@ def workspace_update_schedule(workspace):
         workspace.preferences["epochs"],
         options["learning_rate"],
         options["hypernetwork_learning_rate"],
-        options["lr_decay"],
+        effective_lr_decay(options),
         cadence_multiplier=rate_cadence_multiplier(project, options["rate_preset"]),
         normalization=(
             options["rate_preset"]
@@ -274,11 +286,7 @@ def rate_group_schedule(
     if follow:
         preset = options["rate_preset"]
     rate = options["hypernetwork_learning_rate" if hypernetwork else "learning_rate"]
-    gamma = (
-        options.get("hypernetwork_lr_decay", options["lr_decay"])
-        if hypernetwork and not follow
-        else options["lr_decay"]
-    )
+    gamma = effective_lr_decay(options, hypernetwork=hypernetwork and not follow)
     if preset == "manual":
         return dict(
             preset=preset,

@@ -23,6 +23,7 @@ from nam.models.losses import (
     rms_level_loss_settings,
     waveform_loss_settings,
 )
+from .recipes import effective_lr_decay
 from .workspace import Workspace, read_json
 
 TERMINAL = {"completed", "paused", "stopped", "failed", "needs_captures"}
@@ -309,7 +310,7 @@ def job_can_resume(workspace, job):
             and model.get("optimizer", {}).get("weight_decay")
             == options["weight_decay"]
             and model.get("lr_scheduler", {}).get("kwargs", {}).get("gamma")
-            == options["lr_decay"]
+            == effective_lr_decay(options)
             and model.get("loss", {}).get("mrstft_weight")
             == (options["mrstft_weight"] if options["fit_mrstft"] else None)
             and all(
@@ -453,9 +454,8 @@ def make_job(workspace, resume=False, job_directory=None):
             "fixed_1000",
         ):
             raise ValueError("Choose a listed hypernetwork learning-rate preset")
-        hyper_decay = options.get("hypernetwork_lr_decay", options["lr_decay"])
-        if not math.isfinite(hyper_decay) or not 0 <= hyper_decay <= 1:
-            raise ValueError("Hypernetwork LR Decay must be between 0 and 1")
+        audio_decay = effective_lr_decay(options)
+        effective_lr_decay(options, hypernetwork=True)
         if not math.isfinite(options["learning_rate"]) or options["learning_rate"] <= 0:
             raise ValueError("Learning rate must be finite and positive")
         if options["gradient_clipping"] and (
@@ -587,7 +587,7 @@ def make_job(workspace, resume=False, job_directory=None):
             lr=options["learning_rate"],
             weight_decay=options["weight_decay"],
         )
-        model["lr_scheduler"]["kwargs"]["gamma"] = options["lr_decay"]
+        model["lr_scheduler"]["kwargs"]["gamma"] = audio_decay
         model["check_nonfinite_gradients"] = options["check_nonfinite_gradients"]
         model["loss"]["mrstft_weight"] = (
             options["mrstft_weight"] if options["fit_mrstft"] else None
@@ -644,7 +644,7 @@ def make_job(workspace, resume=False, job_directory=None):
                 prefs["epochs"],
                 options["learning_rate"],
                 options["hypernetwork_learning_rate"],
-                options["lr_decay"],
+                audio_decay,
                 cadence_multiplier=rate_cadence_multiplier(
                     workspace.project, options["rate_preset"]
                 ),

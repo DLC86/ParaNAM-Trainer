@@ -1366,6 +1366,9 @@ class Workspace:
         data["settings"]["batch_size"] = self.training_batch_size()
         if include_advanced:
             options = self.training_options()
+            for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
+                if options.get(key, 1) == 1:
+                    options.pop(key, None)
             data["settings"]["advanced_training"] = options
             if not options["synthetic_mute_reference_rms"]:
                 options.pop("synthetic_mute_reference_rms", None)
@@ -1426,6 +1429,7 @@ class Workspace:
                     "hypernetwork_rate_preset", None
                 )
                 data["settings"]["advanced_training"].pop("hypernetwork_lr_decay", None)
+                data["settings"]["advanced_training"].pop("hypernetwork_lr_decay_factor", None)
             if data["settings"]["advanced_training"].get("cudnn_benchmark", True):
                 data["settings"]["advanced_training"].pop("cudnn_benchmark", None)
             if not data["settings"]["advanced_training"].get(

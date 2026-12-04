@@ -1529,6 +1529,8 @@ class WizardWindow(
             )
         self.advanced_fields["rate_preset"] = rate_preset
         self.advanced_fields["hypernetwork_rate_preset"] = hyper_rate_preset
+        from .recipes import LR_DECAY_FACTORS
+
         for value_key, selector in (
             ("lr_decay", rate_preset),
             ("hypernetwork_lr_decay", hyper_rate_preset),
@@ -1545,8 +1547,24 @@ class WizardWindow(
             pair.setStyleSheet("QWidget#rateCadenceRow { background: transparent; }")
             pair_layout = QHBoxLayout(pair)
             pair_layout.setContentsMargins(0, 0, 0, 0)
+            pair_layout.setSpacing(10)
+            factor = QComboBox()
+            factor.setFixedWidth(96)
+            factor.setToolTip(
+                "Decay speed. The learning-rate multiplier is the decay value raised to this power."
+            )
+            for speed in LR_DECAY_FACTORS:
+                factor.addItem(f"x{speed:g}", speed)
+            factor.setCurrentIndex(factor.findData(1))
+            self.advanced_fields[value_key + "_factor"] = factor
+            factor.currentIndexChanged.connect(
+                lambda _index, key=value_key: self._update_decay_exponent(key)
+            )
+            factor.currentIndexChanged.connect(self.save_training_numeric_preferences)
             pair_layout.addWidget(value)
+            pair_layout.addWidget(factor)
             pair_layout.addWidget(selector)
+            pair_layout.addStretch(1)
             advanced_form.insertRow(row_index, caption, pair)
             if value_key == "hypernetwork_lr_decay":
                 self.hypernetwork_rate_row = pair
@@ -1845,6 +1863,11 @@ class WizardWindow(
         benchmark.setEnabled(not enabled)
         self.save_preferences()
 
+    def _update_decay_exponent(self, key):
+        speed = self.advanced_fields[key + "_factor"].currentData()
+        exponent = f"{speed:g}".translate(str.maketrans("0123456789.", "⁰¹²³⁴⁵⁶⁷⁸⁹·"))
+        self.advanced_fields[key].setSuffix("" if speed == 1 else exponent)
+
     def load_advanced_options(self, kind=None):
         from .cadences import editable_cadences
 
@@ -1854,12 +1877,15 @@ class WizardWindow(
         for key, field in self.advanced_fields.items():
             field.blockSignals(True)
             if isinstance(field, QComboBox):
-                field.setCurrentIndex(max(0, field.findData(options[key])))
+                value = options.get(key, 1) if key.endswith("_decay_factor") else options[key]
+                field.setCurrentIndex(max(0, field.findData(value)))
             elif isinstance(field, QCheckBox):
                 field.setChecked(options[key])
             else:
                 field.setValue(options[key])
             field.blockSignals(False)
+        for key in ("lr_decay", "hypernetwork_lr_decay"):
+            self._update_decay_exponent(key)
         self.advanced_fields["mrstft_weight"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["gradient_clip_val"].setEnabled(
             options["gradient_clipping"]
@@ -1997,7 +2023,7 @@ class WizardWindow(
                         else ""
                     )
                     descriptions.append(
-                        f"{name.title()}: {preset_name}; multiply LR by {schedule['gamma']:g} every {schedule['step_size']:.8g} {unit}. Initial LR {schedule['initial_learning_rate']:.3e}; final LR {schedule['final_learning_rate']:.3e} after {self.workspace.preferences['epochs']} epochs.{accounting}"
+                        f"{name.title()}: {preset_name}; multiply LR by {schedule['gamma']:.9g} every {schedule['step_size']:.8g} {unit}. Initial LR {schedule['initial_learning_rate']:.3e}; final LR {schedule['final_learning_rate']:.3e} after {self.workspace.preferences['epochs']} epochs.{accounting}"
                     )
                 self.rate_preview.setText(
                     "Independent LR schedules.\n" + "\n".join(descriptions)
@@ -2007,6 +2033,12 @@ class WizardWindow(
             return
         self.rate_preview.setVisible(matched)
         if not matched:
+            if self.advanced_fields["lr_decay_factor"].currentData() != 1:
+                from .recipes import effective_lr_decay
+
+                gamma = effective_lr_decay(self.workspace.training_options())
+                self.rate_preview.setText(f"Effective LR multiplier per epoch: {gamma:.9g}")
+                self.rate_preview.setVisible(True)
             return
         try:
             from .recipes import workspace_update_schedule
@@ -2024,7 +2056,7 @@ class WizardWindow(
                 f"This plan: {schedule['steps_per_epoch']} updates/epoch, {schedule['training_seconds']:.1f} s of training audio.\n"
                 f"Cadence multiplier: {schedule['cadence_multiplier']:g}× "
                 f"({formula}). "
-                f"Multiply LR by {schedule['reference_gamma']:g} every {schedule['decay_steps']:.8g} optimizer updates on average; average equivalent per epoch: {schedule['gamma_epoch']:.6g}. "
+                f"Multiply LR by {schedule['reference_gamma']:.9g} every {schedule['decay_steps']:.8g} optimizer updates on average; average equivalent per epoch: {schedule['gamma_epoch']:.6g}. "
                 f"After {self.workspace.preferences['epochs']} epochs: LR {schedule['final_learning_rate']:.3e}, "
                 f"hypernetwork LR {schedule['final_hypernetwork_learning_rate']:.3e} "
                 f"({schedule['reductions']} LR reductions; {schedule['equivalent_a2_epochs']:.1f} reference A2 epochs of updates). "

@@ -35,10 +35,11 @@ def editable_cadences(workspace, options, schedules=None):
         )
         gamma = options.get(gamma_key, options["lr_decay"])
         if preset == "follow":
-            result[preset_key], result[gamma_key] = (
-                result["rate_preset"],
-                result["lr_decay"],
-            )
+            result[preset_key] = result["rate_preset"]
+            result[gamma_key] = result["lr_decay"]
+            result.pop(gamma_key + "_factor", None)
+            if "lr_decay_factor" in result:
+                result[gamma_key + "_factor"] = result["lr_decay_factor"]
             continue
         if preset in ("manual", "a2_updates", "fixed_1000"):
             continue
@@ -84,15 +85,18 @@ def preserve_unchanged_cadences(workspace, old_options, entered, precision=9):
         ("rate_preset", "lr_decay"),
         ("hypernetwork_rate_preset", "hypernetwork_lr_decay"),
     ):
-        if (
-            preset == "hypernetwork_rate_preset"
-            and old_options[preset] == "follow"
-            and (
+        factor = gamma + "_factor"
+        if result.get(factor, 1) == 1:
+            result.pop(factor, None)
+        if preset == "hypernetwork_rate_preset" and old_options[preset] == "follow":
+            if (
                 result["rate_preset"] != old_options["rate_preset"]
                 or result["lr_decay"] != old_options["lr_decay"]
-            )
-        ):
-            continue
+                or result.get("lr_decay_factor", 1) != old_options.get("lr_decay_factor", 1)
+                or entered.get(factor, 1) != view.get(factor, 1)
+            ):
+                continue
+            result.pop(factor, None)
         if entered[preset] == view[preset] and math.isclose(
             entered[gamma], view[gamma], rel_tol=0, abs_tol=0.51 * 10**-precision
         ):
@@ -107,6 +111,9 @@ def legacy_cadence_fingerprint(workspace, spec, batch_size=None):
         return None
     current = workspace.training_options()
     original = {**current, **saved}
+    for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
+        if key not in saved:
+            original.pop(key, None)
     if "hypernetwork_rate_preset" not in saved:
         original["hypernetwork_rate_preset"] = "follow"
     try:
@@ -114,7 +121,11 @@ def legacy_cadence_fingerprint(workspace, spec, batch_size=None):
         current_view = editable_cadences(workspace, current)
     except (ValueError, OSError, RuntimeError):
         return None
-    for key in view:
+    for key in view.keys() | current_view.keys():
+        if key.endswith("_decay_factor"):
+            if view.get(key, 1) != current_view.get(key, 1):
+                return None
+            continue
         if key in ("lr_decay", "hypernetwork_lr_decay"):
             if not math.isclose(
                 view[key], current_view[key], rel_tol=0, abs_tol=0.51e-9
