@@ -9,6 +9,7 @@ on:
       - '.github/workflows/prepare-v077-draft.yml'
       - 'packaging/pytest_windows_runner.py'
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

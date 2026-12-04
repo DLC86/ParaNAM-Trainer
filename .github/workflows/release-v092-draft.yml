@@ -304,7 +304,7 @@ jobs:
           # Keep the existing downloads available until all replacements are uploaded and verified.
           for package in "${packages[@]}"; do
             name="${package##*/}"
-            [[ -v 'staged[$name]' ]] || continue
+            [[ -n "${staged[$name]:-}" ]] || continue
             existing="${original[$name]}"
             if [ -n "$existing" ]; then
               gh api --method PATCH "$asset_api/$existing" -f name="$name.previous-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --silent
