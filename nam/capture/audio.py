@@ -316,21 +316,6 @@ def device_names(device):
     return device.name, device.name
 
 
-def coreaudio_stream_kwargs(sd, host_api, ins, outs):
-    """Use literal channel numbers on a full-width Core Audio duplex stream."""
-    if _sys.platform != "darwin" or host_api not in (None, "Core Audio"):
-        return {}
-    # Minimal test doubles may not expose host-specific settings.
-    if not hasattr(sd, "CoreAudioSettings"):
-        return {}
-    return {
-        "extra_settings": (
-            sd.CoreAudioSettings(channel_map=list(range(ins))),
-            sd.CoreAudioSettings(channel_map=list(range(outs))),
-        )
-    }
-
-
 def list_devices(refresh: bool = False) -> list[DeviceInfo]:
     """
     Enumerate the audio devices PortAudio currently sees.
@@ -904,7 +889,6 @@ class SounddeviceRecorder:
             blocksize=blocksize,
             latency=latency,
             callback=callback,
-            **coreaudio_stream_kwargs(sd, host_api, input_channels_count, output_channels),
         ) as stream:
             metered = previous = 0
             last_frame = _time.monotonic()

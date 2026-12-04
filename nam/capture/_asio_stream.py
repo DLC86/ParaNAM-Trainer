@@ -15,7 +15,6 @@ from .audio import (
     _CallbackTimingGuard,
     _device_channels,
     asio_com_apartment,
-    coreaudio_stream_kwargs,
 )
 from ._native_duplex import NativeDuplex, capture_runtime
 
@@ -471,8 +470,6 @@ class AsioRecorder:
                 else settings.get("latency", "low")
             ),
         )
-        if not native_asio:
-            options.update(coreaudio_stream_kwargs(sd, None, ins, outs))
         runtime = (
             capture_runtime()
             if isinstance(sd.Stream, type) and issubclass(sd.Stream, sd._StreamBase)
