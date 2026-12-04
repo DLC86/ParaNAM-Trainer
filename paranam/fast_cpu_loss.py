@@ -1,5 +1,6 @@
 """NumPy/SciPy gradients for the ParaNAM waveform and spectral objectives."""
 from functools import lru_cache
+import math
 
 import numpy as np
 from scipy.fft import irfft, rfft
@@ -110,9 +111,9 @@ def rates_for_update(config, base_rates, epoch, completed_updates):
         schedules = (kwargs["audio"], kwargs["hypernetwork"])
     else:
         schedules = (dict(interval=config.get("interval", "epoch"), **kwargs),)*2
-    return [base * schedule["gamma"]**int(
+    return [base * schedule["gamma"]**math.floor(
         (completed_updates if schedule["interval"] == "step" else epoch)
-        // schedule.get("step_size", 1))
+        / schedule.get("step_size", 1))
         for base, schedule in zip(base_rates, schedules)]
 
 

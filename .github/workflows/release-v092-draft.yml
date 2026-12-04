@@ -8,6 +8,7 @@ on:
       - paranam/gpu_runtime.py
       - packaging/make_gpu_manifest.py
       - paranam/fast_cpu_training.py
+      - paranam/fast_cpu_loss.py
   workflow_dispatch:
 permissions:
   contents: read

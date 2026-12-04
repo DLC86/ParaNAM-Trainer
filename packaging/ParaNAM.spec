@@ -65,7 +65,7 @@ for package in ("colab_cli", "jupyter_kernel_client", "keyring", "kaggle", "kagg
     data += collect_data_files(package)
 for distribution in ("google-colab-cli", "jupyter-kernel-client", "keyring", "kaggle", "kagglesdk", "jupytext"):
     data += copy_metadata(distribution, recursive=True)
-hidden += ["nam.train.parametric", "sounddevice", "wavio", "filelock", "six",
+hidden += ["nam.train.parametric", "sounddevice", "wavio", "filelock", "six", "threadpoolctl",
            "scipy.special._ufuncs_cxx", "pydantic.deprecated.decorator"]
 analysis = Analysis([str(root / "packaging" / "launcher.py")], pathex=[str(root)],
                     binaries=binaries, datas=data, hiddenimports=hidden,

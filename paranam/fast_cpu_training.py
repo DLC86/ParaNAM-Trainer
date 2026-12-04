@@ -153,7 +153,7 @@ class Audio:
         self.frames = frames
         self.local = threading.local()
 
-    def window(self, weights, x, target, train, output_gradient=None):
+    def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):
         size = len(target)
         cache = getattr(self.local, "kernels", None)
         if cache is None:
@@ -173,12 +173,12 @@ class Audio:
                 result.append(k.backward(output_gradient[i]))
                 continue
             diff = prediction - target
-            result.append(k.backward(diff * (2/size)) if train else float(np.sum(diff**2, dtype=np.float64)))
+            result.append(k.backward(diff * (2*mse_multiplier/size)) if train else float(np.sum(diff**2, dtype=np.float64)))
         return result
 
 
-def optimize(params, gradients, moments, step, rates, optimizer, clip):
-    if not all(np.isfinite(g).all() for g in gradients):
+def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True):
+    if validate and not all(np.isfinite(g).all() for g in gradients):
         raise ValueError("Nonfinite native training gradient")
     if clip is not None:
         norm = np.sqrt(sum(np.sum(np.square(g, dtype=np.float64)) for g in gradients))
@@ -312,6 +312,9 @@ def _run(job, spec, project):
     learning = spec.get("learning", {}) if use_recipe else {}
     model_config = spec["model"] if use_recipe else {}
     loss_config = model_config.get("loss", {})
+    # Static PyTorch uses MSE (the parametric waveform selector is hidden).
+    if modern and spec.get("static_captures"):
+        learning = {**learning, "waveform_loss": "mse"}
     waveform = learning.get("waveform_loss", "mse")
     spectral_weight = loss_config.get("mrstft_weight") or 0
     optimizer = model_config.get("optimizer", {})
@@ -373,13 +376,14 @@ def _run(job, spec, project):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
         checkpoint = job / f"resume-{member}.ckpt"
-        epoch = step = 0
+        epoch = step = schedule_step = 0
         best = float("inf")
         lite_best = float("inf")
         frontier = {"full": [], "lite": []}
         if checkpoint.exists():
             with np.load(checkpoint, allow_pickle=False) as state:
                 epoch, step, best = int(state["epoch"]), int(state["step"]), float(state["best"])
+                schedule_step = int(state["schedule_step"]) if "schedule_step" in state else step
                 lite_best = float(state["lite_best"]) if "lite_best" in state else float("inf")
                 if modern:
                     if "frontier" not in state:
@@ -421,7 +425,16 @@ def _run(job, spec, project):
                     weights = model.forward(p)
                     samples = [x[pos:pos+frames+6346] for _, pos in windows]
                     targets = np.stack([y[pos+6346:pos+6346+frames] for _, pos in windows])
-                    if use_recipe:
+                    if modern and (waveform == "mse" or index in synthetic_indices) and (
+                        not spectral_weight or index in synthetic_indices
+                    ):
+                        # MSE has a local per-window gradient; avoid a second
+                        # native forward when no batch spectral objective is needed.
+                        scale = (1. if index in synthetic_indices and waveform != "mse" else scales[index]) * reduction
+                        grads = list(pool.map(lambda row: audio.window(
+                            weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
+                        acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                    elif use_recipe:
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
                             index in synthetic_indices, scales[index], spectral_weight, reduction, spectral_scales[index])
@@ -431,12 +444,17 @@ def _run(job, spec, project):
                     gradients = model.backward(acoustic)
                     if model_config.get("check_nonfinite_gradients") and not all(
                             np.isfinite(g).all() for g in gradients):
+                        if modern:
+                            # Lightning advances the scheduler clock even when
+                            # the optimizer has no gradients; Adam's moments do not.
+                            schedule_step += 1
                         continue
-                    audio_lr, hyper_lr = rates_for_update(model_config.get("lr_scheduler"), base_rates, epoch, step)
+                    audio_lr, hyper_lr = rates_for_update(model_config.get("lr_scheduler"), base_rates, epoch, schedule_step if modern else step)
                     rates = [audio_lr if i == 0 else hyper_lr
                              for group in model.groups for i in range(len(group))]
                     step += 1
-                    optimize(model.params, gradients, moments, step, rates, optimizer, clip)
+                    schedule_step += 1
+                    optimize(model.params, gradients, moments, step, rates, optimizer, clip, validate=not modern)
                 metrics = {}
                 for split in ("validation", "train_evaluation"):
                     scores = []
@@ -519,6 +537,7 @@ def _run(job, spec, project):
                 state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best)
                 if modern:
                     state["frontier"] = json.dumps(frontier)
+                    state["schedule_step"] = schedule_step
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
                 atomic(checkpoint, lambda stream: np.savez(stream, **state))

@@ -148,9 +148,13 @@ def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind):
                         loss=dict(mrstft_weight=.0005, training_recipe="a2"))
     template = build_template(model_config, {}, 48000)
     template["parametric_recipe_version"] = 1
+    template["native_recipe_version"] = 2
+    options.update(checkpoint_method="combined", checkpoint_alpha=.35,
+                   snr_weighted_loss_normalization=True)
     row = dict(x_path="x.wav", y_path="y.wav", params=dict(Drive=2.5))
     spec = dict(project=str(tmp_path), model=model_config,
                 learning=dict(waveform_loss="dual_file_esr", dual_pre_emphasis=options["dual_pre_emphasis"],
+                              snr_weighted_loss_normalization=True, snr_noise_powers={"y.wav": .001},
                               trainer=dict(gradient_clip_val=1)),
                 data={key:[row] for key in ("train", "validation", "train_evaluation")},
                 preferences=dict(device="fast_cpu", batch_size=2, epochs=1, advanced_training=options))
@@ -163,6 +167,8 @@ def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind):
     export = read(Path(progress["export"]))
     assert export["metadata"]["training"]["waveform_loss"] == "dual_file_esr"
     assert export["metadata"]["training"]["mrstft_weight"] == .0005
+    assert export["metadata"]["training"]["checkpoint_method"] == "combined"
+    assert export["metadata"]["training"]["checkpoint_alpha"] == .35
     assert export["weights"] != template["model"]["weights"]
     reference = (HyperA2 if kind == "HyperA2" else FiLMA2).init_from_config(config)
     reference.import_weights(export["weights"])
@@ -234,3 +240,23 @@ def test_modern_static_uses_advanced_optimizer_and_decay(tmp_path):
     save(job/"epoch-target.json", dict(epochs=2))
     run(job)
     assert read(job/"progress.json")["completed_epoch"] == 2
+
+
+
+@pytest.mark.parametrize("kind", ["Adam", "AdamW"])
+def test_native_optimizer_matches_torch_with_decay_and_clipping(kind):
+    from paranam.fast_cpu_training import optimize
+    rng = np.random.default_rng(42)
+    initial = rng.normal(0, .1, (8,)).astype(np.float32)
+    weights = initial.copy()
+    p = torch.nn.Parameter(torch.tensor(initial.copy()))
+    optimizer = getattr(torch.optim, kind)([p], lr=.002, weight_decay=.03)
+    moments = [(np.zeros_like(weights), np.zeros_like(weights))]
+    for step in range(1, 5):
+        gradient = rng.normal(0, .4, (8,)).astype(np.float32)
+        p.grad = torch.tensor(gradient.copy())
+        torch.nn.utils.clip_grad_norm_([p], .2)
+        optimizer.step()
+        optimize([weights], [gradient.copy()], moments, step, [.002],
+                 {"class": kind, "weight_decay": .03}, .2)
+        np.testing.assert_allclose(weights, p.detach().numpy(), rtol=2e-6, atol=1e-8)

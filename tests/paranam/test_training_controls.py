@@ -532,3 +532,27 @@ def test_existing_044_job_resumes_only_with_matching_generation(workspace, legac
             key: value,
         }
         assert not training.job_can_resume(workspace, job)
+
+
+
+@pytest.mark.parametrize("kind", ["static", "parametric"])
+def test_fast_cpu_uses_same_advanced_panel_as_pytorch(window, workspace, kind):
+    window._attach(workspace)
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData(kind))
+    window.advanced_toggle.setChecked(True)
+    form = window.advanced_panel.layout()
+    window.accelerator.setCurrentIndex(window.accelerator.findData("cpu"))
+    window._refresh_engine_settings()
+    keys = ("optimizer", "learning_rate", "weight_decay", "fit_mrstft",
+            "mrstft_weight", "gradient_clipping", "gradient_clip_val",
+            "check_nonfinite_gradients", "deterministic_training",
+            "snr_weighted_loss_normalization", "checkpoint_method", "checkpoint_alpha")
+    before = {key: (form.isRowVisible(window.advanced_fields[key]),
+                    window.advanced_fields[key].isEnabled()) for key in keys}
+    window.accelerator.setCurrentIndex(window.accelerator.findData("fast_cpu"))
+    window._refresh_engine_settings()
+    assert not window.advanced_panel.isHidden()
+    assert window.native_advanced_panel.isHidden()
+    assert before == {key: (form.isRowVisible(window.advanced_fields[key]),
+                            window.advanced_fields[key].isEnabled()) for key in keys}
+    assert not form.isRowVisible(window.advanced_fields["cudnn_benchmark"])
