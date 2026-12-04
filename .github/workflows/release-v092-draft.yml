@@ -125,7 +125,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - name: Free space for Linux bundle
         if: runner.os == 'Linux'
         run: |
@@ -145,7 +145,7 @@ jobs:
       - name: Install PyTorch
         run: python -m pip install --no-cache-dir "torch==${{ matrix.torch }}" --index-url "${{ matrix.index }}"
       - name: Install application and build dependencies
-        run: python -m pip install --no-cache-dir -c packaging/constraints-${{ matrix.os }}.txt "${{ matrix.numpy }}" "pytorch-lightning==2.6.1" "PySide6==6.8.3" "pyinstaller>=6.13,<7" pytest pytest-mock Pillow -e .
+        run: python -m pip install --no-cache-dir -c packaging/constraints-${{ matrix.os }}.txt "${{ matrix.numpy }}" "pytorch-lightning==2.6.1" "PySide6==6.8.3" "pyinstaller>=6.13,<7" pytest pytest-mock Pillow -e ".[cloud]"
       - name: Use verified Eigen mirror
         shell: bash
         run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen
@@ -216,7 +216,7 @@ jobs:
         run: >-
           python -m pytest -q -o addopts= --basetemp .test-temp-cloud
           tests/paranam/test_fast_cpu.py tests/paranam/test_deterministic_training.py
-          tests/paranam/test_remote_training.py
+          tests/paranam/test_remote_training.py tests/paranam/test_colab_backend.py
           tests/paranam/test_rate_controls.py::test_decay_speed_changes_effective_gamma_but_keeps_both_clocks
       - name: Upload installer
         uses: actions/upload-artifact@v4

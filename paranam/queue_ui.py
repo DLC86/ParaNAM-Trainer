@@ -90,6 +90,21 @@ class QueueActions:
                     if not username:
                         return
                 self.workspace.preferences["kaggle_username"] = username
+            if self.workspace.preferences["device"] == "colab_auto":
+                from .cloud_accounts import colab_signed_in
+
+                if not colab_signed_in() and not self.configure_colab_account():
+                    return
+                accelerator = self.settings.value("colab_accelerator", "T4", type=str)
+                if QMessageBox.question(
+                    self, "Google Colab",
+                    f"Run on Colab ({accelerator})? Google may charge compute units. "
+                    "Your captures will be uploaded to a remote runtime, which ParaNAM "
+                    "will attempt to release when training finishes or you stop the job. "
+                    "Free GPU access is not guaranteed.",
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+                self.workspace.preferences["colab_accelerator"] = accelerator
             self.metadata_editor.emit_metadata()
             self.queue_controller.enqueue(self.workspace)
             author = self.workspace.project.user_metadata.get("modeled_by")
@@ -108,18 +123,27 @@ class QueueActions:
         return self.settings.value("kaggle_username", "", type=str) or kaggle_username()
 
     def configure_kaggle_account(self):
-        username, accepted = QInputDialog.getText(
-            self, "Kaggle account",
-            "Kaggle username. Sign in through the official Kaggle CLI "
-            "(kaggle auth login) before starting the queue. "
-            "Starting a Kaggle job uploads its captures to a private dataset.",
-            text=self.kaggle_account(),
-        )
-        if not accepted or not username.strip():
-            return ""
-        username = username.strip()
-        self.settings.setValue("kaggle_username", username)
+        from .cloud_accounts import kaggle_login_dialog
+
+        username = kaggle_login_dialog(self)
+        if username:
+            self.settings.setValue("kaggle_username", username)
         return username
+
+    def configure_colab_account(self):
+        from .cloud_accounts import colab_login_dialog
+
+        if not colab_login_dialog(self):
+            return False
+        choices = ["T4", "L4", "A100", "H100", "Automatic"]
+        previous = self.settings.value("colab_accelerator", "T4", type=str)
+        selected, accepted = QInputDialog.getItem(
+            self, "Google Colab", "GPU (availability and compute-unit charges depend on your account):",
+            choices, choices.index(previous) if previous in choices else 0, False,
+        )
+        if accepted:
+            self.settings.setValue("colab_accelerator", selected)
+        return accepted
 
     def _new_queue_entry(self, entry):
         self.selected_job_id = entry["id"]
@@ -281,6 +305,8 @@ class QueueActions:
         if provider == "colab" and entry["state"] == "awaiting_colab":
             notebook = menu.addAction("Open Colab package…")
             import_colab = menu.addAction("Import Colab results…")
+        elif provider == "colab_auto":
+            notebook = menu.addAction("Open Colab / Manage sessions")
         elif provider == "kaggle" and (job / "remote.json").is_file():
             notebook = menu.addAction("Open Kaggle notebook")
         selected = menu.exec(table.viewport().mapToGlobal(point))
@@ -298,6 +324,8 @@ class QueueActions:
                 )
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(job / "remote")))
                 QDesktopServices.openUrl(QUrl(COLAB_URL))
+            elif provider == "colab_auto":
+                QDesktopServices.openUrl(QUrl("https://colab.research.google.com/"))
             else:
                 reference = read_json(job / "remote.json", {}).get("reference")
                 if reference:

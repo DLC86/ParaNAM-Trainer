@@ -275,3 +275,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+
+## Official cloud clients
+
+The desktop cloud extra includes Google LLC's [google-colab-cli 0.8.0](https://github.com/googlecolab/google-colab-cli)
+(Apache License 2.0) and the official [Kaggle CLI 2.2.5](https://github.com/Kaggle/kaggle-cli)
+(Apache License 2.0). Their original distribution metadata and license files are
+included by the desktop packaging recipe. ParaNAM calls their Python components
+and adapts the Colab browser-consent flow and file transfer orchestration; the
+upstream clients are not modified. The respective service terms and quotas apply.

@@ -23,11 +23,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - run: sudo apt-get update && sudo apt-get install -y clang libportaudio2 libegl1 libopengl0
       - run: python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
       # Use the same Qt runtime as the native installers.
-      - run: python -m pip install 'PySide6==6.8.3' -e '.[test]'
+      - run: python -m pip install 'PySide6==6.8.3' -e '.[test,cloud]'
       - name: Use verified Eigen GitHub mirror instead of overloaded GitLab
         run: git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
       - name: Validate switch schema and parametric model exports
@@ -74,3 +74,33 @@ jobs:
           tests/parametric/test_film_a2.py::test_native_playback_matches_scaled_python_bake
       - run: python -m pytest tests/paranam tests/capture tests/test_nam/test_data.py tests/parametric/test_dataset.py tests/parametric/test_a2_recipe.py tests/parametric/test_hyper_a2.py tests/parametric/test_hyper_a2_packed.py tests/parametric/test_film_a2.py -v -o addopts= --basetemp .test-temp
 
+
+  checkpoint-migration:
+    runs-on: ubuntu-22.04
+    env:
+      QT_QPA_PLATFORM: offscreen
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y libportaudio2 libegl1 libopengl0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Generate a trained checkpoint with the previous Python 3.11 application
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/previous" b26b1ab582366e5eef6fcfae19393e6e24869aa0
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'PySide6==6.8.3' -e "$RUNNER_TEMP/previous[test]"
+          cd "$RUNNER_TEMP/previous"
+          PYTHONPATH="$RUNNER_TEMP/previous" python "$GITHUB_WORKSPACE/tests/checkpoint_python_migration.py" create "$RUNNER_TEMP/migration"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resume the same training instance on Python 3.12
+        run: |
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'PySide6==6.8.3' -e '.[test,cloud]'
+          PYTHONPATH="$GITHUB_WORKSPACE" python tests/checkpoint_python_migration.py resume "$RUNNER_TEMP/migration"

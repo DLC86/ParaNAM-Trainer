@@ -12,7 +12,7 @@ import time
 import zipfile
 
 
-REMOTE_DEVICES = {"kaggle": "Kaggle", "colab": "Colab"}
+REMOTE_DEVICES = {"kaggle": "Kaggle", "colab": "Colab", "colab_auto": "Colab"}
 INPUT = "paranam-input.zip"
 RESULT = "paranam-result.zip"
 REMOTE_METADATA = "remote.json"
@@ -245,10 +245,31 @@ def public_progress(progress):
 
 
 def _cli(*args, timeout=90, cwd=None):
-    executable = shutil.which(os.environ.get("PARANAM_KAGGLE_CLI", "kaggle"))
+    import importlib.util
+    import sys
+
+    override = os.environ.get("PARANAM_KAGGLE_CLI")
+    if not override and importlib.util.find_spec("kaggle") is not None:
+        # Windows GUI executables have no usable stdout/stderr. Pass output
+        # through a temporary file rather than needing a separate CLI.
+        with TemporaryDirectory() as folder:
+            response = Path(folder) / "response.json"
+            command = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                command += ["-m", "paranam"]
+            command += ["--kaggle-cli", str(response), *map(str, args)]
+            result = subprocess.run(command, timeout=timeout, cwd=cwd,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if not response.is_file():
+                raise RuntimeError("The bundled Kaggle client did not return a response.")
+            data = _read(response)
+            if result.returncode or not data.get("ok"):
+                raise RuntimeError((data.get("error") or "Kaggle request failed")[-1600:])
+            return data.get("output", "").strip()
+    executable = shutil.which(override or "kaggle")
     if not executable:
-        raise ValueError("Install the official Kaggle CLI and put it on PATH, then sign in with kaggle auth login.")
-    result = subprocess.run([executable, *args], capture_output=True, text=True,
+        raise ValueError("Kaggle client unavailable. Use the official client or reinstall ParaNAM Trainer.")
+    result = subprocess.run([executable, *map(str, args)], capture_output=True, text=True,
                             encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:

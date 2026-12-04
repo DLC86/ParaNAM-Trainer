@@ -1,0 +1,279 @@
+"""Automatic Colab provider using the official google-colab-cli Python backend.
+
+Client, ContentsClient and ColabRuntime are imported from the pinned upstream
+Apache-2.0 distribution. No terminal, shell CLI or browser scraping is needed.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import tempfile
+import time
+import uuid
+
+from .remote_training import BOOTSTRAP, INPUT, RESULT, _progress, _read, _write, import_result, prepare, public_progress
+
+CHUNK_BYTES = 8 * 1024 * 1024
+
+
+class ColabJobError(RuntimeError):
+    """Safe, credential-free message suitable for queue logs."""
+
+
+class _StopRequested(Exception):
+    pass
+
+
+def _stop_requested(job):
+    try:
+        return _read(job / "command.json").get("action") == "stop"
+    except (OSError, ValueError):
+        return False
+
+
+def _check_stop(job):
+    if _stop_requested(job):
+        raise _StopRequested()
+
+
+def _get_json(contents, path):
+    try:
+        data = contents._request("GET", path, params={"content": "1"})
+    except FileNotFoundError:
+        return None
+    content = data.get("content")
+    if isinstance(content, str):
+        if data.get("format") == "base64":
+            import base64
+            content = base64.b64decode(content).decode("utf-8")
+        return json.loads(content)
+    return content if isinstance(content, dict) else None
+
+
+def _upload_chunks(contents, bundle, prefix, job, chunk_bytes=CHUNK_BYTES):
+    """Send independently checksummed, bounded-size files; retry missing chunks.
+
+    Each name contains the complete SHA256 of its content. The kernel checks
+    actual chunk bytes and the reconstructed archive before training.
+    """
+    existing = {item["name"] for item in contents.list_dir(prefix).get("content", [])}
+    names = []
+    digest = hashlib.sha256()
+    size = bundle.stat().st_size
+    transferred = 0
+    with bundle.open("rb") as source, tempfile.TemporaryDirectory() as folder:
+        while True:
+            _check_stop(job)
+            data = source.read(chunk_bytes)
+            if not data:
+                break
+            digest.update(data)
+            name = f"chunk-{len(names):08d}-{hashlib.sha256(data).hexdigest()}"
+            names.append(name)
+            if name not in existing:
+                path = Path(folder) / name
+                path.write_bytes(data)
+                contents.upload(str(path), f"{prefix}/{name}")
+                path.unlink()
+            transferred += len(data)
+            _progress(job, status="running",
+                      message=f"Colab upload: {transferred / 1048576:.1f} / {size / 1048576:.1f} MiB")
+    return names, digest.hexdigest()
+
+
+def _launch_code(directory, names, expected):
+    # Colab's Jupyter Contents root exposes content/...; the runtime itself
+    # uses /content. No client credentials are embedded in remote code.
+    bootstrap = BOOTSTRAP + f'''
+import json
+from pathlib import Path
+root = Path({directory!r})
+try:
+    run_paranam(root / {INPUT!r}, root / "work")
+except BaseException:
+    import traceback
+    traceback.print_exc()
+    status = 1
+else:
+    status = 0
+temp = root / "exit.tmp"
+temp.write_text(json.dumps({{"code": status}}))
+temp.replace(root / "exit.json")
+'''
+    return f'''
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+root = Path({directory!r})
+root.mkdir(parents=True, exist_ok=True)
+marker = root / "launched.json"
+if not marker.exists():
+    names = {names!r}
+    destination = root / {INPUT!r}
+    with destination.open("wb") as target:
+        for name in names:
+            part = root / name
+            with part.open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != name.rsplit("-", 1)[-1]:
+                    part.unlink()
+                    raise RuntimeError("Corrupt upload chunk")
+                source.seek(0)
+                while block := source.read(1024 * 1024):
+                    target.write(block)
+    with destination.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != {expected!r}:
+            raise RuntimeError("Upload checksum mismatch")
+    (root / "runner.py").write_text({bootstrap!r}, encoding="utf-8")
+    # Claim the launch before spawning so a reconnect cannot start a second
+    # training process on the same runtime.
+    try:
+        with marker.open("x") as handle:
+            handle.write(json.dumps({{"starting": True}}))
+    except FileExistsError:
+        pass
+    else:
+        try:
+            with (root / "training.log").open("ab") as log:
+                process = subprocess.Popen([sys.executable, str(root / "runner.py")],
+                    cwd=str(root), stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            temporary = root / "launched.tmp"
+            temporary.write_text(json.dumps({{"pid": process.pid}}))
+            temporary.replace(marker)
+        except BaseException:
+            (root / "exit.json").write_text(json.dumps({{"code": 1}}))
+            raise
+        for name in names:
+            (root / name).unlink(missing_ok=True)
+'''
+
+
+def _new_client():
+    from colab_cli.client import Client, Prod
+    from .cloud_accounts import google_session
+
+    try:
+        session = google_session()
+    except Exception:
+        raise ColabJobError("Sign in to Google Colab in Train and check your system credential store.") from None
+    return Client(Prod(), session, use_public_api=False)
+
+
+def _connection(client, state, job_id):
+    from colab_cli.state import SessionState
+
+    assignments = client.list_assignments()
+    assignment = next((a for a in assignments if a.endpoint == state["endpoint"]), None)
+    if assignment is None:
+        raise ColabJobError("The saved Colab runtime no longer exists. Use Retrain for a new runtime.")
+    proxy = assignment.runtime_proxy_info
+    return SessionState(name=job_id, endpoint=assignment.endpoint, url=proxy.url,
+                        token=proxy.token, token_expires_at=proxy.expires_at())
+
+
+def run_colab(job):
+    from colab_cli.client import Accelerator, Variant, Shape
+    from colab_cli.contents import ContentsClient
+    from colab_cli.runtime import ColabRuntime
+    from colab_cli.state import SessionState
+
+    job = Path(job)
+    instance = _read(job / "instance.json")
+    identifier = instance["id"]
+    if not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise ColabJobError("Invalid training instance identifier.")
+    spec = _read(job / "spec.json")
+    remote = job / "remote"
+    remote.mkdir(exist_ok=True)
+    metadata = job / "colab.json"
+    state = _read(metadata) if metadata.is_file() else {}
+    result = remote / RESULT
+    prefix = f"content/paranam-{identifier}"
+    directory = "/" + prefix
+    client = _new_client()
+    runtime = None
+
+    def release():
+        if state.get("endpoint") and not state.get("released"):
+            try:
+                client.unassign(state["endpoint"])
+            except Exception:
+                # The release may have succeeded despite a lost response.
+                if any(a.endpoint == state["endpoint"] for a in client.list_assignments()):
+                    raise ColabJobError("Could not release the Colab runtime. Retry or disconnect it in Colab Manage sessions.") from None
+            state["released"] = True
+            _write(metadata, state)
+
+    try:
+        if result.is_file() and state.get("result_downloaded"):
+            release()
+            import_result(job, result)
+            return
+        _check_stop(job)
+        if state.get("released"):
+            state = {}
+        if not state.get("endpoint"):
+            if not state.get("allocation_id"):
+                state["allocation_id"] = str(uuid.uuid4())
+                _write(metadata, state)
+            # Stable notebook hash across retries reconciles uncertain assignments.
+            gpu = spec.get("preferences", {}).get("colab_accelerator", "T4")
+            accelerator = None if gpu == "Automatic" else Accelerator(gpu)
+            _progress(job, status="running", message="Allocating Colab GPU")
+            assignment = client.assign(uuid.UUID(state["allocation_id"]), variant=Variant.GPU,
+                                       accelerator=accelerator, shape=Shape.STANDARD)
+            state["endpoint"] = assignment.endpoint
+            state["released"] = False
+            _write(metadata, state)
+            proxy = assignment.runtime_proxy_info
+            connection = SessionState(name=identifier, endpoint=assignment.endpoint,
+                                      url=proxy.url, token=proxy.token, token_expires_at=proxy.expires_at())
+        else:
+            connection = _connection(client, state, identifier)
+        _check_stop(job)
+        contents = ContentsClient(connection)
+        if not _get_json(contents, prefix + "/launched.json"):
+            bundle = remote / INPUT
+            if not bundle.is_file():
+                bundle = prepare(job)
+            _check_stop(job)
+            runtime = ColabRuntime(connection.url, connection.token)
+            _execute(runtime, f"from pathlib import Path; Path({directory!r}).mkdir(parents=True, exist_ok=True)")
+            names, expected = _upload_chunks(contents, bundle, prefix, job)
+            _check_stop(job)
+            _execute(runtime, _launch_code(directory, names, expected))
+            runtime.stop(shutdown_kernel=False)
+            runtime = None
+        _progress(job, status="running", message="Colab training")
+        refresh_at = time.monotonic() + 180
+        while True:
+            _check_stop(job)
+            if time.monotonic() >= refresh_at:
+                connection = _connection(client, state, identifier)
+                contents = ContentsClient(connection)
+                refresh_at = time.monotonic() + 180
+            progress = _get_json(contents, prefix + "/work/progress.json")
+            if progress:
+                _progress(job, **public_progress(progress), status="running",
+                          message="Colab training")
+            ended = _get_json(contents, prefix + "/exit.json")
+            if ended is not None:
+                if ended.get("code") != 0:
+                    release()
+                    raise ColabJobError("Colab training failed on the remote GPU. Use Retry or Colab (Manual).")
+                _progress(job, status="running", message="Downloading Colab models")
+                partial = result.with_suffix(".partial")
+                contents.download(prefix + "/work/" + RESULT, str(partial))
+                partial.replace(result)
+                state["result_downloaded"] = True
+                _write(metadata, state)
+                release()
+                import_result(job, result)
+                return
+            time.sleep(3)
+    except _StopRequested:
+        release()
+        _progress(job, status="stopped", message="Colab runtime released")
+    finally:
+        if runtime is not None:
+            runtime.stop(shutdown_kernel=False)

@@ -962,13 +962,15 @@ class TrainingQueue:
                 "Select a paused, stopped, interrupted or extendable completed instance."
             )
         job = Path(entry["job"])
-        if entry.get("device") in ("kaggle", "colab"):
+        if entry.get("device") in ("kaggle", "colab", "colab_auto"):
             if entry["state"] == "completed":
                 raise ValueError("Use Retrain to start another remote run.")
             from .recovery import require_resolved
 
             for path in (job / "spec.json", job / "progress.json"):
                 require_resolved(path)
+            if entry.get("device") == "colab_auto":
+                atomic_write_json(job / "command.json", {})
             progress = training.job_progress(job)
             progress.update(status="queued", message="Waiting to reconnect to remote training")
             atomic_write_json(job / "progress.json", progress)

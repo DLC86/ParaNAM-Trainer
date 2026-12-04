@@ -3,7 +3,7 @@ import os
 import sys
 import runpy
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs, copy_metadata
 
 root = Path(SPECPATH).parent
 VERSION = runpy.run_path(str(root / "paranam" / "__init__.py"))["__version__"]
@@ -58,6 +58,13 @@ if sys.platform.startswith("linux"):
     except Exception:
         pass
 hidden = collect_submodules("nam.models") + collect_submodules("paranam")
+# Include official cloud clients, resources, license/entry-point metadata
+# and platform keyring backends in the desktop installer.
+for package in ("colab_cli", "jupyter_kernel_client", "keyring", "kaggle", "kagglesdk", "jupytext"):
+    hidden += collect_submodules(package)
+    data += collect_data_files(package)
+for distribution in ("google-colab-cli", "jupyter-kernel-client", "keyring", "kaggle", "kagglesdk", "jupytext"):
+    data += copy_metadata(distribution, recursive=True)
 hidden += ["nam.train.parametric", "sounddevice", "wavio", "filelock",
            "scipy.special._ufuncs_cxx", "pydantic.deprecated.decorator"]
 analysis = Analysis([str(root / "packaging" / "launcher.py")], pathex=[str(root)],

@@ -35,6 +35,11 @@ dependencies = [
 
 
 [project.optional-dependencies]
+# Desktop installers use CPython 3.12. Keep source-only NAM installs compatible.
+cloud = [
+    "google-colab-cli==0.8.0; python_version >= '3.12'",
+    "kaggle==2.2.5; python_version >= '3.11'",
+]
 # Optional features
 transformers-compat = [
     "transformers>=4",  # Issue-294

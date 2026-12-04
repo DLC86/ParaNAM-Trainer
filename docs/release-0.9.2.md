@@ -1,5 +1,12 @@
 # ParaNAM Trainer 0.9.2
 
+## Integrated cloud clients and Python 3.12
+
+- Desktop installers now use CPython 3.12 on Windows, Linux, Apple Silicon and Intel macOS. NVIDIA wheel manifests are regenerated for the new ABI; previously downloaded Python 3.11 GPU engines are not reused.
+- Kaggle: the official Kaggle 2.2.5 client is bundled. Sign in through the default browser from Train → Kaggle account; ParaNAM obtains the authenticated username without a manually installed CLI. Existing Kaggle credentials remain supported.
+- Colab: the automatic GPU provider uses the official Colab CLI 0.8.0 Python backend for runtime allocation, chunked/checksummed uploads, remote execution, progress and result retrieval. Authorize the official Google OAuth client in the browser and paste the authorization code in ParaNAM once; credentials are kept in the OS keyring.
+- Colab automatic attempts to release the runtime on completion or Stop. Retry reconnects to an existing runtime; remote checkpoint pause/resume is not yet supported. Colab (Manual) remains available. GPU availability, compute units and OAuth eligibility are controlled by Google. End-to-end authentication and real GPU training require validation with an actual account.
+
 ## macOS audio routing
 
 - Core Audio supports independently selected input and output devices in Settings, including USB interfaces exposing separate endpoints. Duplex and aggregate devices remain supported; ASIO and other drivers retain their existing device selection.

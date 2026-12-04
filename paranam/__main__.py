@@ -56,6 +56,14 @@ def main():
             args[args.index("--cancel-file") + 1] if "--cancel-file" in args else None
         )
         return configure("--with-nvidia" in args, cancel)
+    if args and args[0] == "--kaggle-cli":
+        from .cloud_accounts import kaggle_cli_worker
+
+        return kaggle_cli_worker(Path(args[1]), args[2:])
+    if args and args[0] == "--kaggle-login":
+        from .cloud_accounts import kaggle_login_worker
+
+        return kaggle_login_worker(Path(args[1]))
     if args and args[0] == "--remote-training":
         import traceback
         from .remote_training import _progress, colab_notebook, prepare, run_kaggle
@@ -69,12 +77,26 @@ def main():
                           message="Open the Colab package from the queue row and run the notebook.")
             elif provider == "kaggle":
                 run_kaggle(job)
+            elif provider == "colab_auto":
+                from .colab_backend import run_colab
+
+                run_colab(job)
             else:
                 raise ValueError(f"Unknown training provider: {provider}")
             return 0
         except Exception as error:
-            traceback.print_exc()
-            _progress(job, status="failed", message=str(error))
+            if provider == "colab_auto":
+                from .colab_backend import ColabJobError
+
+                # Never expose proxy credentials embedded in HTTP exceptions.
+                message = str(error) if isinstance(error, ColabJobError) else (
+                    "Colab connection failed. Use Retry to reconnect, or disconnect "
+                    "the runtime in Colab Manage sessions to stop compute-unit use."
+                )
+            else:
+                traceback.print_exc()
+                message = str(error)
+            _progress(job, status="failed", message=message)
             return 1
     if args and args[0] == "--train-worker":
         import contextlib
@@ -196,6 +218,11 @@ def main():
         import paranam.wizard as wizard
 
         capture_runtime()
+        if getattr(sys, "frozen", False):
+            from .cloud_accounts import verify_cloud_clients
+
+            assert sys.version_info[:2] == (3, 12)
+            verify_cloud_clients()
         wizard.list_devices = lambda **kwargs: []
         os.environ["PARANAM_QUEUE_ROOT"] = str(
             Path(args[1]).resolve().parent / "self-test-queue"

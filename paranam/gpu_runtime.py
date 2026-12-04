@@ -136,6 +136,7 @@ def installed_runtime(manifest=None):
                 marker.get("id") != candidate.name
                 or marker.get("torch") != manifest.get("torch")
                 or marker.get("cuda") != manifest.get("cuda")
+                or (marker.get("python") is not None and marker["python"] != manifest.get("python"))
                 or not (candidate / "site-packages" / "torch" / "__init__.py").is_file()
             ):
                 continue
@@ -370,6 +371,7 @@ def install(progress=lambda *args: None, cancelled=lambda: False):
                 stage / "ready.json",
                 {
                     "id": manifest["id"],
+                    "python": manifest.get("python"),
                     "torch": result["torch"],
                     "cuda": result["cuda"],
                 },

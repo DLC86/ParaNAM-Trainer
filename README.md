@@ -219,14 +219,21 @@ The **Device** column shows where a training job runs. A local job and a Kaggle
 job can run at the same time. Remote training supports static `.nam` and
 parametric `.pnam` exports.
 
-- **Kaggle.** Install a current [Kaggle CLI](https://github.com/Kaggle/kaggle-cli)
-  on your PATH and sign in with `kaggle auth login`. Select **Kaggle — remote GPU**
-  and enter your Kaggle username. Starting the queue creates a private dataset
+- **Kaggle.** The desktop installer includes the official [Kaggle CLI](https://github.com/Kaggle/kaggle-cli).
+  Select **Kaggle — remote GPU**, click **Kaggle account…** and sign in in your browser.
+  ParaNAM obtains the username from the authenticated account. Starting the queue creates a private dataset
   for the selected captures and a private GPU notebook. ParaNAM tracks the
   notebook and imports its completed models. To stop it, use **Open Kaggle
   notebook** from the queue row and stop it on Kaggle. The remote notebook and
   dataset remain in your Kaggle account.
-- **Colab.** Select **Colab — run in a notebook** and start the queue to create
+- **Colab (automatic).** Select **Colab — automatic remote GPU**, authorize the Google
+  Colab CLI client in **Colab account and GPU…**, paste Google's consent code and
+  select a GPU. Start the queue to allocate, upload, train, monitor and import
+  automatically. Use Stop to release the runtime. An interrupted connection may
+  require Retry or disconnecting the runtime in Colab Manage sessions. Compute
+  units may be consumed; free access is not guaranteed. A working system keyring
+  is required.
+- **Colab (Manual).** Select **Colab (Manual) — run in a notebook** and start the queue to create
   the two input files. Right-click its row and select **Open Colab package…**.
   Sign in to Google in your browser, upload `ParaNAM-Colab.ipynb`, choose a GPU
   runtime and run the cell. Select `paranam-input.zip` at the upload prompt.

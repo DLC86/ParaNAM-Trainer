@@ -1375,12 +1375,16 @@ class WizardWindow(
             self.accelerator.count() - 1, "Uploads training captures to a private Kaggle dataset.",
             Qt.ItemDataRole.ToolTipRole,
         )
-        self.accelerator.addItem("Colab — run in a notebook", "colab")
+        self.accelerator.addItem("Colab — automatic remote GPU", "colab_auto")
+        self.accelerator.addItem("Colab (Manual) — run in a notebook", "colab")
         form.addRow("Epochs per model / round", self.epochs)
         form.addRow("Training device", self.accelerator)
         self.kaggle_account_button = button("Kaggle account…", self.configure_kaggle_account)
         form.addRow(self.kaggle_account_button)
         self.kaggle_account_button.hide()
+        self.colab_account_button = button("Colab account and GPU…", self.configure_colab_account)
+        form.addRow(self.colab_account_button)
+        self.colab_account_button.hide()
         box.addLayout(form)
         self.advanced_toggle = QToolButton()
         self.advanced_toggle.setText("Advanced training settings")
@@ -1929,6 +1933,7 @@ class WizardWindow(
     def _refresh_engine_settings(self, *_):
         device = self.accelerator.currentData()
         self.kaggle_account_button.setVisible(device == "kaggle")
+        self.colab_account_button.setVisible(device == "colab_auto")
         fast = device == "fast_cpu"
         expanded = self.advanced_toggle.isChecked()
         parametric = self.capture_kind.currentData() == "parametric"
@@ -1940,7 +1945,7 @@ class WizardWindow(
             field.setValue(source.value())
         self.advanced_panel.layout().setRowVisible(
             self.advanced_fields["cudnn_benchmark"],
-            device in ("kaggle", "colab") or (device == "auto" and self._cuda_training_available()),
+            device in ("kaggle", "colab", "colab_auto") or (device == "auto" and self._cuda_training_available()),
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], not fast)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], not fast)

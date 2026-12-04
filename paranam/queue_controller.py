@@ -371,6 +371,11 @@ class QueueController(QObject):
         entry = self.store.get(identifier)
         if not entry:
             return
+        if entry.get("device") == "colab_auto" and entry["state"] in ACTIVE:
+            training.command(entry["job"], "stop")
+            self.store.update(identifier, state="stopping")
+            self.changed.emit()
+            return
         if entry.get("device") in REMOTE_DEVICES and entry["state"] in ACTIVE | {"awaiting_colab"}:
             raise ValueError("Use the provider's notebook to stop the remote run.")
         training.command(entry["job"], "stop")

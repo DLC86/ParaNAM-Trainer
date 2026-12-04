@@ -232,3 +232,14 @@ def test_download_resume_and_checksum(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Checksum"):
         gpu._download(wheel, tmp_path, lambda *a: None, lambda: False, 0, len(content))
     assert not partial.exists()
+
+
+
+def test_runtime_cannot_reuse_different_python_abi(tmp_path, monkeypatch):
+    manifest, target = installed_engine(tmp_path, monkeypatch)
+    marker = json.loads((target / "ready.json").read_text(encoding="utf-8"))
+    marker["python"] = "3.11"
+    (target / "ready.json").write_text(json.dumps(marker))
+    new = {**manifest, "python": "3.12"}
+    new["id"] = gpu.manifest_id(new)
+    assert gpu.installed_runtime(new) is None
