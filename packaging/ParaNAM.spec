@@ -22,6 +22,8 @@ for package in ("pytorch_lightning", "lightning_fabric"):
     data += collect_data_files(package, includes=["__about__.py", "__version__.py"], include_py_files=True)
 binaries = []
 binaries += collect_dynamic_libs("paranam")
+for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
+    data.append((str(path), "licenses/fast-cpu"))
 runtime = root / "external" / "playback-runtime"
 for path, target in (
     (runtime / "LICENSE", "licenses/playback-plugin"),

@@ -17,7 +17,8 @@ def apply_backend_flags(spec):
 
     config = spec["learning"]["trainer"]
     deterministic = config.get("deterministic") is True
-    benchmark = bool(config.get("benchmark", True)) and not deterministic
+    cpu = config.get("accelerator") == "cpu" or os.environ.get("PARANAM_FORCE_CPU") == "1"
+    benchmark = bool(config.get("benchmark", True)) and not deterministic and not cpu
     torch.use_deterministic_algorithms(deterministic)
     torch.backends.cudnn.deterministic = deterministic
     torch.backends.cudnn.benchmark = benchmark

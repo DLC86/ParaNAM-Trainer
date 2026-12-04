@@ -1,5 +1,12 @@
 # ParaNAM Trainer 0.9.2
 
+## Fast CPU (Mike Oliphant)
+
+- Added a training device for static A2, HyperA2, and FiLMA2 Linear and Neural. The training worker uses Mike Oliphant's A2 forward and backward kernels, with independent conditioning and Adam updates outside PyTorch.
+- Fast CPU has its own controls for batch size, window size and learning rates. It uses waveform MSE and selects the shared export by Full validation ESR. New native jobs have their own checkpoint format and support pause and resume.
+- cuDNN benchmarking is shown only when Automatic training can use NVIDIA CUDA. The Windows Fast CPU engine requires AVX2.
+- Native component source and build instructions are in [native/fast_cpu](../native/fast_cpu/README.md).
+
 ## Faster AMD GPU training
 
 - Integrated the ROCm convolution backward optimization contributed by [IllusionFpv](https://github.com/IllusionFpv) in [PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11).

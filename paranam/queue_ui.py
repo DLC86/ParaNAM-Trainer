@@ -684,8 +684,9 @@ class QueueActions:
         self.retrain_button.setEnabled(
             not multiple and state in FINISHED | {"queued", "starting", "running"} and not active and not preparing
         )
-        self.resume_batch_size.setEnabled(not multiple and resumable)
-        self.resume_device.setEnabled(not multiple and resumable)
+        fast = self.resume_device.currentData() == "fast_cpu"
+        self.resume_batch_size.setEnabled(not multiple and resumable and not fast)
+        self.resume_device.setEnabled(not multiple and resumable and not fast)
         self.resume_options_widget.hide()
         self.remove_job_button.setEnabled(
             not preparing and any(e["state"] not in ACTIVE for e in selected)

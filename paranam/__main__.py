@@ -64,6 +64,12 @@ def main():
         with (job / "worker.log").open("a", encoding="utf-8", buffering=1) as log:
             with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                 try:
+                    import json
+                    preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
+                    if preferences.get("device") == "fast_cpu":
+                        from .fast_cpu_training import run
+                        run(job)
+                        return 0
                     from .training_environment import prepare_worker_environment
 
                     prepare_worker_environment(job)

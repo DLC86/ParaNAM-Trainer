@@ -744,6 +744,28 @@ def make_job(workspace, resume=False, job_directory=None):
             logger=False,
             num_sanity_val_steps=0,
         )
+        if prefs["device"] == "fast_cpu":
+            from .fast_cpu_model import available
+            from .fast_cpu_prepare import build_template
+            if not available():
+                raise ValueError("The Fast CPU native engine is unavailable on this computer")
+            metadata = dict(workspace.project.user_metadata)
+            for key in ("input_level_dbu", "output_level_dbu"):
+                value = getattr(workspace.project, key, None)
+                if value is not None:
+                    metadata.setdefault(key, value)
+            template = build_template(model, metadata, workspace.project.sample_rate)
+            if is_static:
+                template["capture_paths"] = {
+                    c["id"]: [e.y_path for e in workspace.project.entries if e.capture_id == c["id"]]
+                    for c in workspace.static_model_captures()
+                }
+            else:
+                from nam.capture.export import apply_model_display_indices
+                apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
+                                            output_gain=model.get("output_gain"))
+            atomic_write_json(job / "fast-cpu-template.json", template)
+            learning["snr_weighted_loss_normalization"] = False
         members = prefs["ensemble_members"] if prefs["mode"] == "active_learning" else 1
         if is_static:
             members = len(workspace.static_groups())
@@ -1027,6 +1049,13 @@ def export_saved_best(job, target):
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
+    if spec["preferences"].get("device") == "fast_cpu":
+        name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
+        source = job / f"member-{member}" / name
+        if not source.exists():
+            raise ValueError("No complete native validation epoch is available yet")
+        atomic_write_json(Path(target), read_json(source))
+        return str(target)
     if spec.get("static_captures"):
         entries = read_json(
             job / f"member-{member}" / "size-checkpoints" / "packed_best.json", {}

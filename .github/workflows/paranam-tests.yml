@@ -1,7 +1,7 @@
 name: ParaNAM tests
 on:
   push:
-    branches: [main]
+    branches: [main, release/0.9.2-fast-cpu]
     # Pure packaging/installer workflow fixes do not change application
     # behavior. Do not repeat the full ~816-test suite for those commits.
     paths-ignore:

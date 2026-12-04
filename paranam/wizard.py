@@ -1332,6 +1332,12 @@ class WizardWindow(
             "Automatic — use a supported GPU when available", "auto"
         )
         self.accelerator.addItem("CPU — works on every supported computer", "cpu")
+        from .fast_cpu_model import available
+        self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
+        native_item = self.accelerator.model().item(self.accelerator.count() - 1)
+        native_item.setEnabled(available())
+        if not native_item.isEnabled():
+            native_item.setToolTip("Native Fast CPU engine unavailable on this installation or processor")
         form.addRow("Epochs per model / round", self.epochs)
         form.addRow("Training device", self.accelerator)
         box.addLayout(form)
@@ -1676,7 +1682,38 @@ class WizardWindow(
         advanced_form.addRow(self.reset_advanced_button)
         box.addWidget(self.advanced_panel)
         self.advanced_panel.hide()
-        self.advanced_toggle.toggled.connect(self.advanced_panel.setVisible)
+        self.native_advanced_panel = QWidget()
+        native_form = QFormLayout(self.native_advanced_panel)
+        native_form.addRow(QLabel("Adam · waveform MSE · best Full validation ESR"))
+        self.native_architecture = QComboBox()
+        recipe = self.advanced_fields["hypernetwork_recipe"]
+        for i in range(recipe.count()):
+            self.native_architecture.addItem(recipe.itemText(i), recipe.itemData(i))
+        self.native_architecture.setCurrentIndex(recipe.currentIndex())
+        self.native_architecture.currentIndexChanged.connect(recipe.setCurrentIndex)
+        recipe.currentIndexChanged.connect(self.native_architecture.setCurrentIndex)
+        native_form.addRow("Architecture", self.native_architecture)
+        self.native_controls = {}
+        for key, caption, source in (
+            ("batch", "Batch Size", self.batch_size),
+            ("ny", "NY (samples)", self.advanced_fields["ny"]),
+            ("lr", "Audio learning rate", self.advanced_fields["learning_rate"]),
+            ("hyper_lr", "Conditioner learning rate", self.advanced_fields["hypernetwork_learning_rate"]),
+        ):
+            field = type(source)()
+            if isinstance(field, QDoubleSpinBox):
+                field.setDecimals(source.decimals())
+                field.setSingleStep(source.singleStep())
+            field.setRange(source.minimum(), source.maximum())
+            field.setValue(source.value())
+            field.valueChanged.connect(source.setValue)
+            source.valueChanged.connect(field.setValue)
+            native_form.addRow(caption, field)
+            self.native_controls[key] = (field, source)
+        box.addWidget(self.native_advanced_panel)
+        self.native_advanced_panel.hide()
+        self.advanced_toggle.toggled.connect(self._refresh_engine_settings)
+        self.accelerator.currentIndexChanged.connect(self._refresh_engine_settings)
         self.advanced_toggle.toggled.connect(
             lambda expanded: self.advanced_toggle.setArrowType(
                 Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
@@ -1773,6 +1810,8 @@ class WizardWindow(
         self.resume_device = QComboBox()
         self.resume_device.addItem("Automatic", "auto")
         self.resume_device.addItem("CPU", "cpu")
+        self.resume_device.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
+        self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
         resume_options.addWidget(label("Resume batch size"))
         resume_options.addWidget(self.resume_batch_size)
         resume_options.addWidget(label("Device"))
@@ -1835,6 +1874,33 @@ class WizardWindow(
         self.training_tabs = self.esr_chart
         self.training_tabs.addTab(self.details, "Training log")
         layout.addWidget(self.training_tabs, 1)
+
+    def _refresh_engine_settings(self, *_):
+        device = self.accelerator.currentData()
+        fast = device == "fast_cpu"
+        expanded = self.advanced_toggle.isChecked()
+        self.advanced_panel.setVisible(expanded and not fast)
+        self.native_advanced_panel.setVisible(expanded and fast)
+        form = self.native_advanced_panel.layout()
+        parametric = self.capture_kind.currentData() == "parametric"
+        form.setRowVisible(self.native_architecture, parametric)
+        form.setRowVisible(self.native_controls["hyper_lr"][0], parametric)
+        # Loading a project blocks widget signals, so sync the native view here.
+        for field, source in self.native_controls.values():
+            field.setValue(source.value())
+        self.native_architecture.setCurrentIndex(self.advanced_fields["hypernetwork_recipe"].currentIndex())
+        self.advanced_panel.layout().setRowVisible(
+            self.advanced_fields["cudnn_benchmark"], device == "auto" and self._cuda_training_available()
+        )
+
+    def _cuda_training_available(self):
+        if sys.platform == "darwin":
+            return False
+        from . import gpu_runtime
+        if gpu_runtime.ready():
+            return True
+        import torch
+        return torch.version.cuda is not None and torch.cuda.is_available()
 
     def _deterministic_changed(self, enabled):
         benchmark = self.advanced_fields["cudnn_benchmark"]
@@ -3717,6 +3783,7 @@ class WizardWindow(
             input_mode=self.signal_mode.currentData(),
         )
         static = prefs["capture_type"] == "static"
+        self._refresh_engine_settings()
         self._diagram()
         self.metadata_editor.set_name_visible(not static)
         self.batch_size.setToolTip(

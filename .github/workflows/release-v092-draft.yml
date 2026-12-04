@@ -1,7 +1,7 @@
 name: ParaNAM 0.9.2 draft release
 on:
   push:
-    branches: [main]
+    branches: [main, release/0.9.2-fast-cpu]
     paths:
       - .github/workflows/release-v092-draft.yml
   workflow_dispatch:
@@ -27,8 +27,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/release/0.9.2-fast-cpu ]]
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
           test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.2
           gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > releases.json
           jq '[.[][] | select(.tag_name == "v0.9.2" or .name == "ParaNAM Trainer 0.9.2")]' releases.json > candidates.json
@@ -209,6 +209,10 @@ jobs:
           python -m pytest -q -o addopts= --basetemp .test-temp tests/paranam/test_queue.py::test_delete_training_data_preserves_models_and_prunes_only_unused_audio tests/paranam/test_queue.py::test_clear_cache_removes_unused_retrain_and_removed_jobs
       - name: Verify simultaneous capture and input selector UI
         run: python -m pytest tests/paranam/test_multi_input_capture.py tests/paranam/test_additional_sends.py tests/paranam/test_settings_polish.py tests/paranam/test_interface_calibration.py tests/paranam/test_input_calibration.py tests/paranam/test_settings_audio.py tests/paranam/test_hypernetwork_trunk.py -q -o addopts= --basetemp .test-temp-multi
+      - name: Build and verify Fast CPU training
+        run: |
+          python packaging/build_fast_cpu.py
+          python -m pytest -q -o addopts= --basetemp .test-temp-fast tests/paranam/test_fast_cpu.py tests/paranam/test_deterministic_training.py
       - name: Freeze application and package installer
         run: python packaging/build.py --flavor ${{ matrix.flavor }}
       - name: Upload installer
@@ -252,8 +256,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/release/0.9.2-fast-cpu ]]
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
           conclusion=""
           for attempt in $(seq 1 240); do
             conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '.workflow_runs[] | select(.name == "ParaNAM tests") | .conclusion' | head -n 1)
