@@ -13,7 +13,7 @@ import numpy as np
 import soundfile as sf
 
 from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel
-from .fast_cpu_loss import file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
+from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
 from .model_names import model_basename
 
 
@@ -197,7 +197,7 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip):
 
 
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
-                         synthetic, mse_scale, spectral_weight, reduction):
+                         synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.):
     def predict(i):
         return audio.window(weights, samples[i], targets[i], None)
 
@@ -207,7 +207,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         pred = predictions[:, i].copy()
         gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
         if spectral_weight and not synthetic:
-            gradient += spectral_weight*spectral_gradient(pred, targets)
+            gradient += spectral_weight*spectral_scale*spectral_gradient(pred, targets)
         gradients[:, i] = gradient * reduction
 
     def backward(i):
@@ -222,6 +222,61 @@ def run(job):
     project = Path(spec["project"])
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
         return _run(job, spec, project)
+
+
+def _noise_power(project, row, settings, rate, synthetic):
+    if synthetic or not settings.get("snr_weighted_loss_normalization"):
+        return None
+    import warnings
+    from nam.capture.session import pre_blip_noise_power
+    path = Path(row["y_path"])
+    frozen = settings.get("snr_noise_powers")
+    if frozen is not None:
+        if path.as_posix() not in frozen:
+            raise ValueError(f"Missing frozen noise record for {path}")
+        noise = frozen[path.as_posix()]
+    else:
+        source = project / path
+        try:
+            noise = pre_blip_noise_power(source, rate)
+        except ValueError as error:
+            if any((parent / "captures_raw" / "manifest.json").exists() for parent in source.parents):
+                raise
+            warnings.warn(f"SNR unavailable for {path.name}: {error}. Using unity SNR weights.")
+            noise = None
+    if noise is None:
+        return None
+    if type(noise) not in (int, float) or not np.isfinite(noise) or noise < 0:
+        raise ValueError(f"Invalid frozen noise power for {path}")
+    return noise * row.get("y_scale", 1.)**2
+
+
+def _select_native(frontier, candidate, method, alpha):
+    from .checkpoint_selection import add_candidate, select_candidate
+    if method == "validation":
+        return [select_candidate([*frontier, candidate], method, alpha)]
+    return add_candidate(frontier, candidate, method, alpha)
+
+
+def _selected_payload(directory, frontier, method, alpha, shared):
+    from .checkpoint_selection import select_candidate
+    full = select_candidate(frontier["full"], method, alpha)
+    lite = full if shared else select_candidate(frontier["lite"], method, alpha)
+    def load(item):
+        return read(directory / f"epoch-{item['epoch']:06d}.json")
+    payload = load(full)
+    if lite["epoch"] != full["epoch"]:
+        other = load(lite)
+        if payload["architecture"] == "SlimmableContainer":
+            payload["config"]["submodels"][0] = other["config"]["submodels"][0]
+        else:
+            boundary = payload["config"]["submodels"][1]["weight_offset"]
+            payload["weights"][:boundary] = other["weights"][:boundary]
+        training = payload["metadata"]["training"]
+        for stem in ("validation_esr", "train_esr", "epoch"):
+            key = stem + "_lite"
+            training[key] = other["metadata"]["training"][key]
+    return payload
 
 
 def _run(job, spec, project):
@@ -252,7 +307,8 @@ def _run(job, spec, project):
     options = prefs["advanced_training"]
     frames = options["ny"]
     batch = prefs["batch_size"]
-    use_recipe = bool(template.get("parametric_recipe_version"))
+    modern = template.get("native_recipe_version", 0) >= 2
+    use_recipe = modern or bool(template.get("parametric_recipe_version"))
     learning = spec.get("learning", {}) if use_recipe else {}
     model_config = spec["model"] if use_recipe else {}
     loss_config = model_config.get("loss", {})
@@ -264,19 +320,25 @@ def _run(job, spec, project):
     excluded_validation = set(learning.get("synthetic_mute_validation_indices", []))
     reduction = .5 if loss_config.get("training_recipe") == "legacy" else 1.
     members = spec.get("static_captures") or [None]
+    method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
+    alpha = options.get("checkpoint_alpha", .75)
+    deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     completed = list(progress.get("completed_members", []))
     for member, capture in enumerate(members):
         model = Model(template)
         audio = Audio(model, frames)
         params = model.payload["config"].get("params", [])
         splits = {}
+        train_rows = []
         for split in ("train", "validation", "train_evaluation"):
             rows = spec["data"][split]
             if capture:
                 paths = template["capture_paths"][capture["id"]]
                 rows = [r for r in rows if r["y_path"] in paths]
-            splits[split] = [load_capture(project, {**spec["data"].get("common", {}), **r},
-                                         params, model.payload["sample_rate"]) for r in rows]
+            rows = [{**spec["data"].get("common", {}), **r} for r in rows]
+            if split == "train":
+                train_rows = rows
+            splits[split] = [load_capture(project, r, params, model.payload["sample_rate"]) for r in rows]
             if not rows:
                 raise ValueError(f"No {split} captures for this model")
         normalization = 1.0
@@ -293,7 +355,13 @@ def _run(job, spec, project):
                                   learning.get("dual_pre_emphasis", .85), learning.get("dual_floor_db", 30.))
                     if waveform.startswith("dual_file_esr") else [None]*len(train))
         scales = [1.]*len(train)
-        if learning.get("rms_loss_normalization") and waveform == "mse":
+        spectral_scales = [1.]*len(train)
+        if modern and not capture:
+            for i, (_, y, _) in enumerate(train):
+                synthetic = i in synthetic_indices
+                noise = _noise_power(project, train_rows[i], learning, model.payload["sample_rate"], synthetic)
+                scales[i], spectral_scales[i] = capture_loss_scales(y, learning, synthetic, noise)
+        elif not modern and learning.get("rms_loss_normalization") and waveform == "mse":
             exponent = learning["rms_loss_normalization_exponent"]/2
             reference = 10**(-18/10)
             scales = [(reference / max(10**(-58/10), mean_power(y)))**exponent
@@ -308,22 +376,38 @@ def _run(job, spec, project):
         epoch = step = 0
         best = float("inf")
         lite_best = float("inf")
+        frontier = {"full": [], "lite": []}
         if checkpoint.exists():
             with np.load(checkpoint, allow_pickle=False) as state:
                 epoch, step, best = int(state["epoch"]), int(state["step"]), float(state["best"])
                 lite_best = float(state["lite_best"]) if "lite_best" in state else float("inf")
+                if modern:
+                    if "frontier" not in state:
+                        raise ValueError("Missing native checkpoint selection state")
+                    frontier = json.loads(str(state["frontier"]))
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
-        workers = min(8, batch, os.cpu_count() or 1)
+        workers = 1 if deterministic else min(8, batch, os.cpu_count() or 1)
         def epoch_limit():
             return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
         best_path = job / f"member-{member}" / ("model.nam" if capture else "model_parametric.pnam")
-        with ThreadPoolExecutor(workers) as pool:
+        candidates = best_path.parent / "native-selection"
+        if modern and frontier["full"]:
+            save(best_path, _selected_payload(candidates, frontier, method, alpha, model.film))
+        # A fresh shuffle from canonical windows each epoch makes native resume
+        # independent of how many epochs ran in this process.
+        from contextlib import nullcontext
+        if deterministic:
+            from threadpoolctl import threadpool_limits
+        with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
             while epoch < epoch_limit():
-                rng = np.random.default_rng(938 + member + epoch*1009)
+                seed = learning.get("seed", 938) if modern else 938
+                rng = np.random.default_rng(seed + member + epoch*1009)
                 batches = []
                 for windows in chunks:
+                    if modern:
+                        windows = list(windows)
                     rng.shuffle(windows)
                     end = len(windows)//batch*batch if use_recipe else len(windows)
                     batches.extend(windows[j:j+batch] for j in range(0, end, batch))
@@ -340,7 +424,7 @@ def _run(job, spec, project):
                     if use_recipe:
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
-                            index in synthetic_indices, scales[index], spectral_weight, reduction)
+                            index in synthetic_indices, scales[index], spectral_weight, reduction, spectral_scales[index])
                     else:
                         grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
                         acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
@@ -380,10 +464,21 @@ def _run(job, spec, project):
                 separate_lite = use_recipe and not model.film
                 replace_full = full < best
                 replace_lite = lite < lite_best if separate_lite else replace_full
-                if replace_full or replace_lite:
-                    best = min(best, full)
-                    if replace_lite:
-                        lite_best = lite
+                if modern:
+                    previous_frontier = copy.deepcopy(frontier)
+                    for size, val, train_esr in (("full", full, tf), ("lite", lite, tl)):
+                        if size == "lite" and model.film:
+                            continue
+                        frontier[size] = _select_native(frontier[size], dict(epoch=epoch, val=val, train=train_esr), method, alpha)
+                    changed = frontier != previous_frontier
+                    best, lite_best = min(best, full), min(lite_best, lite)
+                else:
+                    changed = replace_full or replace_lite
+                if changed:
+                    if not modern:
+                        best = min(best, full)
+                        if replace_lite:
+                            lite_best = lite
                     payload = model.export()
                     current = read(job / "spec.json", spec)
                     payload["metadata"].update(current["model"].get("metadata", {}))
@@ -399,7 +494,7 @@ def _run(job, spec, project):
                         waveform_loss=waveform, mrstft_weight=spectral_weight, validation_reference="full",
                         validation_esr=full, validation_esr_full=full, validation_esr_lite=lite,
                         train_esr_full=tf, train_esr_lite=tl, epoch=epoch, epoch_full=epoch, epoch_lite=epoch)
-                    if separate_lite and best_path.exists() and not (replace_full and replace_lite):
+                    if not modern and separate_lite and best_path.exists() and not (replace_full and replace_lite):
                         previous = read(best_path)
                         boundary = payload["config"]["submodels"][1]["weight_offset"]
                         old_training = previous["metadata"]["training"]
@@ -415,11 +510,24 @@ def _run(job, spec, project):
                             key = f"{stem}_{old_size}"
                             training[key] = old_training[key]
                     payload["metadata"]["training"] = training
-                    save(best_path, payload)
+                    if modern:
+                        training.update(checkpoint_method=method, checkpoint_alpha=alpha,
+                                        deterministic_training=deterministic)
+                        save(candidates / f"epoch-{epoch:06d}.json", payload)
+                    else:
+                        save(best_path, payload)
                 state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best)
+                if modern:
+                    state["frontier"] = json.dumps(frontier)
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
                 atomic(checkpoint, lambda stream: np.savez(stream, **state))
+                if modern and changed:
+                    save(best_path, _selected_payload(candidates, frontier, method, alpha, model.film))
+                    retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
+                    for path in candidates.glob("epoch-*.json"):
+                        if path.name not in retained:
+                            path.unlink(missing_ok=True)
                 save(job / f"resume-{member}.json", dict(completed_epoch=epoch, best_esr=best))
                 history = progress.get("esr_history", []) if progress.get("esr_history_member") == member else []
                 history = [r for r in history if r["epoch"] < epoch] + [record]

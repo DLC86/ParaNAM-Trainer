@@ -30,6 +30,9 @@ def waveform_gradient(pred, target, settings, energies=None, synthetic=False, sc
     error = pred - target
     mode = settings.get("waveform_loss", "mse")
     if synthetic or mode == "mse":
+        # ESR objectives use ordinary unweighted MSE for synthetic mute.
+        if synthetic and mode != "mse":
+            scale = 1.
         return error * (2*scale/error.size)
     if mode == "segment_esr":
         power = np.sum(target**2, axis=-1, keepdims=True)
@@ -111,3 +114,27 @@ def rates_for_update(config, base_rates, epoch, completed_updates):
         (completed_updates if schedule["interval"] == "step" else epoch)
         // schedule.get("step_size", 1))
         for base, schedule in zip(base_rates, schedules)]
+
+
+
+def capture_loss_scales(target, settings, synthetic=False, noise_power=None):
+    """Match the PyTorch capture RMS and independently capped SNR weights.
+
+    noise_power is already scaled to the effective target recording level.
+    None represents unavailable pre-blip audio, not an invented measurement.
+    """
+    total = float(mean_power(target))
+    reference = 10**(-18/10)
+    if synthetic and settings.get("synthetic_mute_reference_rms"):
+        total = reference
+    if not np.isfinite(total):
+        raise ValueError("Cannot normalize capture with non-finite power")
+    rms = 1.0
+    if settings.get("rms_loss_normalization"):
+        rms = (reference / max(total, 10**(-58/10)))**(settings.get("rms_loss_normalization_exponent", 2.) / 2)
+    reliability = 1.0
+    if settings.get("snr_weighted_loss_normalization") and not synthetic and noise_power is not None:
+        if not np.isfinite(noise_power) or noise_power < 0:
+            raise ValueError("Invalid scaled noise power")
+        reliability = max(0., 1.-noise_power/total) if total > 0 else (0. if noise_power > 0 else 1.)
+    return rms * max(.1, reliability), max(.2, reliability**.5)

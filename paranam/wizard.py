@@ -1934,21 +1934,15 @@ class WizardWindow(
         device = self.accelerator.currentData()
         self.kaggle_account_button.setVisible(device == "kaggle")
         self.colab_account_button.setVisible(device == "colab_auto")
-        fast = device == "fast_cpu"
         expanded = self.advanced_toggle.isChecked()
-        parametric = self.capture_kind.currentData() == "parametric"
-        fast_static = fast and not parametric
-        self.advanced_panel.setVisible(expanded and not fast_static)
-        self.native_advanced_panel.setVisible(expanded and fast_static)
-        # Loading a project blocks widget signals, so sync the native view here.
-        for field, source in self.native_controls.values():
-            field.setValue(source.value())
+        self.advanced_panel.setVisible(expanded)
+        self.native_advanced_panel.hide()
         self.advanced_panel.layout().setRowVisible(
             self.advanced_fields["cudnn_benchmark"],
             device in ("kaggle", "colab", "colab_auto") or (device == "auto" and self._cuda_training_available()),
         )
-        self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], not fast)
-        self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], not fast)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         self.refresh_checkpoint_controls()
 
     def _cuda_training_available(self):
@@ -2060,7 +2054,6 @@ class WizardWindow(
         parametric = self.capture_kind.currentData() == "parametric"
         method = self.advanced_fields["checkpoint_method"].currentData()
         form = self.advanced_panel.layout()
-        parametric = parametric and self.accelerator.currentData() != "fast_cpu"
         form.setRowVisible(self.advanced_fields["checkpoint_method"], parametric)
         form.setRowVisible(
             self.advanced_fields["checkpoint_alpha"],

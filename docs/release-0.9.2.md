@@ -28,7 +28,7 @@
 ## Fast CPU (Mike Oliphant)
 
 - Added a training device for static A2, HyperA2, and FiLMA2 Linear and Neural. The training worker uses Mike Oliphant's A2 forward and backward kernels, with independent conditioning and Adam updates outside PyTorch.
-- HyperA2 and FiLMA2 use their ParaNAM presets on Fast CPU, including the waveform loss, MRSTFT and independent decay schedules. Their advanced controls remain available where supported. The Fast CPU static recipe uses waveform MSE. Native jobs support pause and resume through their own checkpoints.
+- New Fast CPU jobs expose the same architecture-specific advanced settings as local PyTorch training, except cuDNN benchmarking. Static A2 supports Adam/AdamW, decay, weight decay, MRSTFT, gradient clipping and independent Full/Lite validation selection; parametric training supports SNR loss weights and all three checkpoint criteria. Deterministic mode uses ordered seeded batches and single-threaded numerical execution. Existing native job templates retain their original recipe; use Retrain to opt into the new one. Native checkpoints remain separate from PyTorch checkpoints.
 - cuDNN benchmarking is shown only when Automatic training can use NVIDIA CUDA. The Windows Fast CPU engine requires AVX2.
 - Native component source and build instructions are in [native/fast_cpu](../native/fast_cpu/README.md).
 

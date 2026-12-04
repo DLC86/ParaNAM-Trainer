@@ -754,28 +754,31 @@ def make_job(workspace, resume=False, job_directory=None):
                 value = getattr(workspace.project, key, None)
                 if value is not None:
                     metadata.setdefault(key, value)
-            template = build_template(model, metadata, workspace.project.sample_rate)
+            # New native recipes use the same frozen loss/optimizer/selection
+            # settings as PyTorch. Old templates keep their original semantics.
+            template = build_template(model, metadata, workspace.project.sample_rate,
+                                      seed=learning.get("seed", 938))
+            template["native_recipe_version"] = 2
+            if model["loss"]["mrstft_weight"] and options["ny"] <= 1024:
+                raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
+            learning["trainer"]["benchmark"] = False
             if is_static:
+                # The PyTorch static path uses joint -18 dBFS target scaling,
+                # not the parametric per-capture RMS/SNR loss normalization.
+                learning["snr_weighted_loss_normalization"] = False
+                learning["rms_loss_normalization"] = False
                 template["capture_paths"] = {
                     c["id"]: [e.y_path for e in workspace.project.entries if e.capture_id == c["id"]]
                     for c in workspace.static_model_captures()
                 }
             else:
                 from nam.capture.export import apply_model_display_indices
-                if model["loss"]["mrstft_weight"] and options["ny"] <= 1024:
-                    raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
                 if prefs["mode"] == "active_learning":
                     raise ValueError("Fast CPU requires Normal capture planning")
-                options["checkpoint_method"] = "validation"
-                options["snr_weighted_loss_normalization"] = False
-                options["deterministic_training"] = False
-                options["cudnn_benchmark"] = False
-                learning["trainer"].update(benchmark=False, deterministic=False)
                 template["parametric_recipe_version"] = 1
                 apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
                                             output_gain=model.get("output_gain"))
             atomic_write_json(job / "fast-cpu-template.json", template)
-            learning["snr_weighted_loss_normalization"] = False
         members = prefs["ensemble_members"] if prefs["mode"] == "active_learning" else 1
         if is_static:
             members = len(workspace.static_groups())

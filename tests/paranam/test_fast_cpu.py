@@ -166,3 +166,71 @@ def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind):
     assert export["weights"] != template["model"]["weights"]
     reference = (HyperA2 if kind == "HyperA2" else FiLMA2).init_from_config(config)
     reference.import_weights(export["weights"])
+
+
+
+def test_native_snr_and_rms_scales_match_torch_rules():
+    from paranam.fast_cpu_loss import capture_loss_scales
+    target = np.full(64, .1, np.float32)
+    config = dict(rms_loss_normalization=True, rms_loss_normalization_exponent=2,
+                  snr_weighted_loss_normalization=True)
+    mse, spectral = capture_loss_scales(target, config, noise_power=.0075)
+    assert mse == pytest.approx((10**(-18/10)/.01)*.25)
+    assert spectral == pytest.approx(.5)
+    assert capture_loss_scales(target, dict(snr_weighted_loss_normalization=True), noise_power=.02) == (.1, .2)
+    assert capture_loss_scales(target, dict(snr_weighted_loss_normalization=True), noise_power=None) == (1., 1.)
+
+
+@pytest.mark.parametrize("method", ["validation", "combined", "tolerance"])
+def test_native_selection_matches_pytorch_selector(tmp_path, method):
+    from paranam.fast_cpu_training import _select_native, _selected_payload
+    from paranam.checkpoint_selection import select_candidate
+    frontier = {"full": [], "lite": []}
+    all_candidates = {"full": [], "lite": []}
+    for epoch, (full, lite, tf, tl) in enumerate([(1., .8, .9, .8), (1.04, .7, .1, .9), (.99, .72, .8, .1)], 1):
+        for size, val, train in (("full", full, tf), ("lite", lite, tl)):
+            item = dict(epoch=epoch, val=val, train=train)
+            all_candidates[size].append(item)
+            frontier[size] = _select_native(frontier[size], item, method, .5)
+        payload = dict(architecture="ParametricSlimmableContainer",
+                       config=dict(submodels=[{}, dict(weight_offset=1)]),
+                       weights=[epoch, epoch*10],
+                       metadata=dict(training=dict(validation_esr_full=full, validation_esr_lite=lite,
+                           train_esr_full=tf, train_esr_lite=tl, epoch_full=epoch, epoch_lite=epoch)))
+        save(tmp_path / f"epoch-{epoch:06d}.json", payload)
+    selected = _selected_payload(tmp_path, frontier, method, .5, False)
+    f = select_candidate(all_candidates["full"], method, .5)["epoch"]
+    l = select_candidate(all_candidates["lite"], method, .5)["epoch"]
+    assert selected["weights"] == [l, f*10]
+    assert _selected_payload(tmp_path, frontier, method, .5, True)["weights"] == [f, f*10]
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_modern_static_uses_advanced_optimizer_and_decay(tmp_path):
+    import soundfile as sf
+    from nam.train.core import _get_packed_model_config
+    job = tmp_path / "job"
+    (tmp_path / "training").mkdir()
+    x = np.random.default_rng(12).normal(0, .1, 6346+2*128).astype("float32")
+    sf.write(tmp_path/"x.wav", x, 48000, subtype="FLOAT")
+    sf.write(tmp_path/"y.wav", x*.8, 48000, subtype="FLOAT")
+    config = _get_packed_model_config()
+    config["optimizer"].update({"class":"AdamW", "weight_decay":.01})
+    config["loss"]["mrstft_weight"] = None
+    template = build_template(config, {}, 48000, seed=0)
+    template.update(native_recipe_version=2, capture_paths={"test":["y.wav"]})
+    row = dict(x_path="x.wav", y_path="y.wav")
+    spec = dict(project=str(tmp_path), model=config, learning=dict(seed=0, trainer=dict(deterministic=True, gradient_clip_val=1)),
+                static_captures=[dict(id="test", name="Test")],
+                data={key:[row] for key in ("train", "validation", "train_evaluation")},
+                preferences=dict(device="fast_cpu", batch_size=1, epochs=1,
+                                 advanced_training=dict(ny=128, learning_rate=.001)))
+    save(job/"spec.json", spec)
+    save(job/"fast-cpu-template.json", template)
+    run(job)
+    export = read(__import__("pathlib").Path(read(job/"progress.json")["export"]))
+    assert export["metadata"]["training"]["optimizer"] == "AdamW"
+    assert export["metadata"]["training"]["deterministic_training"] is True
+    save(job/"epoch-target.json", dict(epochs=2))
+    run(job)
+    assert read(job/"progress.json")["completed_epoch"] == 2
