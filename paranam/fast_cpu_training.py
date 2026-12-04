@@ -13,6 +13,7 @@ import numpy as np
 import soundfile as sf
 
 from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel
+from .fast_cpu_loss import file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
 from .model_names import model_basename
 
 
@@ -152,7 +153,7 @@ class Audio:
         self.frames = frames
         self.local = threading.local()
 
-    def window(self, weights, x, target, train):
+    def window(self, weights, x, target, train, output_gradient=None):
         size = len(target)
         cache = getattr(self.local, "kernels", None)
         if cache is None:
@@ -163,21 +164,57 @@ class Audio:
                 cache.pop(next(n for n in cache if n != self.frames))
             cache[size] = [Kernel(c, size, scale) for c, scale in zip((3, 8), self.model.scales)]
         result = []
-        for k, w in zip(cache[size], weights):
-            diff = k.forward(w, x) - target
+        for i, (k, w) in enumerate(zip(cache[size], weights)):
+            prediction = k.forward(w, x)
+            if train is None:
+                result.append(prediction)
+                continue
+            if output_gradient is not None:
+                result.append(k.backward(output_gradient[i]))
+                continue
+            diff = prediction - target
             result.append(k.backward(diff * (2/size)) if train else float(np.sum(diff**2, dtype=np.float64)))
         return result
 
 
-def optimize(params, gradients, moments, step, rates):
+def optimize(params, gradients, moments, step, rates, optimizer, clip):
+    if not all(np.isfinite(g).all() for g in gradients):
+        raise ValueError("Nonfinite native training gradient")
+    if clip is not None:
+        norm = np.sqrt(sum(np.sum(np.square(g, dtype=np.float64)) for g in gradients))
+        gradients = [g*min(1.0, clip/(norm+1e-6)) for g in gradients]
+    decay = optimizer.get("weight_decay", 0.0)
     for w, g, (m, v), lr in zip(params, gradients, moments, rates):
-        if not np.isfinite(g).all():
-            raise ValueError("Nonfinite native training gradient")
+        if optimizer.get("class") == "AdamW":
+            w *= 1-lr*decay
+        elif decay:
+            g = g + decay*w
         m *= 0.9
         m += 0.1*g
         v *= 0.999
         v += 0.001*g*g
         w -= (lr / (1-0.9**step))*m / (np.sqrt(v/(1-0.999**step)) + 1e-8)
+
+
+def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
+                         synthetic, mse_scale, spectral_weight, reduction):
+    def predict(i):
+        return audio.window(weights, samples[i], targets[i], None)
+
+    predictions = np.asarray(list(pool.map(predict, range(len(samples)))))
+    gradients = np.empty_like(predictions)
+    for i in range(2):
+        pred = predictions[:, i].copy()
+        gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
+        if spectral_weight and not synthetic:
+            gradient += spectral_weight*spectral_gradient(pred, targets)
+        gradients[:, i] = gradient * reduction
+
+    def backward(i):
+        return audio.window(weights, samples[i], targets[i], True, gradients[i])
+
+    by_window = list(pool.map(backward, range(len(samples))))
+    return [np.sum(side, axis=0) for side in zip(*by_window)]
 
 
 def run(job):
@@ -212,8 +249,20 @@ def _run(job, spec, project):
             return True
         return False
     prefs = spec["preferences"]
-    frames = prefs["advanced_training"]["ny"]
+    options = prefs["advanced_training"]
+    frames = options["ny"]
     batch = prefs["batch_size"]
+    use_recipe = bool(template.get("parametric_recipe_version"))
+    learning = spec.get("learning", {}) if use_recipe else {}
+    model_config = spec["model"] if use_recipe else {}
+    loss_config = model_config.get("loss", {})
+    waveform = learning.get("waveform_loss", "mse")
+    spectral_weight = loss_config.get("mrstft_weight") or 0
+    optimizer = model_config.get("optimizer", {})
+    clip = learning.get("trainer", {}).get("gradient_clip_val")
+    synthetic_indices = set(learning.get("synthetic_mute_train_indices", []))
+    excluded_validation = set(learning.get("synthetic_mute_validation_indices", []))
+    reduction = .5 if loss_config.get("training_recipe") == "legacy" else 1.
     members = spec.get("static_captures") or [None]
     completed = list(progress.get("completed_members", []))
     for member, capture in enumerate(members):
@@ -240,22 +289,32 @@ def _run(job, spec, project):
             for split, rows in splits.items():
                 splits[split] = [(x, y*normalization, p) for x, y, p in rows]
         train = splits["train"]
+        energies = (file_energies([y for _, y, _ in train], synthetic_indices,
+                                  learning.get("dual_pre_emphasis", .85), learning.get("dual_floor_db", 30.))
+                    if waveform.startswith("dual_file_esr") else [None]*len(train))
+        scales = [1.]*len(train)
+        if learning.get("rms_loss_normalization") and waveform == "mse":
+            exponent = learning["rms_loss_normalization_exponent"]/2
+            reference = 10**(-18/10)
+            scales = [(reference / max(10**(-58/10), mean_power(y)))**exponent
+                      if i not in synthetic_indices or not learning.get("synthetic_mute_reference_rms")
+                      else 1. for i, (_, y, _) in enumerate(train)]
         chunks = [[(i, offset) for offset in range(0, len(x)-6346-frames+1, frames)]
                   for i, (x, _, _) in enumerate(train)]
-        if not any(chunks):
+        if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
         checkpoint = job / f"resume-{member}.ckpt"
         epoch = step = 0
         best = float("inf")
+        lite_best = float("inf")
         if checkpoint.exists():
             with np.load(checkpoint, allow_pickle=False) as state:
                 epoch, step, best = int(state["epoch"]), int(state["step"]), float(state["best"])
+                lite_best = float(state["lite_best"]) if "lite_best" in state else float("inf")
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
-        rates = [prefs["advanced_training"]["learning_rate"] if i == 0 else
-                 prefs["advanced_training"]["hypernetwork_learning_rate"]
-                 for group in model.groups for i in range(len(group))]
+        base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
         workers = min(8, batch, os.cpu_count() or 1)
         def epoch_limit():
             return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
@@ -266,25 +325,40 @@ def _run(job, spec, project):
                 batches = []
                 for windows in chunks:
                     rng.shuffle(windows)
-                    batches.extend(windows[j:j+batch] for j in range(0, len(windows), batch))
+                    end = len(windows)//batch*batch if use_recipe else len(windows)
+                    batches.extend(windows[j:j+batch] for j in range(0, end, batch))
                 rng.shuffle(batches)
                 progress_write(status="running", member=member, epoch=epoch, device_name="Fast CPU (Mike Oliphant)")
                 for windows in batches:
                     if interrupted():
                         return
-                    x, y, p = train[windows[0][0]]
+                    index = windows[0][0]
+                    x, y, p = train[index]
                     weights = model.forward(p)
-                    def window(item):
-                        pos = item[1]
-                        return audio.window(weights, x[pos:pos+frames+6346], y[pos+6346:pos+6346+frames], True)
-                    grads = list(pool.map(window, windows))
-                    gradients = model.backward([np.mean(side, axis=0) for side in zip(*grads)])
+                    samples = [x[pos:pos+frames+6346] for _, pos in windows]
+                    targets = np.stack([y[pos+6346:pos+6346+frames] for _, pos in windows])
+                    if use_recipe:
+                        acoustic = parametric_gradients(
+                            pool, audio, weights, samples, targets, learning, energies[index],
+                            index in synthetic_indices, scales[index], spectral_weight, reduction)
+                    else:
+                        grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
+                        acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                    gradients = model.backward(acoustic)
+                    if model_config.get("check_nonfinite_gradients") and not all(
+                            np.isfinite(g).all() for g in gradients):
+                        continue
+                    audio_lr, hyper_lr = rates_for_update(model_config.get("lr_scheduler"), base_rates, epoch, step)
+                    rates = [audio_lr if i == 0 else hyper_lr
+                             for group in model.groups for i in range(len(group))]
                     step += 1
-                    optimize(model.params, gradients, moments, step, rates)
+                    optimize(model.params, gradients, moments, step, rates, optimizer, clip)
                 metrics = {}
                 for split in ("validation", "train_evaluation"):
                     scores = []
-                    for x, y, p in splits[split]:
+                    for i, (x, y, p) in enumerate(splits[split]):
+                        if split == "validation" and i in excluded_validation:
+                            continue
                         target = y[6346:]
                         power = np.sum(target**2, dtype=np.float64)
                         if power == 0:
@@ -303,8 +377,13 @@ def _run(job, spec, project):
                 lite, full = metrics["validation"]
                 tl, tf = metrics["train_evaluation"]
                 record = dict(epoch=epoch, full=full, lite=lite, mean=(lite+full)/2, train_full=tf, train_lite=tl)
-                if full < best:
-                    best = full
+                separate_lite = use_recipe and not model.film
+                replace_full = full < best
+                replace_lite = lite < lite_best if separate_lite else replace_full
+                if replace_full or replace_lite:
+                    best = min(best, full)
+                    if replace_lite:
+                        lite_best = lite
                     payload = model.export()
                     current = read(job / "spec.json", spec)
                     payload["metadata"].update(current["model"].get("metadata", {}))
@@ -316,11 +395,28 @@ def _run(job, spec, project):
                             sub["model"]["config"]["head_scale"] = weights[-1]
                         for m in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:
                             m["metadata"].update(capture.get("metadata", {}), name=capture["name"])
-                    payload["metadata"]["training"] = dict(backend="Fast CPU (Mike Oliphant)", optimizer="Adam",
-                        waveform_loss="mse", validation_reference="full", validation_esr=full,
-                        validation_esr_full=full, validation_esr_lite=lite, epoch=epoch)
+                    training = dict(backend="Fast CPU (Mike Oliphant)", optimizer=optimizer.get("class", "Adam"),
+                        waveform_loss=waveform, mrstft_weight=spectral_weight, validation_reference="full",
+                        validation_esr=full, validation_esr_full=full, validation_esr_lite=lite,
+                        train_esr_full=tf, train_esr_lite=tl, epoch=epoch, epoch_full=epoch, epoch_lite=epoch)
+                    if separate_lite and best_path.exists() and not (replace_full and replace_lite):
+                        previous = read(best_path)
+                        boundary = payload["config"]["submodels"][1]["weight_offset"]
+                        old_training = previous["metadata"]["training"]
+                        if not replace_lite:
+                            payload["weights"][:boundary] = previous["weights"][:boundary]
+                            old_size = "lite"
+                        else:
+                            payload["weights"][boundary:] = previous["weights"][boundary:]
+                            old_size = "full"
+                            for key in ("validation_esr", "epoch"):
+                                training[key] = old_training[key]
+                        for stem in ("validation_esr", "train_esr", "epoch"):
+                            key = f"{stem}_{old_size}"
+                            training[key] = old_training[key]
+                    payload["metadata"]["training"] = training
                     save(best_path, payload)
-                state = dict(epoch=epoch, step=step, best=best)
+                state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best)
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
                 atomic(checkpoint, lambda stream: np.savez(stream, **state))
@@ -329,6 +425,8 @@ def _run(job, spec, project):
                 history = [r for r in history if r["epoch"] < epoch] + [record]
                 progress_write(epoch=epoch, completed_epoch=epoch, best_esr=best, best_train_esr=min(r["train_full"] for r in history),
                                esr_history=history, esr_history_member=member, resume_available=True)
+                print(f"Epoch {epoch}/{epoch_limit()}   Val ESR Full {full:.6g}   Lite {lite:.6g}   "
+                      f"Train ESR Full {tf:.6g}   Lite {tl:.6g}", flush=True)
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)

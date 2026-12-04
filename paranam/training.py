@@ -762,6 +762,16 @@ def make_job(workspace, resume=False, job_directory=None):
                 }
             else:
                 from nam.capture.export import apply_model_display_indices
+                if model["loss"]["mrstft_weight"] and options["ny"] <= 1024:
+                    raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
+                if prefs["mode"] == "active_learning":
+                    raise ValueError("Fast CPU requires Normal capture planning")
+                options["checkpoint_method"] = "validation"
+                options["snr_weighted_loss_normalization"] = False
+                options["deterministic_training"] = False
+                options["cudnn_benchmark"] = False
+                learning["trainer"].update(benchmark=False, deterministic=False)
+                template["parametric_recipe_version"] = 1
                 apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
                                             output_gain=model.get("output_gain"))
             atomic_write_json(job / "fast-cpu-template.json", template)

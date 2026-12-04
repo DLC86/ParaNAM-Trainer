@@ -1685,20 +1685,11 @@ class WizardWindow(
         self.native_advanced_panel = QWidget()
         native_form = QFormLayout(self.native_advanced_panel)
         native_form.addRow(QLabel("Adam · waveform MSE · best Full validation ESR"))
-        self.native_architecture = QComboBox()
-        recipe = self.advanced_fields["hypernetwork_recipe"]
-        for i in range(recipe.count()):
-            self.native_architecture.addItem(recipe.itemText(i), recipe.itemData(i))
-        self.native_architecture.setCurrentIndex(recipe.currentIndex())
-        self.native_architecture.currentIndexChanged.connect(recipe.setCurrentIndex)
-        recipe.currentIndexChanged.connect(self.native_architecture.setCurrentIndex)
-        native_form.addRow("Architecture", self.native_architecture)
         self.native_controls = {}
         for key, caption, source in (
             ("batch", "Batch Size", self.batch_size),
             ("ny", "NY (samples)", self.advanced_fields["ny"]),
             ("lr", "Audio learning rate", self.advanced_fields["learning_rate"]),
-            ("hyper_lr", "Conditioner learning rate", self.advanced_fields["hypernetwork_learning_rate"]),
         ):
             field = type(source)()
             if isinstance(field, QDoubleSpinBox):
@@ -1879,19 +1870,19 @@ class WizardWindow(
         device = self.accelerator.currentData()
         fast = device == "fast_cpu"
         expanded = self.advanced_toggle.isChecked()
-        self.advanced_panel.setVisible(expanded and not fast)
-        self.native_advanced_panel.setVisible(expanded and fast)
-        form = self.native_advanced_panel.layout()
         parametric = self.capture_kind.currentData() == "parametric"
-        form.setRowVisible(self.native_architecture, parametric)
-        form.setRowVisible(self.native_controls["hyper_lr"][0], parametric)
+        fast_static = fast and not parametric
+        self.advanced_panel.setVisible(expanded and not fast_static)
+        self.native_advanced_panel.setVisible(expanded and fast_static)
         # Loading a project blocks widget signals, so sync the native view here.
         for field, source in self.native_controls.values():
             field.setValue(source.value())
-        self.native_architecture.setCurrentIndex(self.advanced_fields["hypernetwork_recipe"].currentIndex())
         self.advanced_panel.layout().setRowVisible(
             self.advanced_fields["cudnn_benchmark"], device == "auto" and self._cuda_training_available()
         )
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], not fast)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], not fast)
+        self.refresh_checkpoint_controls()
 
     def _cuda_training_available(self):
         if sys.platform == "darwin":
@@ -1992,6 +1983,7 @@ class WizardWindow(
         parametric = self.capture_kind.currentData() == "parametric"
         method = self.advanced_fields["checkpoint_method"].currentData()
         form = self.advanced_panel.layout()
+        parametric = parametric and self.accelerator.currentData() != "fast_cpu"
         form.setRowVisible(self.advanced_fields["checkpoint_method"], parametric)
         form.setRowVisible(
             self.advanced_fields["checkpoint_alpha"],
