@@ -195,3 +195,26 @@ def test_remote_diagnostic_does_not_log_credentials(tmp_path):
     assert "HTTP 403" in message and "PRIVATE" not in message
     remote._progress(tmp_path, status="failed", message=message)
     assert "HTTP 403" in (tmp_path / "worker.log").read_text()
+
+
+def test_cloud_progress_retains_batch_throughput_and_local_elapsed(tmp_path):
+    from paranam.remote_training import remote_progress, report_remote_metrics
+    with remote_progress(tmp_path):
+        report_remote_metrics(tmp_path, dict(epoch=1, epochs=20, elapsed=400,
+                              batch_fraction=.4, iterations_per_second=7.5,
+                              train_batches=100, batches_completed=40), "Colab")
+    progress = remote._read(tmp_path / "progress.json")
+    assert progress["remote_elapsed"] == 400
+    assert 0 <= progress["elapsed"] < 400
+    assert progress["batch_fraction"] == .4
+    assert progress["iterations_per_second"] == 7.5
+    assert "7.50 it/s" in (tmp_path / "worker.log").read_text()
+
+
+def test_remote_log_preserves_local_stages_and_filters_protocol(tmp_path):
+    remote._progress(tmp_path, status="running", message="Uploading")
+    remote.sync_remote_log(tmp_path, "started\nPARANAM_PROGRESS {}\n")
+    remote.sync_remote_log(tmp_path, "started\nPARANAM_PROGRESS {}\nfinished\n")
+    log = (tmp_path / "worker.log").read_text()
+    assert "Uploading" in log and "finished" in log
+    assert log.count("started") == 1 and "PARANAM_PROGRESS" not in log

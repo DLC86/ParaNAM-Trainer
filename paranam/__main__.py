@@ -66,39 +66,40 @@ def main():
         return kaggle_login_worker(Path(args[1]))
     if args and args[0] == "--remote-training":
         from .cloud_accounts import diagnostic
-        from .remote_training import _progress, colab_notebook, prepare, run_kaggle
+        from .remote_training import _progress, colab_notebook, prepare, run_kaggle, remote_progress
 
         provider, job = args[1], Path(args[2]).resolve()
-        try:
-            if provider == "colab":
-                package = prepare(job)
-                colab_notebook(package.with_name("ParaNAM-Colab.ipynb"))
-                _progress(job, status="awaiting_colab",
-                          message="Open the Colab package from the queue row and run the notebook.")
-            elif provider == "kaggle":
-                run_kaggle(job)
-            elif provider == "colab_auto":
-                from .colab_backend import run_colab
+        with remote_progress(job):
+            try:
+                if provider == "colab":
+                    package = prepare(job)
+                    colab_notebook(package.with_name("ParaNAM-Colab.ipynb"))
+                    _progress(job, status="awaiting_colab",
+                              message="Open the Colab package from the queue row and run the notebook.")
+                elif provider == "kaggle":
+                    run_kaggle(job)
+                elif provider == "colab_auto":
+                    from .colab_backend import run_colab
 
-                run_colab(job)
-            else:
-                raise ValueError(f"Unknown training provider: {provider}")
-            return 0
-        except (Exception, SystemExit) as error:
-            if provider == "colab_auto":
-                from .colab_backend import ColabJobError
+                    run_colab(job)
+                else:
+                    raise ValueError(f"Unknown training provider: {provider}")
+                return 0
+            except (Exception, SystemExit) as error:
+                if provider == "colab_auto":
+                    from .colab_backend import ColabJobError
 
-                message = str(error) if isinstance(error, ColabJobError) else (
-                    "Colab: " + diagnostic(error) + ". Retry to reconnect, or "
-                    "disconnect the runtime in Colab Manage sessions."
-                )
-            elif provider == "kaggle" and isinstance(error, RuntimeError) and str(error).startswith("Kaggle "):
-                # Our bundled adapter already returns a credential-free diagnostic.
-                message = str(error)
-            else:
-                message = provider + ": " + diagnostic(error)
-            _progress(job, status="failed", message=message)
-            return 1
+                    message = str(error) if isinstance(error, ColabJobError) else (
+                        "Colab: " + diagnostic(error) + ". Retry to reconnect, or "
+                        "disconnect the runtime in Colab Manage sessions."
+                    )
+                elif provider == "kaggle" and isinstance(error, RuntimeError) and str(error).startswith("Kaggle "):
+                    # Our bundled adapter already returns a credential-free diagnostic.
+                    message = str(error)
+                else:
+                    message = provider + ": " + diagnostic(error)
+                _progress(job, status="failed", message=message)
+                return 1
     if args and args[0] == "--train-worker":
         import contextlib
         import traceback

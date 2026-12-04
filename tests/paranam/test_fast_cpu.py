@@ -260,3 +260,36 @@ def test_native_optimizer_matches_torch_with_decay_and_clipping(kind):
         optimize([weights], [gradient.copy()], moments, step, [.002],
                  {"class": kind, "weight_decay": .03}, .2)
         np.testing.assert_allclose(weights, p.detach().numpy(), rtol=2e-6, atol=1e-8)
+
+
+def test_native_atomic_retries_windows_sharing_violation(tmp_path, monkeypatch):
+    from paranam import fast_cpu_training as native
+    path = tmp_path / "progress.json"
+    path.write_text('{"epoch":14}')
+    original = native.os.replace
+    calls = []
+    def replace(src, dst):
+        calls.append(dst)
+        if len(calls) <= 3:
+            assert read(path)["epoch"] == 14
+            raise PermissionError("temporary WinError 5")
+        original(src, dst)
+    monkeypatch.setattr(native.os, "replace", replace)
+    monkeypatch.setattr(native.time, "sleep", lambda _: None)
+    save(path, {"epoch":15})
+    assert len(calls) == 4 and read(path)["epoch"] == 15
+
+
+def test_progress_reporter_keeps_training_alive_on_sharing_violation(tmp_path):
+    from paranam.progress_reporter import ProgressReporter
+    writes = []
+    def writer(path, data):
+        writes.append(dict(data))
+        if len(writes) == 1:
+            raise PermissionError("temporary sharing violation")
+        save(path, data)
+    with ProgressReporter(tmp_path, read, writer, lambda _: None) as reporter:
+        reporter.write(epoch=1, completed_epoch=0, iterations_per_second=2.5)
+    progress = read(tmp_path / "progress.json")
+    assert progress["epoch"] == 1 and progress["iterations_per_second"] == 2.5
+    assert progress["elapsed"] >= 0 and "elapsed_sample_time" in progress

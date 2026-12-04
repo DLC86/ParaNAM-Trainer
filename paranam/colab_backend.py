@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-from .remote_training import BOOTSTRAP, INPUT, RESULT, _progress, _read, _write, import_result, prepare, public_progress
+from .remote_training import BOOTSTRAP, INPUT, RESULT, _progress, _read, _write, import_result, prepare, report_remote_metrics, sync_remote_log
 
 CHUNK_BYTES = 8 * 1024 * 1024
 
@@ -264,6 +264,19 @@ def run_colab(job):
             runtime = None
         _progress(job, status="running", message="Colab training")
         refresh_at = time.monotonic() + 180
+        log_at = 0.
+        def fetch_log():
+            try:
+                info = contents._request("GET", prefix + "/training.log", params={"content": "0"})
+                if info.get("size", 0) > 4 * 1024**2:
+                    return
+                with tempfile.TemporaryDirectory() as folder:
+                    log_file = Path(folder) / "training.log"
+                    contents.download(prefix + "/training.log", str(log_file))
+                    sync_remote_log(job, log_file.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                # Log polling must not interrupt GPU training.
+                pass
         while True:
             _check_stop(job)
             if time.monotonic() >= refresh_at:
@@ -271,19 +284,19 @@ def run_colab(job):
                 contents = ContentsClient(connection)
                 refresh_at = time.monotonic() + 180
             progress = _get_json(contents, prefix + "/work/progress.json")
+            if time.monotonic() >= log_at:
+                fetch_log()
+                log_at = time.monotonic() + 12
             if progress:
-                _progress(job, **public_progress(progress), status="running",
-                          message="Colab training")
+                report_remote_metrics(job, progress, "Colab")
             ended = _get_json(contents, prefix + "/exit.json")
             if ended is not None:
                 if ended.get("code") != 0:
                     # Fetch worker logs before releasing the runtime.
-                    try:
-                        contents.download(prefix + "/training.log", str(job / "worker.log"))
-                    except Exception:
-                        pass
+                    fetch_log()
                     release()
                     raise ColabJobError("Colab training failed on the remote GPU. Use Retry or Colab (Manual).")
+                fetch_log()
                 _progress(job, status="running", message="Downloading Colab models")
                 partial = result.with_suffix(".partial")
                 contents.download(prefix + "/work/" + RESULT, str(partial))

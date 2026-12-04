@@ -15,6 +15,9 @@ import soundfile as sf
 from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
 from .model_names import model_basename
+from .batch_timing import BatchTiming
+from .training_log import epoch_line
+from .progress_reporter import ProgressReporter
 
 
 def read(path, default=None):
@@ -28,7 +31,16 @@ def atomic(path, writer):
     try:
         with temp.open("wb") as stream:
             writer(stream)
-        os.replace(temp, path)
+        # Windows readers and antivirus can briefly deny replacement.
+        # Retry without destroying the previous complete file.
+        for attempt in range(40):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if attempt == 39:
+                    raise
+                time.sleep(.025)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -221,7 +233,11 @@ def run(job):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
-        return _run(job, spec, project)
+        print("Fast CPU (Mike Oliphant): preparing training data", flush=True)
+        with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
+            reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
+                           device_name="Fast CPU (Mike Oliphant)")
+            return _run(job, spec, project, reporter)
 
 
 def _noise_power(project, row, settings, rate, synthetic):
@@ -279,13 +295,10 @@ def _selected_payload(directory, frontier, method, alpha, shared):
     return payload
 
 
-def _run(job, spec, project):
+def _run(job, spec, project, reporter):
     template = read(job / "fast-cpu-template.json")
-    progress = read(job / "progress.json", {})
-    start = time.monotonic() - progress.get("elapsed", 0)
-    def progress_write(**changes):
-        progress.update(changes, elapsed=time.monotonic()-start)
-        save(job / "progress.json", progress)
+    progress = reporter.data
+    progress_write = reporter.write
     def interrupted():
         request = read(job / "export-request.json", {})
         if request and request["id"] != read(job / "export-result.json", {}).get("id"):
@@ -300,7 +313,7 @@ def _run(job, spec, project):
                 save(job / "export-result.json", result)
         action = read(job / "command.json", {}).get("action")
         if action in ("stop", "pause"):
-            progress_write(status="paused" if action == "pause" else "stopped", eta=None)
+            progress_write(status="paused" if action == "pause" else "stopped", eta=None, batch_fraction=0)
             return True
         return False
     prefs = spec["preferences"]
@@ -327,7 +340,12 @@ def _run(job, spec, project):
     alpha = options.get("checkpoint_alpha", .75)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     completed = list(progress.get("completed_members", []))
+    progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
+                   train_batches=None, batch_fraction=0)
     for member, capture in enumerate(members):
+        label = f"A2 Full + Lite: {capture['name']}" if capture else template["model"]["architecture"]
+        progress_write(member=member, message=f"Loading captures for {label}")
+        print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
         model = Model(template)
         audio = Audio(model, frames)
         params = model.payload["config"].get("params", [])
@@ -341,9 +359,20 @@ def _run(job, spec, project):
             rows = [{**spec["data"].get("common", {}), **r} for r in rows]
             if split == "train":
                 train_rows = rows
-            splits[split] = [load_capture(project, r, params, model.payload["sample_rate"]) for r in rows]
             if not rows:
                 raise ValueError(f"No {split} captures for this model")
+            splits[split] = []
+            last_report = 0.
+            for index, row in enumerate(rows, 1):
+                if interrupted():
+                    return
+                splits[split].append(load_capture(project, row, params, model.payload["sample_rate"]))
+                now = time.monotonic()
+                if now-last_report >= .5 or index == len(rows):
+                    message = f"Loading {split} captures: {index}/{len(rows)}"
+                    progress_write(message=message)
+                    print("\r" + message, end="\n" if index == len(rows) else "", flush=True)
+                    last_report = now
         normalization = 1.0
         if capture:
             target = splits["train"][0][1]
@@ -354,6 +383,8 @@ def _run(job, spec, project):
             for split, rows in splits.items():
                 splits[split] = [(x, y*normalization, p) for x, y, p in rows]
         train = splits["train"]
+        progress_write(message="Preparing loss normalization and training windows")
+        print("Preparing loss normalization and training windows", flush=True)
         energies = (file_energies([y for _, y, _ in train], synthetic_indices,
                                   learning.get("dual_pre_emphasis", .85), learning.get("dual_floor_db", 30.))
                     if waveform.startswith("dual_file_esr") else [None]*len(train))
@@ -404,6 +435,7 @@ def _run(job, spec, project):
         from contextlib import nullcontext
         if deterministic:
             from threadpoolctl import threadpool_limits
+        timing = BatchTiming()
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
             while epoch < epoch_limit():
                 seed = learning.get("seed", 938) if modern else 938
@@ -416,10 +448,35 @@ def _run(job, spec, project):
                     end = len(windows)//batch*batch if use_recipe else len(windows)
                     batches.extend(windows[j:j+batch] for j in range(0, end, batch))
                 rng.shuffle(batches)
-                progress_write(status="running", member=member, epoch=epoch, device_name="Fast CPU (Mike Oliphant)")
-                for windows in batches:
+                total = len(batches)
+                skipped = 0
+                last_report = 0.
+                progress_write(status="running", member=member, epoch=epoch+1, completed_epoch=epoch,
+                               epochs=epoch_limit(), train_batches=total, batch_fraction=0,
+                               batches_completed=0, iterations_per_second=timing.iterations_per_second,
+                               message="Training " + label)
+                print("\r" + epoch_line(epoch+1, epoch_limit(), label, 0, "Training",
+                                        timing.iterations_per_second), end="", flush=True)
+
+                def report_batch(done, started):
+                    nonlocal last_report
+                    now = time.monotonic()
+                    timing.record(now-started)
+                    if now-last_report >= .5 or done == total:
+                        fraction = done / total
+                        remaining = total-done + max(0, epoch_limit()-epoch-1)*total
+                        progress_write(batch_fraction=fraction, batches_completed=done,
+                                       epochs=epoch_limit(), iterations_per_second=timing.iterations_per_second,
+                                       eta=timing.remaining(remaining, max(1, epoch_limit()-epoch)),
+                                       skipped_batches=skipped)
+                        print("\r" + epoch_line(epoch+1, epoch_limit(), label, fraction, "Training",
+                                                timing.iterations_per_second), end="", flush=True)
+                        last_report = time.monotonic()
+
+                for done, windows in enumerate(batches, 1):
                     if interrupted():
                         return
+                    batch_started = time.monotonic()
                     index = windows[0][0]
                     x, y, p = train[index]
                     weights = model.forward(p)
@@ -448,6 +505,8 @@ def _run(job, spec, project):
                             # Lightning advances the scheduler clock even when
                             # the optimizer has no gradients; Adam's moments do not.
                             schedule_step += 1
+                        skipped += 1
+                        report_batch(done, batch_started)
                         continue
                     audio_lr, hyper_lr = rates_for_update(model_config.get("lr_scheduler"), base_rates, epoch, schedule_step if modern else step)
                     rates = [audio_lr if i == 0 else hyper_lr
@@ -455,9 +514,16 @@ def _run(job, spec, project):
                     step += 1
                     schedule_step += 1
                     optimize(model.params, gradients, moments, step, rates, optimizer, clip, validate=not modern)
+                    report_batch(done, batch_started)
                 metrics = {}
+                validation_started = time.monotonic()
                 for split in ("validation", "train_evaluation"):
+                    phase = "Validation ESR" if split == "validation" else "Train ESR"
+                    progress_write(message=phase, batch_fraction=1)
+                    print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, phase,
+                                            timing.iterations_per_second), end="", flush=True)
                     scores = []
+                    last_report = 0.
                     for i, (x, y, p) in enumerate(splits[split]):
                         if split == "validation" and i in excluded_validation:
                             continue
@@ -471,10 +537,19 @@ def _run(job, spec, project):
                             if interrupted():
                                 return
                             error += audio.window(w, x[pos:pos+frames+6346], target[pos:pos+frames], False)
+                            now = time.monotonic()
+                            if now-last_report >= .5:
+                                message = f"{phase}: capture {i+1}/{len(splits[split])}, {min(100, 100*(pos+frames)/len(target)):.0f}%"
+                                progress_write(message=message)
+                                print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, message,
+                                                        timing.iterations_per_second), end="", flush=True)
+                                last_report = now
                         scores.append(error/power)
                     if not scores:
                         raise ValueError("Validation requires non-silent audio")
                     metrics[split] = np.mean(scores, axis=0).tolist()
+                timing.validation_times.append(time.monotonic()-validation_started)
+                progress_write(message="Saving checkpoint")
                 epoch += 1
                 lite, full = metrics["validation"]
                 tl, tf = metrics["train_evaluation"]
@@ -550,10 +625,15 @@ def _run(job, spec, project):
                 save(job / f"resume-{member}.json", dict(completed_epoch=epoch, best_esr=best))
                 history = progress.get("esr_history", []) if progress.get("esr_history_member") == member else []
                 history = [r for r in history if r["epoch"] < epoch] + [record]
-                progress_write(epoch=epoch, completed_epoch=epoch, best_esr=best, best_train_esr=min(r["train_full"] for r in history),
-                               esr_history=history, esr_history_member=member, resume_available=True)
-                print(f"Epoch {epoch}/{epoch_limit()}   Val ESR Full {full:.6g}   Lite {lite:.6g}   "
-                      f"Train ESR Full {tf:.6g}   Lite {tl:.6g}", flush=True)
+                progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
+                               best_esr=best, best_train_esr=min(r["train_full"] for r in history),
+                               esr_history=history, esr_history_member=member, resume_available=True,
+                               eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
+                               message="Epoch completed")
+                print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
+                                        timing.iterations_per_second)
+                      + f" | Full={full:.6g} | Lite={lite:.6g} | Train ESR Full={tf:.6g} | Lite={tl:.6g}"
+                      + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)

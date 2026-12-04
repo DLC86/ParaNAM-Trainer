@@ -546,3 +546,13 @@ def test_new_queued_instances_use_simplified_equivalent_clocks(workspace, tmp_pa
     )
     assert workspace.training_options()["rate_preset"] == "a2_slow"
 
+
+
+def test_elapsed_clock_survives_switching_jobs_with_sparse_reports():
+    clock = ElapsedClock()
+    assert clock.update("native", 0, True, now=100) == 0
+    assert clock.update("other", 0, False, now=110) == 0
+    assert clock.update("native", 0, True, now=120) == 20
+    assert clock.update("native", 20, False, now=120) == 20
+    assert clock.update("native", 20, True, now=130) == 20
+    assert clock.update("cloud", 5, True, now=140, sample_time=138) == 7

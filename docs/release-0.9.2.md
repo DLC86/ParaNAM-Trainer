@@ -50,3 +50,10 @@
 - Includes native playback, SIMD kernel parity and fallback regression checks. Playback performance improvements have not yet been benchmarked independently.
 
 The AMD optimization does not add a bundled ROCm installation to the standard installers. Linux ROCm performance and platform-specific playback performance still require hardware validation.
+
+
+### Training progress reliability
+
+- Fast CPU reports data loading, batch progress, iterations per second, validation/train ESR evaluation and checkpoint writing. A local elapsed heartbeat continues during long operations; switching queue rows no longer resets the display clock.
+- Native atomic state writes retry transient Windows sharing violations. A temporarily locked progress file does not abort training.
+- Automatic Colab and Kaggle relay batch progress, throughput and remote log output, preserve local elapsed time while connecting/uploading, and are recognized as active jobs in the Queue.

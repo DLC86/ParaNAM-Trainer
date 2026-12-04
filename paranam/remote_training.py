@@ -63,16 +63,77 @@ def _write(path, payload):
     atomic_write_json(path, payload)
 
 
+_active_reporter = None
+
+
+def _append_log(job, line):
+    try:
+        with (Path(job) / "worker.log").open("a", encoding="utf-8") as log:
+            log.write(line)
+    except PermissionError:
+        # Logs are telemetry, not a reason to fail a remote GPU job.
+        pass
+
+
+def remote_progress(job):
+    from contextlib import contextmanager
+    from .progress_reporter import ProgressReporter
+
+    @contextmanager
+    def scope():
+        global _active_reporter
+        with ProgressReporter(job, _read, _write, lambda msg: _append_log(job, msg+"\n")) as reporter:
+            _active_reporter = reporter
+            try:
+                _progress(job, status="running", message="Preparing remote training")
+                yield reporter
+            finally:
+                _active_reporter = None
+    return scope()
+
+
 def _progress(job, **changes):
+    job = Path(job)
     path = job / "progress.json"
-    progress = _read(path) if path.exists() else {}
-    progress.update(changes)
-    _write(path, progress)
-    if "message" in changes:
-        message = changes["message"]
-        # Preserve stage transitions even in GUI executables without stdout.
-        with (job / "worker.log").open("a", encoding="utf-8") as log:
-            log.write(str(message) + "\n")
+    reporter = _active_reporter
+    if reporter is not None and reporter.path == path:
+        old_message = reporter.data.get("message")
+        if "elapsed" in changes:
+            changes["remote_elapsed"] = changes.pop("elapsed")
+        reporter.write(**changes)
+    else:
+        progress = _read(path) if path.exists() else {}
+        old_message = progress.get("message")
+        progress.update(changes)
+        _write(path, progress)
+    if "message" in changes and changes["message"] != old_message:
+        _append_log(job, "\n" + str(changes["message"]) + "\n")
+
+
+def report_remote_metrics(job, data, provider):
+    from .training_log import epoch_line
+    metrics = public_progress(data)
+    _progress(job, **metrics, status="running", message=f"{provider} training")
+    if metrics.get("epoch") and metrics.get("epochs"):
+        fraction = metrics.get("batch_fraction", 0)
+        _append_log(job, "\r" + epoch_line(metrics["epoch"], metrics["epochs"], provider, fraction,
+                                            "Training", metrics.get("iterations_per_second")))
+
+
+def sync_remote_log(job, content):
+    """Keep cloud output separate from local stage messages; append new text."""
+    snapshot = Path(job) / "remote-output.log"
+    try:
+        previous = snapshot.read_text(encoding="utf-8") if snapshot.exists() else ""
+        if content == previous:
+            return
+        tail = content[len(previous):] if content.startswith(previous) else content
+        visible = "\n".join(line for line in tail.split("\n") if PROGRESS_LINE not in line)
+        if visible.strip():
+            _append_log(job, "\n" + visible + "\n")
+        snapshot.write_text(content, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _relative_capture(project, value):
@@ -245,7 +306,9 @@ def import_result(job, result):
 def public_progress(progress):
     # Remote paths and worker control flags never become local queue state.
     keys = ("epoch", "epochs", "member", "members", "elapsed", "eta", "best_esr",
-            "best_train_esr", "best_validation", "esr_history", "esr_history_member")
+            "best_train_esr", "best_validation", "esr_history", "esr_history_member",
+            "batch_fraction", "batches_completed", "iterations_per_second", "batch_size",
+            "train_batches", "completed_epoch", "device_name")
     return {key: progress[key] for key in keys if key in progress}
 
 
@@ -410,6 +473,10 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                 import_result(job, Path(folder) / RESULT)
             return
         if status in ("error", "failed", "cancelled", "canceled"):
+            try:
+                sync_remote_log(job, _cli("kernels", "logs", reference))
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
             raise RuntimeError(f"Kaggle run {status}. Open the Kaggle notebook for details.")
         _progress(job, status="running", message=f"Kaggle: {status}")
         if status == "running":
@@ -418,12 +485,12 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
             except (RuntimeError, subprocess.TimeoutExpired):
                 pass  # Status and final export remain available without live logs.
             else:
-                (job / "worker.log").write_text(logs + "\n", encoding="utf-8")
+                sync_remote_log(job, logs)
                 for line in reversed(logs.splitlines()):
                     _, separator, payload = line.partition(PROGRESS_LINE)
                     if separator:
                         try:
-                            _progress(job, **public_progress(json.loads(payload)))
+                            report_remote_metrics(job, json.loads(payload), "Kaggle")
                         except ValueError:
                             continue
                         break
