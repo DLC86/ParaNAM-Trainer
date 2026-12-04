@@ -175,7 +175,20 @@ def test_independent_presets_preview_and_edits_are_saved(window, workspace):
     assert window.advanced_fields["lr_decay"].isEnabled()
 
 
-def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(window, qapp, workspace):
+@pytest.fixture(params=[("it_IT", "x0,5", "⁰⸴⁵"), ("en_US", "x0.5", "⁰·⁵")])
+def decay_locale(qapp, request):
+    from PySide6.QtCore import QLocale
+
+    locale, factor, exponent = request.param
+    previous = QLocale()
+    QLocale.setDefault(QLocale(locale))
+    try:
+        yield factor, exponent
+    finally:
+        QLocale.setDefault(previous)
+
+
+def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(decay_locale, window, qapp, workspace):
     from PySide6.QtCore import QPoint
     from paranam.recipes import LR_DECAY_FACTORS, training_preset
 
@@ -206,7 +219,9 @@ def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(window, qapp,
         assert fields[key].suffix() == ""
         selector.setCurrentIndex(selector.findData(factor))
     assert fields["lr_decay"].value() == 0.994
-    assert fields["lr_decay"].suffix() == "⁰·⁵"
+    factor_label, exponent = decay_locale
+    assert fields["lr_decay_factor"].currentText() == factor_label
+    assert fields["lr_decay"].suffix() == exponent
     assert fields["hypernetwork_lr_decay"].suffix() == "²"
     saved = Workspace(workspace.directory)
     options = saved.training_options()

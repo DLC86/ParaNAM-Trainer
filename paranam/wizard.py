@@ -1554,7 +1554,7 @@ class WizardWindow(
                 "Decay speed. The learning-rate multiplier is the decay value raised to this power."
             )
             for speed in LR_DECAY_FACTORS:
-                factor.addItem(f"x{speed:g}", speed)
+                factor.addItem("x" + value.locale().toString(float(speed), "g", 6), speed)
             factor.setCurrentIndex(factor.findData(1))
             self.advanced_fields[value_key + "_factor"] = factor
             factor.currentIndexChanged.connect(
@@ -1865,8 +1865,10 @@ class WizardWindow(
 
     def _update_decay_exponent(self, key):
         speed = self.advanced_fields[key + "_factor"].currentData()
-        exponent = f"{speed:g}".translate(str.maketrans("0123456789.", "⁰¹²³⁴⁵⁶⁷⁸⁹·"))
-        self.advanced_fields[key].setSuffix("" if speed == 1 else exponent)
+        field = self.advanced_fields[key]
+        exponent = field.locale().toString(float(speed), "g", 6)
+        exponent = exponent.translate(str.maketrans("0123456789.,", "⁰¹²³⁴⁵⁶⁷⁸⁹·⸴"))
+        field.setSuffix("" if speed == 1 else exponent)
 
     def load_advanced_options(self, kind=None):
         from .cadences import editable_cadences
