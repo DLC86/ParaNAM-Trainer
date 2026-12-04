@@ -121,7 +121,8 @@ def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, t
             folder = Path(args[3])
             metadata = remote._read(folder / "kernel-metadata.json")
             assert metadata["is_private"] is True
-            assert metadata["dataset_sources"] == [metadata["id"]]
+            assert metadata["dataset_sources"][0].startswith("test-user/paranam-")
+            assert metadata["id"] != metadata["dataset_sources"][0]
             compile((folder / "train.py").read_text(encoding="utf-8"), "<kaggle>", "exec")
             return "Kernel version 3 successfully pushed."
         elif args[:2] == ("kernels", "status"):
@@ -159,7 +160,7 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
     monkeypatch.setattr(queue_controller, "QProcess", Process)
     controller.start()
     assert controller.active_id == local["id"]
-    assert controller.remote_id == cloud["id"]
+    assert controller.remote_ids["kaggle"] == cloud["id"]
     assert any("--train-worker" in command for command in started)
     assert any("--remote-training" in command for command in started)
     window.refresh_queue()
@@ -167,7 +168,7 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
     assert table.horizontalHeaderItem(7).text() == "Device"
     assert [table.item(row, 7).text() for row in range(2)] == ["CPU", "Kaggle"]
     controller._finish(1)
-    controller._finish_remote(1)
+    controller._finish_remote("kaggle", 1)
 
 
 @pytest.mark.parametrize("configured,progress,label", [
@@ -264,3 +265,85 @@ def test_kaggle_conflict_diagnostics_classify_without_logging_http_body():
     assert http_status(error) == 409
     assert "concurrent-session" in kaggle_conflict_reason(error)
     assert "private-token" not in kaggle_conflict_reason(error)
+
+
+def test_queue_runs_one_colab_and_one_kaggle_independently(window, workspace, monkeypatch):
+    from paranam import queue_controller
+    ready(workspace)
+    controller = window.queue_controller
+    entries = {}
+    for provider in ("colab_auto", "kaggle", "colab_auto"):
+        workspace.preferences.update(device=provider, kaggle_username="test-user")
+        entry = controller.store.add(workspace)
+        entries.setdefault(provider, []).append(entry)
+    started = []
+    class Process(queue_controller.QProcess):
+        def start(self, command, args):
+            started.append(list(args))
+    monkeypatch.setattr(queue_controller, "QProcess", Process)
+    controller.start()
+    assert controller.remote_ids == {"colab": entries["colab_auto"][0]["id"],
+                                     "kaggle": entries["kaggle"][0]["id"]}
+    assert len(started) == 2
+    assert controller.is_active(entries["kaggle"][0]["id"])
+    controller._finish_remote("colab", 1)
+    assert controller.remote_ids["kaggle"] == entries["kaggle"][0]["id"]
+    controller.tick()
+    assert controller.remote_ids["colab"] == entries["colab_auto"][1]["id"]
+    controller._finish_remote("colab", 1)
+    controller._finish_remote("kaggle", 1)
+
+
+def test_kaggle_name_conflict_recovers_using_same_dataset(workspace, tmp_path, monkeypatch):
+    ready(workspace)
+    workspace.preferences.update(device="kaggle", kaggle_username="test-user")
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    dataset = "test-user/paranam-old"
+    remote._write(job / remote.REMOTE_METADATA, dict(reference=dataset, title="paranam-old",
+                  dataset_requested=True, kernel_requested=True))
+    result = tmp_path / "result.zip"
+    _result(result, entry["id"])
+    pushes = []
+    def cli(*args, **kwargs):
+        if args[:2] == ("datasets", "status"):
+            assert args[2] == dataset
+            return "ready"
+        if args[:2] == ("kernels", "status"):
+            if not args[2].endswith("/4"):
+                raise remote.KaggleRequestError("HTTP 404", 404)
+            return f'{args[2]} has status "KernelWorkerStatus.COMPLETE"'
+        if args[:2] == ("kernels", "list"):
+            return "ref,title"
+        if args[:2] == ("kernels", "push"):
+            meta = remote._read(Path(args[3]) / "kernel-metadata.json")
+            pushes.append(meta)
+            assert meta["dataset_sources"] == [dataset] and meta["is_private"]
+            if len(pushes) == 1:
+                raise remote.KaggleRequestError("HTTP 409. Kaggle reports a notebook name or identifier conflict.", 409)
+            return "Kernel version 4 successfully pushed."
+        if args[:2] == ("kernels", "output"):
+            (Path(args[4]) / remote.RESULT).write_bytes(result.read_bytes())
+            return ""
+        pytest.fail(str(args))
+    monkeypatch.setattr(remote, "_cli", cli)
+    monkeypatch.setattr(remote.time, "sleep", lambda _: None)
+    remote.run_kaggle(job)
+    assert len(pushes) == 2 and pushes[0]["id"] != pushes[1]["id"]
+    state = remote._read(job / remote.REMOTE_METADATA)
+    assert state["reference"] == dataset and state["kernel_reference"] == pushes[1]["id"]
+
+
+def test_cloud_log_preserves_carriage_returns_and_coalesces_normalized_epochs(tmp_path):
+    from paranam.training_log import TrainingLog, epoch_line
+    start = epoch_line(1, 2, "A2", .1, "Training", 9.5)
+    middle = epoch_line(1, 2, "A2", .5, "Training", 9.5)
+    end = epoch_line(1, 2, "A2", 1, "Validation ESR", 9.5) + " | Full=0.1"
+    remote.sync_remote_log(tmp_path, "\r"+start)
+    reader = TrainingLog(tmp_path / "worker.log")
+    assert start in reader.read()
+    remote.sync_remote_log(tmp_path, "\r"+start+"\r"+middle+"\n"+end+"\n")
+    remote.report_remote_metrics(tmp_path, dict(epoch=1, epochs=2, batch_fraction=1, iterations_per_second=9.5), "Colab")
+    rendered = reader.read()
+    assert rendered.count("Epoch 1/2") == 1
+    assert end in rendered

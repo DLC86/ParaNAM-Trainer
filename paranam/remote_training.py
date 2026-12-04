@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 import os
 from pathlib import Path
 import re
@@ -68,7 +69,7 @@ _active_reporter = None
 
 def _append_log(job, line):
     try:
-        with (Path(job) / "worker.log").open("a", encoding="utf-8") as log:
+        with (Path(job) / "worker.log").open("a", encoding="utf-8", newline="") as log:
             log.write(line)
     except PermissionError:
         # Logs are telemetry, not a reason to fail a remote GPU job.
@@ -114,7 +115,7 @@ def report_remote_metrics(job, data, provider):
     from .training_log import epoch_line
     metrics = public_progress(data)
     _progress(job, **metrics, status="running", message=f"{provider} training")
-    if metrics.get("epoch") and metrics.get("epochs"):
+    if metrics.get("epoch") and metrics.get("epochs") and not (Path(job) / "remote-output.log").exists():
         fraction = metrics.get("batch_fraction", 0)
         _append_log(job, "\r" + epoch_line(metrics["epoch"], metrics["epochs"], provider, fraction,
                                             "Training", metrics.get("iterations_per_second")))
@@ -124,14 +125,16 @@ def sync_remote_log(job, content):
     """Keep cloud output separate from local stage messages; append new text."""
     snapshot = Path(job) / "remote-output.log"
     try:
-        previous = snapshot.read_text(encoding="utf-8") if snapshot.exists() else ""
+        previous = snapshot.read_bytes().decode("utf-8", errors="replace") if snapshot.exists() else ""
         if content == previous:
             return
-        tail = content[len(previous):] if content.startswith(previous) else content
-        visible = "\n".join(line for line in tail.split("\n") if PROGRESS_LINE not in line)
-        if visible.strip():
-            _append_log(job, "\n" + visible + "\n")
-        snapshot.write_text(content, encoding="utf-8")
+        def visible(text):
+            return re.sub(r"PARANAM_PROGRESS [^\r\n]*(?:\r?\n|$)", "", text)
+        old, new = visible(previous), visible(content)
+        tail = new[len(old):] if new.startswith(old) else "\n" + new
+        if tail:
+            _append_log(job, tail)
+        snapshot.write_bytes(content.encode("utf-8"))
     except OSError:
         pass
 
@@ -443,16 +446,20 @@ def run_kaggle(job):
             raise ValueError("Enter your Kaggle username before adding the job")
         title = "paranam-" + instance["id"][:16]
         reference = f"{user}/{title}"
-        state = dict(reference=reference, title=title)
+        state = dict(reference=reference, title=title,
+                     kernel_reference=f"{user}/paranam-train-{instance['id'][:24]}",
+                     kernel_title=f"paranam-train-{instance['id'][:24]}")
         _write(state_path, state)
-    reference = state["reference"]
-    title = state["title"]
+    dataset_reference = state["reference"]
+    dataset_title = state["title"]
+    reference = state.get("kernel_reference", dataset_reference)
+    title = state.get("kernel_title", dataset_title)
     _progress(job, status="running", message="Checking private Kaggle dataset")
     if not state.get("submitted"):
         status = None
         if state.get("dataset_requested"):
             try:
-                status = _poll_status("datasets", reference)
+                status = _poll_status("datasets", dataset_reference)
             except RuntimeError as error:
                 if not _missing_dataset(error):
                     raise
@@ -466,7 +473,7 @@ def run_kaggle(job):
                 except OSError:
                     shutil.copyfile(bundle, folder / INPUT)
                 _write(folder / "dataset-metadata.json", {
-                    "id": reference, "title": title, "licenses": [{"name": "other"}],
+                    "id": dataset_reference, "title": dataset_title, "licenses": [{"name": "other"}],
                 })
                 state["dataset_requested"] = True
                 _write(state_path, state)
@@ -478,7 +485,7 @@ def run_kaggle(job):
                 raise RuntimeError(f"Kaggle dataset did not become ready: {status}")
             time.sleep(8)
             try:
-                status = _poll_status("datasets", reference)
+                status = _poll_status("datasets", dataset_reference)
             except RuntimeError as error:
                 if not _missing_dataset(error):
                     raise
@@ -517,7 +524,7 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                 _write(folder / "kernel-metadata.json", {
                     "id": reference, "code_file": "train.py", "title": title, "language": "python",
                     "kernel_type": "script", "is_private": True, "enable_internet": True,
-                    "enable_gpu": True, "dataset_sources": [reference],
+                    "enable_gpu": True, "dataset_sources": [dataset_reference],
                 })
                 state["kernel_requested"] = True
                 _write(state_path, state)
@@ -527,7 +534,36 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                 except RuntimeError as error:
                     if getattr(error, "status", None) != 409 and "409" not in str(error):
                         raise
-                    _reconcile_kernel_conflict(job, reference, error)
+                    try:
+                        _reconcile_kernel_conflict(job, reference, error)
+                    except KaggleRequestError:
+                        # Only recover a reported name/slug conflict, not a GPU
+                        # quota, permission, or unknown service conflict.
+                        if ("notebook name or identifier conflict" not in str(error)
+                                or state.get("name_recovery_attempted")):
+                            raise
+                        # Check the owner's listing too: an existing notebook
+                        # without a session must not be silently duplicated.
+                        import csv
+                        listing = _cli("kernels", "list", "--mine", "--search", title, "--csv")
+                        if any(reference.casefold() == field.strip().casefold()
+                               for row in csv.reader(listing.splitlines()) for field in row):
+                            raise
+                        title = "paranam-train-" + uuid.uuid4().hex[:24]
+                        reference = dataset_reference.split("/", 1)[0] + "/" + title
+                        state.update(kernel_reference=reference, kernel_title=title,
+                                     name_recovery_attempted=True)
+                        state.pop("version", None)
+                        _write(state_path, state)
+                        metadata = _read(folder / "kernel-metadata.json")
+                        metadata.update(id=reference, title=title)
+                        _write(folder / "kernel-metadata.json", metadata)
+                        _progress(job, status="running", message="Recovering Kaggle notebook name conflict with a new private notebook")
+                        pushed = _cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4")
+                        match = re.search(r"Kernel version (\d+) successfully pushed", pushed)
+                        if match is None:
+                            raise RuntimeError("Kaggle did not confirm the replacement notebook version")
+                        state["version"] = match[1]
                 else:
                     match = re.search(r"Kernel version (\d+) successfully pushed", pushed)
                     if match is None:

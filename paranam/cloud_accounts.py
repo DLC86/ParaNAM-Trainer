@@ -95,6 +95,18 @@ def _kaggle_command(api, args):
         api.kernels_list_cli(mine=True, search=args[args.index("--search")+1], csv_display=True)
         return ""
     if command == ("kernels", "push"):
+        # Kaggle may reject a push if the title does not resolve to the slug
+        # or the frozen username differs from the authenticated account.
+        if hasattr(api, "get_config_value"):
+            import json
+            from slugify import slugify
+            metadata = json.loads((Path(args[3]) / "kernel-metadata.json").read_text(encoding="utf-8"))
+            owner, slug = metadata["id"].split("/", 1)
+            actual = api.get_config_value("username")
+            if actual and owner.casefold() != actual.casefold():
+                raise ValueError("Kaggle notebook owner differs from authenticated account")
+            if slugify(metadata["title"]) != slug:
+                raise ValueError("Kaggle notebook title does not match slug")
         result = api.kernels_push(args[3], acc=args[args.index("--accelerator")+1])
         if result is None or result.error:
             raise RuntimeError("Kaggle rejected notebook submission")

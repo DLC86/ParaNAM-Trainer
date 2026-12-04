@@ -26,6 +26,29 @@ class TrainingLog:
         self.current = ""
         self.carriage_return = False
         self.escape = ""
+        self.epoch_key = None
+        self.epoch_index = None
+        self.epoch_final = False
+
+    @staticmethod
+    def _epoch_key(line):
+        match = re.match(r"^Epoch (\d+)/\d+ \| (.*?) \| \[", line)
+        return (match[1], match[2]) if match else None
+
+    def _commit_line(self):
+        key = self._epoch_key(self.current)
+        if key is not None:
+            final = " | Validation ESR | " in self.current
+            if key == self.epoch_key and self.epoch_index is not None:
+                if final or not self.epoch_final:
+                    self.lines[self.epoch_index] = self.current
+                    self.epoch_final = final
+                return
+            self.epoch_key, self.epoch_index, self.epoch_final = key, len(self.lines), final
+        elif self.current.startswith("Preparing remote training"):
+            self.epoch_key = self.epoch_index = None
+            self.epoch_final = False
+        self.lines.append(self.current)
 
     def feed(self, text):
         for char in text:
@@ -40,7 +63,7 @@ class TrainingLog:
                 self.escape = char
                 continue
             if char == "\n":
-                self.lines.append(self.current)
+                self._commit_line()
                 self.current = ""
                 self.carriage_return = False
             elif char == "\r":
@@ -61,4 +84,10 @@ class TrainingLog:
             data = stream.read()
             self.offset = stream.tell()
         self.feed(self.decoder.decode(data))
-        return "\n".join([*self.lines, self.current])
+        lines = list(self.lines)
+        key = self._epoch_key(self.current)
+        if key is not None and key == self.epoch_key and self.epoch_index is not None:
+            if not self.epoch_final or " | Validation ESR | " in self.current:
+                lines[self.epoch_index] = self.current
+            return "\n".join(lines)
+        return "\n".join([*lines, self.current])

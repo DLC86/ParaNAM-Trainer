@@ -16,6 +16,8 @@ on:
       - paranam/export_metadata.py
       - paranam/training.py
       - paranam/static_training.py
+      - paranam/queue_controller.py
+      - paranam/training_log.py
   workflow_dispatch:
 permissions:
   contents: read

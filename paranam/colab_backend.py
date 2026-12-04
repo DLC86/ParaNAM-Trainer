@@ -298,7 +298,7 @@ def run_colab(job):
                 with tempfile.TemporaryDirectory() as folder:
                     log_file = Path(folder) / "training.log"
                     contents.download(prefix + "/training.log", str(log_file))
-                    sync_remote_log(job, log_file.read_text(encoding="utf-8", errors="replace"))
+                    sync_remote_log(job, log_file.read_bytes().decode("utf-8", errors="replace"))
             except Exception:
                 # Log polling must not interrupt GPU training.
                 pass

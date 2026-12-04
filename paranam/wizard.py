@@ -4952,9 +4952,7 @@ class WizardWindow(
             message = f"{queue_state.title()} at the next batch boundary. The last complete epoch is kept."
         if status == "failed" and progress.get("resume_available"):
             message += f"\nA checkpoint is available. Resume restarts epoch {progress.get('restart_epoch', 1)}."
-        active = self.selected_job_id is not None and self.selected_job_id in (
-            self.queue_controller.active_id, self.queue_controller.remote_id
-        )
+        active = self.queue_controller.is_active(self.selected_job_id)
         if not active and status in (
             "running",
             "scoring",
