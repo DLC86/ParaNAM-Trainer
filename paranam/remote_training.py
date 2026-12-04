@@ -312,6 +312,12 @@ def public_progress(progress):
     return {key: progress[key] for key in keys if key in progress}
 
 
+class KaggleRequestError(RuntimeError):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
 def _cli(*args, timeout=90, cwd=None):
     import importlib.util
     import sys
@@ -332,7 +338,7 @@ def _cli(*args, timeout=90, cwd=None):
                 raise RuntimeError("The bundled Kaggle client did not return a response.")
             data = _read(response)
             if result.returncode or not data.get("ok"):
-                raise RuntimeError((data.get("error") or "Kaggle request failed")[-1600:])
+                raise KaggleRequestError((data.get("error") or "Kaggle request failed")[-1600:], data.get("http_status"))
             return data.get("output", "").strip()
     executable = shutil.which(override or "kaggle")
     if not executable:
@@ -372,6 +378,41 @@ def _poll_status(noun, reference):
 def _missing_dataset(error):
     detail = str(error).lower()
     return "404" in detail or "not found" in detail
+
+
+def _kernel_status_if_present(reference):
+    # The canonical per-job notebook has a unique slug. The list API is
+    # eventually consistent; use direct status to reconcile a lost response.
+    try:
+        return _poll_status("kernels", reference)
+    except RuntimeError as error:
+        if getattr(error, "status", None) == 404 or _missing_dataset(error):
+            return None
+        raise
+
+
+def _reconnectable_kernel(status):
+    return status in ("queued", "pending", "running", "initializing", "starting",
+                      "complete", "completed", "committing")
+
+
+def _reconcile_kernel_conflict(job, reference, error):
+    # Never blindly push again on 409: the first request may have started
+    # a session. Do not create another notebook to bypass service limits.
+    for attempt in range(3):
+        try:
+            status = _kernel_status_if_present(reference)
+        except RuntimeError:
+            status = None
+        if _reconnectable_kernel(status):
+            _progress(job, status="running", message=f"Kaggle notebook already exists ({status}); reconnecting")
+            return True
+        if attempt < 2:
+            time.sleep(3)
+    raise KaggleRequestError(
+        str(error) + " No matching active/completed notebook could be confirmed. "
+        "Check Kaggle Notebooks and active sessions, then Retry.", 409
+    ) from None
 
 
 def run_kaggle(job):
@@ -428,10 +469,21 @@ def run_kaggle(job):
                     raise
         exists = False
         if state.get("kernel_requested"):
-            import csv
+            try:
+                previous_status = _kernel_status_if_present(reference)
+            except RuntimeError as error:
+                # Some Kaggle responses use 403 for a nonexistent notebook.
+                # Preserve the old listing fallback, but do not assume a
+                # failed status request proves a new submission is safe.
+                import csv
 
-            listing = _cli("kernels", "list", "--mine", "--search", title, "--csv")
-            exists = any(reference in row for row in csv.reader(listing.splitlines()))
+                listing = _cli("kernels", "list", "--mine", "--search", title, "--csv")
+                if any(reference in row for row in csv.reader(listing.splitlines())):
+                    raise error
+                previous_status = None
+            exists = _reconnectable_kernel(previous_status)
+            if exists:
+                _progress(job, status="running", message=f"Reconnecting to Kaggle notebook ({previous_status})")
         if not exists:
             with TemporaryDirectory(dir=remote_dir) as folder:
                 folder = Path(folder)
@@ -454,11 +506,18 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                 })
                 state["kernel_requested"] = True
                 _write(state_path, state)
-                pushed = _cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4")
-                match = re.search(r"Kernel version (\d+) successfully pushed", pushed)
-                if match is None:
-                    raise RuntimeError(f"Kaggle did not confirm the notebook version: {pushed}")
-                state["version"] = match[1]
+                _progress(job, status="running", message="Submitting private Kaggle notebook")
+                try:
+                    pushed = _cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4")
+                except RuntimeError as error:
+                    if getattr(error, "status", None) != 409 and "409" not in str(error):
+                        raise
+                    _reconcile_kernel_conflict(job, reference, error)
+                else:
+                    match = re.search(r"Kernel version (\d+) successfully pushed", pushed)
+                    if match is None:
+                        raise RuntimeError("Kaggle did not confirm the notebook version")
+                    state["version"] = match[1]
         state["submitted"] = True
         _write(state_path, state)
     if state.get("version"):

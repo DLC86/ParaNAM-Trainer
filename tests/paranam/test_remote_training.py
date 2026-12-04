@@ -218,3 +218,39 @@ def test_remote_log_preserves_local_stages_and_filters_protocol(tmp_path):
     log = (tmp_path / "worker.log").read_text()
     assert "Uploading" in log and "finished" in log
     assert log.count("started") == 1 and "PARANAM_PROGRESS" not in log
+
+
+def test_kaggle_conflict_reconnects_without_second_push(tmp_path, monkeypatch):
+    calls = []
+    def cli(*args, **kwargs):
+        calls.append(args[:2])
+        return 'job has status "KernelWorkerStatus.RUNNING"'
+    monkeypatch.setattr(remote, "_cli", cli)
+    assert remote._reconcile_kernel_conflict(tmp_path, "user/job",
+                                             remote.KaggleRequestError("HTTP 409", 409))
+    assert calls == [("kernels", "status")]
+
+
+def test_kaggle_unresolved_conflict_is_not_blindly_resubmitted(tmp_path, monkeypatch):
+    calls = []
+    def cli(*args, **kwargs):
+        calls.append(args[:2])
+        raise remote.KaggleRequestError("HTTP 404", 404)
+    monkeypatch.setattr(remote, "_cli", cli)
+    monkeypatch.setattr(remote.time, "sleep", lambda _: None)
+    with pytest.raises(remote.KaggleRequestError, match="No matching active/completed"):
+        remote._reconcile_kernel_conflict(tmp_path, "user/job",
+                                           remote.KaggleRequestError("HTTP 409", 409))
+    assert calls == [("kernels", "status")] * 3
+
+
+def test_kaggle_conflict_diagnostics_classify_without_logging_http_body():
+    from requests import Response, HTTPError
+    from paranam.cloud_accounts import kaggle_conflict_reason, http_status
+    response = Response()
+    response.status_code = 409
+    response._content = b"Maximum batch GPU session count of 2 reached. private-token"
+    error = HTTPError("conflict", response=response)
+    assert http_status(error) == 409
+    assert "concurrent-session" in kaggle_conflict_reason(error)
+    assert "private-token" not in kaggle_conflict_reason(error)

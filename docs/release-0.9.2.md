@@ -57,3 +57,5 @@ The AMD optimization does not add a bundled ROCm installation to the standard in
 - Fast CPU reports data loading, batch progress, iterations per second, validation/train ESR evaluation and checkpoint writing. A local elapsed heartbeat continues during long operations; switching queue rows no longer resets the display clock.
 - Native atomic state writes retry transient Windows sharing violations. A temporarily locked progress file does not abort training.
 - Automatic Colab and Kaggle relay batch progress, throughput and remote log output, preserve local elapsed time while connecting/uploading, and are recognized as active jobs in the Queue.
+
+- Fix missing Colab kernel execution helper after allocation and reconnect to an expired runtime only after verifying that it no longer exists. Handle Kaggle HTTP 409 by reconciling the exact notebook status instead of repeating an uncertain submission; classify service conflict reasons without exposing raw responses. Add mocked end-to-end Colab orchestration and conflict recovery tests.

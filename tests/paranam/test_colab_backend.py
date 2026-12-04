@@ -56,3 +56,86 @@ def test_colab_constructs_pinned_client_without_unsupported_arguments(monkeypatc
     from colab_cli.client import Client
     monkeypatch.setattr(cloud_accounts, "google_session", Session)
     assert isinstance(colab._new_client(), Client)
+
+
+def test_colab_execute_checks_kernel_reply_without_leaking_credentials():
+    class Runtime:
+        def execute_code(self, code, timeout):
+            assert code == "pass" and timeout == 300
+            return [{"output_type": "error", "ename": "ValueError", "evalue": "SECRET"}]
+    with pytest.raises(colab.ColabJobError, match="ValueError") as error:
+        colab._execute(Runtime(), "pass")
+    assert "SECRET" not in str(error.value)
+
+
+def test_colab_automatic_full_workflow_through_official_client_interfaces(tmp_path, monkeypatch):
+    # No account or GPU is necessary: exercise every orchestration stage,
+    # including the previously missing kernel execution helper.
+    pytest.importorskip("colab_cli.client")
+    import colab_cli.contents
+    import colab_cli.runtime
+    from datetime import datetime, timezone
+    from paranam import remote_training as remote
+    identifier = "a" * 32
+    remote._write(tmp_path / "instance.json", {"id": identifier})
+    remote._write(tmp_path / "spec.json", {"preferences": {"colab_accelerator": "T4"}})
+    calls = []
+    proxy = SimpleNamespace(url="https://test.invalid", token="private",
+                            expires_at=lambda: datetime.now(timezone.utc))
+    assignment = SimpleNamespace(endpoint="test-runtime", runtime_proxy_info=proxy)
+    class Client:
+        def assign(self, *args, **kwargs):
+            calls.append("allocate")
+            return assignment
+        def unassign(self, endpoint):
+            assert endpoint == assignment.endpoint
+            calls.append("release")
+        def list_assignments(self):
+            return [assignment]
+    class Runtime:
+        def __init__(self, url, token):
+            assert url == proxy.url and token == proxy.token
+        def execute_code(self, code, timeout):
+            compile(code, "<remote>", "exec")
+            calls.append("execute")
+            return []
+        def stop(self, shutdown_kernel=False):
+            calls.append("close")
+    class Contents:
+        def __init__(self, session):
+            assert session.endpoint == assignment.endpoint
+        def _request(self, method, path, **kwargs):
+            if path.endswith("/location.json"):
+                return {"format": "text", "content": "{}"}
+            if path.endswith("/launched.json"):
+                raise FileNotFoundError()
+            if path.endswith("/progress.json"):
+                return {"content": '{"epoch":1,"epochs":1}'}
+            if path.endswith("/exit.json"):
+                return {"content": '{"code":0}'}
+            raise FileNotFoundError()
+        def list_dir(self, prefix):
+            return {"content": []}
+        def upload(self, path, target):
+            assert Path(path).read_bytes() == b"bundle"
+            calls.append("upload")
+        def download(self, source, destination):
+            assert source.endswith(remote.RESULT)
+            Path(destination).write_bytes(b"result")
+            calls.append("download")
+    def prepare(job):
+        path = job / "remote" / remote.INPUT
+        path.write_bytes(b"bundle")
+        return path
+    def imported(job, result):
+        assert result.read_bytes() == b"result"
+        calls.append("import")
+    monkeypatch.setattr(colab, "_new_client", Client)
+    monkeypatch.setattr(colab_cli.contents, "ContentsClient", Contents)
+    monkeypatch.setattr(colab_cli.runtime, "ColabRuntime", Runtime)
+    monkeypatch.setattr(colab, "prepare", prepare)
+    monkeypatch.setattr(colab, "import_result", imported)
+    colab.run_colab(tmp_path)
+    assert calls == ["allocate", "execute", "execute", "upload", "execute", "close",
+                     "download", "release", "import"]
+    assert remote._read(tmp_path / "colab.json")["released"]

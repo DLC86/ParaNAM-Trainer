@@ -38,6 +38,22 @@ def _check_stop(job):
         raise _StopRequested()
 
 
+def _execute(runtime, code):
+    """Execute a preparation cell with the official v0.8.0 runtime API."""
+    outputs = runtime.execute_code(code, timeout=300)
+    for output in outputs:
+        if output.get("output_type") == "error":
+            name = output.get("ename", "")
+            # Error values and tracebacks may contain runtime proxy credentials.
+            name = name if isinstance(name, str) and name.isidentifier() else "Error"
+            raise ColabJobError(f"Colab preparation cell failed ({name}). Check the runtime and use Retry.")
+    return outputs
+
+
+class _RuntimeExpired(ColabJobError):
+    pass
+
+
 def _get_json(contents, path):
     try:
         data = contents._request("GET", path, params={"content": "1"})
@@ -165,7 +181,7 @@ def _connection(client, state, job_id):
     assignments = client.list_assignments()
     assignment = next((a for a in assignments if a.endpoint == state["endpoint"]), None)
     if assignment is None:
-        raise ColabJobError("The saved Colab runtime no longer exists. Use Retrain for a new runtime.")
+        raise _RuntimeExpired("The saved Colab runtime no longer exists.")
     proxy = assignment.runtime_proxy_info
     return SessionState(name=job_id, endpoint=assignment.endpoint, url=proxy.url,
                         token=proxy.token, token_expires_at=proxy.expires_at())
@@ -215,6 +231,16 @@ def run_colab(job):
         if state.get("released"):
             state = {}
             prefix = None
+        if state.get("endpoint"):
+            try:
+                connection = _connection(client, state, identifier)
+            except _RuntimeExpired:
+                # The service confirmed this endpoint is gone. A user Retry
+                # can safely allocate a new runtime without duplicating one.
+                state = {}
+                prefix = None
+                _write(metadata, state)
+                _progress(job, status="running", message="Previous Colab runtime expired; allocating a replacement")
         if not state.get("endpoint"):
             if not state.get("allocation_id"):
                 state["allocation_id"] = str(uuid.uuid4())
@@ -231,9 +257,8 @@ def run_colab(job):
             proxy = assignment.runtime_proxy_info
             connection = SessionState(name=identifier, endpoint=assignment.endpoint,
                                       url=proxy.url, token=proxy.token, token_expires_at=proxy.expires_at())
-        else:
-            connection = _connection(client, state, identifier)
         _check_stop(job)
+        _progress(job, status="running", message="Connecting to Colab kernel and file API")
         contents = ContentsClient(connection)
         if not prefix:
             runtime = ColabRuntime(connection.url, connection.token)

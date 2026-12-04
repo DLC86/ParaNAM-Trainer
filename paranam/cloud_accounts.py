@@ -38,18 +38,42 @@ def verify_cloud_clients():
     assert hasattr(KaggleApi, "auth_login_cli")
 
 
+def http_status(error):
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is not int:
+        status = getattr(error, "status_code", None)
+    return status if type(status) is int else None
+
+
+def kaggle_conflict_reason(error):
+    # Map service messages to a fixed vocabulary. Do not copy raw HTTP bodies
+    # (they may contain credentials, private paths or provider identifiers).
+    response = getattr(error, "response", None)
+    try:
+        detail = response.text.lower()[:20000] if response is not None else ""
+    except Exception:
+        detail = ""
+    if any(x in detail for x in ("concurrent", "maximum batch", "session count", "too many sessions", "already running", "currently running")):
+        return "Kaggle reports a concurrent-session conflict. Stop or wait for an existing session before retrying."
+    if any(x in detail for x in ("quota", "weekly limit", "gpu hours")):
+        return "Kaggle reports an accelerator quota limit. Check your GPU quota before retrying."
+    if any(x in detail for x in ("notebook not found", "kernel not found")):
+        return "Kaggle reports that the notebook could not be found."
+    if any(x in detail for x in ("already exists", "slug", "title", "name conflict")):
+        return "Kaggle reports a notebook name or identifier conflict."
+    return "Kaggle rejected notebook creation with a conflict; check existing notebooks, running sessions and GPU quota."
+
+
 def diagnostic(error):
     """Report exception type, HTTP status and code location, never raw URLs,
     HTTP bodies, OAuth tokens, or arbitrary exception messages."""
     import traceback
-    status = getattr(getattr(error, "response", None), "status_code", None)
-    if type(status) is not int:
-        status = getattr(error, "status_code", None)
-    suffix = f" (HTTP {status})" if type(status) is int else ""
-    if isinstance(error, ModuleNotFoundError) and error.name and all(
+    status = http_status(error)
+    suffix = f" (HTTP {status})" if status is not None else ""
+    if isinstance(error, (NameError, ModuleNotFoundError)) and error.name and all(
         part.isidentifier() for part in error.name.split(".")
     ):
-        suffix += f": missing module {error.name}"
+        suffix += f": missing name {error.name}"
     frames = traceback.extract_tb(error.__traceback__)
     location = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames[-5:])
     return type(error).__name__ + suffix + (f" [{location}]" if location else "")
@@ -111,7 +135,10 @@ def kaggle_cli_worker(path, args):
         code = 0
     except (Exception, SystemExit) as error:
         command = " ".join(args[:2]) if args and args[0] in ("datasets", "kernels") else "startup"
-        data = {"ok": False, "error": f"Kaggle {command}: {diagnostic(error)}"}
+        status = http_status(error)
+        data = {"ok": False, "error": f"Kaggle {command}: {diagnostic(error)}", "http_status": status}
+        if status == 409 and command == "kernels push":
+            data["error"] += ". " + kaggle_conflict_reason(error)
         code = 1
     _write_response(path, data)
     return int(bool(code))
