@@ -32,6 +32,14 @@ def smoke_test(executable, report, environment):
         print(report.read_text(encoding="utf-8"), flush=True)
     if result.returncode != 0 or not report.exists() or not json.loads(report.read_text())["ok"]:
         raise RuntimeError(f"Frozen application smoke test failed: {executable}")
+    # Exercise the real isolated Kaggle entry point in the frozen process,
+    # including no-console Windows builds, without credentials or network.
+    cloud_report = report.with_name("kaggle-worker-smoke.json")
+    cloud_report.unlink(missing_ok=True)
+    cloud_result = subprocess.run([str(executable), "--kaggle-cli", str(cloud_report), "--version"],
+                                  env=environment, timeout=90)
+    if cloud_result.returncode or not cloud_report.is_file() or not json.loads(cloud_report.read_text())["ok"]:
+        raise RuntimeError("Frozen Kaggle worker smoke test failed")
 
 
 def main():

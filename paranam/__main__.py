@@ -65,7 +65,7 @@ def main():
 
         return kaggle_login_worker(Path(args[1]))
     if args and args[0] == "--remote-training":
-        import traceback
+        from .cloud_accounts import diagnostic
         from .remote_training import _progress, colab_notebook, prepare, run_kaggle
 
         provider, job = args[1], Path(args[2]).resolve()
@@ -84,18 +84,19 @@ def main():
             else:
                 raise ValueError(f"Unknown training provider: {provider}")
             return 0
-        except Exception as error:
+        except (Exception, SystemExit) as error:
             if provider == "colab_auto":
                 from .colab_backend import ColabJobError
 
-                # Never expose proxy credentials embedded in HTTP exceptions.
                 message = str(error) if isinstance(error, ColabJobError) else (
-                    "Colab connection failed. Use Retry to reconnect, or disconnect "
-                    "the runtime in Colab Manage sessions to stop compute-unit use."
+                    "Colab: " + diagnostic(error) + ". Retry to reconnect, or "
+                    "disconnect the runtime in Colab Manage sessions."
                 )
-            else:
-                traceback.print_exc()
+            elif provider == "kaggle" and isinstance(error, RuntimeError) and str(error).startswith("Kaggle "):
+                # Our bundled adapter already returns a credential-free diagnostic.
                 message = str(error)
+            else:
+                message = provider + ": " + diagnostic(error)
             _progress(job, status="failed", message=message)
             return 1
     if args and args[0] == "--train-worker":

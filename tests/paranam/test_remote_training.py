@@ -167,3 +167,31 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
 ])
 def test_device_labels_show_actual_local_device_and_remote_provider(configured, progress, label):
     assert remote.device_label(configured, progress) == label
+
+
+def test_bundled_kaggle_dispatch_uses_sdk_without_cli_parser():
+    from types import SimpleNamespace
+    from paranam.cloud_accounts import _kaggle_command
+    class Api:
+        def dataset_create_new(self, folder, **kwargs):
+            assert kwargs == dict(public=False, quiet=True, convert_to_csv=False)
+            return SimpleNamespace(status="ok")
+        def kernels_push(self, folder, **kwargs):
+            assert kwargs == {"acc": "NvidiaTeslaT4"}
+            return SimpleNamespace(error=None, versionNumber=2)
+    assert _kaggle_command(Api(), ["datasets", "create", "-p", "data"]) == "Private dataset submitted"
+    assert _kaggle_command(Api(), ["kernels", "push", "-p", "kernel", "--accelerator", "NvidiaTeslaT4"]) == "Kernel version 2 successfully pushed."
+
+
+def test_remote_diagnostic_does_not_log_credentials(tmp_path):
+    from paranam.cloud_accounts import diagnostic
+    from requests import Response, HTTPError
+    response = Response()
+    response.status_code = 403
+    try:
+        raise HTTPError("https://example.com/?token=PRIVATE", response=response)
+    except HTTPError as error:
+        message = diagnostic(error)
+    assert "HTTP 403" in message and "PRIVATE" not in message
+    remote._progress(tmp_path, status="failed", message=message)
+    assert "HTTP 403" in (tmp_path / "worker.log").read_text()

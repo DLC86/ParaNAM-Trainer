@@ -45,3 +45,14 @@ def test_remote_json_does_not_log_credentials():
         def _request(self, *args, **kwargs):
             return {"type": "file", "format": "text", "content": '{"epoch":3}'}
     assert colab._get_json(Contents(), "content/test/progress.json") == {"epoch": 3}
+
+
+def test_colab_constructs_pinned_client_without_unsupported_arguments(monkeypatch):
+    import sys
+    if sys.version_info < (3, 12):
+        pytest.skip("Cloud dependencies require Python 3.12")
+    from requests import Session
+    from paranam import cloud_accounts
+    from colab_cli.client import Client
+    monkeypatch.setattr(cloud_accounts, "google_session", Session)
+    assert isinstance(colab._new_client(), Client)

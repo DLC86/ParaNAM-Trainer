@@ -29,10 +29,62 @@ def verify_cloud_clients():
     from kaggle.cli import main as kaggle_main
 
     assert callable(kaggle_main)
+    # Construct the actual client, not just import it. No network request.
+    from requests import Session
+    Client(Prod(), Session())
     assert version("google-colab-cli") == "0.8.0"
     assert version("kaggle") == "2.2.5"
     assert hasattr(JupyterSubprotocol, "DEFAULT")
     assert hasattr(KaggleApi, "auth_login_cli")
+
+
+def diagnostic(error):
+    """Report exception type, HTTP status and code location, never raw URLs,
+    HTTP bodies, OAuth tokens, or arbitrary exception messages."""
+    import traceback
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is not int:
+        status = getattr(error, "status_code", None)
+    suffix = f" (HTTP {status})" if type(status) is int else ""
+    if isinstance(error, ModuleNotFoundError) and error.name and all(
+        part.isidentifier() for part in error.name.split(".")
+    ):
+        suffix += f": missing module {error.name}"
+    frames = traceback.extract_tb(error.__traceback__)
+    location = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames[-5:])
+    return type(error).__name__ + suffix + (f" [{location}]" if location else "")
+
+
+def _kaggle_command(api, args):
+    """Use the pinned SDK directly, avoiding the CLI parser and its exit()
+    handling in frozen no-console applications."""
+    args = list(args)
+    command = tuple(args[:2])
+    if command == ("datasets", "create"):
+        result = api.dataset_create_new(args[3], public=False, quiet=True, convert_to_csv=False)
+        if str(result.status).lower() != "ok":
+            raise RuntimeError("Kaggle rejected private dataset creation")
+        return "Private dataset submitted"
+    if command == ("datasets", "status"):
+        return api.dataset_status(args[2])
+    if command == ("kernels", "list"):
+        api.kernels_list_cli(mine=True, search=args[args.index("--search")+1], csv_display=True)
+        return ""
+    if command == ("kernels", "push"):
+        result = api.kernels_push(args[3], acc=args[args.index("--accelerator")+1])
+        if result is None or result.error:
+            raise RuntimeError("Kaggle rejected notebook submission")
+        return f"Kernel version {result.versionNumber} successfully pushed."
+    if command == ("kernels", "status"):
+        result = api.kernels_status(args[2])
+        return f'{args[2]} has status "{result.status}"'
+    if command == ("kernels", "output"):
+        api.kernels_output(args[2], path=args[args.index("-p")+1],
+                           file_pattern=args[args.index("--file-pattern")+1], quiet=True)
+        return ""
+    if command == ("kernels", "logs"):
+        return api.kernels_logs(args[2])
+    raise ValueError("Unsupported bundled Kaggle command")
 
 
 def _write_response(path, data):
@@ -43,23 +95,24 @@ def _write_response(path, data):
 def kaggle_cli_worker(path, args):
     """Invoke the official CLI in an isolated app worker, including frozen builds."""
     output, errors = io.StringIO(), io.StringIO()
-    old = sys.argv
     code = 1
     try:
-        sys.argv = ["kaggle", *args]
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            try:
-                from kaggle.cli import main
-                code = main() or 0
-            except SystemExit as exc:
-                code = exc.code if isinstance(exc.code, int) else 1
-        data = {"ok": code == 0, "output": output.getvalue(),
-                "error": errors.getvalue() or output.getvalue()}
-    except Exception:
-        data = {"ok": False, "error": "The bundled Kaggle client could not execute the command."}
+            if args == ["--version"]:
+                from importlib.metadata import version
+                value = "Kaggle CLI " + version("kaggle")
+            else:
+                from kaggle.api.kaggle_api_extended import KaggleApi
+                api = KaggleApi()
+                api.authenticate()
+                value = _kaggle_command(api, args)
+        # Some SDK methods print CSV output rather than returning it.
+        data = {"ok": True, "output": str(value or output.getvalue())}
+        code = 0
+    except (Exception, SystemExit) as error:
+        command = " ".join(args[:2]) if args and args[0] in ("datasets", "kernels") else "startup"
+        data = {"ok": False, "error": f"Kaggle {command}: {diagnostic(error)}"}
         code = 1
-    finally:
-        sys.argv = old
     _write_response(path, data)
     return int(bool(code))
 

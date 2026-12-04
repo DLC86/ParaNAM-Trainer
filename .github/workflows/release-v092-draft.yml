@@ -10,6 +10,9 @@ on:
       - packaging/make_gpu_manifest.py
       - paranam/fast_cpu_training.py
       - paranam/fast_cpu_loss.py
+      - paranam/cloud_accounts.py
+      - paranam/colab_backend.py
+      - paranam/remote_training.py
   workflow_dispatch:
 permissions:
   contents: read

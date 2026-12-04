@@ -68,6 +68,11 @@ def _progress(job, **changes):
     progress = _read(path) if path.exists() else {}
     progress.update(changes)
     _write(path, progress)
+    if "message" in changes:
+        message = changes["message"]
+        # Preserve stage transitions even in GUI executables without stdout.
+        with (job / "worker.log").open("a", encoding="utf-8") as log:
+            log.write(str(message) + "\n")
 
 
 def _relative_capture(project, value):

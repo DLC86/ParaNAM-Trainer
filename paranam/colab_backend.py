@@ -156,7 +156,7 @@ def _new_client():
         session = google_session()
     except Exception:
         raise ColabJobError("Sign in to Google Colab in Train and check your system credential store.") from None
-    return Client(Prod(), session, use_public_api=False)
+    return Client(Prod(), session)
 
 
 def _connection(client, state, job_id):
@@ -188,8 +188,10 @@ def run_colab(job):
     metadata = job / "colab.json"
     state = _read(metadata) if metadata.is_file() else {}
     result = remote / RESULT
-    prefix = f"content/paranam-{identifier}"
-    directory = "/" + prefix
+    directory = f"/content/paranam-{identifier}"
+    # Resolve the real Contents API root instead of assuming it is /.
+    # Older saved jobs used content/...; the marker survives reconnects.
+    prefix = state.get("contents_prefix")
     client = _new_client()
     runtime = None
 
@@ -212,6 +214,7 @@ def run_colab(job):
         _check_stop(job)
         if state.get("released"):
             state = {}
+            prefix = None
         if not state.get("endpoint"):
             if not state.get("allocation_id"):
                 state["allocation_id"] = str(uuid.uuid4())
@@ -232,16 +235,31 @@ def run_colab(job):
             connection = _connection(client, state, identifier)
         _check_stop(job)
         contents = ContentsClient(connection)
+        if not prefix:
+            runtime = ColabRuntime(connection.url, connection.token)
+            _execute(runtime, f"from pathlib import Path; p=Path({directory!r}); p.mkdir(parents=True, exist_ok=True); (p/'location.json').write_text('{{}}')")
+            for possible in (f"content/paranam-{identifier}", f"paranam-{identifier}"):
+                if _get_json(contents, possible + "/location.json") is not None:
+                    prefix = possible
+                    state["contents_prefix"] = prefix
+                    _write(metadata, state)
+                    break
+            if not prefix:
+                raise ColabJobError("Colab runtime allocated, but the file API cannot locate its working directory.")
         if not _get_json(contents, prefix + "/launched.json"):
             bundle = remote / INPUT
             if not bundle.is_file():
                 bundle = prepare(job)
             _check_stop(job)
-            runtime = ColabRuntime(connection.url, connection.token)
+            if runtime is None:
+                runtime = ColabRuntime(connection.url, connection.token)
             _execute(runtime, f"from pathlib import Path; Path({directory!r}).mkdir(parents=True, exist_ok=True)")
             names, expected = _upload_chunks(contents, bundle, prefix, job)
             _check_stop(job)
             _execute(runtime, _launch_code(directory, names, expected))
+            runtime.stop(shutdown_kernel=False)
+            runtime = None
+        if runtime is not None:
             runtime.stop(shutdown_kernel=False)
             runtime = None
         _progress(job, status="running", message="Colab training")
@@ -259,6 +277,11 @@ def run_colab(job):
             ended = _get_json(contents, prefix + "/exit.json")
             if ended is not None:
                 if ended.get("code") != 0:
+                    # Fetch worker logs before releasing the runtime.
+                    try:
+                        contents.download(prefix + "/training.log", str(job / "worker.log"))
+                    except Exception:
+                        pass
                     release()
                     raise ColabJobError("Colab training failed on the remote GPU. Use Retry or Colab (Manual).")
                 _progress(job, status="running", message="Downloading Colab models")
