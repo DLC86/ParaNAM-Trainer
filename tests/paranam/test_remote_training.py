@@ -128,6 +128,8 @@ def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, t
         elif args[:2] == ("kernels", "status"):
             assert args[2].endswith("/3")
             return f'{args[2]} has status "KernelWorkerStatus.COMPLETE"'
+        elif args[:2] == ("kernels", "logs"):
+            return ""
         elif args[:2] == ("kernels", "output"):
             assert args[2].endswith("/3")
             (Path(args[4]) / remote.RESULT).write_bytes(result.read_bytes())
@@ -322,6 +324,8 @@ def test_kaggle_name_conflict_recovers_using_same_dataset(workspace, tmp_path, m
             if len(pushes) == 1:
                 raise remote.KaggleRequestError("HTTP 409. Kaggle reports a notebook name or identifier conflict.", 409)
             return "Kernel version 4 successfully pushed."
+        if args[:2] == ("kernels", "logs"):
+            return ""
         if args[:2] == ("kernels", "output"):
             (Path(args[4]) / remote.RESULT).write_bytes(result.read_bytes())
             return ""
@@ -347,3 +351,56 @@ def test_cloud_log_preserves_carriage_returns_and_coalesces_normalized_epochs(tm
     rendered = reader.read()
     assert rendered.count("Epoch 1/2") == 1
     assert end in rendered
+
+
+def test_kaggle_conflict_classifies_message_not_json_title_key():
+    from requests import Response, HTTPError
+    from paranam.cloud_accounts import kaggle_conflict_reason
+    response = Response()
+    response.status_code = 409
+    response._content = b'{"title":"Conflict","message":"GPU quota exceeded"}'
+    assert "quota limit" in kaggle_conflict_reason(HTTPError(response=response))
+    response._content = b'{"title":"Conflict","message":"Unknown service error","slug":"abc"}'
+    assert "name or identifier conflict" not in kaggle_conflict_reason(HTTPError(response=response))
+    response._content = b'{"title":"Conflict","message":"The requested title is already in use"}'
+    assert "name or identifier conflict" in kaggle_conflict_reason(HTTPError(response=response))
+
+
+def test_kaggle_stream_replay_delivers_progress_without_duplicate_lines(tmp_path):
+    from paranam.kaggle_stream import KaggleLogStream
+    from paranam.training_log import TrainingLog, epoch_line
+    calls = []
+    first = epoch_line(1, 2, "A2", .1, "Training", 5.)
+    last = epoch_line(1, 2, "A2", 1, "Validation ESR", 5.) + " | Full=0.1"
+    def events(reference):
+        calls.append(reference)
+        yield {"data": first}
+        if len(calls) == 1:
+            raise ConnectionError("disconnected")
+        yield {"data": remote.PROGRESS_LINE + '{"epoch":1,"epochs":2,"batch_fraction":1,"iterations_per_second":5}'}
+        yield {"data": last}
+    stream = KaggleLogStream("user/rig/1", events)
+    stream.stop.wait = lambda timeout: False
+    stream.start()
+    stream.thread.join(5)
+    stream.drain(tmp_path)
+    assert len(calls) == 2 and stream.unavailable()
+    assert remote._read(tmp_path / "progress.json")["iterations_per_second"] == 5
+    log = TrainingLog(tmp_path / "worker.log").read()
+    assert log.count("Epoch 1/2") == 1 and last in log
+    assert remote.PROGRESS_LINE not in log
+    stream.close()
+
+
+def test_kaggle_existing_private_notebook_recovery_checks_job_dataset(tmp_path, monkeypatch):
+    (tmp_path / "remote").mkdir()
+    reference, dataset = "user/notebook", "user/data"
+    def cli(*args, **kwargs):
+        assert args[:2] == ("kernels", "pull")
+        folder = Path(args[4])
+        remote._write(folder / "kernel-metadata.json", dict(id=reference, id_no=42,
+            title="notebook", is_private=True, dataset_sources=[dataset], code_file="train.py"))
+        (folder / "train.py").write_text("run_paranam(bundles[0], work)\nparanam-result.zip")
+    monkeypatch.setattr(remote, "_cli", cli)
+    assert remote._owned_kernel_metadata(tmp_path, reference, dataset)["id_no"] == 42
+    assert remote._owned_kernel_metadata(tmp_path, reference, "user/other-data") is None

@@ -36,6 +36,7 @@ def verify_cloud_clients():
     assert version("kaggle") == "2.2.5"
     assert hasattr(JupyterSubprotocol, "DEFAULT")
     assert hasattr(KaggleApi, "auth_login_cli")
+    assert hasattr(KaggleApi, "kernels_logs_stream")
 
 
 def http_status(error):
@@ -50,7 +51,27 @@ def kaggle_conflict_reason(error):
     # (they may contain credentials, private paths or provider identifiers).
     response = getattr(error, "response", None)
     try:
-        detail = response.text.lower()[:20000] if response is not None else ""
+        if response is None:
+            detail = ""
+        else:
+            # Classify the actual message, not JSON property names such as
+            # new_title, slug, or unrelated request metadata.
+            try:
+                payload = response.json()
+            except ValueError:
+                detail = response.text.lower()[:20000]
+            else:
+                def messages(value):
+                    if isinstance(value, str):
+                        yield value
+                    elif isinstance(value, dict):
+                        for key, item in value.items():
+                            if key.lower() in ("error", "errors", "message", "detail", "description", "reason"):
+                                yield from messages(item)
+                    elif isinstance(value, list):
+                        for item in value:
+                            yield from messages(item)
+                detail = " ".join(messages(payload)).lower()[:20000]
     except Exception:
         detail = ""
     if any(x in detail for x in ("concurrent", "maximum batch", "session count", "too many sessions", "already running", "currently running")):
@@ -59,7 +80,9 @@ def kaggle_conflict_reason(error):
         return "Kaggle reports an accelerator quota limit. Check your GPU quota before retrying."
     if any(x in detail for x in ("notebook not found", "kernel not found")):
         return "Kaggle reports that the notebook could not be found."
-    if any(x in detail for x in ("already exists", "slug", "title", "name conflict")):
+    if any(x in detail for x in ("already exists", "already in use", "name conflict", "title conflict",
+                                  "slug conflict", "duplicate title", "duplicate slug",
+                                  "title is taken", "slug is taken")):
         return "Kaggle reports a notebook name or identifier conflict."
     return "Kaggle rejected notebook creation with a conflict; check existing notebooks, running sessions and GPU quota."
 
@@ -94,6 +117,9 @@ def _kaggle_command(api, args):
     if command == ("kernels", "list"):
         api.kernels_list_cli(mine=True, search=args[args.index("--search")+1], csv_display=True)
         return ""
+    if command == ("kernels", "pull"):
+        api.kernels_pull(args[2], path=args[args.index("-p")+1], metadata=True, quiet=True)
+        return ""
     if command == ("kernels", "push"):
         # Kaggle may reject a push if the title does not resolve to the slug
         # or the frozen username differs from the authenticated account.
@@ -109,6 +135,11 @@ def _kaggle_command(api, args):
                 raise ValueError("Kaggle notebook title does not match slug")
         result = api.kernels_push(args[3], acc=args[args.index("--accelerator")+1])
         if result is None or result.error:
+            # The SDK may return a failed save in a successful HTTP response.
+            # Do not print arbitrary service data containing account details.
+            reason = str(getattr(result, "error", "")).lower()
+            if any(s in reason for s in ("already in use", "already exists", "title conflict", "slug conflict")):
+                raise RuntimeError("Kaggle reports a notebook name or identifier conflict.")
             raise RuntimeError("Kaggle rejected notebook submission")
         return f"Kernel version {result.versionNumber} successfully pushed."
     if command == ("kernels", "status"):

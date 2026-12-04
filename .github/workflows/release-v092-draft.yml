@@ -13,6 +13,7 @@ on:
       - paranam/cloud_accounts.py
       - paranam/colab_backend.py
       - paranam/remote_training.py
+      - paranam/kaggle_stream.py
       - paranam/export_metadata.py
       - paranam/training.py
       - paranam/static_training.py

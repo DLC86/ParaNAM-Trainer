@@ -409,6 +409,37 @@ def _kernel_status_if_present(reference):
         raise
 
 
+def _owned_kernel_metadata(job, reference, dataset_reference):
+    """Fetch exact notebook metadata, never infer ownership from a name alone."""
+    with TemporaryDirectory(dir=Path(job) / "remote") as folder:
+        try:
+            _cli("kernels", "pull", reference, "-p", folder, "-m")
+        except RuntimeError as error:
+            if getattr(error, "status", None) in (403, 404) or _missing_dataset(error):
+                return None
+            raise
+        path = Path(folder) / "kernel-metadata.json"
+        if not path.exists():
+            return None
+        metadata = _read(path)
+        if (str(metadata.get("id", "")).casefold() != reference.casefold()
+                or metadata.get("is_private") is not True
+                or metadata.get("dataset_sources") != [dataset_reference]
+                or type(metadata.get("id_no")) is not int
+                or metadata["id_no"] <= 0):
+            return None
+        code_name = metadata.get("code_file", "")
+        if not isinstance(code_name, str) or Path(code_name).name != code_name:
+            return None
+        code_path = Path(folder) / code_name
+        if not code_path.is_file():
+            return None
+        code = code_path.read_text(encoding="utf-8")
+        if "run_paranam(bundles[0], work)" not in code or RESULT not in code:
+            return None
+        return metadata
+
+
 def _reconnectable_kernel(status):
     return status in ("queued", "pending", "running", "initializing", "starting",
                       "complete", "completed", "committing")
@@ -500,8 +531,11 @@ def run_kaggle(job):
                 import csv
 
                 listing = _cli("kernels", "list", "--mine", "--search", title, "--csv")
-                if any(reference in row for row in csv.reader(listing.splitlines())):
-                    raise error
+                if any(reference.casefold() == field.strip().casefold()
+                       for row in csv.reader(listing.splitlines()) for field in row):
+                    existing = _owned_kernel_metadata(job, reference, dataset_reference)
+                    if existing is None:
+                        raise error
                 previous_status = None
             exists = _reconnectable_kernel(previous_status)
             if exists:
@@ -528,7 +562,7 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                 })
                 state["kernel_requested"] = True
                 _write(state_path, state)
-                _progress(job, status="running", message="Submitting private Kaggle notebook")
+                _progress(job, status="running", message=f"Submitting private Kaggle notebook ({reference})")
                 try:
                     pushed = _cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4")
                 except RuntimeError as error:
@@ -539,26 +573,45 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                     except KaggleRequestError:
                         # Only recover a reported name/slug conflict, not a GPU
                         # quota, permission, or unknown service conflict.
-                        if ("notebook name or identifier conflict" not in str(error)
-                                or state.get("name_recovery_attempted")):
+                        if "notebook name or identifier conflict" not in str(error):
                             raise
-                        # Check the owner's listing too: an existing notebook
-                        # without a session must not be silently duplicated.
                         import csv
                         listing = _cli("kernels", "list", "--mine", "--search", title, "--csv")
-                        if any(reference.casefold() == field.strip().casefold()
-                               for row in csv.reader(listing.splitlines()) for field in row):
-                            raise
-                        title = "paranam-train-" + uuid.uuid4().hex[:24]
-                        reference = dataset_reference.split("/", 1)[0] + "/" + title
-                        state.update(kernel_reference=reference, kernel_title=title,
-                                     name_recovery_attempted=True)
+                        present = any(reference.casefold() == field.strip().casefold()
+                                      for row in csv.reader(listing.splitlines()) for field in row)
+                        metadata = _read(folder / "kernel-metadata.json")
+                        if present:
+                            # A private notebook may exist without a runnable
+                            # version. Recover its actual numeric identifier
+                            # only after verifying the exact job's data source.
+                            existing = _owned_kernel_metadata(job, reference, dataset_reference)
+                            if existing is None:
+                                raise KaggleRequestError(
+                                    "Kaggle HTTP 409: a notebook with this name exists, but its ownership by this job could not be verified. "
+                                    f"Inspect https://www.kaggle.com/code/{reference} before retrying.", 409)
+                            if state.get("id_recovery_attempted"):
+                                raise KaggleRequestError(
+                                    f"Kaggle HTTP 409 persists for verified notebook {reference} (numeric ID {existing['id_no']}). "
+                                    "Check the notebook in Kaggle; no further versions were submitted.", 409)
+                            metadata["id_no"] = existing["id_no"]
+                            metadata["title"] = existing["title"]
+                            state["id_recovery_attempted"] = True
+                            message = f"Recovering existing private Kaggle notebook by numeric ID {existing['id_no']}"
+                        else:
+                            if state.get("name_recovery_attempted"):
+                                raise KaggleRequestError(
+                                    f"Kaggle HTTP 409 persists after changing notebook name ({reference}). "
+                                    "No active notebook was confirmed; no further names will be generated.", 409)
+                            title = "paranam-train-" + uuid.uuid4().hex[:16]
+                            reference = dataset_reference.split("/", 1)[0] + "/" + title
+                            state.update(kernel_reference=reference, kernel_title=title,
+                                         name_recovery_attempted=True)
+                            metadata.update(id=reference, title=title)
+                            message = f"Recovering Kaggle notebook name conflict ({reference})"
                         state.pop("version", None)
                         _write(state_path, state)
-                        metadata = _read(folder / "kernel-metadata.json")
-                        metadata.update(id=reference, title=title)
                         _write(folder / "kernel-metadata.json", metadata)
-                        _progress(job, status="running", message="Recovering Kaggle notebook name conflict with a new private notebook")
+                        _progress(job, status="running", message=message)
                         pushed = _cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4")
                         match = re.search(r"Kernel version (\d+) successfully pushed", pushed)
                         if match is None:
@@ -573,35 +626,77 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
         _write(state_path, state)
     if state.get("version"):
         reference += "/" + state["version"]
-    while True:
-        status = _poll_status("kernels", reference)
-        if status in ("complete", "completed"):
-            _progress(job, status="running", message="Downloading Kaggle models")
-            with TemporaryDirectory(dir=remote_dir) as folder:
-                _cli("kernels", "output", reference, "-p", folder,
-                     "--file-pattern", r"paranam-result\.zip$", timeout=1800)
-                import_result(job, Path(folder) / RESULT)
-            return
-        if status in ("error", "failed", "cancelled", "canceled"):
+    monitor_kaggle(job, reference, remote_dir)
+
+
+def _read_kaggle_metrics(job, logs):
+    for line in reversed(logs.splitlines()):
+        _, separator, payload = line.partition(PROGRESS_LINE)
+        if separator:
             try:
-                sync_remote_log(job, _cli("kernels", "logs", reference))
-            except (RuntimeError, subprocess.TimeoutExpired):
-                pass
-            raise RuntimeError(f"Kaggle run {status}. Open the Kaggle notebook for details.")
-        _progress(job, status="running", message=f"Kaggle: {status}")
-        if status == "running":
-            try:
-                logs = _cli("kernels", "logs", reference)
-            except (RuntimeError, subprocess.TimeoutExpired):
-                pass  # Status and final export remain available without live logs.
-            else:
-                sync_remote_log(job, logs)
-                for line in reversed(logs.splitlines()):
-                    _, separator, payload = line.partition(PROGRESS_LINE)
-                    if separator:
-                        try:
-                            report_remote_metrics(job, json.loads(payload), "Kaggle")
-                        except ValueError:
-                            continue
-                        break
-        time.sleep(12)
+                report_remote_metrics(job, json.loads(payload), "Kaggle")
+            except (TypeError, ValueError):
+                continue
+            break
+
+
+def _poll_kaggle_log(job, reference):
+    try:
+        logs = _cli("kernels", "logs", reference)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return
+    sync_remote_log(job, logs)
+    _read_kaggle_metrics(job, logs)
+
+
+def monitor_kaggle(job, reference, remote_dir):
+    """Stream log events independently of notebook status/output polling."""
+    from .kaggle_stream import KaggleLogStream
+
+    stream = None
+    status_at = log_at = 0.
+    status = ""
+    polling = bool(os.environ.get("PARANAM_KAGGLE_CLI"))
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= status_at:
+                status = _poll_status("kernels", reference)
+                status_at = time.monotonic() + 12
+                if status in ("complete", "completed"):
+                    if stream is not None:
+                        stream.drain(job)
+                        stream.close()
+                    _poll_kaggle_log(job, reference)
+                    _progress(job, status="running", message="Downloading Kaggle models")
+                    with TemporaryDirectory(dir=remote_dir) as folder:
+                        _cli("kernels", "output", reference, "-p", folder,
+                             "--file-pattern", r"paranam-result\.zip$", timeout=1800)
+                        import_result(job, Path(folder) / RESULT)
+                    return
+                if status in ("error", "failed", "cancelled", "canceled"):
+                    if stream is not None:
+                        stream.drain(job)
+                        stream.close()
+                    _poll_kaggle_log(job, reference)
+                    raise RuntimeError(f"Kaggle run {status}. Open the Kaggle notebook for details.")
+                if status != "running":
+                    _progress(job, status="running", message=f"Kaggle: {status}")
+                elif stream is None and not polling:
+                    stream = KaggleLogStream(reference)
+                    stream.start()
+                    _progress(job, status="running", message="Kaggle: connecting live log stream")
+            if status == "running":
+                if stream is not None and not polling:
+                    stream.drain(job)
+                    if stream.unavailable():
+                        stream.close()
+                        polling = True
+                        _progress(job, status="running", message="Kaggle log stream unavailable; using periodic log updates")
+                if polling and now >= log_at:
+                    _poll_kaggle_log(job, reference)
+                    log_at = time.monotonic() + 12
+            time.sleep(.25 if stream is not None and not polling else 1.)
+    finally:
+        if stream is not None:
+            stream.close()
