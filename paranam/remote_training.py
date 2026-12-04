@@ -21,7 +21,7 @@ PROGRESS_LINE = "PARANAM_PROGRESS "
 
 
 def preferred_device(entry, spec):
-    return entry.get("device") or spec.get("preferences", {}).get("device", "auto")
+    return spec.get("preferences", {}).get("device") or entry.get("device") or "auto"
 
 
 def device_label(device, progress):
@@ -262,7 +262,10 @@ def kaggle_username():
         folder = Path(os.environ.get("KAGGLE_CONFIG_DIR", Path.home() / ".kaggle"))
         legacy = folder / "kaggle.json"
         if legacy.is_file():
-            username = _read(legacy).get("username", "")
+            try:
+                username = _read(legacy).get("username", "")
+            except (OSError, ValueError):
+                pass
     return username
 
 

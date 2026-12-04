@@ -54,9 +54,11 @@ def main():
     installers = ROOT / "installers"
     installers.mkdir(exist_ok=True)
     if not args.skip_freeze:
+        from build_fast_cpu import build as build_cpu_trainer
         from native_engine import build as build_playback
 
         build_playback()
+        build_cpu_trainer()
         if sys.platform in ("win32", "linux"):
             import torch
 

@@ -1008,6 +1008,13 @@ class TrainingQueue:
                 queue_snapshot=True,
             )
             atomic_write_json(job / "spec.json", spec)
+        if spec["preferences"].get("device") == "fast_cpu":
+            atomic_write_json(job / "command.json", {})
+            self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
+            progress = training.job_progress(job)
+            progress.update(status="queued", message="Waiting to resume Fast CPU training")
+            atomic_write_json(job / "progress.json", progress)
+            return self.get(identifier)
         if batch_size is not None:
             if not 1 <= batch_size <= 128:
                 raise ValueError("Batch size must be between 1 and 128")

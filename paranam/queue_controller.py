@@ -212,7 +212,7 @@ class QueueController(QObject):
         args = ["--train-worker", str(job)]
         from . import gpu_runtime
 
-        if spec["preferences"]["device"] != "cpu" and gpu_runtime.ready():
+        if spec["preferences"]["device"] == "auto" and gpu_runtime.ready():
             args.append("--gpu-runtime")
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam"] + args

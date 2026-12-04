@@ -84,22 +84,11 @@ class QueueActions:
             if not self.workspace.training_ready():
                 raise ValueError("Complete every planned capture first.")
             if self.workspace.preferences["device"] == "kaggle":
-                from .remote_training import kaggle_username
-
-                username = self.settings.value("kaggle_username", kaggle_username(), type=str)
+                username = self.kaggle_account()
                 if not username:
-                    username, accepted = QInputDialog.getText(
-                        self, "Kaggle training",
-                        "Kaggle username. Sign in through the official Kaggle CLI "
-                        "(kaggle auth login) before starting the queue. "
-                        "Starting a Kaggle job uploads its captures to a private dataset.",
-                    )
-                    if not accepted:
-                        return
-                    username = username.strip()
+                    username = self.configure_kaggle_account()
                     if not username:
-                        raise ValueError("Enter your Kaggle username.")
-                    self.settings.setValue("kaggle_username", username)
+                        return
                 self.workspace.preferences["kaggle_username"] = username
             self.metadata_editor.emit_metadata()
             self.queue_controller.enqueue(self.workspace)
@@ -112,6 +101,25 @@ class QueueActions:
             self.update_enabled()
         except Exception as error:
             self.notify_error(error)
+
+    def kaggle_account(self):
+        from .remote_training import kaggle_username
+
+        return self.settings.value("kaggle_username", "", type=str) or kaggle_username()
+
+    def configure_kaggle_account(self):
+        username, accepted = QInputDialog.getText(
+            self, "Kaggle account",
+            "Kaggle username. Sign in through the official Kaggle CLI "
+            "(kaggle auth login) before starting the queue. "
+            "Starting a Kaggle job uploads its captures to a private dataset.",
+            text=self.kaggle_account(),
+        )
+        if not accepted or not username.strip():
+            return ""
+        username = username.strip()
+        self.settings.setValue("kaggle_username", username)
+        return username
 
     def _new_queue_entry(self, entry):
         self.selected_job_id = entry["id"]
@@ -742,8 +750,9 @@ class QueueActions:
         self.retrain_button.setEnabled(
             not multiple and state in FINISHED | {"queued", "starting", "running"} and not active and not preparing
         )
-        self.resume_batch_size.setEnabled(not multiple and resumable)
-        self.resume_device.setEnabled(not multiple and resumable)
+        fast = self.resume_device.currentData() == "fast_cpu"
+        self.resume_batch_size.setEnabled(not multiple and resumable and not fast)
+        self.resume_device.setEnabled(not multiple and resumable and not fast)
         self.resume_options_widget.hide()
         self.remove_job_button.setEnabled(
             not preparing and any(e["state"] not in ACTIVE for e in selected)

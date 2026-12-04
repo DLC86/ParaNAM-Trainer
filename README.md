@@ -362,7 +362,8 @@ Build on the target OS. Windows packaging uses Inno Setup, macOS uses `hdiutil`,
 and Linux uses `dpkg-deb`; the native installer workflow provisions these tools.
 Windows/Linux bundles use CPU PyTorch with an optional managed NVIDIA engine.
 macOS builds use `--flavor Metal`; Intel uses the last official Intel-compatible
-PyTorch 2.2.2. AVX2 nam-cpu-trainer integration remains deferred.
+PyTorch 2.2.2. The optional Fast CPU backend uses Mike Oliphant's native A2
+training kernels. The Windows Fast CPU engine requires AVX2.
 
 ParaNAM is based on DLC86's `Knobs+Switch` trainer branch. The original
 documentation is retained in [README_UPSTREAM.md](README_UPSTREAM.md).
