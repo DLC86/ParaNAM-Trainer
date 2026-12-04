@@ -1,0 +1,401 @@
+"""Transfer a frozen training job and import its models without running remote code locally."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+import zipfile
+
+
+REMOTE_DEVICES = {"kaggle": "Kaggle", "colab": "Colab"}
+INPUT = "paranam-input.zip"
+RESULT = "paranam-result.zip"
+REMOTE_METADATA = "remote.json"
+COLAB_URL = "https://colab.research.google.com/#create=true"
+PROGRESS_LINE = "PARANAM_PROGRESS "
+
+
+def preferred_device(entry, spec):
+    return entry.get("device") or spec.get("preferences", {}).get("device", "auto")
+
+
+def device_label(device, progress):
+    if device in REMOTE_DEVICES:
+        return REMOTE_DEVICES[device]
+    if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
+        return "Fast CPU"
+    actual = progress.get("device", "").split(":")[0]
+    if actual == "cpu" or device == "cpu":
+        return "CPU"
+    if actual in ("cuda", "mps", "xpu") or device in ("gpu", "cuda", "mps", "xpu"):
+        return "GPU"
+    return "Automatic"
+
+
+def source_bundle(root, destination):
+    """Make the exact installed trainer source available outside the desktop bundle."""
+    root = Path(root)
+    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+        for package in ("nam", "paranam"):
+            for path in sorted((root / package).rglob("*")):
+                relative = path.relative_to(root)
+                if path.is_file() and "__pycache__" not in relative.parts and (
+                    path.suffix in (".py", ".json")
+                    or (package == "nam" and path.suffix in (".wav", ".txt"))
+                ):
+                    archive.write(path, relative.as_posix())
+        for name in ("pyproject.toml", "README.md", "LICENSE"):
+            archive.write(root / name, name)
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write(path, payload):
+    from nam.capture.project import atomic_write_json
+
+    atomic_write_json(path, payload)
+
+
+def _progress(job, **changes):
+    path = job / "progress.json"
+    progress = _read(path) if path.exists() else {}
+    progress.update(changes)
+    _write(path, progress)
+
+
+def _relative_capture(project, value):
+    path = (project / value).resolve(strict=True)
+    relative = path.relative_to(project)
+    if not path.is_file() or path.suffix.lower() != ".wav":
+        raise ValueError(f"Expected a frozen project WAV: {relative}")
+    return relative
+
+
+def prepare(job):
+    job = Path(job)
+    spec = _read(job / "spec.json")
+    if spec["preferences"].get("mode") == "active_learning":
+        raise ValueError("Remote training supports Normal capture planning")
+    project = Path(spec["project"]).resolve()
+    instance = _read(job / "instance.json")
+    remote = job / "remote"
+    remote.mkdir(exist_ok=True)
+    destination = remote / INPUT
+    with TemporaryDirectory(dir=remote) as folder:
+        folder = Path(folder)
+        bundled = Path(__file__).with_name("paranam-source.zip")
+        source = bundled if bundled.is_file() else folder / "paranam-source.zip"
+        if source != bundled:
+            source_bundle(Path(__file__).resolve().parents[1], source)
+        entries = [spec["data"].get("common", {})]
+        for split in ("train", "validation", "train_evaluation"):
+            entries.extend(spec["data"].get(split, []))
+        paths = {
+            _relative_capture(project, row[key])
+            for row in entries for key in ("x_path", "y_path") if key in row
+        }
+        project_file = _read(project / "capture_project.json")
+        for key in ("train_input", "validation_input"):
+            paths.add(_relative_capture(project, project_file[key]))
+        for entry in project_file["entries"]:
+            if entry.get("status") == "captured" and entry.get("y_path"):
+                paths.add(_relative_capture(project, entry["y_path"]))
+        spec["project"] = "project"
+        spec["original_project"] = "project"
+        spec["models_directory"] = "models"
+        spec["preferences"].pop("kaggle_username", None)
+        spec["preferences"].pop("_queue_source_project", None)
+        preferences = _read(project / "paranam.json")
+        for key in ("_queue_source_project", "_retrain_source_job", "kaggle_username"):
+            preferences.pop(key, None)
+        with zipfile.ZipFile(folder / INPUT, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("spec.json", json.dumps(spec))
+            archive.writestr("instance-id.txt", instance["id"])
+            archive.writestr("project/paranam.json", json.dumps(preferences))
+            archive.write(project / "capture_project.json", "project/capture_project.json")
+            for path in sorted(paths):
+                archive.write(project / path, ("project" / path).as_posix())
+            archive.write(source, "source.zip")
+        os.replace(folder / INPUT, destination)
+    return destination
+
+
+BOOTSTRAP = '''
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import zipfile
+
+def run_paranam(bundle, work):
+    work.mkdir(parents=True, exist_ok=True)
+    if bundle.is_file():
+        with zipfile.ZipFile(bundle) as archive:
+            archive.extractall(work)
+    else:
+        shutil.copytree(bundle, work, dirs_exist_ok=True)
+    source = work / "source"
+    with zipfile.ZipFile(work / "source.zip") as archive:
+        archive.extractall(source)
+    dependencies = {
+        "pytorch_lightning": "pytorch-lightning<=2.6.1", "wavio": "wavio>=0.0.5",
+        "sounddevice": "sounddevice", "tensorboard": "tensorboard", "tqdm": "tqdm",
+        "filelock": "filelock", "psutil": "psutil", "librosa": "librosa", "requests": "requests",
+        "pydantic": "pydantic>=2.0.0", "matplotlib": "matplotlib",
+    }
+    missing = [requirement for module, requirement in dependencies.items()
+               if importlib.util.find_spec(module) is None]
+    if missing:
+        subprocess.run([sys.executable, "-m", "pip", "install", *missing], check=True)
+    environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
+    subprocess.run([sys.executable, "-m", "paranam.remote_worker", str(work)],
+                   env=environment, check=True)
+'''
+
+
+def colab_notebook(path):
+    code = BOOTSTRAP + f'''
+from google.colab import files
+from tempfile import mkdtemp
+print("Upload {INPUT} from the ParaNAM job folder.")
+files.upload()
+work = Path(mkdtemp(prefix="paranam-", dir="/content"))
+run_paranam(Path({INPUT!r}).resolve(), work)
+files.download(str(work / {RESULT!r}))
+'''
+    _write(path, {
+        "nbformat": 4, "nbformat_minor": 0, "metadata": {
+            "accelerator": "GPU", "kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"},
+        },
+        "cells": [
+            {"cell_type": "markdown", "metadata": {}, "source": [
+                "# ParaNAM training\n",
+                "Choose a GPU runtime, run the cell, and upload the job ZIP from ParaNAM. "
+                "Import the downloaded result ZIP from the same row in the ParaNAM queue.",
+            ]},
+            {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
+             "source": code.splitlines(keepends=True)},
+        ],
+    })
+
+
+def import_result(job, result):
+    """Validate a result ZIP from this exact job and copy model JSON only."""
+    job = Path(job)
+    spec = _read(job / "spec.json")
+    instance = _read(job / "instance.json")
+    root = Path(spec["models_directory"])
+    captures = spec.get("static_captures")
+    extension = ".nam" if captures is not None else ".pnam"
+    expected = len(captures) if captures is not None else 1
+    with zipfile.ZipFile(result) as archive:
+        def json_member(name, limit):
+            member = archive.getinfo(name)
+            if member.file_size > limit:
+                raise ValueError(f"Oversized remote result: {name}")
+            return json.loads(archive.read(member))
+
+        manifest = json_member("manifest.json", 4_000_000)
+        names = manifest.get("models")
+        if manifest.get("id") != instance["id"] or not isinstance(names, list) or len(names) != expected:
+            raise ValueError("This result does not belong to the selected training job")
+        models = []
+        from .model_names import model_basename
+
+        for index, name in enumerate(names):
+            if not isinstance(name, str) or name != f"models/{index}{extension}":
+                raise ValueError("Unexpected filename in remote result")
+            model = json_member(name, 100_000_000)
+            permitted = "SlimmableContainer" if captures is not None else "ParametricSlimmableContainer"
+            if model.get("architecture") != permitted or not isinstance(model.get("config"), dict):
+                raise ValueError("Unexpected model architecture in remote result")
+            metadata = model.setdefault("metadata", {})
+            override = captures[index].get("name") if captures is not None else spec["model"].get("metadata", {}).get("name")
+            if override:
+                from .model_names import set_model_metadata_name
+                set_model_metadata_name(model, override)
+            filename = model_basename(metadata.get("name"), f"ParaNAM-{index+1}") + extension
+            target = root / filename
+            if any(previous == target for previous, _ in models):
+                target = root / str(index+1) / filename
+            models.append((target, model))
+        for target, model in models:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write(target, model)
+        progress = public_progress(manifest.get("progress", {}))
+    progress.update(status="completed", eta=0, message="Remote training completed",
+                    exports=[str(path) for path, _ in models], export=str(models[-1][0]))
+    _progress(job, **progress)
+
+
+def public_progress(progress):
+    # Remote paths and worker control flags never become local queue state.
+    keys = ("epoch", "epochs", "member", "members", "elapsed", "eta", "best_esr",
+            "best_train_esr", "best_validation", "esr_history", "esr_history_member")
+    return {key: progress[key] for key in keys if key in progress}
+
+
+def _cli(*args, timeout=90, cwd=None):
+    executable = shutil.which(os.environ.get("PARANAM_KAGGLE_CLI", "kaggle"))
+    if not executable:
+        raise ValueError("Install the official Kaggle CLI and put it on PATH, then sign in with kaggle auth login.")
+    result = subprocess.run([executable, *args], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout).strip()[-1600:])
+    return result.stdout.strip()
+
+
+def kaggle_username():
+    username = os.environ.get("KAGGLE_USERNAME", "")
+    if not username:
+        folder = Path(os.environ.get("KAGGLE_CONFIG_DIR", Path.home() / ".kaggle"))
+        legacy = folder / "kaggle.json"
+        if legacy.is_file():
+            username = _read(legacy).get("username", "")
+    return username
+
+
+def _poll_status(noun, reference):
+    output = _cli(noun, "status", reference)
+    if noun == "kernels":
+        match = re.search(r'has status "(?:\w+\.)?(\w+)"', output, re.I)
+    else:
+        match = re.fullmatch(r"\w+", output.splitlines()[-1]) if output else None
+    if not match:
+        raise ValueError(f"Unrecognized Kaggle {noun} status: {output}")
+    return (match[1] if noun == "kernels" else match[0]).lower()
+
+
+def _missing_dataset(error):
+    detail = str(error).lower()
+    return "404" in detail or "not found" in detail
+
+
+def run_kaggle(job):
+    job = Path(job)
+    remote_dir = job / "remote"
+    remote_dir.mkdir(exist_ok=True)
+    state_path = job / REMOTE_METADATA
+    state = _read(state_path) if state_path.exists() else {}
+    if not state:
+        instance = _read(job / "instance.json")
+        user = instance.get("kaggle_username") or kaggle_username()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", user, re.I):
+            raise ValueError("Enter your Kaggle username before adding the job")
+        title = "paranam-" + instance["id"][:16]
+        reference = f"{user}/{title}"
+        state = dict(reference=reference, title=title)
+        _write(state_path, state)
+    reference = state["reference"]
+    title = state["title"]
+    _progress(job, status="running", message="Checking private Kaggle dataset")
+    if not state.get("submitted"):
+        status = None
+        if state.get("dataset_requested"):
+            try:
+                status = _poll_status("datasets", reference)
+            except RuntimeError as error:
+                if not _missing_dataset(error):
+                    raise
+        if status is None:
+            _progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
+            bundle = prepare(job)
+            with TemporaryDirectory(dir=remote_dir) as folder:
+                folder = Path(folder)
+                try:
+                    os.link(bundle, folder / INPUT)
+                except OSError:
+                    shutil.copyfile(bundle, folder / INPUT)
+                _write(folder / "dataset-metadata.json", {
+                    "id": reference, "title": title, "licenses": [{"name": "other"}],
+                })
+                state["dataset_requested"] = True
+                _write(state_path, state)
+                _cli("datasets", "create", "-p", str(folder), "--keep-tabular", "--quiet", timeout=7200)
+            status = "pending"
+        deadline = time.monotonic() + 1800
+        while status not in ("ready", "complete", "completed"):
+            if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
+                raise RuntimeError(f"Kaggle dataset did not become ready: {status}")
+            time.sleep(8)
+            try:
+                status = _poll_status("datasets", reference)
+            except RuntimeError as error:
+                if not _missing_dataset(error):
+                    raise
+        exists = False
+        if state.get("kernel_requested"):
+            import csv
+
+            listing = _cli("kernels", "list", "--mine", "--search", title, "--csv")
+            exists = any(reference in row for row in csv.reader(listing.splitlines()))
+        if not exists:
+            with TemporaryDirectory(dir=remote_dir) as folder:
+                folder = Path(folder)
+                code = BOOTSTRAP + f'''
+inputs = Path("/kaggle/input")
+bundles = list(inputs.rglob({INPUT!r}))
+if not bundles:
+    bundles = [path.parent for path in inputs.rglob("instance-id.txt")]
+if len(bundles) != 1:
+    raise RuntimeError("The private ParaNAM training package is missing")
+work = Path("/tmp/paranam-job")
+run_paranam(bundles[0], work)
+shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
+'''
+                (folder / "train.py").write_text(code, encoding="utf-8")
+                _write(folder / "kernel-metadata.json", {
+                    "id": reference, "code_file": "train.py", "title": title, "language": "python",
+                    "kernel_type": "script", "is_private": True, "enable_internet": True,
+                    "enable_gpu": True, "dataset_sources": [reference],
+                })
+                state["kernel_requested"] = True
+                _write(state_path, state)
+                pushed = _cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4")
+                match = re.search(r"Kernel version (\d+) successfully pushed", pushed)
+                if match is None:
+                    raise RuntimeError(f"Kaggle did not confirm the notebook version: {pushed}")
+                state["version"] = match[1]
+        state["submitted"] = True
+        _write(state_path, state)
+    if state.get("version"):
+        reference += "/" + state["version"]
+    while True:
+        status = _poll_status("kernels", reference)
+        if status in ("complete", "completed"):
+            _progress(job, status="running", message="Downloading Kaggle models")
+            with TemporaryDirectory(dir=remote_dir) as folder:
+                _cli("kernels", "output", reference, "-p", folder,
+                     "--file-pattern", r"paranam-result\.zip$", timeout=1800)
+                import_result(job, Path(folder) / RESULT)
+            return
+        if status in ("error", "failed", "cancelled", "canceled"):
+            raise RuntimeError(f"Kaggle run {status}. Open the Kaggle notebook for details.")
+        _progress(job, status="running", message=f"Kaggle: {status}")
+        if status == "running":
+            try:
+                logs = _cli("kernels", "logs", reference)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass  # Status and final export remain available without live logs.
+            else:
+                (job / "worker.log").write_text(logs + "\n", encoding="utf-8")
+                for line in reversed(logs.splitlines()):
+                    _, separator, payload = line.partition(PROGRESS_LINE)
+                    if separator:
+                        try:
+                            _progress(job, **public_progress(json.loads(payload)))
+                        except ValueError:
+                            continue
+                        break
+        time.sleep(12)

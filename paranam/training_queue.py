@@ -466,7 +466,10 @@ class TrainingQueue:
             kind=workspace.project.capture_type,
             created_at=time.time(),
             state="queued",
+            device=spec["preferences"]["device"],
         )
+        if entry["device"] == "kaggle":
+            entry["kaggle_username"] = spec["preferences"].get("kaggle_username", "")
         atomic_write_json(job / "instance.json", entry)
         self._edit(lambda entries: entries.append(entry))
         return entry
@@ -603,7 +606,10 @@ class TrainingQueue:
                 created_at=manifest.get("created_at", specfile.stat().st_mtime),
                 state=state,
                 legacy=not spec.get("queue_snapshot"),
+                device=manifest.get("device") or spec.get("preferences", {}).get("device", "auto"),
             )
+            if entry["device"] == "kaggle":
+                entry["kaggle_username"] = manifest.get("kaggle_username", "")
             self._edit(
                 lambda entries, entry=entry: (
                     entries.append(entry)
@@ -956,6 +962,18 @@ class TrainingQueue:
                 "Select a paused, stopped, interrupted or extendable completed instance."
             )
         job = Path(entry["job"])
+        if entry.get("device") in ("kaggle", "colab"):
+            if entry["state"] == "completed":
+                raise ValueError("Use Retrain to start another remote run.")
+            from .recovery import require_resolved
+
+            for path in (job / "spec.json", job / "progress.json"):
+                require_resolved(path)
+            progress = training.job_progress(job)
+            progress.update(status="queued", message="Waiting to reconnect to remote training")
+            atomic_write_json(job / "progress.json", progress)
+            self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
+            return self.get(identifier)
         spec = read_json(job / "spec.json")
         if not spec or not Path(spec.get("project", "")).is_dir():
             raise ValueError(

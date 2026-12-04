@@ -1,4 +1,4 @@
-"""One durable training worker at a time; the project editor is independent."""
+"""One local worker and one independent remote worker share the training queue."""
 
 import copy
 import os
@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, Sign
 
 from nam.capture.project import atomic_write_json
 from . import training
+from .remote_training import REMOTE_DEVICES
 from .training_queue import TrainingQueue, ACTIVE, FINISHED, process_alive
 from .workspace import read_json
 
@@ -58,6 +59,9 @@ class QueueController(QObject):
         self.guard = FileLock(str(self.store.directory / "runner.lock"))
         self.process = None
         self.active_id = None
+        self.remote_process = None
+        self.remote_id = None
+        self.remote_guard = FileLock(str(self.store.directory / "remote-runner.lock"))
         self.enabled = False
         self.preparing = None
         self.control_path = self.store.directory / "queue-control.json"
@@ -69,6 +73,21 @@ class QueueController(QObject):
 
         for entry in self.store.entries():
             if entry["state"] in ACTIVE:
+                if entry.get("device") in REMOTE_DEVICES:
+                    if process_alive(entry):
+                        self.remote_id = entry["id"]
+                    else:
+                        progress = training.job_progress(entry["job"])
+                        state = progress.get("status")
+                        try:
+                            self.store.update(
+                                entry["id"], pid=None, pid_started=None,
+                                state=state if state in FINISHED | {"awaiting_colab"} else "queued",
+                                reconnect=state not in FINISHED | {"awaiting_colab"},
+                            )
+                        except RecoveryRequired:
+                            pass
+                    continue
                 if process_alive(entry):
                     self.active_id = entry["id"]
                 else:
@@ -123,6 +142,7 @@ class QueueController(QObject):
         self.changed.emit()
 
     def tick(self):
+        self._tick_remote()
         if self.active_id:
             entry = self.store.get(self.active_id)
             progress = training.job_progress(entry["job"])
@@ -133,9 +153,10 @@ class QueueController(QObject):
             return
         if not self.enabled:
             return
-        entry = next((e for e in self.store.entries() if e["state"] == "queued"), None)
+        entries = [e for e in self.store.entries() if e["state"] == "queued"]
+        entry = next((e for e in entries if e.get("device") not in REMOTE_DEVICES), None)
         if not entry:
-            self.enabled = self.preparing is not None
+            self.enabled = self.preparing is not None or bool(entries) or self.remote_id is not None
             return
         try:
             self.guard.acquire(timeout=0)
@@ -198,6 +219,95 @@ class QueueController(QObject):
         process.start(sys.executable, args)
         self.changed.emit()
 
+    def _tick_remote(self):
+        if self.remote_id:
+            if self.remote_process is None:
+                entry = self.store.get(self.remote_id)
+                if not entry or not process_alive(entry):
+                    self._finish_remote(0)
+            return
+        entry = next((e for e in self.store.entries()
+                      if e["state"] == "queued" and e.get("device") in REMOTE_DEVICES
+                      and (self.enabled or e.get("reconnect"))), None)
+        if entry is None:
+            return
+        try:
+            self.remote_guard.acquire(timeout=0)
+        except Timeout:
+            return
+        identifier = entry["id"]
+        try:
+            self.store.update(identifier, state="starting", reconnect=False)
+        except StopIteration:
+            self.remote_guard.release()
+            return
+        process = QProcess(self)
+        self.remote_process = process
+        self.remote_id = identifier
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        environment = QProcessEnvironment.systemEnvironment()
+        if not getattr(sys, "frozen", False):
+            root = str(Path(__file__).resolve().parents[1])
+            environment.insert("PYTHONPATH", root + os.pathsep + environment.value("PYTHONPATH"))
+        process.setProcessEnvironment(environment)
+        process.started.connect(self._started_remote)
+        process.readyReadStandardOutput.connect(lambda: process.readAllStandardOutput())
+        process.finished.connect(self._finish_remote)
+        process.errorOccurred.connect(
+            lambda error: self._finish_remote(1)
+            if error == QProcess.ProcessError.FailedToStart else None)
+        args = ["--remote-training", entry["device"], entry["job"]]
+        if not getattr(sys, "frozen", False):
+            args[:0] = ["-m", "paranam"]
+        process.start(sys.executable, args)
+        self.changed.emit()
+
+    def _started_remote(self):
+        import psutil
+
+        try:
+            process = psutil.Process(self.remote_process.processId())
+        except psutil.NoSuchProcess:
+            return
+        self.store.update(self.remote_id, state="running", pid=process.pid,
+                          pid_started=process.create_time())
+        self.changed.emit()
+
+    def _finish_remote(self, code, *_):
+        if not self.remote_id:
+            return
+        entry = self.store.get(self.remote_id)
+        if entry:
+            progress = training.job_progress(entry["job"])
+            state = progress.get("status")
+            if state not in FINISHED | {"awaiting_colab"}:
+                state = "failed" if code else "interrupted"
+                progress.update(status=state, message="Remote connection interrupted. Use Retry to reconnect.")
+                try:
+                    atomic_write_json(Path(entry["job"]) / "progress.json", progress)
+                except OSError:
+                    pass
+            self.store.update(self.remote_id, state=state, pid=None, pid_started=None)
+        self.remote_id = None
+        if self.remote_process:
+            self.remote_process.deleteLater()
+            self.remote_process = None
+        if self.remote_guard.is_locked:
+            self.remote_guard.release()
+        self.changed.emit()
+
+    def detach_remote(self):
+        """Close the local connection. The notebook continues on the provider."""
+        if self.remote_process:
+            process = self.remote_process
+            process.blockSignals(True)
+            process.kill()
+            process.waitForFinished(1000)
+            process.deleteLater()
+            self.remote_process = None
+        if self.remote_guard.is_locked:
+            self.remote_guard.release()
+
     def _started(self):
         import psutil
 
@@ -248,6 +358,8 @@ class QueueController(QObject):
         entry = self.store.get(identifier)
         if not entry:
             return
+        if entry.get("device") in REMOTE_DEVICES and entry["state"] != "queued":
+            return
         training.command(entry["job"], "pause")
         if identifier == self.active_id or entry["state"] in ACTIVE:
             self.store.update(identifier, state="pausing")
@@ -259,6 +371,8 @@ class QueueController(QObject):
         entry = self.store.get(identifier)
         if not entry:
             return
+        if entry.get("device") in REMOTE_DEVICES and entry["state"] in ACTIVE | {"awaiting_colab"}:
+            raise ValueError("Use the provider's notebook to stop the remote run.")
         training.command(entry["job"], "stop")
         if identifier == self.active_id or entry["state"] in ACTIVE:
             self.store.update(identifier, state="stopping")

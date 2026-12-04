@@ -5,9 +5,10 @@ import time
 
 from PySide6.QtCore import QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QColor
-from PySide6.QtWidgets import QTableWidgetItem, QInputDialog, QMenu, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QTableWidgetItem, QInputDialog, QMenu, QMessageBox
 
 from . import training
+from .remote_training import COLAB_URL, REMOTE_DEVICES, device_label, preferred_device
 from .training_queue import ACTIVE, FINISHED
 from .workspace import Workspace, read_json
 
@@ -38,6 +39,8 @@ class QueueActions:
         from .recovery import is_blocked
 
         state = entry["state"]
+        if entry.get("device") in REMOTE_DEVICES and state == "completed":
+            return False
         if (
             state not in FINISHED - {"needs_captures"}
             or (multiple and state == "completed")
@@ -80,6 +83,24 @@ class QueueActions:
                 )
             if not self.workspace.training_ready():
                 raise ValueError("Complete every planned capture first.")
+            if self.workspace.preferences["device"] == "kaggle":
+                from .remote_training import kaggle_username
+
+                username = self.settings.value("kaggle_username", kaggle_username(), type=str)
+                if not username:
+                    username, accepted = QInputDialog.getText(
+                        self, "Kaggle training",
+                        "Kaggle username. Sign in through the official Kaggle CLI "
+                        "(kaggle auth login) before starting the queue. "
+                        "Starting a Kaggle job uploads its captures to a private dataset.",
+                    )
+                    if not accepted:
+                        return
+                    username = username.strip()
+                    if not username:
+                        raise ValueError("Enter your Kaggle username.")
+                    self.settings.setValue("kaggle_username", username)
+                self.workspace.preferences["kaggle_username"] = username
             self.metadata_editor.emit_metadata()
             self.queue_controller.enqueue(self.workspace)
             author = self.workspace.project.user_metadata.get("modeled_by")
@@ -123,7 +144,10 @@ class QueueActions:
 
     def stop_training(self):
         if self.selected_job_id:
-            self.queue_controller.stop(self.selected_job_id)
+            try:
+                self.queue_controller.stop(self.selected_job_id)
+            except ValueError as error:
+                self.notify_error(error)
             self.refresh_training()
 
     def resume_training(self):
@@ -242,12 +266,45 @@ class QueueActions:
         change = menu.addAction("Change total epochs…")
         # The live worker adopts new epoch targets at batch boundaries.
         # Keep the action available for running and starting jobs too.
-        change.setEnabled(True)
+        provider = entry.get("device")
+        change.setEnabled(provider not in REMOTE_DEVICES or entry["state"] == "queued")
+        notebook = import_colab = None
+        job = Path(entry["job"])
+        if provider == "colab" and entry["state"] == "awaiting_colab":
+            notebook = menu.addAction("Open Colab package…")
+            import_colab = menu.addAction("Import Colab results…")
+        elif provider == "kaggle" and (job / "remote.json").is_file():
+            notebook = menu.addAction("Open Kaggle notebook")
         selected = menu.exec(table.viewport().mapToGlobal(point))
         if rename is not None and selected == rename:
             self.rename_queue_job(entry_id)
         elif selected == change:
             self.change_queue_total_epochs(entry_id, selected_ids=selected_ids)
+        elif notebook is not None and selected == notebook:
+            if provider == "colab":
+                QMessageBox.information(
+                    self, "Google Colab",
+                    "In Colab, upload ParaNAM-Colab.ipynb from the job folder and choose a GPU runtime. "
+                    "Run the notebook and select paranam-input.zip when prompted. "
+                    "Then import the result ZIP from this queue row.",
+                )
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(job / "remote")))
+                QDesktopServices.openUrl(QUrl(COLAB_URL))
+            else:
+                reference = read_json(job / "remote.json", {}).get("reference")
+                if reference:
+                    QDesktopServices.openUrl(QUrl("https://www.kaggle.com/code/" + reference))
+        elif import_colab is not None and selected == import_colab:
+            filename, _ = QFileDialog.getOpenFileName(self, "Import Colab result", "", "ParaNAM result (*.zip)")
+            if filename:
+                from .remote_training import import_result
+
+                try:
+                    import_result(job, Path(filename))
+                    self.queue_controller.store.update(entry_id, state="completed")
+                    self.refresh_training()
+                except Exception as error:
+                    self.notify_error(error)
 
     def rename_queue_job(self, identifier):
         """Edit the Name field of the selected job's actual model metadata."""
@@ -390,6 +447,7 @@ class QueueActions:
                     for metric in (validation_esr, train_esr)
                 ),
                 time.strftime("%d/%m %H:%M", time.localtime(entry["created_at"])),
+                device_label(preferred_device(entry, spec), progress),
             )
             for column, value in enumerate(values):
                 item = table.item(row, column)
@@ -787,6 +845,7 @@ class QueueActions:
                 self._switch_edit_timer.stop()
                 self._finish_switch_positions_changed()
             self.workspace.save()
+        self.queue_controller.detach_remote()
         self.close_audio()
         self.timer.stop()
         self.queue_seconds_timer.stop()

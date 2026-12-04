@@ -1332,6 +1332,8 @@ class WizardWindow(
             "Automatic — use a supported GPU when available", "auto"
         )
         self.accelerator.addItem("CPU — works on every supported computer", "cpu")
+        self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
+        self.accelerator.addItem("Colab — run in a notebook", "colab")
         form.addRow("Epochs per model / round", self.epochs)
         form.addRow("Training device", self.accelerator)
         box.addLayout(form)
@@ -1729,7 +1731,7 @@ class WizardWindow(
         )
         self.queue_run_row = QHBoxLayout()
         layout.addLayout(self.queue_run_row)
-        self.queue_table = QTableWidget(0, 7)
+        self.queue_table = QTableWidget(0, 8)
         corner = self.queue_table.findChild(QAbstractButton)
         if corner:
             corner.setText("#")
@@ -1742,6 +1744,7 @@ class WizardWindow(
                 "Epoch",
                 "ESR (Validation/Train)",
                 "Created",
+                "Device",
             ]
         )
         self.queue_table.setSelectionBehavior(
@@ -1761,7 +1764,7 @@ class WizardWindow(
         self.queue_table.horizontalHeader().setStretchLastSection(False)
         self.queue_table.setMinimumHeight(100)
         self.queue_table.setMaximumHeight(16777215)
-        for column, width in enumerate((140, 120, 85, 100, 75, 190, 110)):
+        for column, width in enumerate((140, 120, 85, 105, 75, 170, 105, 85)):
             self.queue_table.setColumnWidth(column, width)
         self.queue_table.itemSelectionChanged.connect(self.select_queue_job)
         self.queue_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)

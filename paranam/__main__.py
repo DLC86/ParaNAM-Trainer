@@ -56,6 +56,26 @@ def main():
             args[args.index("--cancel-file") + 1] if "--cancel-file" in args else None
         )
         return configure("--with-nvidia" in args, cancel)
+    if args and args[0] == "--remote-training":
+        import traceback
+        from .remote_training import _progress, colab_notebook, prepare, run_kaggle
+
+        provider, job = args[1], Path(args[2]).resolve()
+        try:
+            if provider == "colab":
+                package = prepare(job)
+                colab_notebook(package.with_name("ParaNAM-Colab.ipynb"))
+                _progress(job, status="awaiting_colab",
+                          message="Open the Colab package from the queue row and run the notebook.")
+            elif provider == "kaggle":
+                run_kaggle(job)
+            else:
+                raise ValueError(f"Unknown training provider: {provider}")
+            return 0
+        except Exception as error:
+            traceback.print_exc()
+            _progress(job, status="failed", message=str(error))
+            return 1
     if args and args[0] == "--train-worker":
         import contextlib
         import traceback

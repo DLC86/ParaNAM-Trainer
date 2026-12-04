@@ -11,6 +11,10 @@ data = [(str(root / "LICENSE"), "licenses"),
         (str(root / "CREDITS.md"), "licenses"),
         (str(root / "nam/_dependencies/auraloss/LICENSE"), "licenses/auraloss"),
         (str(root / "THIRD_PARTY_NOTICES.md"), "licenses")]
+cloud_source = root / "build" / "paranam-source.zip"
+cloud_source.parent.mkdir(parents=True, exist_ok=True)
+runpy.run_path(str(root / "paranam" / "remote_training.py"))["source_bundle"](root, cloud_source)
+data.append((str(cloud_source), "paranam"))
 if sys.platform == "win32":
     # build.py generates the multi-resolution icon before PyInstaller runs.
     # Make it available to Qt as well as the native launcher resource.

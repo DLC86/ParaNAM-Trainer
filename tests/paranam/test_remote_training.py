@@ -1,0 +1,169 @@
+import json
+from pathlib import Path
+import zipfile
+
+import pytest
+
+from paranam import remote_training as remote
+from paranam.training_queue import TrainingQueue
+from tests.paranam.test_training import ready
+
+
+def _result(path, identifier, *, static=False):
+    extension = ".nam" if static else ".pnam"
+    with zipfile.ZipFile(path, "w") as archive:
+        name = f"models/0{extension}"
+        archive.writestr(name, json.dumps({
+            "architecture": "SlimmableContainer" if static else "ParametricSlimmableContainer",
+            "config": {}, "metadata": {"name": "Remote rig"}, "weights": [],
+        }))
+        archive.writestr("manifest.json", json.dumps({
+            "id": identifier, "models": [name], "progress": {"epoch": 2, "resume_available": True},
+        }))
+
+
+def test_colab_package_and_result_are_bound_to_queue_instance(workspace, tmp_path):
+    ready(workspace)
+    workspace.preferences["device"] = "colab"
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    bundle = remote.prepare(job)
+    with zipfile.ZipFile(bundle) as archive:
+        assert archive.read("instance-id.txt").decode() == entry["id"]
+        spec = json.loads(archive.read("spec.json"))
+        assert spec["project"] == "project"
+        assert spec["models_directory"] == "models"
+        assert "project/capture_project.json" in archive.namelist()
+        for row in spec["data"]["train"]:
+            assert f"project/{row['y_path']}" in archive.namelist()
+    notebook = job / "remote" / "ParaNAM-Colab.ipynb"
+    remote.colab_notebook(notebook)
+    code = "".join(json.loads(notebook.read_text(encoding="utf-8"))["cells"][1]["source"])
+    compile(code, "<colab>", "exec")
+    result = tmp_path / "result.zip"
+    _result(result, "someone-else")
+    with pytest.raises(ValueError, match="does not belong"):
+        remote.import_result(job, result)
+    _result(result, entry["id"])
+    remote.import_result(job, result)
+    progress = remote._read(job / "progress.json")
+    assert progress["status"] == "completed" and progress["epoch"] == 2
+    assert Path(progress["export"]).suffix == ".pnam"
+    assert not progress.get("resume_available")
+
+
+def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeypatch):
+    import torch
+
+    from paranam import remote_worker, training
+    from tests.paranam.test_training import tiny_job
+
+    job = tiny_job(workspace, monkeypatch)
+    instance = {"id": "test-relocation"}
+    remote._write(job / "instance.json", instance)
+    spec = remote._read(job / "spec.json")
+    spec["models_directory"] = str(tmp_path / "imported")
+    remote._write(job / "spec.json", spec)
+    bundle = remote.prepare(job)
+    cloud = tmp_path / "relocated"
+    with zipfile.ZipFile(bundle) as archive:
+        archive.extractall(cloud)
+
+    worker = training.run_job
+    actual_availability = torch.cuda.is_available
+
+    def run_on_test_device(worker_job):
+        bound_spec = remote._read(worker_job / "spec.json")
+        assert Path(bound_spec["project"]) == cloud / "project"
+        assert bound_spec["learning"]["trainer"]["accelerator"] == "gpu"
+        bound_spec["learning"]["trainer"]["accelerator"] = "cpu"
+        remote._write(worker_job / "spec.json", bound_spec)
+        monkeypatch.setattr(torch.cuda, "is_available", actual_availability)
+        worker(worker_job)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(training, "run_job", run_on_test_device)
+    remote_worker.main(cloud)
+    remote.import_result(job, cloud / remote.RESULT)
+    progress = remote._read(job / "progress.json")
+    assert progress["status"] == "completed"
+    assert Path(progress["export"]).parent == tmp_path / "imported"
+
+
+def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, tmp_path, monkeypatch):
+    ready(workspace)
+    workspace.preferences.update(device="kaggle", kaggle_username="test-user")
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    result = tmp_path / "result.zip"
+    _result(result, entry["id"])
+    calls = []
+
+    def cli(*args, **kwargs):
+        calls.append(args[:2])
+        if args[:2] == ("datasets", "create"):
+            assert "--public" not in args
+            metadata = remote._read(Path(args[3]) / "dataset-metadata.json")
+            assert metadata["id"].startswith("test-user/paranam-")
+        elif args[:2] == ("datasets", "status"):
+            return "ready"
+        elif args[:2] == ("kernels", "push"):
+            folder = Path(args[3])
+            metadata = remote._read(folder / "kernel-metadata.json")
+            assert metadata["is_private"] is True
+            assert metadata["dataset_sources"] == [metadata["id"]]
+            compile((folder / "train.py").read_text(encoding="utf-8"), "<kaggle>", "exec")
+            return "Kernel version 3 successfully pushed."
+        elif args[:2] == ("kernels", "status"):
+            assert args[2].endswith("/3")
+            return f'{args[2]} has status "KernelWorkerStatus.COMPLETE"'
+        elif args[:2] == ("kernels", "output"):
+            assert args[2].endswith("/3")
+            (Path(args[4]) / remote.RESULT).write_bytes(result.read_bytes())
+        else:
+            pytest.fail(f"Unexpected Kaggle call: {args}")
+
+    monkeypatch.setattr(remote, "_cli", cli)
+    monkeypatch.setattr(remote.time, "sleep", lambda _: None)
+    remote.run_kaggle(job)
+    remote.run_kaggle(job)
+    assert calls.count(("datasets", "create")) == calls.count(("kernels", "push")) == 1
+    assert calls.count(("kernels", "output")) == 2
+
+
+def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace, monkeypatch):
+    from paranam import queue_controller
+
+    ready(workspace)
+    controller = window.queue_controller
+    workspace.preferences["device"] = "cpu"
+    local = controller.store.add(workspace)
+    workspace.preferences.update(device="kaggle", kaggle_username="test-user")
+    cloud = controller.store.add(workspace)
+    started = []
+
+    class Process(queue_controller.QProcess):
+        def start(self, command, args):
+            started.append(list(args))
+
+    monkeypatch.setattr(queue_controller, "QProcess", Process)
+    controller.start()
+    assert controller.active_id == local["id"]
+    assert controller.remote_id == cloud["id"]
+    assert any("--train-worker" in command for command in started)
+    assert any("--remote-training" in command for command in started)
+    window.refresh_queue()
+    table = window.queue_table
+    assert table.horizontalHeaderItem(7).text() == "Device"
+    assert [table.item(row, 7).text() for row in range(2)] == ["CPU", "Kaggle"]
+    controller._finish(1)
+    controller._finish_remote(1)
+
+
+@pytest.mark.parametrize("configured,progress,label", [
+    ("auto", {"device": "cuda:0"}, "GPU"), ("auto", {"device": "mps"}, "GPU"),
+    ("auto", {"device": "cpu"}, "CPU"), ("fast_cpu", {}, "Fast CPU"),
+    ("colab", {"device": "cuda:0"}, "Colab"),
+])
+def test_device_labels_show_actual_local_device_and_remote_provider(configured, progress, label):
+    assert remote.device_label(configured, progress) == label

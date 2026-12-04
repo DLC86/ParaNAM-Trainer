@@ -215,6 +215,28 @@ replace an earlier run. See the [0.9.0 release notes](https://github.com/DLC86/P
 
 ### Queue — manage jobs, progress and exports
 
+The **Device** column shows where a training job runs. A local job and a Kaggle
+job can run at the same time. Remote training supports static `.nam` and
+parametric `.pnam` exports.
+
+- **Kaggle.** Install a current [Kaggle CLI](https://github.com/Kaggle/kaggle-cli)
+  on your PATH and sign in with `kaggle auth login`. Select **Kaggle — remote GPU**
+  and enter your Kaggle username. Starting the queue creates a private dataset
+  for the selected captures and a private GPU notebook. ParaNAM tracks the
+  notebook and imports its completed models. To stop it, use **Open Kaggle
+  notebook** from the queue row and stop it on Kaggle. The remote notebook and
+  dataset remain in your Kaggle account.
+- **Colab.** Select **Colab — run in a notebook** and start the queue to create
+  the two input files. Right-click its row and select **Open Colab package…**.
+  Sign in to Google in your browser, upload `ParaNAM-Colab.ipynb`, choose a GPU
+  runtime and run the cell. Select `paranam-input.zip` at the upload prompt.
+  When Colab downloads the result ZIP, select **Import Colab results…** on the
+  same row. The Colab run continues independently of training on your computer.
+
+Remote runs use the frozen ParaNAM PyTorch recipe. Live pause and resume from
+remote checkpoints are unavailable. Kaggle **Retry** reconnects to an existing
+notebook. Use **Retrain** to start a new notebook after a terminal training error.
+
 The queue accepts static batches and parametric jobs and retains completed jobs.
 Every instance keeps its own snapshot of recordings, settings and calibration.
 You can edit the open project, open another project, or make new captures while
