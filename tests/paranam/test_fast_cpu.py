@@ -78,7 +78,9 @@ def test_native_conditioned_training(kind):
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
-def test_native_static_worker_resumes_and_exports(tmp_path):
+def test_native_static_worker_resumes_and_exports(tmp_path, monkeypatch):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     import soundfile as sf
     from nam.train.core import _get_packed_model_config
     from nam.models.wavenet import PackedWaveNet
@@ -121,11 +123,20 @@ def test_native_static_worker_resumes_and_exports(tmp_path):
     export = read(Path(progress["export"]))
     assert export["architecture"] == "SlimmableContainer"
     assert export["config"]["submodels"][1]["model"]["metadata"]["name"] == "Test"
+    md = export["metadata"]
+    assert {"date", "loudness", "gain"} <= md.keys()
+    assert md["training"]["validation_esr_mean"] == pytest.approx(
+        (md["training"]["validation_esr_full"]+md["training"]["validation_esr_lite"])/2)
+    for child in export["config"]["submodels"]:
+        assert {"date", "loudness", "gain", "training"} <= child["model"]["metadata"].keys()
+    assert md["loudness"] == export["config"]["submodels"][1]["model"]["metadata"]["loudness"]
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
 @pytest.mark.parametrize("kind", ["HyperA2", "linear", "neural"])
-def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind):
+def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind, monkeypatch):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     import soundfile as sf
     from paranam.recipes import training_preset
 
@@ -170,6 +181,9 @@ def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind):
     assert export["metadata"]["training"]["checkpoint_method"] == "combined"
     assert export["metadata"]["training"]["checkpoint_alpha"] == .35
     assert export["weights"] != template["model"]["weights"]
+    assert {"date", "loudness", "gain"} <= export["metadata"].keys()
+    assert "advanced_training" in export["metadata"]["training"]
+    assert "validation_reference" not in export["metadata"]["training"]
     reference = (HyperA2 if kind == "HyperA2" else FiLMA2).init_from_config(config)
     reference.import_weights(export["weights"])
 
@@ -212,7 +226,9 @@ def test_native_selection_matches_pytorch_selector(tmp_path, method):
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
-def test_modern_static_uses_advanced_optimizer_and_decay(tmp_path):
+def test_modern_static_uses_advanced_optimizer_and_decay(tmp_path, monkeypatch):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     import soundfile as sf
     from nam.train.core import _get_packed_model_config
     job = tmp_path / "job"
@@ -293,3 +309,37 @@ def test_progress_reporter_keeps_training_alive_on_sharing_violation(tmp_path):
     progress = read(tmp_path / "progress.json")
     assert progress["epoch"] == 1 and progress["iterations_per_second"] == 2.5
     assert progress["elapsed"] >= 0 and "elapsed_sample_time" in progress
+
+
+def test_native_export_uses_exact_shared_float32_compaction_and_metadata(monkeypatch):
+    from copy import deepcopy
+    from nam.train.core import _get_packed_model_config
+    from nam.models.exportable import _compact_model_weights
+    from nam.models._from_nam import init_from_nam
+    from paranam.export_metadata import finalize_native_export
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    config = _get_packed_model_config()
+    payload = build_template(config, {"name": "Test"}, 48000)["model"]
+    for entry in payload["config"]["submodels"]:
+        # Non-float32 output compensation must not be rounded.
+        entry["model"]["weights"][-1] *= 1.234567890123
+        entry["model"]["config"]["head_scale"] = entry["model"]["weights"][-1]
+    payload["metadata"]["training"] = dict(backend="Fast CPU (Mike Oliphant)", optimizer="Adam",
+        waveform_loss="mse", mrstft_weight=.0005, validation_esr_full=.1,
+        validation_esr_lite=.2, train_esr_full=.11, train_esr_lite=.21,
+        epoch=4, epoch_full=4, epoch_lite=3)
+    original = deepcopy(payload)
+    spec = dict(model=config, static_captures=[dict(name="Test")])
+    exported = finalize_native_export(payload, spec)
+    assert payload == original
+    expected = _compact_model_weights(original, include_untagged=True)
+    for index, (before, after) in enumerate(zip(expected["config"]["submodels"], exported["config"]["submodels"])):
+        assert before["model"]["weights"] == after["model"]["weights"]
+        ref = init_from_nam(original["config"]["submodels"][index]["model"]).eval()
+        assert after["model"]["metadata"]["loudness"] == pytest.approx(ref._metadata_loudness())
+        assert after["model"]["metadata"]["gain"] == pytest.approx(ref._metadata_gain())
+        assert after["model"]["metadata"]["training"]["epoch"] == (3, 4)[index]
+        assert after["model"]["metadata"]["training"]["mrstft_weight"] == .0005
+        np.testing.assert_array_equal(np.asarray(after["model"]["weights"], np.float32),
+                                      np.asarray(original["config"]["submodels"][index]["model"]["weights"], np.float32))

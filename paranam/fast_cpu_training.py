@@ -306,7 +306,9 @@ def _run(job, spec, project, reporter):
             path = job / f"member-{member}" / ("model.nam" if spec.get("static_captures") else "model_parametric.pnam")
             if path.exists():
                 try:
-                    save(Path(request["path"]), read(path))
+                    from .export_metadata import finalize_native_export
+                    save(Path(request["path"]), finalize_native_export(
+                        read(path), read(job / "spec.json", spec), member, intermediate=True))
                     result = dict(id=request["id"], ok=True, path=request["path"])
                 except (OSError, ValueError) as error:
                     result = dict(id=request["id"], ok=False, error=str(error))
@@ -641,7 +643,13 @@ def _run(job, spec, project, reporter):
         exports = progress.get("exports", [])
         if str(target) in exports[:member] and capture:
             target = root / capture["id"] / target.name
-        save(target, model_file)
+        progress_write(message="Calculating export loudness and gain")
+        print("Calculating export loudness and gain", flush=True)
+        from .export_metadata import finalize_native_export
+        # The best_path remains an uncompacted checkpoint snapshot. Only the
+        # published model is finalized, so resume and candidate selection
+        # never consume rounded decimal values.
+        save(target, finalize_native_export(model_file, read(job / "spec.json", spec), member))
         if member not in completed:
             completed.append(member)
         progress_write(completed_members=completed, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])

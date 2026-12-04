@@ -13,6 +13,9 @@ on:
       - paranam/cloud_accounts.py
       - paranam/colab_backend.py
       - paranam/remote_training.py
+      - paranam/export_metadata.py
+      - paranam/training.py
+      - paranam/static_training.py
   workflow_dispatch:
 permissions:
   contents: read

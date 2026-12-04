@@ -819,7 +819,7 @@ def make_job(workspace, resume=False, job_directory=None):
         return job
 
 
-def annotate_validation_metadata(model, metrics, optimizer, advanced_settings=None):
+def annotate_validation_metadata(model, metrics, optimizer, advanced_settings=None, *, provenance=None):
     if not metrics or metrics.get("full") is None:
         return
     parametric_export = advanced_settings is not None
@@ -837,6 +837,8 @@ def annotate_validation_metadata(model, metrics, optimizer, advanced_settings=No
         )
     summary["train_esr_full"] = metrics.get("train_full")
     summary["train_esr_lite"] = metrics.get("train_lite")
+    if provenance:
+        summary.update(provenance)
     if advanced_settings is not None:
         summary["advanced_training"] = dict(advanced_settings)
     summary["epoch_full"] = metrics.get("epoch_full", metrics["epoch"])
@@ -887,7 +889,7 @@ def intermediate_export_extension(spec):
     return ".nam" if spec.get("static_captures") else ".pnam"
 
 
-def export_best_model(trainer, spec, member, target, selection=None):
+def export_best_model(trainer, spec, member, target, selection=None, device=None):
     """Build one independent Full/Lite snapshot at a safe training boundary."""
     import torch
     import tempfile
@@ -895,6 +897,10 @@ def export_best_model(trainer, spec, member, target, selection=None):
     from nam.train.lightning_module import PackedLightningModule, PackedBestCheckpoint
     from nam.models.parametric import export_parametric
 
+    from .export_metadata import training_provenance
+    if device is None and trainer is not None:
+        module = getattr(trainer, "lightning_module", None)
+        device = getattr(module, "device", None)
     static = bool(spec.get("static_captures"))
     film = _is_film(spec)
     checkpoint_class = PackedLightningModule if static else _ParametricLightningModule
@@ -1043,6 +1049,7 @@ def export_best_model(trainer, spec, member, target, selection=None):
             ),
             spec["model"]["optimizer"].get("class", "Adam" if static else "AdamW"),
             spec.get("preferences", {}).get("advanced_training", {}) if not static else None,
+            provenance=training_provenance(spec, device),
         )
         training_key = (
             "training"
@@ -1067,7 +1074,8 @@ def export_saved_best(job, target):
         source = job / f"member-{member}" / name
         if not source.exists():
             raise ValueError("No complete native validation epoch is available yet")
-        atomic_write_json(Path(target), read_json(source))
+        from .export_metadata import finalize_native_export
+        atomic_write_json(Path(target), finalize_native_export(read_json(source), spec, member, intermediate=True))
         return str(target)
     if spec.get("static_captures"):
         entries = read_json(
@@ -1112,7 +1120,7 @@ def export_saved_best(job, target):
                 raise ValueError("A validated shared FiLMA2 checkpoint is not available yet")
             return export_best_model(
                 None, spec, member, target,
-                selection=(dict.fromkeys(("full", "lite"), path), {}),
+                selection=(dict.fromkeys(("full", "lite"), path), {}), device=progress.get("device"),
             )
         if chosen and all(chosen.values()):
             paths = {size: chosen[size]["path"] for size in ("full", "lite")}
@@ -1123,7 +1131,7 @@ def export_saved_best(job, target):
     ):
         raise ValueError("A validated Full and Lite checkpoint is not available yet")
     scores = {size: float(value) for size, value in scores.items()}
-    return export_best_model(None, spec, member, target, selection=(paths, scores))
+    return export_best_model(None, spec, member, target, selection=(paths, scores), device=progress.get("device"))
 
 
 def build_progress_callback(job, spec, member, shared, evaluation_data=None):
@@ -1952,6 +1960,7 @@ def run_job(job):
                         if current_name:
                             from .model_names import set_model_metadata_name
                             set_model_metadata_name(model_dict, current_name)
+                        from .export_metadata import training_provenance
                         annotate_validation_metadata(
                             model_dict,
                             progress.best_metrics,
@@ -1963,6 +1972,7 @@ def run_job(job):
                                     "advanced_training", {}
                                 )
                             ),
+                            provenance=training_provenance(spec, shared.get("device")),
                         )
                         atomic_write_json(exported, model_dict)
                 if member not in completed:

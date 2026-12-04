@@ -224,6 +224,7 @@ def test_pause_resume_real_training_preserves_optimizer_and_exports_both_sizes(
     assert summary["train_esr_full"] is not None
     assert summary["train_esr_lite"] is not None
     assert summary["advanced_training"]
+    assert {"backend", "waveform_loss", "mrstft_weight"} <= summary.keys()
     captured = capsys.readouterr()
     assert "Validation ESR | Lite=" in captured.out
     assert "Full (checkpoint)=" in captured.out and "Mean=" in captured.out
@@ -582,3 +583,19 @@ def test_active_learning_excludes_validation_and_all_existing_settings(
     ] == validation
     assert all(p[1] in (0, 1, 2) and p[2] in (0, 1) for p in vectors)
     assert workspace.validation_matches()
+
+
+@pytest.mark.parametrize("device,actual,expected", [
+    ("auto", "cuda:0", "PyTorch (CUDA)"), ("auto", "cpu", "PyTorch (CPU)"),
+    ("gpu", "mps", "PyTorch (MPS)"), ("colab_auto", "cuda:0", "PyTorch (Colab)"),
+    ("kaggle", "cuda:0", "PyTorch (Kaggle)")])
+def test_export_provenance_uses_frozen_effective_recipe(device, actual, expected):
+    from paranam.export_metadata import training_provenance
+    spec = dict(preferences=dict(device=device),
+                model=dict(loss=dict(mrstft_weight=.0005)),
+                learning=dict(waveform_loss="dual_file_esr"))
+    assert training_provenance(spec, actual) == dict(backend=expected,
+        waveform_loss="dual_file_esr", mrstft_weight=.0005)
+    spec["static_captures"] = [{}]
+    spec["model"]["loss"]["mrstft_weight"] = None
+    assert training_provenance(spec, actual) == dict(backend=expected, waveform_loss="mse", mrstft_weight=0)

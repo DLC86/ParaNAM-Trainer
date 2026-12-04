@@ -59,3 +59,7 @@ The AMD optimization does not add a bundled ROCm installation to the standard in
 - Automatic Colab and Kaggle relay batch progress, throughput and remote log output, preserve local elapsed time while connecting/uploading, and are recognized as active jobs in the Queue.
 
 - Fix missing Colab kernel execution helper after allocation and reconnect to an expired runtime only after verifying that it no longer exists. Handle Kaggle HTTP 409 by reconciling the exact notebook status instead of repeating an uncertain submission; classify service conflict reasons without exposing raw responses. Add mocked end-to-end Colab orchestration and conflict recovery tests.
+
+### Model export parity
+
+- All training backends now export effective backend, waveform loss and MRSTFT weight. Fast CPU final and intermediate exports use NAM's standard date, loudness and gain calculations, shared validation metadata (including independent static Full/Lite metadata), and the same lossless float32 weight decimal compaction as PyTorch. Internal native checkpoints remain unchanged. Colab and Kaggle use the same frozen PyTorch source and preserve exported weight values and metadata on import.

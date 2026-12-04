@@ -52,7 +52,8 @@ def test_colab_package_and_result_are_bound_to_queue_instance(workspace, tmp_pat
     assert not progress.get("resume_available")
 
 
-def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["kaggle", "colab_auto", "colab"])
+def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeypatch, provider):
     import torch
 
     from paranam import remote_worker, training
@@ -63,6 +64,7 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
     remote._write(job / "instance.json", instance)
     spec = remote._read(job / "spec.json")
     spec["models_directory"] = str(tmp_path / "imported")
+    spec["preferences"]["device"] = provider
     remote._write(job / "spec.json", spec)
     bundle = remote.prepare(job)
     cloud = tmp_path / "relocated"
@@ -88,6 +90,14 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
     progress = remote._read(job / "progress.json")
     assert progress["status"] == "completed"
     assert Path(progress["export"]).parent == tmp_path / "imported"
+    imported = remote._read(Path(progress["export"]))
+    with zipfile.ZipFile(cloud / remote.RESULT) as archive:
+        original = json.loads(archive.read("models/0.pnam"))
+    assert imported["weights"] == original["weights"]
+    assert imported["metadata"]["training"] == original["metadata"]["training"]
+    summary = imported["metadata"]["training"]
+    assert summary["backend"] == ("PyTorch (Kaggle)" if provider == "kaggle" else "PyTorch (Colab)")
+    assert {"waveform_loss", "mrstft_weight"} <= summary.keys()
 
 
 def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, tmp_path, monkeypatch):

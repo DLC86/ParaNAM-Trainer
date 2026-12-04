@@ -220,10 +220,12 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
                 )
         from nam.capture.input_calibration import clear_unset_output_calibration
         clear_unset_output_calibration(model)
+        from .export_metadata import training_provenance
         annotate_validation_metadata(
             model,
             callback.best_metrics,
             spec["model"]["optimizer"].get("class", "Adam"),
+            provenance=training_provenance(spec, shared.get("device")),
         )
         safe_name = model_basename(model["metadata"].get("name"), "Capture")
         export_root = (

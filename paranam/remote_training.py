@@ -285,6 +285,21 @@ def import_result(job, result):
             if model.get("architecture") != permitted or not isinstance(model.get("config"), dict):
                 raise ValueError("Unexpected model architecture in remote result")
             metadata = model.setdefault("metadata", {})
+            # New remote workers use the same PyTorch final exporter, including
+            # float32 weight compaction. Preserve all weight decimals verbatim
+            # at the value level. Old prepared packages may predate provenance.
+            from .export_metadata import training_provenance
+            provenance = training_provenance(spec)
+            targets = [model]
+            if captures is not None:
+                targets += [child["model"] for child in model["config"].get("submodels", [])
+                            if isinstance(child.get("model"), dict)]
+            for item in targets:
+                md = item.get("metadata", {})
+                summary = md.get("training")
+                if isinstance(summary, dict) and "validation_esr_full" in summary:
+                    for key, value in provenance.items():
+                        summary.setdefault(key, value)
             override = captures[index].get("name") if captures is not None else spec["model"].get("metadata", {}).get("name")
             if override:
                 from .model_names import set_model_metadata_name
