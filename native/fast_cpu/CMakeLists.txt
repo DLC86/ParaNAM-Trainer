@@ -7,12 +7,20 @@ add_library(paranam_fast_cpu SHARED engine.cpp)
 # The final layer's audio conditioning reaches further back than its layer input.
 # Match the conditioning slice used in ForwardNoLayerOutput().
 file(READ "${MIKE_TRAINER}/NAM.h" nam_header)
+string(REPLACE "#include \"ModelTrainer.h\"" "" nam_header "${nam_header}")
 string(REPLACE "condition.Slice(offset, numSamplesOut), dActivationOut" "condition.Slice(condition.GetNumCols() - numSamplesOut, numSamplesOut), dActivationOut" nam_header "${nam_header}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/NAM.h" "${nam_header}")
+# Use cpugrad's math only. Its standalone CLI requires newer libstdc++
+# formatting and libc++ thread APIs than some of ParaNAM's targets ship.
+foreach(header IN ITEMS Activation Dense Conv1D)
+  configure_file("${grad}/cpugrad/${header}.h" "${CMAKE_CURRENT_BINARY_DIR}/${header}.h" COPYONLY)
+endforeach()
+file(READ "${grad}/cpugrad/BackpropModel.h" backprop_header)
+string(REPLACE "#include <format>" "" backprop_header "${backprop_header}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/BackpropModel.h" "${backprop_header}")
 target_include_directories(paranam_fast_cpu BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(paranam_fast_cpu PRIVATE cxx_std_20)
-target_compile_definitions(paranam_fast_cpu PRIVATE CPUGRAD_FFT_AUDIOFFT)
-target_include_directories(paranam_fast_cpu PRIVATE "${MIKE_TRAINER}" "${grad}/cpugrad" "${grad}/deps/AudioFFT" "${audio}/NeuralAudio" "${audio}/deps/RTNeural/modules/Eigen")
+target_include_directories(paranam_fast_cpu PRIVATE "${grad}/cpugrad" "${audio}/NeuralAudio" "${audio}/deps/RTNeural/modules/Eigen")
 if(MSVC)
   target_compile_options(paranam_fast_cpu PRIVATE /bigobj /arch:AVX2)
 endif()

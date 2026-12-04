@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Native A2 training kernels from Mike Oliphant's nam-cpu-trainer.
-#include <iostream>
-#include <optional>
+#include <algorithm>
+#include <cmath>
+#include <tuple>
 #include "NAM.h"
 
 #ifdef _WIN32
