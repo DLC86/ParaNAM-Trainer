@@ -1,5 +1,11 @@
 # ParaNAM Trainer 0.9.2
 
+## macOS audio routing
+
+- Core Audio supports independently selected input and output devices in Settings, including USB interfaces exposing separate endpoints. Duplex and aggregate devices remain supported; ASIO and other drivers retain their existing device selection.
+- Explicit full-width 1:1 channel mapping is requested from Core Audio for capture, calibration, Test connection and Compare. Separate endpoint pairs remember their own routing and calibration. Existing capture continuity and loopback checks remain active.
+- Use matching sample rates and a stable common clock. The reported Sonulab StompStation PRO output-level discrepancy still requires hardware validation; no automatic gain correction is applied.
+
 ## Remote training and queue devices
 
 - The Device column identifies CPU, GPU, Fast CPU, Kaggle, and Colab jobs.

@@ -4,6 +4,7 @@ on:
     branches: [main, release/0.9.2-cloud]
     paths:
       - .github/workflows/release-v092-draft.yml
+      - nam/capture/_asio_stream.py
   workflow_dispatch:
 permissions:
   contents: read

@@ -302,3 +302,58 @@ def test_device_notifications_ignore_driver_node_changes_and_non_usb(qapp):
     message.wParam = 0x8004
     listener.nativeEventFilter(b"windows_generic_MSG", ct.addressof(message))
     assert calls == [True, True]
+
+
+
+def test_coreaudio_separate_endpoints_and_aggregate_restore(window, monkeypatch, qapp):
+    from paranam import wizard
+    from nam.capture.audio import CoreAudioDevicePair, device_indices
+
+    source = DeviceInfo(21, "USB Input", "Core Audio", 2, 0, 48000)
+    sink = DeviceInfo(22, "USB Output", "Core Audio", 0, 4, 48000)
+    aggregate = DeviceInfo(23, "Aggregate", "Core Audio", 2, 4, 48000)
+    available = [source, sink, aggregate]
+    monkeypatch.setattr(wizard, "list_devices", lambda **kwargs: available)
+    monkeypatch.setattr(wizard, "capabilities", lambda d: Capabilities(
+        tuple(f"In {i+1}" for i in range(d.max_input_channels)),
+        tuple(f"Out {i+1}" for i in range(d.max_output_channels)), (128, 512),
+    ))
+    calls = []
+    monkeypatch.setattr(window._capture_recorder, "reserve", lambda **kw: calls.append(kw))
+    window.refresh_devices()
+    assert window.device.raw_device() == source
+    assert window.device.currentData() is None
+    window.output_device.setCurrentIndex(window.output_device.findData(sink))
+    pair = window.device.currentData()
+    assert isinstance(pair, CoreAudioDevicePair)
+    assert device_indices(pair) == (21, 22)
+    assert window.audio_settings().input_device == source.name
+    assert window.audio_settings().output_device == sink.name
+    assert window.output_channel.findData(4) >= 0
+    window.output_channel.setCurrentIndex(window.output_channel.findData(4))
+    window.show()
+    qapp.processEvents()
+    assert any((c["input_device"], c["output_device"]) == (21, 22) for c in calls)
+    window.device.setCurrentIndex(window.device.findData(aggregate))
+    assert window.device.currentData() == aggregate
+    assert window.audio_settings().output_device == aggregate.name
+    window.device.setCurrentIndex(window.device.findData(source))
+    window.output_device.setCurrentIndex(window.output_device.findData(sink))
+    assert window.output_channel.currentData() == 4
+    available[:] = [source, aggregate]
+    window.refresh_devices()
+    assert window.device.currentData() is None
+    assert window.last_setup()["audio"]["output_device"] == sink.name
+    replacement = DeviceInfo(32, sink.name, "Core Audio", 0, 4, 48000)
+    available[:] = [source, replacement, aggregate]
+    window.refresh_devices()
+    assert device_indices(window.device.currentData()) == (21, 32)
+    assert window.output_channel.currentData() == 4
+    window.settings.sync()
+    restarted = wizard.WizardWindow()
+    try:
+        assert device_indices(restarted.device.currentData()) == (21, 32)
+        assert restarted.audio_settings().output_device == sink.name
+        assert restarted.output_channel.currentData() == 4
+    finally:
+        restarted.close()

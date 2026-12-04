@@ -6,7 +6,7 @@ import threading
 import numpy as np
 from PySide6.QtCore import QAbstractNativeEventFilter, QThread, Signal
 
-from nam.capture.audio import asio_com_apartment
+from nam.capture.audio import asio_com_apartment, coreaudio_stream_kwargs, device_indices
 from nam.capture._native_duplex import TEST_CONNECTION_HZ
 from .calibration import gain_from_dbfs
 
@@ -196,12 +196,13 @@ class SettingsAudioWorker(QThread):
             with asio_com_apartment():
                 with sd.Stream(
                     samplerate=rate,
-                    device=(device.index, device.index),
+                    device=device_indices(device),
                     channels=(device.max_input_channels, device.max_output_channels),
                     dtype="float32",
                     blocksize=0 if device.host_api == "ASIO" else block,
                     latency=block / rate,
                     callback=callback,
+                    **coreaudio_stream_kwargs(sd, device.host_api, device.max_input_channels, device.max_output_channels),
                 ) as stream:
                     while not self.stopping.wait(0.05):
                         if not stream.active:

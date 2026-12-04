@@ -214,7 +214,7 @@ class PlayWorker(QThread):
 
     def run(self):
         import sounddevice as sd
-        from nam.capture.audio import asio_com_apartment
+        from nam.capture.audio import asio_com_apartment, coreaudio_stream_kwargs, device_indices
 
         model = None
         try:
@@ -363,7 +363,7 @@ class PlayWorker(QThread):
             with asio_com_apartment():
                 with sd.Stream(
                     samplerate=rate,
-                    device=(self.device.index, self.device.index),
+                    device=device_indices(self.device),
                     channels=(
                         self.device.max_input_channels,
                         self.device.max_output_channels,
@@ -372,6 +372,7 @@ class PlayWorker(QThread):
                     blocksize=0 if self.device.host_api == "ASIO" else block,
                     latency=block / rate,
                     callback=callback,
+                    **coreaudio_stream_kwargs(sd, self.device.host_api, self.device.max_input_channels, self.device.max_output_channels),
                 ):
                     while not self.stopping.wait(0.05):
                         pass

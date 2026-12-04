@@ -76,6 +76,7 @@ class SettingsLayoutActions:
 
     def _align_settings_controls(self):
         left = self._form_labels((self._interface_form, self._send_routing_form, self._audio_routing_form))
+        left = [label for label in left if not label.isHidden()]
         left += self._routing_left_labels
         left_width = self._align_labels(left)
         right_width = self._align_labels(self._routing_right_labels)
@@ -83,6 +84,8 @@ class SettingsLayoutActions:
         width = max(180, min(560, (available - left_width - right_width - 36) // 2))
         fields = [self.device, self.output_channel, self.input_channel, self.instrument_input,
                   self.buffer, self.monitor_left, self.monitor_right, self.loop_output, self.loop_input]
+        if not self.output_device.isHidden():
+            fields.append(self.output_device)
         fields += [row["channel"] for row in (*self._send_rows, *self._return_rows)]
         self._size_fields(fields, width)
         for widget in (self.add_output_button, self.add_input_button):

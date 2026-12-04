@@ -5,6 +5,8 @@ import ctypes.util
 import re
 from dataclasses import dataclass
 
+from nam.capture.audio import CoreAudioDevicePair
+
 
 @dataclass(frozen=True)
 class Capabilities:
@@ -31,6 +33,15 @@ def buffer_values(minimum, maximum, preferred, granularity):
 
 
 def capabilities(device):
+    if isinstance(device, CoreAudioDevicePair):
+        input_caps = capabilities(device.input)
+        output_caps = capabilities(device.output)
+        sizes = tuple(sorted(set(input_caps.buffers) & set(output_caps.buffers)))
+        return Capabilities(
+            input_caps.inputs, output_caps.outputs, sizes,
+            "Shared buffer sizes reported by both Core Audio endpoints. "
+            "Use the same sample rate and a stable common clock for captures.",
+        )
     # Generic labels explicitly identify a driver limitation, rather than inventing
     # physical connector names. PortAudio itself does not expose these on all APIs.
     inputs = tuple(

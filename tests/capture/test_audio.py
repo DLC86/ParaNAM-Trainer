@@ -366,3 +366,24 @@ def test_duplicate_timestamp_does_not_discard_contiguous_audio():
     guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0))
     guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0))
     guard.check(2048, SimpleNamespace(inputBufferAdcTime=1.0 + 4096 / 48000))
+
+
+
+def test_coreaudio_identity_mapping_does_not_change_other_hosts(monkeypatch):
+    from types import SimpleNamespace
+    from nam.capture import audio
+
+    maps = []
+    def settings(*, channel_map):
+        maps.append(channel_map)
+        return tuple(channel_map)
+
+    sd = SimpleNamespace(CoreAudioSettings=settings)
+    monkeypatch.setattr(audio._sys, "platform", "darwin")
+    assert audio.coreaudio_stream_kwargs(sd, "Core Audio", 2, 4) == {
+        "extra_settings": ((0, 1), (0, 1, 2, 3)),
+    }
+    assert audio.coreaudio_stream_kwargs(sd, "ASIO", 2, 4) == {}
+    monkeypatch.setattr(audio._sys, "platform", "win32")
+    assert audio.coreaudio_stream_kwargs(sd, "Core Audio", 2, 4) == {}
+    assert maps == [[0, 1], [0, 1, 2, 3]]

@@ -762,9 +762,17 @@ class CaptureSession:
             monitor_output_right=right,
         )
 
-    def reserve_audio(self, on_error, *, device_index=None):
+    def reserve_audio(self, on_error, *, device_index=None, device_indices=None):
         """Keep the capture recorder open and silent between takes."""
         audio = self.project.audio
+        if device_indices is not None:
+            if device_index is not None:
+                raise ValueError("Specify a single device or a pair, not both.")
+            routing = dict(zip(("input_device", "output_device"), device_indices))
+        elif device_index is not None:
+            routing = dict(input_device=device_index, output_device=device_index)
+        else:
+            routing = self._resolve_devices()
         self._recorder.reserve(
             on_error=on_error,
             host_api=audio.host_api,
@@ -781,10 +789,7 @@ class CaptureSession:
             **self._monitor_settings(),
             blocksize=audio.blocksize,
             latency=audio.latency,
-            **(
-                self._resolve_devices() if device_index is None
-                else dict(input_device=device_index, output_device=device_index)
-            ),
+            **routing,
         )
 
     def load_inputs(self) -> int:

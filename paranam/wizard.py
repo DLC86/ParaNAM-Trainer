@@ -61,7 +61,10 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 
-from nam.capture.audio import AudioDeviceError, SounddeviceRecorder, list_devices
+from nam.capture.audio import (
+    AudioDeviceError, CoreAudioDevicePair, SounddeviceRecorder,
+    device_indices, device_names, list_devices,
+)
 from nam.capture.export import update_data_json
 from nam.capture.gui.workers import CancelToken, SessionWorker
 from nam.capture.params import (
@@ -146,6 +149,26 @@ def duration(seconds):
         if hours
         else f"{minutes:02d}:{seconds:02d}"
     )
+
+
+class AudioInterfaceCombo(QComboBox):
+    """Keep the existing interface API while selecting a separate Core Audio output."""
+
+    def __init__(self, output_combo, parent=None):
+        super().__init__(parent)
+        self.output_combo = output_combo
+
+    def raw_device(self):
+        return super().currentData()
+
+    def currentData(self, role=Qt.ItemDataRole.UserRole):
+        raw = super().currentData(role)
+        if role != Qt.ItemDataRole.UserRole or raw is None or raw.host_api != "Core Audio":
+            return raw
+        output = self.output_combo.currentData()
+        if output is None:
+            return None
+        return raw if raw.index == output.index else CoreAudioDevicePair(raw, output)
 
 
 class WizardWindow(
@@ -675,7 +698,8 @@ class WizardWindow(
         self.audio_card, box = card("Connect your audio interface")
         form = self._settings_form()
         self._interface_form = form
-        self.device = QComboBox()
+        self.output_device = QComboBox()
+        self.device = AudioInterfaceCombo(self.output_device)
         device_row = QHBoxLayout()
         device_row.setSpacing(12)
         device_row.addWidget(self.device, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -686,6 +710,13 @@ class WizardWindow(
         device_row.addWidget(self.refresh_audio_button, 0, Qt.AlignmentFlag.AlignVCenter)
         device_row.addStretch(1)
         form.addRow("Interface", device_row)
+        self._interface_label = form.labelForField(device_row)
+        form.addRow("Output device", self.output_device)
+        self.output_device.setToolTip(
+            "Core Audio: select the output endpoint independently. "
+            "Use the same sample rate and a stable common clock for captures."
+        )
+        form.setRowVisible(self.output_device, False)
         self.output_channel, self.input_channel, self.loop_output, self.loop_input = [
             QComboBox() for _ in range(4)
         ]
@@ -853,6 +884,7 @@ class WizardWindow(
         )
         layout.addWidget(self.calibration_card)
         self.device.currentIndexChanged.connect(self._device_changed)
+        self.output_device.currentIndexChanged.connect(lambda *_: self._device_changed())
         for spin in (
             self.input_channel,
             self.output_channel,
@@ -2516,23 +2548,26 @@ class WizardWindow(
         self._settings_audio_error_key = None
         self.close_audio()
         selected = self.device.currentData()
+        raw = self.device.raw_device()
         setup = self.last_setup() or {}
         wanted = setup.get("audio", {})
         disabled = setup.get("audio_disabled", False)
         identity = (
-            (selected.host_api, selected.name)
-            if selected
+            (raw.host_api, raw.name)
+            if raw
             else (wanted.get("host_api"), wanted.get("input_device"))
         )
+        wanted_output = device_names(selected)[1] if selected else wanted.get("output_device")
         self._loading = True
         try:
             self.device.clear()
             self.device.addItem("None", None)
             self.device.setItemData(0, True, Qt.ItemDataRole.UserRole + 1)
+            self._all_audio_devices = list(list_devices(refresh=True))
             self._devices = [
-                d
-                for d in list_devices(refresh=True)
-                if d.max_input_channels > 0 and d.max_output_channels > 0
+                d for d in self._all_audio_devices
+                if d.max_input_channels > 0
+                and (d.max_output_channels > 0 or d.host_api == "Core Audio")
             ]
             for info in self._devices:
                 self.device.addItem(f"{info.name}  ·  {info.host_api}", info)
@@ -2553,11 +2588,38 @@ class WizardWindow(
                 self.device.setCurrentIndex(index)
             elif self._devices:
                 self.device.setCurrentIndex(1)
+            self._refresh_output_devices(wanted_output)
         except Exception as error:
             self.route_status.setText(str(error))
         finally:
             self._loading = False
         self._device_changed()
+
+    def _refresh_output_devices(self, wanted=None):
+        raw = self.device.raw_device()
+        core = raw is not None and raw.host_api == "Core Audio"
+        self._interface_label.setText("Input device" if core else "Interface")
+        self._interface_form.setRowVisible(self.output_device, core)
+        with QSignalBlocker(self.output_device):
+            self.output_device.clear()
+            self.output_device.addItem("None", None)
+            if core:
+                outputs = [
+                    d for d in self._all_audio_devices
+                    if d.host_api == "Core Audio" and d.max_output_channels > 0
+                ]
+                for d in outputs:
+                    self.output_device.addItem(d.name, d)
+                match = next(
+                    (i for i, d in enumerate(outputs, 1)
+                     if (d.name == wanted if wanted is not None else d.index == raw.index)),
+                    0,
+                )
+                if wanted is not None and not match:
+                    self.output_device.addItem(f"Unavailable: {wanted}", None)
+                    match = self.output_device.count() - 1
+                self.output_device.setCurrentIndex(match)
+        self._schedule_settings_alignment()
 
     def _reconnect_device(self):
         from PySide6.QtWidgets import QApplication
@@ -2584,6 +2646,7 @@ class WizardWindow(
             return
         if selection:
             self._audio_disabled = bool(self.device.currentData(Qt.ItemDataRole.UserRole + 1))
+            self._refresh_output_devices()
         self.close_audio()
         info = self.device.currentData()
         self._play_model_options_loaded = False
@@ -2668,10 +2731,11 @@ class WizardWindow(
 
     def audio_settings(self):
         info = self.device.currentData()
+        input_name, output_name = device_names(info) if info else (None, None)
         return AudioSettingsModel(
             host_api=info.host_api if info else None,
-            input_device=info.name if info else None,
-            output_device=info.name if info else None,
+            input_device=input_name,
+            output_device=output_name,
             input_channel=self.input_channel.currentData(),
             capture_inputs=self._capture_inputs,
             send_outputs=self._effective_send_outputs(),
@@ -2927,7 +2991,8 @@ class WizardWindow(
             return
         audio = self.audio_settings()
         rate = (self.workspace.project.sample_rate if self.workspace else None) or 48000
-        key = (device.index, audio.model_dump_json(), rate)
+        indices = device_indices(device)
+        key = (indices, audio.model_dump_json(), rate)
         if self._audio_hold_key == key:
             return
         session = self._get_session()
@@ -2935,7 +3000,10 @@ class WizardWindow(
         try:
             session.reserve_audio(
                 lambda error: self.capture_stream_failed.emit(session, error),
-                device_index=device.index,
+                **(
+                    {"device_index": indices[0]} if indices[0] == indices[1]
+                    else {"device_indices": indices}
+                ),
             )
         except Exception as error:
             self._capture_audio_hold_failed(session, error)

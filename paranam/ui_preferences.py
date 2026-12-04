@@ -7,6 +7,7 @@ from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QFileDialog
 
 from nam.capture.project import AudioSettingsModel, CAPTURE_AUDIO_OPTION_FIELDS
+from nam.capture.audio import CoreAudioDevicePair, device_names
 from .calibration import voltage_at_output
 
 
@@ -21,7 +22,9 @@ class UIPreferences:
     @staticmethod
     def audio_device_identity(info):
         # PortAudio indices can change after reconnecting or refreshing devices.
-        return json.dumps([info.host_api, info.name], ensure_ascii=False)
+        names = device_names(info)
+        identity = [info.host_api, *names] if isinstance(info, CoreAudioDevicePair) else [info.host_api, info.name]
+        return json.dumps(identity, ensure_ascii=False)
 
     def remembered_audio_route(self, info):
         return self.audio_device_routes().get(self.audio_device_identity(info), {})
@@ -290,6 +293,7 @@ class UIPreferences:
             if not matched and audio.input_device:
                 self.device.addItem(f"Unavailable: {audio.input_device}", None)
                 self.device.setCurrentIndex(self.device.count() - 1)
+            self._refresh_output_devices(audio.output_device)
             self._populate_audio_controls(self.device.currentData())
             for field, value in (
                 (self.input_channel, audio.input_channel),

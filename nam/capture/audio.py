@@ -272,6 +272,65 @@ class DeviceInfo:
     default_samplerate: float
 
 
+@_dataclass(frozen=True)
+class CoreAudioDevicePair:
+    """Two independent Core Audio endpoints presented as one UI routing choice."""
+
+    input: DeviceInfo
+    output: DeviceInfo
+
+    @property
+    def host_api(self):
+        return "Core Audio"
+
+    @property
+    def name(self):
+        return f"{self.input.name} → {self.output.name}"
+
+    @property
+    def index(self):
+        return self.input.index
+
+    @property
+    def max_input_channels(self):
+        return self.input.max_input_channels
+
+    @property
+    def max_output_channels(self):
+        return self.output.max_output_channels
+
+    @property
+    def default_samplerate(self):
+        return self.input.default_samplerate
+
+
+def device_indices(device):
+    if isinstance(device, CoreAudioDevicePair):
+        return device.input.index, device.output.index
+    return device.index, device.index
+
+
+def device_names(device):
+    if isinstance(device, CoreAudioDevicePair):
+        return device.input.name, device.output.name
+    return device.name, device.name
+
+
+def coreaudio_stream_kwargs(sd, host_api, ins, outs):
+    """Use literal channel numbers on a full-width Core Audio duplex stream."""
+    if _sys.platform != "darwin" or host_api not in (None, "Core Audio"):
+        return {}
+    # Minimal test doubles may not expose host-specific settings.
+    if not hasattr(sd, "CoreAudioSettings"):
+        return {}
+    return {
+        "extra_settings": (
+            sd.CoreAudioSettings(channel_map=list(range(ins))),
+            sd.CoreAudioSettings(channel_map=list(range(outs))),
+        )
+    }
+
+
 def list_devices(refresh: bool = False) -> list[DeviceInfo]:
     """
     Enumerate the audio devices PortAudio currently sees.
@@ -845,6 +904,7 @@ class SounddeviceRecorder:
             blocksize=blocksize,
             latency=latency,
             callback=callback,
+            **coreaudio_stream_kwargs(sd, host_api, input_channels_count, output_channels),
         ) as stream:
             metered = previous = 0
             last_frame = _time.monotonic()
