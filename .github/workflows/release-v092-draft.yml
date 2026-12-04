@@ -281,6 +281,8 @@ jobs:
           jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.9.2" and (.tag_name == "v0.9.2" or (.tag_name | startswith("untagged-")))' before.json
           old_target=$(jq -er .target_commitish before.json)
           git merge-base --is-ancestor "$old_target" "$GITHUB_SHA"
+          declare -A staged original
+          asset_api="repos/$GH_REPO/releases/assets"
           for package in "${packages[@]}"; do
             name="${package##*/}"
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
@@ -288,17 +290,36 @@ jobs:
             if jq -e --arg name "$name" --arg digest "$digest" 'any(.[]; .name == $name and .digest == $digest and .state == "uploaded")' assets.json; then
               continue
             fi
-            existing=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' assets.json)
-            if [ -n "$existing" ]; then
-              gh api --method DELETE "$endpoint/assets/$existing" --silent
-            fi
-            encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1],safe=""))' "$name")
+            original[$name]=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' assets.json)
+            staging_name="$name.staged-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1],safe=""))' "$staging_name")
             curl --fail-with-body --silent --show-error \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Content-Type: application/octet-stream" \
               --data-binary "@$package" \
               "https://uploads.github.com/$endpoint/assets?name=$encoded" > uploaded.json
-            jq -e --arg name "$name" --arg digest "$digest" '.name == $name and .digest == $digest and .state == "uploaded"' uploaded.json
+            jq -e --arg name "$staging_name" --arg digest "$digest" '.name == $name and .digest == $digest and .state == "uploaded"' uploaded.json
+            staged[$name]=$(jq -er .id uploaded.json)
+          done
+          # Keep the existing downloads available until all replacements are uploaded and verified.
+          for package in "${packages[@]}"; do
+            name="${package##*/}"
+            [[ -v 'staged[$name]' ]] || continue
+            existing="${original[$name]}"
+            if [ -n "$existing" ]; then
+              gh api --method PATCH "$asset_api/$existing" -f name="$name.previous-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --silent
+            fi
+            if ! gh api --method PATCH "$asset_api/${staged[$name]}" -f name="$name" --silent; then
+              if [ -n "$existing" ]; then
+                gh api --method PATCH "$asset_api/$existing" -f name="$name" --silent
+              fi
+              exit 1
+            fi
+          done
+          for existing in "${original[@]}"; do
+            if [ -n "$existing" ]; then
+              gh api --method DELETE "$asset_api/$existing" --silent
+            fi
           done
           jq -n --arg sha "$GITHUB_SHA" --rawfile notes docs/release-0.9.2.md \
             '{tag_name:"v0.9.2",target_commitish:$sha,draft:true,body:$notes}' \
