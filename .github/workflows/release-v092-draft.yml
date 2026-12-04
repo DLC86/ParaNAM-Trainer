@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/release-v092-draft.yml
       - nam/capture/_asio_stream.py
+      - nam/capture/mono_audio.py
       - paranam/gpu_runtime.py
       - packaging/make_gpu_manifest.py
       - paranam/fast_cpu_training.py
@@ -33,7 +34,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/release/0.9.2-cloud ]]
-          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          branch_head=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$branch_head" != "$GITHUB_SHA" ]]; then
+            echo "::error::Ref advanced to $branch_head; refusing to publish installers for stale commit $GITHUB_SHA."
+            exit 1
+          fi
           test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.2
           gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > releases.json
           jq '[.[][] | select(.tag_name == "v0.9.2" or .name == "ParaNAM Trainer 0.9.2")]' releases.json > candidates.json
@@ -181,7 +186,7 @@ jobs:
       - name: Capture stream integrity regression tests
         env:
           PARANAM_REQUIRE_NATIVE_CAPTURE: '1'
-        run: python -m pytest tests/capture/test_audio.py tests/capture/test_asio_stream.py -q -o addopts= --basetemp .test-temp
+        run: python -m pytest tests/capture/test_audio.py tests/capture/test_asio_stream.py tests/capture/test_mono_audio.py -q -o addopts= --basetemp .test-temp
       - name: Verify static pairing, capture levels, and loopback timing
         run: >-
           python -m pytest -q -o addopts= --basetemp .test-temp
@@ -266,17 +271,29 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/release/0.9.2-cloud ]]
-          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          branch_head=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$branch_head" != "$GITHUB_SHA" ]]; then
+            echo "::error::Ref advanced to $branch_head; refusing to publish installers for stale commit $GITHUB_SHA."
+            exit 1
+          fi
           conclusion=""
           for attempt in $(seq 1 240); do
-            conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '.workflow_runs[] | select(.name == "ParaNAM tests") | .conclusion' | head -n 1)
+            conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '[.workflow_runs[] | select(.name == "ParaNAM tests")][0].conclusion // ""')
             if [[ "$conclusion" == "success" ]]; then break; fi
             if [[ -n "$conclusion" && "$conclusion" != "null" ]]; then
               echo "Exact-source tests ended with $conclusion"; exit 1
             fi
             sleep 10
           done
-          test "$conclusion" = success
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::Exact-source tests did not complete successfully before the deadline."
+            exit 1
+          fi
+          branch_head=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$branch_head" != "$GITHUB_SHA" ]]; then
+            echo "::error::Ref advanced to $branch_head; refusing to publish installers for stale commit $GITHUB_SHA."
+            exit 1
+          fi
           packages=(
             installers/ParaNAM-Trainer-0.9.2-Windows-x64-Setup.exe
             installers/ParaNAM-Trainer-0.9.2-Linux-amd64.deb

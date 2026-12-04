@@ -14,6 +14,8 @@
 
 ## macOS audio routing
 
+- Read-only system mono audio protection: Core Audio stereo-to-mono mixing blocks calibration, connection tests and captures; active captures poll and discard a take when mixing is detected. Windows and supported PipeWire systems warn when mono is enabled, with blocking only for mixer-dependent host APIs. Direct ASIO/WDM-KS/ALSA/JACK routes are not blocked merely by the global setting. Unknown or unavailable settings do not block audio.
+
 - Core Audio supports independently selected input and output devices in Settings, including USB interfaces exposing separate endpoints. Duplex and aggregate devices remain supported; ASIO and other drivers retain their existing device selection.
 - Full-width streams use Core Audio's default channel mapping for capture, calibration, Test connection and Compare. Separate endpoint pairs remember their own routing and calibration. Existing capture continuity and loopback checks remain active.
 - Use matching sample rates and a stable common clock. The reported Sonulab StompStation PRO output-level discrepancy still requires hardware validation; no automatic gain correction is applied.

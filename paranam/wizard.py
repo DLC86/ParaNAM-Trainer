@@ -279,6 +279,11 @@ class WizardWindow(
             lambda: self._reconnect_device() if self.isVisible() else None
         )
         self.device_timer.start()
+        self._mono_warning = None
+        self._mono_timer = QTimer(self)
+        self._mono_timer.setInterval(3000)
+        self._mono_timer.timeout.connect(self._check_system_mono)
+        self._mono_timer.start()
         self.navigate(0)
         self.setup_updates()
 
@@ -2639,6 +2644,25 @@ class WizardWindow(
         except Exception:
             pass  # A temporary driver error must not replace the saved interface.
 
+    def _check_system_mono(self):
+        from nam.capture.mono_audio import mono_message, mono_blocks
+
+        if not self.isVisible() or self.busy() or QApplication.activeModalWidget():
+            return
+        device = self.device.currentData()
+        if device is None:
+            return
+        message = mono_message(device.host_api)
+        if message != getattr(self, "_mono_warning", None):
+            self._mono_warning = message
+            if message:
+                if mono_blocks(device.host_api):
+                    worker = self.settings_audio_worker
+                    if worker is not None and worker.test_signal[0]:
+                        worker.set_test_signal(False, 0.0)
+                        self.route_button.setText("Test connection")
+                self.notify_error(message)
+
     def _device_changed(self, *selection):
         if self._loading:
             return
@@ -2654,6 +2678,7 @@ class WizardWindow(
         self.restore_interface_calibration(info)
         self.save_audio()
         self.asio_settings_button.setVisible(info is not None and info.host_api == "ASIO")
+        QTimer.singleShot(0, self._check_system_mono)
 
     def audio_interface_disabled(self):
         return self._audio_disabled
@@ -2882,6 +2907,8 @@ class WizardWindow(
                 raise ValueError(
                     "Select a Send output and Return input before calibrating."
                 )
+            from nam.capture.mono_audio import MonoGuard
+            MonoGuard(self.device.currentData().host_api).require()
             # Calibration owns the existing duplex stream until the modal
             # closes. Suspend Settings noise, not the actual audio device.
             self._stop_settings_audio()

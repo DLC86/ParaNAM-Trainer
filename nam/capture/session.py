@@ -884,30 +884,50 @@ class CaptureSession:
             main, loopback = batch["recorded"]
             return main[:, batch["channels"].index(channel)], loopback
         use_loopback = audio.loopback_enabled and loopback_playback is not None
-        main, loopback = self._recorder.playrec(
-            playback,
-            sample_rate,
-            output_channel=audio.output_channel,
-            **({"send_outputs": [s.model_dump() for s in audio.send_outputs]} if audio.send_outputs else {}),
-            input_channel=channel,
-            **({"input_channels": batch["channels"]} if batch is not None else {}),
-            loopback_output_channel=(
-                audio.loopback_output_channel if use_loopback else None
-            ),
-            loopback_input_channel=(
-                audio.loopback_input_channel if use_loopback else None
-            ),
-            loopback_playback=loopback_playback if use_loopback else None,
-            verify_asio_timing=audio.verify_asio_timing,
-            **self._monitor_settings(),
-            blocksize=audio.blocksize,
-            latency=audio.latency,
-            host_api=audio.host_api,
-            progress=progress,
-            cancel=cancel,
-            **({"meter": meter} if meter is not None else {}),
-            **self._resolve_devices(),
-        )
+        from .mono_audio import MonoGuard, mono_blocks
+        from .audio import CaptureCancelled, AudioDeviceError
+
+        mono_guard = MonoGuard(audio.host_api)
+        def require_stereo():
+            try:
+                mono_guard.require()
+            except ValueError as exc:
+                raise AudioDeviceError(str(exc)) from exc
+
+        require_stereo()
+
+        def guarded_cancel():
+            return bool(mono_guard.check() or (cancel is not None and cancel()))
+
+        try:
+            main, loopback = self._recorder.playrec(
+                playback,
+                sample_rate,
+                output_channel=audio.output_channel,
+                **({"send_outputs": [s.model_dump() for s in audio.send_outputs]} if audio.send_outputs else {}),
+                input_channel=channel,
+                **({"input_channels": batch["channels"]} if batch is not None else {}),
+                loopback_output_channel=(
+                    audio.loopback_output_channel if use_loopback else None
+                ),
+                loopback_input_channel=(
+                    audio.loopback_input_channel if use_loopback else None
+                ),
+                loopback_playback=loopback_playback if use_loopback else None,
+                verify_asio_timing=audio.verify_asio_timing,
+                **self._monitor_settings(),
+                blocksize=audio.blocksize,
+                latency=audio.latency,
+                host_api=audio.host_api,
+                progress=progress,
+                cancel=guarded_cancel if mono_blocks(audio.host_api) else cancel,
+                **({"meter": meter} if meter is not None else {}),
+                **self._resolve_devices(),
+            )
+        except CaptureCancelled:
+            require_stereo()
+            raise
+        require_stereo()
         main = _validate_recording(
             (_np.asarray(main, dtype=_np.float32) if batch is not None
              else _np.asarray(main, dtype=_np.float32).squeeze()),

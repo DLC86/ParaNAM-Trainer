@@ -6,6 +6,7 @@ import threading
 from collections import deque
 
 import numpy as np
+from nam.capture.mono_audio import MonoGuard, mono_message
 from .numeric import DecimalSpinBox as QDoubleSpinBox
 
 from PySide6.QtCore import QSignalBlocker, QThread, Signal, Qt
@@ -150,6 +151,7 @@ class ToneWorker(QThread):
         self.blocksize = blocksize
         self.parameters = (frequency, level)
         self.recorder, self.rate = recorder, rate
+        self.mono_guard = MonoGuard(getattr(device, "host_api", None))
         self.stopping = threading.Event()
         self.audio_stopped = threading.Event()
         self.audio_failed = threading.Event()
@@ -193,11 +195,14 @@ class ToneWorker(QThread):
         try:
             if self.recorder is None:
                 raise RuntimeError("Calibration requires the persistent audio stream.")
+            self.mono_guard.require()
             self.recorder.set_calibration(self)
             attached = True
             chunks, count, previous = deque(), 0, None
             settle = 0
             while not self.stopping.is_set():
+                if self.mono_guard.check():
+                    raise ValueError(self.mono_guard.message)
                 if self.audio_failed.is_set():
                     raise RuntimeError("The persistent calibration stream is unavailable.")
                 try:
@@ -288,6 +293,7 @@ class LevelCalibrationDialog(QDialog):
         )
         self.recorder, self.rate = recorder, rate
         self.worker, self.send_measurement, self.last_measurement = None, None, None
+        self._mono_invalidated = False
         self.send_voltage_reference = send_voltage_reference
         self._closing = False
         outer = QVBoxLayout(self)
@@ -446,6 +452,7 @@ class LevelCalibrationDialog(QDialog):
 
     def start_tone(self):
         try:
+            MonoGuard(getattr(self.device, "host_api", None)).require()
             level = self.level.level()
             if level is None:
                 raise ValueError(
@@ -468,7 +475,7 @@ class LevelCalibrationDialog(QDialog):
                 rate=self.rate,
             )
             self.worker.measured.connect(self.measured)
-            self.worker.failed.connect(self.status.setText)
+            self.worker.failed.connect(self._tone_failed)
             self.worker.finished.connect(self.finished_tone)
             self.start.setEnabled(False)
             self.stop.setEnabled(True)
@@ -478,6 +485,14 @@ class LevelCalibrationDialog(QDialog):
             self.worker.start()
         except ValueError as error:
             self.status.setText(str(error))
+
+    def _tone_failed(self, error):
+        guard = getattr(self.worker, "mono_guard", None)
+        if guard and guard.message:
+            self._mono_invalidated = True
+            self.last_measurement = None
+            self.invalidate_voltage()
+        self.status.setText(error)
 
     def stop_tone(self):
         if self.worker:
@@ -500,6 +515,9 @@ class LevelCalibrationDialog(QDialog):
             super().reject()
 
     def measured(self, result):
+        guard = getattr(self.worker, "mono_guard", None)
+        if guard and not guard.message and result.get("valid") and not result.get("clipping"):
+            self._mono_invalidated = False
         self.last_measurement = result
         self.meter.setText(
             "Clipping detected: lower the selected input gain."
@@ -518,6 +536,12 @@ class LevelCalibrationDialog(QDialog):
 
     def apply_send(self):
         try:
+            MonoGuard(getattr(self.device, "host_api", None)).require()
+            guard = getattr(self.worker, "mono_guard", None)
+            if guard:
+                guard.require()
+            if self._mono_invalidated:
+                raise ValueError("Restart the sine and remeasure the voltage after disabling system mono audio.")
             level = self.level.level()
             if level is None:
                 raise ValueError("Choose a finite output level before calibrating.")
@@ -548,6 +572,7 @@ class LevelCalibrationDialog(QDialog):
         return bool(
             self.worker
             and not self.worker.stopping.is_set()
+            and not self._mono_invalidated
             and self.direct.isChecked()
             and self.send_measurement
             and self.send_measurement[1:] == parameters
@@ -562,6 +587,13 @@ class LevelCalibrationDialog(QDialog):
         self.use_input.setText(f"Apply {name} calibration")
 
     def apply_selected_input(self):
+        message = mono_message(getattr(self.device, "host_api", None), blocking_only=True)
+        guard = getattr(self.worker, "mono_guard", None)
+        if message or (guard and guard.check(force=True)):
+            self.status.setText(message or guard.message)
+            self.last_measurement = None
+            self.update_return()
+            return
         if not self.return_ready():
             return
         reference = self.send_measurement[0] - self.last_measurement["dbfs"]

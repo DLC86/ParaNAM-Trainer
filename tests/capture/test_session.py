@@ -1759,3 +1759,39 @@ def test_coreaudio_rejects_mid_program_shift_with_stable_ends(tmp_path, capture_
         _CaptureSession(project, project_dir, recorder=ShiftedLoopback(480, noise=0)).capture_entry(entry)
     assert entry.status == "pending"
     assert not (project_dir / entry.y_path).exists()
+
+
+@_pytest.mark.parametrize("during", [False, True])
+def test_system_mono_refuses_capture_without_saving(tmp_path, monkeypatch, during):
+    from nam.capture import mono_audio
+    from nam.capture.audio import AudioDeviceError, CaptureCancelled
+    from types import SimpleNamespace
+
+    project_dir = _make_project_dir(tmp_path)
+    project = _load_project(project_dir)
+    _enable_loopback(project)
+    project.audio.host_api = "Core Audio"
+    state = {"enabled": not during, "played": False}
+    monkeypatch.setattr(mono_audio, "mono_blocks", lambda host: True)
+    monkeypatch.setattr(mono_audio, "mono_message",
+        lambda *args, **kwargs: "System mono audio is enabled" if state["enabled"] else None)
+    # Force the polling check to run in this instantaneous simulated recording.
+    monkeypatch.setattr(mono_audio, "time", SimpleNamespace(monotonic=iter(range(10000)).__next__))
+
+    class Recorder:
+        def playrec(self, playback, sample_rate, **kwargs):
+            state["played"] = True
+            state["enabled"] = True
+            assert kwargs["cancel"]()
+            state["enabled"] = False
+            raise CaptureCancelled()
+
+    session = _CaptureSession(project, project_dir, recorder=Recorder())
+    monkeypatch.setattr(session, "_resolve_devices", lambda: {})
+    entry = project.pending_entries()[0]
+    with _pytest.raises(AudioDeviceError, match="mono audio"):
+        session.capture_entry(entry)
+    assert state["played"] is during
+    assert entry.status == "pending"
+    assert not (project_dir / entry.y_path).exists()
+    assert not any(path.exists() for path in _raw_paths(project_dir, entry.y_path))

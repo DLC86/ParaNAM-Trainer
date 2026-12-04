@@ -341,6 +341,9 @@ class SettingsAudioActions:
             if worker is None:
                 return
             enabled = not worker.test_signal[0]
+            if enabled:
+                from nam.capture.mono_audio import MonoGuard
+                MonoGuard(self.device.currentData().host_api).require()
             level = self.capture_level.level()
             worker.set_test_signal(enabled, level)
             self.route_button.setText("Stop test" if enabled else "Test connection")
