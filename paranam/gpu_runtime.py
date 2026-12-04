@@ -24,6 +24,10 @@ class InstallCancelled(Exception):
     pass
 
 
+# Covers filesystem allocation overhead, small temporary files and probe output.
+SPACE_MARGIN = 256 * 1024**2
+
+
 def platform_key():
     return {"win32": "windows-x86_64", "linux": "linux-x86_64"}.get(sys.platform)
 
@@ -81,6 +85,8 @@ def load_manifest():
             "filename"
         ].endswith(".whl"):
             raise ValueError("Invalid GPU package name")
+        if "unpacked_size" in wheel and (type(wheel["unpacked_size"]) is not int or wheel["unpacked_size"] < 0):
+            raise ValueError("Invalid GPU package unpacked size")
     return manifest
 
 
@@ -126,32 +132,201 @@ def installed_runtime(manifest=None):
     required = {wheel["sha256"] for wheel in manifest["wheels"]}
     candidates = [target, *sorted(root.glob("*"))]
     for candidate in candidates:
-        if not re.fullmatch(r"[a-f0-9]{64}", candidate.name):
-            continue
-        if not candidate.resolve().is_relative_to(root):
-            continue
-        try:
-            marker = json.loads((candidate / "ready.json").read_text(encoding="utf-8"))
-            if (
-                marker.get("id") != candidate.name
-                or marker.get("torch") != manifest.get("torch")
-                or marker.get("cuda") != manifest.get("cuda")
-                or (marker.get("python") is not None and marker["python"] != manifest.get("python"))
-                or not (candidate / "site-packages" / "torch" / "__init__.py").is_file()
-            ):
-                continue
-            if candidate == target:
-                return candidate
-            installed = set(
-                json.loads(
-                    (candidate / "installed-wheels.json").read_text(encoding="utf-8")
-                )
-            )
-            if required and installed == required:
-                return candidate
-        except (OSError, ValueError, TypeError):
-            continue
+        if _compatible_runtime(candidate, manifest, root, target, required):
+            return candidate
     return None
+
+
+def _plain_directory(path, root):
+    return (
+        path.is_dir()
+        and not path.is_symlink()
+        and not getattr(path, "is_junction", lambda: False)()
+        and path.resolve().parent == root.resolve()
+    )
+
+
+def _compatible_runtime(candidate, manifest, root, target, required):
+    if not re.fullmatch(r"[a-f0-9]{64}", candidate.name) or not _plain_directory(candidate, root):
+        return False
+    try:
+        marker = json.loads((candidate / "ready.json").read_text(encoding="utf-8"))
+        if (
+            marker.get("id") != candidate.name
+            or marker.get("torch") != manifest.get("torch")
+            or marker.get("cuda") != manifest.get("cuda")
+            or (marker.get("python") is not None and marker["python"] != manifest.get("python"))
+            or not (candidate / "site-packages" / "torch" / "__init__.py").is_file()
+        ):
+            return False
+        if candidate == target:
+            return True
+        installed = set(json.loads((candidate / "installed-wheels.json").read_text(encoding="utf-8")))
+        return bool(required and installed == required)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _gpu_worker_running():
+    # A worker may survive the desktop window, especially during an update.
+    # Do not remove any managed engine while a GPU training worker is active.
+    import psutil
+
+    for process in psutil.process_iter(["cmdline"]):
+        try:
+            args = process.info.get("cmdline") or []
+            if "--train-worker" in args and "--gpu-runtime" in args:
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return False
+
+
+def _remove_runtime(path):
+    if os.name == "nt":
+        # Match the extended-length paths used by wheel extraction.
+        absolute = str(path.resolve())
+        if absolute.startswith("\\\\"):
+            path = Path("\\\\?\\UNC\\" + absolute[2:])
+        else:
+            path = Path("\\\\?\\" + absolute)
+    shutil.rmtree(path)
+
+
+def _cleanup_locked(manifest, root, progress, cancelled):
+    """Remove obsolete app-owned runtimes, not arbitrary directories or links."""
+    if cancelled():
+        raise InstallCancelled()
+    if _gpu_worker_running():
+        progress(0, 0, "Skipping old GPU cleanup while a training worker is running")
+        return
+    target = runtime_path(manifest)
+    required = {wheel["sha256"] for wheel in manifest["wheels"]}
+    current_stage = "install-" + manifest["id"]
+    for candidate in sorted(root.iterdir()):
+        if cancelled():
+            raise InstallCancelled()
+        if not _plain_directory(candidate, root):
+            continue
+        name = candidate.name
+        obsolete = False
+        if re.fullmatch(r"[a-f0-9]{64}", name):
+            # A ready marker identifies a directory managed by ParaNAM.
+            try:
+                marker = json.loads((candidate / "ready.json").read_text(encoding="utf-8"))
+                obsolete = (
+                    marker.get("id") == name
+                    and not _compatible_runtime(candidate, manifest, root, target, required)
+                )
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        elif re.fullmatch(r"install-[a-f0-9]{64}", name) and name != current_stage:
+            # Only staging directories with the installer's receipt or extracted files.
+            obsolete = (candidate / "installed-wheels.json").is_file() or (candidate / "site-packages").is_dir()
+        elif re.fullmatch(r"replaced-[a-f0-9]{32}", name):
+            try:
+                marker = json.loads((candidate / "ready.json").read_text(encoding="utf-8"))
+                obsolete = bool(re.fullmatch(r"[a-f0-9]{64}", str(marker.get("id", ""))))
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        if obsolete:
+            progress(0, 0, "Removing obsolete NVIDIA runtime")
+            try:
+                _remove_runtime(candidate)
+            except OSError:
+                # A locked runtime is left intact. The actual disk check below
+                # accounts for the bytes that were not reclaimed.
+                progress(0, 0, "An old NVIDIA runtime could not be removed (files may be in use)")
+    cache = root / "downloads"
+    if _plain_directory(cache, root):
+        for partial in cache.iterdir():
+            if cancelled():
+                raise InstallCancelled()
+            match = re.fullmatch(r"([a-f0-9]{64})\.partial", partial.name)
+            if match and match.group(1) not in required and partial.is_file() and not partial.is_symlink():
+                try:
+                    partial.unlink()
+                except OSError:
+                    pass
+
+
+def cleanup_obsolete(progress=lambda *args: None, cancelled=lambda: False):
+    """Also used by the installer fast path when a compatible runtime exists."""
+    from filelock import FileLock
+
+    manifest = load_manifest()
+    if not manifest:
+        return
+    root = runtime_root()
+    if not root.is_dir():
+        return
+    with FileLock(str(root / "install.lock"), timeout=0):
+        _cleanup_locked(manifest, root, progress, cancelled)
+
+
+def _cached_bytes(cache, wheel):
+    partial = cache / (wheel["sha256"] + ".partial")
+    size = int(wheel.get("size", 0))
+    if partial.is_file() and not partial.is_symlink():
+        present = partial.stat().st_size
+        if 0 <= present <= size:
+            return present
+    return 0
+
+
+def _peak_additional_space(wheels, cache):
+    """Peak additional bytes for sequential download/extract/delete.
+
+    Return None if a wheel has no verified central-directory size metadata.
+    In that case the installer checks each download and actual ZIP before
+    extraction rather than inventing a compression ratio.
+    """
+    retained = peak = 0
+    for wheel in wheels:
+        if "unpacked_size" not in wheel or not wheel.get("size"):
+            return None
+        compressed = int(wheel["size"])
+        cached = _cached_bytes(cache, wheel)
+        unpacked = int(wheel["unpacked_size"])
+        peak = max(peak, retained + compressed - cached + unpacked)
+        retained += unpacked - cached
+    return max(0, peak)
+
+
+def _require_space(root, extra, operation):
+    required = max(0, extra) + SPACE_MARGIN
+    free = shutil.disk_usage(root).free
+    if extra > 0 and free < required:
+        raise RuntimeError(
+            f"NVIDIA {operation} needs {required / 1024**3:.2f} GiB free "
+            f"({free / 1024**3:.2f} GiB available; "
+            f"free another {(required - free) / 1024**3:.2f} GiB)"
+        )
+
+
+def _zip_extra_bytes(archive_path, destination):
+    """Read the actual archive directory; count only growth of existing files."""
+    root = destination.resolve()
+    extra = 0
+    with zipfile.ZipFile(archive_path) as archive:
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            relative = PurePosixPath(member.filename)
+            if relative.is_absolute() or ".." in relative.parts or "\\" in member.orig_filename or ":" in member.filename:
+                raise ValueError("Unsafe path in downloaded GPU package")
+            parts = list(relative.parts)
+            if parts and parts[0].endswith(".data") and len(parts) > 2 and parts[1] in ("purelib", "platlib"):
+                parts = parts[2:]
+            target = root.joinpath(*parts).resolve()
+            if not target.is_relative_to(root) or stat.S_ISLNK(member.external_attr >> 16):
+                raise ValueError("Unsafe link in downloaded GPU package")
+            # A previous interrupted extraction may already occupy some bytes.
+            # Round up new allocations to typical filesystem blocks.
+            new = (member.file_size + 4095) // 4096 * 4096
+            old = (target.stat().st_size // 4096 * 4096) if target.is_file() else 0
+            extra += max(0, new - old)
+    return extra
 
 
 def ready(manifest=None):
@@ -329,6 +504,7 @@ def install(progress=lambda *args: None, cancelled=lambda: False):
     root = runtime_root()
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(str(root / "install.lock"), timeout=0):
+        _cleanup_locked(manifest, root, progress, cancelled)
         target = runtime_path(manifest)
         existing = installed_runtime(manifest)
         if existing is not None:
@@ -341,15 +517,18 @@ def install(progress=lambda *args: None, cancelled=lambda: False):
         cache.mkdir(exist_ok=True)
         stage = root / ("install-" + manifest["id"])
         stage.mkdir(exist_ok=True)
+        if not _plain_directory(cache, root) or not _plain_directory(stage, root):
+            raise ValueError("Unsafe NVIDIA setup directory")
         state = stage / "installed-wheels.json"
         installed = set(json.loads(state.read_text())) if state.exists() else set()
-        remaining = sum(
-            w.get("size", 0) for w in manifest["wheels"] if w["sha256"] not in installed
-        )
-        if remaining and shutil.disk_usage(root).free < remaining * 4:
-            raise RuntimeError(
-                f"Please free at least {remaining * 4 / 1024**3:.1f} GiB for GPU setup"
-            )
+        pending = [w for w in manifest["wheels"] if w["sha256"] not in installed]
+        # For a fresh staging directory, the manifest's central-directory
+        # sizes give the complete peak. On interrupted extraction, existing
+        # files are counted precisely by the per-wheel checks below.
+        if not (stage / "site-packages").exists():
+            peak = _peak_additional_space(pending, cache)
+            if peak is not None:
+                _require_space(root, peak, "setup")
         completed = 0
         try:
             for wheel in manifest["wheels"]:
@@ -358,8 +537,10 @@ def install(progress=lambda *args: None, cancelled=lambda: False):
                     continue
                 if cancelled():
                     raise InstallCancelled()
+                _require_space(root, max(0, int(wheel.get("size", 0)) - _cached_bytes(cache, wheel)), "download")
                 archive = _download(wheel, cache, progress, cancelled, completed, total)
                 progress(completed, total, f"Installing {wheel['name']}")
+                _require_space(root, _zip_extra_bytes(archive, stage / "site-packages"), "extraction")
                 _extract(archive, stage / "site-packages", cancelled)
                 installed.add(wheel["sha256"])
                 _write_json(state, sorted(installed))
@@ -377,7 +558,11 @@ def install(progress=lambda *args: None, cancelled=lambda: False):
                 },
             )
             if target.exists():
-                target.rename(root / ("replaced-" + uuid.uuid4().hex))
+                if not _plain_directory(target, root):
+                    raise ValueError("Unsafe NVIDIA runtime destination")
+                # The verified staging engine is ready; remove the obsolete
+                # target rather than accumulating another multi-GiB backup.
+                _remove_runtime(target)
             stage.rename(target)
             remember_choice()
             return result

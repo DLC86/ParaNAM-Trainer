@@ -243,3 +243,82 @@ def test_runtime_cannot_reuse_different_python_abi(tmp_path, monkeypatch):
     new = {**manifest, "python": "3.12"}
     new["id"] = gpu.manifest_id(new)
     assert gpu.installed_runtime(new) is None
+
+
+
+def test_cleanup_removes_old_abi_preserves_current_cache_and_unrelated_paths(tmp_path, monkeypatch):
+    old, old_path = installed_engine(tmp_path, monkeypatch)
+    current = {**old, "python": "3.12", "wheels": [{"name": "torch", "sha256": "c" * 64, "size": 100}]}
+    current["id"] = gpu.manifest_id(current)
+    root = gpu.runtime_root()
+    cache = root / "downloads"
+    cache.mkdir()
+    obsolete_download = cache / ("b" * 64 + ".partial")
+    obsolete_download.write_bytes(b"old")
+    current_download = cache / ("c" * 64 + ".partial")
+    current_download.write_bytes(b"current")
+    current_stage = root / ("install-" + current["id"])
+    current_stage.mkdir()
+    obsolete_stage = root / ("install-" + old["id"])
+    obsolete_stage.mkdir()
+    (obsolete_stage / "installed-wheels.json").write_text("[]")
+    unrelated = root / ("d" * 64)
+    unrelated.mkdir()
+    (unrelated / "notes.txt").write_text("keep")
+    monkeypatch.setattr(gpu, "load_manifest", lambda: current)
+    monkeypatch.setattr(gpu, "_gpu_worker_running", lambda: False)
+    gpu.cleanup_obsolete()
+    assert not old_path.exists()
+    assert not obsolete_download.exists()
+    assert not obsolete_stage.exists()
+    assert current_download.read_bytes() == b"current"
+    assert current_stage.is_dir()
+    assert (unrelated / "notes.txt").read_text() == "keep"
+
+
+def test_cleanup_preserves_compatible_legacy_runtime_and_active_worker(tmp_path, monkeypatch):
+    old, old_path = installed_engine(tmp_path, monkeypatch)
+    current = {**old, "wheels": [{**old["wheels"][0], "size": 101, "unpacked_size": 500}]}
+    current["id"] = gpu.manifest_id(current)
+    monkeypatch.setattr(gpu, "load_manifest", lambda: current)
+    monkeypatch.setattr(gpu, "_gpu_worker_running", lambda: False)
+    gpu.cleanup_obsolete()
+    assert old_path.is_dir()
+    current["wheels"] = [{**old["wheels"][0], "sha256": "c" * 64}]
+    current["id"] = gpu.manifest_id(current)
+    monkeypatch.setattr(gpu, "_gpu_worker_running", lambda: True)
+    gpu.cleanup_obsolete()
+    assert old_path.is_dir()
+
+
+def test_peak_space_accounts_for_sequential_archives_and_cached_bytes(tmp_path):
+    wheels = [
+        {"sha256": "a" * 64, "size": 100, "unpacked_size": 220},
+        {"sha256": "b" * 64, "size": 80, "unpacked_size": 140},
+    ]
+    (tmp_path / ("a" * 64 + ".partial")).write_bytes(b"x" * 60)
+    (tmp_path / ("b" * 64 + ".partial")).write_bytes(b"x" * 20)
+    # First peak 40 + 220 = 260; after deleting first archive,
+    # net 220 - 60 = 160. Second peak 160 + 60 + 140 = 360.
+    assert gpu._peak_additional_space(wheels, tmp_path) == 360
+    assert gpu._peak_additional_space([{"size": 100}], tmp_path) is None
+
+
+def test_extraction_counts_actual_growth_and_not_entire_download(tmp_path):
+    archive = tmp_path / "engine.whl"
+    stage = tmp_path / "stage"
+    (stage / "torch").mkdir(parents=True)
+    (stage / "torch" / "already.bin").write_bytes(b"x" * 8192)
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("torch/already.bin", b"x" * 8192)
+        z.writestr("torch/new.bin", b"x" * 9000)
+    assert gpu._zip_extra_bytes(archive, stage) == 12288
+
+
+def test_space_guard_reports_only_additional_missing_space(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(gpu, "SPACE_MARGIN", 100)
+    monkeypatch.setattr(gpu.shutil, "disk_usage", lambda _: SimpleNamespace(free=500))
+    gpu._require_space(tmp_path, 400, "extraction")
+    with pytest.raises(RuntimeError, match="free another"):
+        gpu._require_space(tmp_path, 401, "extraction")

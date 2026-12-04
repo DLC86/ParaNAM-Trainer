@@ -44,6 +44,7 @@ def configure(selected, cancel_path=None):
         # A compatible component was verified on installation. Updates can reuse
         # it immediately; do not boot PyTorch/CUDA just to repeat the same check.
         if gpu_runtime.ready():
+            gpu_runtime.cleanup_obsolete(progress)
             gpu_runtime.remember_choice()
             progress(1, 1, "Installed NVIDIA support is compatible and has been reused")
             return 0

@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/release-v092-draft.yml
       - nam/capture/_asio_stream.py
+      - paranam/gpu_runtime.py
+      - packaging/make_gpu_manifest.py
   workflow_dispatch:
 permissions:
   contents: read

@@ -9,6 +9,7 @@ def test_installer_reuses_compatible_support_without_loading_engine(
 ):
     calls = []
     monkeypatch.setattr(gpu_runtime, "ready", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "cleanup_obsolete", lambda *a: None)
     monkeypatch.setattr(gpu_runtime, "remember_choice", lambda: calls.append("choice"))
     monkeypatch.setattr(
         gpu_runtime, "install", lambda *a: pytest.fail("Must reuse, not reinstall")

@@ -1,20 +1,75 @@
 """Resolve official wheels at build time; no pip or resolver is needed by users."""
 
-import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import urllib.parse
 import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+class _RemoteWheel(io.RawIOBase):
+    """Seekable view of an HTTPS wheel; fetch only ZIP directory ranges."""
+
+    def __init__(self, url, size, opener):
+        self.url = url
+        self.size = size
+        self.offset = 0
+        self.opener = opener
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.offset
+
+    def seek(self, offset, whence=0):
+        if whence == 1:
+            offset += self.offset
+        elif whence == 2:
+            offset += self.size
+        elif whence != 0:
+            raise ValueError("Invalid seek")
+        if offset < 0:
+            raise OSError("Negative seek")
+        self.offset = offset
+        return offset
+
+    def read(self, size=-1):
+        size = min(self.size - self.offset, size if size >= 0 else self.size)
+        if size <= 0:
+            return b""
+        end = self.offset + size - 1
+        request = urllib.request.Request(self.url, headers={
+            "Range": f"bytes={self.offset}-{end}",
+            "Accept-Encoding": "identity",
+        })
+        with self.opener(request) as response:
+            if response.status != 206 or response.headers.get("Content-Range", "") != f"bytes {self.offset}-{end}/{self.size}":
+                raise OSError("Wheel server did not honor ZIP range request")
+            data = response.read(size + 1)
+        if len(data) != size:
+            raise OSError("Truncated ZIP directory response")
+        self.offset += size
+        return data
+
+
+def unpacked_size(url, compressed_size, opener):
+    with _RemoteWheel(url, compressed_size, opener) as source, zipfile.ZipFile(source) as archive:
+        return sum((item.file_size + 4095) // 4096 * 4096 for item in archive.infolist() if not item.is_dir())
 
 
 def main():
     if sys.platform not in ("win32", "linux"):
         return
-    from paranam.gpu_runtime import platform_key, validate_url, manifest_id
+    from paranam.gpu_runtime import platform_key, validate_url, manifest_id, _open
 
     reports = {}
     build = ROOT / "build"
@@ -59,16 +114,23 @@ def main():
             urllib.request.Request(url, method="HEAD"), timeout=60
         ) as response:
             size = int(response.headers.get("Content-Length", "0"))
-        wheels.append(
-            dict(
-                name=name,
-                version=item["metadata"]["version"],
-                url=url,
-                filename=filename,
-                sha256=digest,
-                size=size,
-            )
+        wheel = dict(
+            name=name,
+            version=item["metadata"]["version"],
+            url=url,
+            filename=filename,
+            sha256=digest,
+            size=size,
         )
+        if size:
+            try:
+                wheel["unpacked_size"] = unpacked_size(url, size, _open)
+                print(f"{name}: {size:,} compressed bytes; {wheel['unpacked_size']:,} allocated bytes (ZIP directory)")
+            except (OSError, ValueError, zipfile.BadZipFile) as error:
+                # Some CDN edges reject Range. The local installer will read
+                # the exact directory after downloading the verified wheel.
+                print(f"{name}: ZIP directory range unavailable ({type(error).__name__}); check at install time")
+        wheels.append(wheel)
     manifest = dict(
         schema=1,
         platform=platform_key(),

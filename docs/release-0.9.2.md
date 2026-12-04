@@ -1,5 +1,10 @@
 # ParaNAM Trainer 0.9.2
 
+## NVIDIA installation and upgrades
+
+- Automatically remove obsolete managed NVIDIA runtimes and stale downloads when installing or reusing the GPU component. Compatible engines and current resumable downloads are preserved; cleanup is skipped while a GPU training worker is running.
+- Replace the fixed four-times-download free-space requirement with the peak of sequential download/extraction, accounting for cached bytes, actual ZIP directory sizes and a 256 MiB safety margin. Verify the actual archive before extracting; interrupted extraction counts existing file allocations.
+
 ## Integrated cloud clients and Python 3.12
 
 - Desktop installers now use CPython 3.12 on Windows, Linux, Apple Silicon and Intel macOS. NVIDIA wheel manifests are regenerated for the new ABI; previously downloaded Python 3.11 GPU engines are not reused.
