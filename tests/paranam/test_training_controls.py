@@ -125,7 +125,13 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
     assert window.batch_size.value() == 16
-    assert workspace.training_options() == training_preset("HyperA2")
+    preset_options = workspace.training_options()
+    assert preset_options == training_preset("HyperA2")
+    window.batch_size.setValue(8)
+    window.advanced_fields["learning_rate"].setValue(0.01)
+    window.reset_advanced_options()
+    assert window.batch_size.value() == 16
+    assert workspace.training_options() == preset_options
 
 
 def test_043_resume_keeps_saved_recipe_when_controls_are_default(workspace):

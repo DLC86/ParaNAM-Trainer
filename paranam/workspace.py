@@ -66,13 +66,7 @@ def new_project_training_defaults(kind):
         return DEFAULTS["static_batch_size"], {"cudnn_benchmark": False, "ny": 8192}
     from .recipes import preset_batch_size, training_preset
 
-    return preset_batch_size("HyperA2"), dict(
-        training_preset("HyperA2"),
-        waveform_loss="dual_file_esr",
-        dual_pre_emphasis=0.0,
-        dual_floor_db=40.0,
-        weight_decay=0.0,
-    )
+    return preset_batch_size("HyperA2"), training_preset("HyperA2")
 
 
 def read_json(path: Path, default=None, *, tolerate_corrupt=False):

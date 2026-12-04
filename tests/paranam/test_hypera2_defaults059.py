@@ -31,10 +31,11 @@ def requested_settings():
         "gradient_clipping": True,
         "rms_loss_normalization": True,
         "rms_loss_normalization_exponent": 2.0,
-        "waveform_loss": "mse",
-        "dual_pre_emphasis": 0.85,
+        "waveform_loss": "dual_file_esr",
+        "dual_pre_emphasis": 0.0,
         "dual_raw_weight": 1.0,
-        "dual_floor_db": 30.0,
+        "dual_floor_db": 40.0,
+        "weight_decay": 0.0,
         "rms_level_weight": 0.01,
         "rms_level_min_rms_dbfs": -58.0,
         "segment_esr_min_rms_dbfs": -58.0,
@@ -48,13 +49,7 @@ def test_hypera2_preset_uses_current_defaults():
 
 def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_path):
     workspace = Workspace.create(tmp_path / "New rig", "New rig")
-    expected = dict(
-        requested_settings(),
-        waveform_loss="dual_file_esr",
-        dual_pre_emphasis=0.0,
-        dual_floor_db=40.0,
-        weight_decay=0.0,
-    )
+    expected = requested_settings()
     assert Workspace(workspace.directory).training_options() == expected
     assert workspace.preferences["epochs"] == 100
     assert workspace.training_batch_size() == 16
@@ -115,7 +110,7 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
     assert spec["model"]["optimizer"] == {
         "class": "Adam",
         "lr": 0.004,
-        "weight_decay": 3.17e-7,
+        "weight_decay": 0.0,
     }
     assert spec["model"]["hypernet_lr_scale"] == 0.25
     assert spec["model"]["loss"]["training_recipe"] == "a2"
