@@ -1,7 +1,7 @@
 name: ParaNAM tests
 on:
   push:
-    branches: [main]
+    branches: [main, release/0.9.2-cloud]
     # Pure packaging/installer workflow fixes do not change application
     # behavior. Do not repeat the full ~816-test suite for those commits.
     paths-ignore:
@@ -9,6 +9,7 @@ on:
       - '.github/workflows/prepare-v077-draft.yml'
       - 'packaging/pytest_windows_runner.py'
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

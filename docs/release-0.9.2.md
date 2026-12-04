@@ -1,5 +1,12 @@
 # ParaNAM Trainer 0.9.2
 
+## Remote training and queue devices
+
+- The Device column identifies CPU, GPU, Fast CPU, Kaggle, and Colab jobs.
+- A private Kaggle GPU job can run in parallel with a local job. ParaNAM uses your authenticated Kaggle CLI to submit the captures, check the notebook and import completed models.
+- Colab creates a notebook and input ZIP for you to run in a Google account. Import the downloaded output ZIP from the queue row.
+- HyperWaveNet A2 now applies the same recipe as Reset to default. The two learning-rate decay controls have independent speed factors, displayed as exponents when active.
+
 ## Fast CPU (Mike Oliphant)
 
 - Added a training device for static A2, HyperA2, and FiLMA2 Linear and Neural. The training worker uses Mike Oliphant's A2 forward and backward kernels, with independent conditioning and Adam updates outside PyTorch.
