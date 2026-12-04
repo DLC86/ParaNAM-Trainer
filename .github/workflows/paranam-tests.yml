@@ -28,6 +28,8 @@ jobs:
       - run: python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
       # Use the same Qt runtime as the native installers.
       - run: python -m pip install 'PySide6==6.8.3' -e '.[test,cloud]'
+      - name: Verify cloud client imports before full test suite
+        run: python -c "from paranam.cloud_accounts import verify_cloud_clients; verify_cloud_clients()"
       - name: Use verified Eigen GitHub mirror instead of overloaded GitLab
         run: git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
       - name: Validate switch schema and parametric model exports

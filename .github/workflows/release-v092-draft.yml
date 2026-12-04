@@ -146,6 +146,8 @@ jobs:
         run: python -m pip install --no-cache-dir "torch==${{ matrix.torch }}" --index-url "${{ matrix.index }}"
       - name: Install application and build dependencies
         run: python -m pip install --no-cache-dir -c packaging/constraints-${{ matrix.os }}.txt "${{ matrix.numpy }}" "pytorch-lightning==2.6.1" "PySide6==6.8.3" "pyinstaller>=6.13,<7" pytest pytest-mock Pillow -e ".[cloud]"
+      - name: Verify cloud client imports before native build
+        run: python -c "from paranam.cloud_accounts import verify_cloud_clients; verify_cloud_clients()"
       - name: Use verified Eigen mirror
         shell: bash
         run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen

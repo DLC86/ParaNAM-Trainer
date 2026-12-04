@@ -39,6 +39,8 @@ dependencies = [
 cloud = [
     "google-colab-cli==0.8.0; python_version >= '3.12'",
     "kaggle==2.2.5; python_version >= '3.11'",
+    # Kaggle generated API models import six, but its wheel omits the requirement.
+    "six>=1.16,<2",
 ]
 # Optional features
 transformers-compat = [

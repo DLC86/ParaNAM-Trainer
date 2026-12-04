@@ -25,7 +25,10 @@ def verify_cloud_clients():
     from jupyter_kernel_client import JupyterSubprotocol
     from kaggle.api.kaggle_api_extended import KaggleApi
     import keyring
+    import six
+    from kaggle.cli import main as kaggle_main
 
+    assert callable(kaggle_main)
     assert version("google-colab-cli") == "0.8.0"
     assert version("kaggle") == "2.2.5"
     assert hasattr(JupyterSubprotocol, "DEFAULT")
