@@ -68,6 +68,11 @@ class Kernel:
         return result
 
 
+def has_native_mrstft():
+    """False for a library built before the native MRSTFT was added."""
+    return hasattr(ctypes.CDLL(str(library_path().resolve())), "mrstft_create")
+
+
 class Spectral:
     """One window's native MRSTFT state; see mrstft_* in engine.cpp."""
     RESOLUTIONS = 3

@@ -402,3 +402,23 @@ def test_native_export_uses_exact_shared_float32_compaction_and_metadata(monkeyp
         assert after["model"]["metadata"]["training"]["mrstft_weight"] == .0005
         np.testing.assert_array_equal(np.asarray(after["model"]["weights"], np.float32),
                                       np.asarray(original["config"]["submodels"][index]["model"]["weights"], np.float32))
+
+
+def test_mrstft_switch_and_old_library_fallback(monkeypatch, capsys):
+    from types import SimpleNamespace
+    import paranam.fast_cpu_training as training
+    audio = SimpleNamespace(spectral=[], frames=8192)
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "numpy")
+    assert training.Audio.spectral_states(audio, 4) is None
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "fft")
+    with pytest.raises(ValueError):
+        training.Audio.spectral_states(audio, 4)
+    # A library built before mrstft_* existed falls back to NumPy, warning once.
+    monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT")
+    monkeypatch.setattr(training, "has_native_mrstft", lambda: False)
+    assert training.Audio.spectral_states(audio, 4) is None
+    assert training.Audio.spectral_states(audio, 4) is None
+    assert capsys.readouterr().out.count("predates the native MRSTFT") == 1
+    if library_path().exists():
+        monkeypatch.setattr(training, "has_native_mrstft", lambda: True)
+        assert len(training.Audio.spectral_states(audio, 4)) == 4

@@ -12,7 +12,7 @@ from filelock import FileLock
 import numpy as np
 import soundfile as sf
 
-from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel, Spectral
+from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel, Spectral, has_native_mrstft
 from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
 from .model_names import model_basename
@@ -186,6 +186,12 @@ class Audio:
         if choice not in ("native", "numpy"):
             raise ValueError("PARANAM_FAST_CPU_MRSTFT must be native or numpy")
         if choice == "numpy":
+            return None
+        if not self.spectral and not has_native_mrstft():
+            if not getattr(self, "warned_mrstft", False):
+                print("WARNING: the Fast CPU library predates the native MRSTFT; using NumPy. "
+                      "Rebuild it with packaging/build_fast_cpu.py.", flush=True)
+                self.warned_mrstft = True
             return None
         while len(self.spectral) < count:
             self.spectral.append(Spectral(self.frames))
