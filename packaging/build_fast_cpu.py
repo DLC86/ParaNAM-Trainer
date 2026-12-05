@@ -58,7 +58,10 @@ def msvc_environment():
     vcvars = Path(install[0]) / "VC/Auxiliary/Build/vcvars64.bat"
     output = subprocess.run(f'"{vcvars}" >nul && set', shell=True, capture_output=True,
                             text=True, check=True).stdout
-    env = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    # cmd prints "Path"; upper-case every name so PATH below extends it rather
+    # than adding a second, CMake-only PATH that hides the SDK's rc.exe.
+    env = {name.upper(): value for name, value in
+           (line.split("=", 1) for line in output.splitlines() if "=" in line)}
     # Visual Studio ships CMake and Ninja; prefer them when none is on PATH.
     ide = Path(install[0]) / "Common7/IDE/CommonExtensions/Microsoft/CMake"
     env["PATH"] = os.pathsep.join([env.get("PATH", ""), str(ide / "CMake/bin"), str(ide / "Ninja")])
