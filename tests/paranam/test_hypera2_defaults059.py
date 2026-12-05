@@ -16,6 +16,9 @@ def requested_settings():
     )
     return {
         **saved,
+        "fast_cpu_mrstft": "native-audiofft",
+        "fast_cpu_threads": 0,
+        "fast_cpu_profile": False,
         "hypernetwork_recipe": "HyperA2",
         "checkpoint_method": "validation",
         "checkpoint_alpha": 0.75,
@@ -79,7 +82,10 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
         key: value for key, value in legacy.items() if key != "waveform_loss"
     }
     workspace.save()
-    assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1))
+    assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
+        legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
+        fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False,
+    ))
     workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2
     workspace.save()
     assert Workspace(workspace.directory).training_options()["hypernetwork_rank"] == 2

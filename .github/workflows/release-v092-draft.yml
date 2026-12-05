@@ -29,6 +29,8 @@ on:
       - paranam/recipes.py
       - tests/paranam/test_rate_controls.py
       - tests/paranam/test_settings_polish.py
+      - tests/paranam/test_hypera2_defaults059.py
+      - paranam/fast_cpu_options.py
       - paranam/static_training.py
       - paranam/queue_controller.py
       - paranam/training_log.py
