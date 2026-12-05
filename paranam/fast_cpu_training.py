@@ -285,7 +285,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
 
 def effective_native_options(options, batch, deterministic):
     """Freeze GUI settings per job; explicit developer env overrides remain supported."""
-    from .recipes import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
+    from .fast_cpu_options import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
 
     backend = os.environ.get("PARANAM_FAST_CPU_MRSTFT", options.get("fast_cpu_mrstft", FAST_CPU_DEFAULTS["fast_cpu_mrstft"])).lower()
     if backend not in FAST_CPU_MRSTFT_CHOICES:

@@ -1,6 +1,6 @@
 """Build the optional Mike Oliphant A2 component from pinned source."""
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -75,7 +75,7 @@ def windows_toolchain():
         raise ValueError(f"{CLANG_CL_ENV} must be clang-cl or msvc")
     found = None if choice == "msvc" else find_clang_cl()
     if found and found[1] >= MIN_CLANG_CL:
-        path, version = Path(found[0]).as_posix(), found[1]  # CMake rejects backslashes here
+        path, version = PureWindowsPath(found[0]).as_posix(), found[1]  # CMake rejects backslashes here
         print(f"Fast CPU: building with clang-cl {version} ({path})", flush=True)
         return (["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                  f"-DCMAKE_C_COMPILER={path}", f"-DCMAKE_CXX_COMPILER={path}"],

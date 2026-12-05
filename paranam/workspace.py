@@ -1208,7 +1208,7 @@ class Workspace:
 
     def training_options(self, kind=None):
         kind = kind or self.preferences["capture_type"]
-        from .recipes import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
+        from .fast_cpu_options import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
 
         defaults = dict(
             **FAST_CPU_DEFAULTS,
@@ -1375,7 +1375,7 @@ class Workspace:
         data["settings"]["batch_size"] = self.training_batch_size()
         if include_advanced:
             options = self.training_options()
-            from .recipes import FAST_CPU_DEFAULTS
+            from .fast_cpu_options import FAST_CPU_DEFAULTS
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.
             for key, default in FAST_CPU_DEFAULTS.items():

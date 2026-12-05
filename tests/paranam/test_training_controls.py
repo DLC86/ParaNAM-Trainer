@@ -573,19 +573,20 @@ def test_fast_cpu_uses_same_advanced_panel_as_pytorch(window, workspace, kind):
 
 
 def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace, monkeypatch):
-    from paranam import fast_cpu_model
-    from paranam.recipes import FAST_CPU_DEFAULTS
+    from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
     window._attach(workspace)
+    window.advanced_toggle.setChecked(True)
     fields = window.advanced_fields
     engine = window.accelerator
     index = engine.findData("fast_cpu")
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
+    form = window.advanced_panel.layout()
     for key in FAST_CPU_DEFAULTS:
-        assert fields[key].isHidden()
+        assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
     for key in FAST_CPU_DEFAULTS:
-        assert not fields[key].isHidden()
+        assert form.isRowVisible(fields[key])
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
