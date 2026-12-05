@@ -254,6 +254,51 @@ def stage_paranam(bundle, work):
     print("ParaNAM training package verified; starting Python " + sys.version.split()[0], flush=True)
     return source
 
+def check_cuda_runtime(environment, source):
+    # Probe in the same interpreter and environment as the training worker.
+    # This also diagnoses retries that reuse an older uploaded source tree.
+    probe = """
+import os
+import shutil
+import subprocess
+import torch
+
+print("Cloud GPU diagnostic: PyTorch=" + str(torch.__version__)
+      + ", compiled CUDA=" + str(torch.version.cuda)
+      + ", CUDA_VISIBLE_DEVICES=" + repr(os.environ.get("CUDA_VISIBLE_DEVICES")), flush=True)
+smi = shutil.which("nvidia-smi")
+if smi:
+    try:
+        result = subprocess.run([smi, "-L"], capture_output=True, text=True, timeout=15)
+        print("nvidia-smi (exit " + str(result.returncode) + "): "
+              + (result.stdout + result.stderr).strip(), flush=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print("nvidia-smi failed: " + str(error), flush=True)
+else:
+    print("nvidia-smi not found", flush=True)
+
+available = torch.cuda.is_available()
+print("CUDA available=" + str(available) + ", device count="
+      + str(torch.cuda.device_count()), flush=True)
+if torch.version.cuda is None:
+    raise RuntimeError("The cloud image contains a CPU-only PyTorch build. Select a GPU runtime with a CUDA-enabled image.")
+if not available:
+    try:
+        torch.cuda.init()
+    except Exception as error:
+        raise RuntimeError("CUDA initialization failed: " + str(error)) from error
+    raise RuntimeError("No CUDA GPU is available after requesting a GPU runtime.")
+for index in range(torch.cuda.device_count()):
+    print("CUDA device " + str(index) + ": " + torch.cuda.get_device_name(index), flush=True)
+# Verify a real CUDA operation, not just device enumeration.
+x = torch.ones(8, device="cuda:0", requires_grad=True)
+x.square().sum().backward()
+torch.cuda.synchronize(0)
+print("CUDA forward/backward probe passed", flush=True)
+"""
+    subprocess.run([sys.executable, "-c", probe], cwd=str(source), env=environment, check=True)
+
+
 def run_paranam(bundle, work):
     source = stage_paranam(bundle, work)
     # Training consumes existing WAVs, not audio devices. The capture backend
@@ -277,6 +322,7 @@ def run_paranam(bundle, work):
                 + ". Check the notebook Internet setting and PyPI connectivity, then retry."
             ) from error
     environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
+    check_cuda_runtime(environment, source)
     subprocess.run([sys.executable, "-m", "paranam.remote_worker", str(work.resolve())],
                    cwd=str(source), env=environment, check=True)
 '''
@@ -680,7 +726,9 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                 metadata = {
                     "id": reference, "code_file": "train.py", "title": title, "language": "python",
                     "kernel_type": "script", "is_private": True, "enable_internet": True,
-                    "enable_gpu": True, "dataset_sources": [dataset_reference],
+                    "enable_gpu": True, "enable_tpu": False,
+                    "machine_shape": "NvidiaTeslaT4", "docker_image_pinning_type": "latest",
+                    "dataset_sources": [dataset_reference],
                 }
                 if state.get("retry_kernel_id"):
                     metadata.update(id_no=state["retry_kernel_id"],

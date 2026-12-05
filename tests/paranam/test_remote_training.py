@@ -137,6 +137,10 @@ def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, t
             folder = Path(args[3])
             metadata = remote._read(folder / "kernel-metadata.json")
             assert metadata["is_private"] is True
+            assert metadata["enable_gpu"] is True and metadata["enable_tpu"] is False
+            assert metadata["machine_shape"] == "NvidiaTeslaT4"
+            assert metadata["docker_image_pinning_type"] == "latest"
+            assert "docker_image" not in metadata
             assert metadata["dataset_sources"][0].startswith("test-user/paranam-")
             assert metadata["id"] != metadata["dataset_sources"][0]
             compile((folder / "train.py").read_text(encoding="utf-8"), "<kaggle>", "exec")
@@ -449,8 +453,12 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
     )
     if missing is None:
         namespace["run_paranam"](tmp_path / "bundle", tmp_path)
-        assert len(calls) == 1
-        assert calls[0][1:3] == ["-m", "paranam.remote_worker"]
+        assert len(calls) == 2
+        assert calls[0][1] == "-c"
+        assert "torch.cuda.is_available()" in calls[0][2]
+        assert "nvidia-smi" in calls[0][2]
+        compile(calls[0][2], "<cuda-probe>", "exec")
+        assert calls[1][1:3] == ["-m", "paranam.remote_worker"]
     else:
         with pytest.raises(RuntimeError, match="required training dependencies: wavio.*PyPI"):
             namespace["run_paranam"](tmp_path / "bundle", tmp_path)
@@ -459,6 +467,26 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
         assert calls[0][-1] == "wavio>=0.0.5"
     assert "sounddevice" not in checked
     assert all("sounddevice" not in command for command in calls)
+
+
+def test_cuda_probe_failure_prevents_cloud_training(tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+
+    namespace = {}
+    exec(compile(remote.BOOTSTRAP, "<cloud-bootstrap>", "exec"), namespace)
+    namespace["stage_paranam"] = lambda bundle, work: tmp_path
+    namespace["importlib"] = SimpleNamespace(util=SimpleNamespace(find_spec=lambda name: object()))
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        raise subprocess.CalledProcessError(1, command)
+
+    namespace["subprocess"] = SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError)
+    with pytest.raises(subprocess.CalledProcessError):
+        namespace["run_paranam"](tmp_path / "bundle", tmp_path)
+    assert len(calls) == 1 and calls[0][1] == "-c"
 
 
 @pytest.mark.parametrize("layout", ["legacy_zip", "flat_zip", "flat_mount", "legacy_mount", "legacy_nested_mount"])
@@ -530,6 +558,9 @@ def test_kaggle_failed_legacy_run_retry_updates_dataset_and_notebook(workspace, 
         if args[:2] == ("kernels", "push"):
             meta = remote._read(Path(args[3]) / "kernel-metadata.json")
             assert meta["id"] == kernel and meta["id_no"] == 42
+            assert meta["machine_shape"] == "NvidiaTeslaT4" and meta["enable_gpu"] is True
+            assert meta["docker_image_pinning_type"] == "latest"
+            assert "docker_image" not in meta
             assert meta["dataset_sources"] == [dataset]
             return "Kernel version 2 successfully pushed."
         if args[:2] == ("kernels", "logs"):
