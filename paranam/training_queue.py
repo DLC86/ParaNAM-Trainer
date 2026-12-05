@@ -969,8 +969,7 @@ class TrainingQueue:
 
             for path in (job / "spec.json", job / "progress.json"):
                 require_resolved(path)
-            if entry.get("device") == "colab_auto":
-                atomic_write_json(job / "command.json", {})
+            atomic_write_json(job / "command.json", {})
             progress = training.job_progress(job)
             progress.update(status="queued", message="Waiting to reconnect to remote training")
             atomic_write_json(job / "progress.json", progress)

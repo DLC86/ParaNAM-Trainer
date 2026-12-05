@@ -9,7 +9,9 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
+import zipfile
 import time
 import uuid
 
@@ -26,6 +28,10 @@ class _StopRequested(Exception):
     pass
 
 
+class _PauseRequested(Exception):
+    pass
+
+
 def _stop_requested(job):
     try:
         return _read(job / "command.json").get("action") == "stop"
@@ -33,9 +39,18 @@ def _stop_requested(job):
         return False
 
 
+def _pause_requested(job):
+    try:
+        return _read(job / "command.json").get("action") == "pause"
+    except (OSError, ValueError):
+        return False
+
+
 def _check_stop(job):
     if _stop_requested(job):
         raise _StopRequested()
+    if _pause_requested(job):
+        raise _PauseRequested()
 
 
 def _execute(runtime, code):
@@ -164,6 +179,105 @@ if not marker.exists():
 '''
 
 
+CHECKPOINT = "colab-checkpoint.zip"
+
+
+def _checkpoint_member(name):
+    parts = name.split("/")
+    if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
+        return False
+    return (name == "progress.json" or
+            re.fullmatch(r"resume-\d+\.(?:ckpt|json)", name) is not None or
+            (len(parts) > 1 and (re.fullmatch(r"member-\d+", parts[0]) is not None
+                                 or parts[0] == "models")))
+
+
+def _checkpoint_entries(archive, identifier):
+    names = archive.namelist()
+    if (len(set(names)) != len(names) or "instance-id.txt" not in names
+            or archive.getinfo("instance-id.txt").file_size > 128
+            or archive.read("instance-id.txt").decode() != identifier
+            or "progress.json" not in names
+            or not any(re.fullmatch(r"resume-\d+\.ckpt", name) for name in names)
+            or any(not _checkpoint_member(name) for name in names if name != "instance-id.txt")):
+        raise ColabJobError("Colab checkpoint is incomplete or belongs to a different training instance.")
+    if archive.getinfo("progress.json").file_size > 64 * 1024**2:
+        raise ColabJobError("Colab checkpoint progress is oversized.")
+    progress = json.loads(archive.read("progress.json"))
+    if progress.get("status") != "paused":
+        raise ColabJobError("Colab checkpoint was not saved at a paused training boundary.")
+    return [name for name in names if name != "instance-id.txt"]
+
+
+def _resume_bundle(bundle, checkpoint, target, identifier):
+    # Checkpoints are opaque on the desktop: never torch.load remote pickle data.
+    # Preserve the frozen source and captures and overlay only training artifacts.
+    with zipfile.ZipFile(checkpoint) as saved:
+        names = _checkpoint_entries(saved, identifier)
+        shutil.copyfile(bundle, target)
+        try:
+            with zipfile.ZipFile(target, "a", zipfile.ZIP_DEFLATED) as merged:
+                if set(names) & set(merged.namelist()):
+                    raise ColabJobError("Colab resume archive would overwrite frozen training files.")
+                for name in names:
+                    with saved.open(name) as src, merged.open(name, "w", force_zip64=True) as dst:
+                        shutil.copyfileobj(src, dst, length=1024**2)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return target
+
+
+def _pause_command_code(directory):
+    return f"""from pathlib import Path
+p = Path({directory!r}) / "work" / "command.json"
+p.parent.mkdir(parents=True, exist_ok=True)
+tmp = p.with_suffix(".pause.tmp")
+tmp.write_text('{{"action":"pause"}}')
+tmp.replace(p)
+"""
+
+
+def _checkpoint_code(directory):
+    # Execute only after the training process has exited. The same absolute
+    # work path is used on every replacement Colab runtime.
+    return f"""from pathlib import Path
+import json, zipfile
+root = Path({directory!r})
+work = root / "work"
+progress = json.loads((work / "progress.json").read_text())
+assert progress["status"] == "paused"
+assert list(work.glob("resume-*.ckpt")), "No durable checkpoint was saved"
+target = root / {CHECKPOINT!r}
+temporary = target.with_suffix(".tmp")
+with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as z:
+    paths = [work / "instance-id.txt", work / "progress.json"]
+    paths += list(work.glob("resume-*.ckpt")) + list(work.glob("resume-*.json"))
+    for folder in list(work.glob("member-*")) + [work / "models"]:
+        if folder.is_dir():
+            paths += [p for p in folder.rglob("*") if p.is_file() and not p.is_symlink()]
+    for path in paths:
+        z.write(path, path.relative_to(work).as_posix())
+temporary.replace(target)
+"""
+
+
+def _download_checkpoint(runtime, contents, prefix, directory, remote, identifier):
+    _execute(runtime, _checkpoint_code(directory))
+    target = remote / CHECKPOINT
+    partial = target.with_suffix(".partial")
+    try:
+        contents.download(prefix + "/" + CHECKPOINT, str(partial))
+        with zipfile.ZipFile(partial) as saved:
+            _checkpoint_entries(saved, identifier)
+            if saved.testzip() is not None:
+                raise ColabJobError("Colab checkpoint transfer is corrupt.")
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+    return target
+
+
 def _new_client():
     from colab_cli.client import Client, Prod
     from .cloud_accounts import google_session
@@ -227,7 +341,12 @@ def run_colab(job):
             release()
             import_result(job, result)
             return
-        _check_stop(job)
+        if _stop_requested(job):
+            raise _StopRequested()
+        if _pause_requested(job) and (not state.get("endpoint") or state.get("released")):
+            raise _PauseRequested()
+        if state.get("pause_downloaded") and not state.get("released"):
+            release()
         if state.get("released"):
             state = {}
             prefix = None
@@ -257,7 +376,8 @@ def run_colab(job):
             proxy = assignment.runtime_proxy_info
             connection = SessionState(name=identifier, endpoint=assignment.endpoint,
                                       url=proxy.url, token=proxy.token, token_expires_at=proxy.expires_at())
-        _check_stop(job)
+        if _stop_requested(job):
+            raise _StopRequested()
         _progress(job, status="running", message="Connecting to Colab kernel and file API")
         contents = ContentsClient(connection)
         if not prefix:
@@ -272,6 +392,7 @@ def run_colab(job):
             if not prefix:
                 raise ColabJobError("Colab runtime allocated, but the file API cannot locate its working directory.")
         if not _get_json(contents, prefix + "/launched.json"):
+            _check_stop(job)
             bundle = remote / INPUT
             if not bundle.is_file():
                 bundle = prepare(job)
@@ -279,7 +400,14 @@ def run_colab(job):
             if runtime is None:
                 runtime = ColabRuntime(connection.url, connection.token)
             _execute(runtime, f"from pathlib import Path; Path({directory!r}).mkdir(parents=True, exist_ok=True)")
-            names, expected = _upload_chunks(contents, bundle, prefix, job)
+            checkpoint = remote / CHECKPOINT
+            if checkpoint.is_file():
+                _progress(job, status="running", message="Restoring saved Colab checkpoint")
+                with tempfile.TemporaryDirectory(dir=remote) as folder:
+                    resumed = _resume_bundle(bundle, checkpoint, Path(folder) / INPUT, identifier)
+                    names, expected = _upload_chunks(contents, resumed, prefix, job)
+            else:
+                names, expected = _upload_chunks(contents, bundle, prefix, job)
             _check_stop(job)
             _execute(runtime, _launch_code(directory, names, expected))
             runtime.stop(shutdown_kernel=False)
@@ -302,8 +430,10 @@ def run_colab(job):
             except Exception:
                 # Log polling must not interrupt GPU training.
                 pass
+        pause_sent = False
         while True:
-            _check_stop(job)
+            if _stop_requested(job):
+                raise _StopRequested()
             if time.monotonic() >= refresh_at:
                 connection = _connection(client, state, identifier)
                 contents = ContentsClient(connection)
@@ -316,6 +446,19 @@ def run_colab(job):
                 report_remote_metrics(job, progress, "Colab")
             ended = _get_json(contents, prefix + "/exit.json")
             if ended is not None:
+                if progress and progress.get("status") == "paused":
+                    fetch_log()
+                    _progress(job, status="running", message="Downloading Colab checkpoint before releasing GPU")
+                    runtime = ColabRuntime(connection.url, connection.token)
+                    _download_checkpoint(runtime, contents, prefix, directory, remote, identifier)
+                    runtime.stop(shutdown_kernel=False)
+                    runtime = None
+                    state["pause_downloaded"] = True
+                    _write(metadata, state)
+                    release()
+                    _progress(job, status="paused", message="Colab checkpoint saved locally; GPU released",
+                              resume_available=True)
+                    return
                 if ended.get("code") != 0:
                     # Fetch worker logs before releasing the runtime.
                     fetch_log()
@@ -331,7 +474,20 @@ def run_colab(job):
                 release()
                 import_result(job, result)
                 return
+            if _pause_requested(job) and not pause_sent:
+                _progress(job, status="running", message="Pausing Colab at the last durable epoch boundary")
+                runtime = ColabRuntime(connection.url, connection.token)
+                _execute(runtime, _pause_command_code(directory))
+                runtime.stop(shutdown_kernel=False)
+                runtime = None
+                pause_sent = True
             time.sleep(3)
+    except _PauseRequested:
+        # No worker has been launched on this runtime yet. Preserve local
+        # capture bundle and any previous checkpoint, then release the GPU.
+        release()
+        _progress(job, status="paused", message="Colab paused before launch; GPU released",
+                  resume_available=(remote / CHECKPOINT).is_file())
     except _StopRequested:
         release()
         _progress(job, status="stopped", message="Colab runtime released")

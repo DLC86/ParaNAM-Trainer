@@ -1919,6 +1919,9 @@ class WizardWindow(
         self.export_best_button = button("Export best model", self.export_best_model)
         row.addWidget(self.export_best_button)
         actions.addWidget(self.models_button)
+        self.open_remote_button = button("Open remote notebook", self.open_remote_notebook)
+        self.open_remote_button.hide()
+        actions.addWidget(self.open_remote_button)
         self.export_status = label("", "muted")
         layout.addWidget(self.export_status)
         self.details = QPlainTextEdit()
@@ -4947,9 +4950,11 @@ class WizardWindow(
         if queue_state == "queued":
             message = "Waiting in the training queue. This instance keeps its original settings and recordings."
         elif queue_state in ("paused", "stopped", "interrupted"):
-            message = f"{queue_state.title()}. Resume belongs to this training instance, independently of the open project."
+            if selected and selected.get("device") not in ("kaggle", "colab", "colab_auto"):
+                message = f"{queue_state.title()}. Resume belongs to this training instance, independently of the open project."
         elif queue_state in ("pausing", "stopping"):
-            message = f"{queue_state.title()} at the next batch boundary. The last complete epoch is kept."
+            if selected and selected.get("device") not in ("kaggle", "colab", "colab_auto"):
+                message = f"{queue_state.title()} at the next batch boundary. The last complete epoch is kept."
         if status == "failed" and progress.get("resume_available"):
             message += f"\nA checkpoint is available. Resume restarts epoch {progress.get('restart_epoch', 1)}."
         active = self.queue_controller.is_active(self.selected_job_id)

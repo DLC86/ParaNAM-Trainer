@@ -539,7 +539,7 @@ def _owned_kernel_metadata(job, reference, dataset_reference):
 
 def _reconnectable_kernel(status):
     return status in ("queued", "pending", "running", "initializing", "starting",
-                      "complete", "completed", "committing")
+                      "complete", "completed", "committing", "cancel_requested")
 
 
 def _reconcile_kernel_conflict(job, reference, error):
@@ -615,7 +615,7 @@ def _prepare_failed_kaggle_retry(job, state, reference):
     # exact submitted version first, and never submit while it is active.
     previous = reference + ("/" + state["version"] if state.get("version") else "")
     status = _poll_status("kernels", previous)
-    if status not in ("error", "failed", "cancelled", "canceled"):
+    if status not in ("error", "failed", "cancelled", "canceled", "cancel_acknowledged"):
         return
     existing = _owned_kernel_metadata(job, reference, state["reference"])
     if existing is None:
@@ -632,6 +632,19 @@ def _prepare_failed_kaggle_retry(job, state, reference):
     _progress(job, status="running", epoch=0, completed_epoch=0, batch_fraction=0,
               iterations_per_second=None, best_esr=None, best_train_esr=None,
               esr_history=[], eta=None, message="Restarting failed Kaggle notebook with updated training code")
+
+
+def _kaggle_stop_before_submit(job, state):
+    # Never claim a remote run was stopped when a submission may have succeeded.
+    if state.get("submitted") or state.get("kernel_requested"):
+        return False
+    try:
+        requested = _read(job / "command.json").get("action") == "stop"
+    except (OSError, ValueError):
+        requested = False
+    if requested:
+        _progress(job, status="stopped", message="Kaggle cancelled before notebook submission; private captures retained")
+    return requested
 
 
 def run_kaggle(job):
@@ -655,6 +668,8 @@ def run_kaggle(job):
     dataset_title = state["title"]
     reference = state.get("kernel_reference", dataset_reference)
     title = state.get("kernel_title", dataset_title)
+    if _kaggle_stop_before_submit(job, state):
+        return
     _progress(job, status="running", message="Checking private Kaggle dataset")
     if state.get("submitted"):
         _prepare_failed_kaggle_retry(job, state, reference)
@@ -680,6 +695,8 @@ def run_kaggle(job):
             status = "pending"
         deadline = time.monotonic() + 1800
         while status not in ("ready", "complete", "completed"):
+            if _kaggle_stop_before_submit(job, state):
+                return
             if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
                 raise RuntimeError(f"Kaggle dataset did not become ready: {status}")
             time.sleep(8)
@@ -709,6 +726,8 @@ def run_kaggle(job):
             if exists:
                 _progress(job, status="running", message=f"Reconnecting to Kaggle notebook ({previous_status})")
         if not exists:
+            if _kaggle_stop_before_submit(job, state):
+                return
             with TemporaryDirectory(dir=remote_dir) as folder:
                 folder = Path(folder)
                 code = BOOTSTRAP + f'''
@@ -734,6 +753,8 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                     metadata.update(id_no=state["retry_kernel_id"],
                                     title=state["retry_kernel_title"])
                 _write(folder / "kernel-metadata.json", metadata)
+                if _kaggle_stop_before_submit(job, state):
+                    return
                 state["kernel_requested"] = True
                 _write(state_path, state)
                 _progress(job, status="running", message=f"Submitting private Kaggle notebook ({reference})")
@@ -852,11 +873,15 @@ def monitor_kaggle(job, reference, remote_dir):
                              "--file-pattern", r"paranam-result\.zip$", timeout=1800)
                         import_result(job, Path(folder) / RESULT)
                     return
-                if status in ("error", "failed", "cancelled", "canceled"):
+                if status in ("error", "failed", "cancelled", "canceled", "cancel_acknowledged"):
                     if stream is not None:
                         stream.drain(job)
                         stream.close()
                     _poll_kaggle_log(job, reference)
+                    if status in ("cancelled", "canceled", "cancel_acknowledged"):
+                        _progress(job, status="stopped", message="Kaggle confirmed cancellation; private captures retained. Resume restarts training.",
+                                  resume_available=False)
+                        return
                     raise RuntimeError(f"Kaggle run {status}. Open the Kaggle notebook for details.")
                 if status != "running":
                     _progress(job, status="running", message=f"Kaggle: {status}")

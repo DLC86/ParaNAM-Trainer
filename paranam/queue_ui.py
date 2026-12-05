@@ -31,7 +31,8 @@ class QueueActions:
 
     def _can_pause_queue_entry(self, entry):
         return entry["state"] == "queued" or (
-            entry["id"] == self.queue_controller.active_id
+            (entry["id"] == self.queue_controller.active_id or
+             (entry.get("device") == "colab_auto" and self.queue_controller.is_active(entry["id"])))
             and entry["state"] not in ("pausing", "stopping")
         )
 
@@ -44,7 +45,7 @@ class QueueActions:
         if (
             state not in FINISHED - {"needs_captures"}
             or (multiple and state == "completed")
-            or entry["id"] == self.queue_controller.active_id
+            or self.queue_controller.is_active(entry["id"])
             or getattr(self, "export_worker", None) is not None
         ):
             return False
@@ -176,6 +177,16 @@ class QueueActions:
 
     def stop_training(self):
         if self.selected_job_id:
+            entry = self.queue_controller.store.get(self.selected_job_id)
+            if entry and entry.get("device") == "kaggle" and entry["state"] in ACTIVE:
+                state = read_json(Path(entry["job"]) / "remote.json", {})
+                if state.get("kernel_requested") or state.get("submitted"):
+                    self.open_remote_notebook()
+                    QMessageBox.information(self, "Cancel Kaggle training",
+                        "Cancel the running or queued version in Kaggle Active Events. "
+                        "ParaNAM will monitor until Kaggle confirms cancellation. "
+                        "Do not delete the notebook or dataset.")
+                    return
             try:
                 self.queue_controller.stop(self.selected_job_id)
             except ValueError as error:
@@ -279,6 +290,22 @@ class QueueActions:
             self.navigate(3)
         except Exception as error:
             self.notify_error(error)
+
+    def open_remote_notebook(self):
+        entry = self.queue_controller.store.get(self.selected_job_id) if self.selected_job_id else None
+        if not entry:
+            return
+        provider = entry.get("device")
+        if provider == "kaggle":
+            state = read_json(Path(entry["job"]) / "remote.json", {})
+            reference = state.get("kernel_reference", state.get("reference"))
+            if reference:
+                QDesktopServices.openUrl(QUrl("https://www.kaggle.com/code/" + reference))
+        elif provider == "colab_auto":
+            QDesktopServices.openUrl(QUrl("https://colab.research.google.com/"))
+        elif provider == "colab":
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(entry["job"]) / "remote")))
+            QDesktopServices.openUrl(QUrl(COLAB_URL))
 
     def show_queue_context_menu(self, point):
         table = self.queue_table
@@ -767,9 +794,18 @@ class QueueActions:
             )
         ))
         self.pause_button.setEnabled(any(self._can_pause_queue_entry(e) for e in selected))
+        cloud_active = bool(entry and entry.get("device") in ("kaggle", "colab_auto")
+                            and self.queue_controller.is_active(entry["id"]))
         self.stop_button.setEnabled(
-            not multiple and (state == "queued" or running and state != "stopping")
+            not multiple and (state == "queued" or (running or cloud_active) and state not in ("pausing", "stopping"))
         )
+        provider = entry.get("device") if entry else None
+        self.open_remote_button.setVisible(not multiple and provider in REMOTE_DEVICES)
+        self.open_remote_button.setEnabled(not multiple and bool(entry) and (
+            provider == "colab_auto" or
+            provider == "colab" and (Path(entry["job"]) / "remote" / "ParaNAM-Colab.ipynb").is_file() or
+            provider == "kaggle" and (Path(entry["job"]) / "remote.json").is_file()))
+        self.open_remote_button.setText("Open Kaggle notebook" if provider == "kaggle" else "Open Colab")
         exporting = getattr(self, "export_worker", None) is not None
         from .recovery import is_blocked
 

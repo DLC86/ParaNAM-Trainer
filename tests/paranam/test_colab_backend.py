@@ -139,3 +139,38 @@ def test_colab_automatic_full_workflow_through_official_client_interfaces(tmp_pa
     assert calls == ["allocate", "execute", "execute", "upload", "execute", "close",
                      "download", "release", "import"]
     assert remote._read(tmp_path / "colab.json")["released"]
+
+
+
+def test_colab_checkpoint_overlay_is_opaque_and_bound_to_instance(tmp_path):
+    import json
+    import zipfile
+    identifier = "a" * 32
+    base = tmp_path / "input.zip"
+    saved = tmp_path / colab.CHECKPOINT
+    target = tmp_path / "resumed.zip"
+    with zipfile.ZipFile(base, "w") as archive:
+        archive.writestr("source/nam/__init__.py", "")
+        archive.writestr("instance-id.txt", identifier)
+    with zipfile.ZipFile(saved, "w") as archive:
+        archive.writestr("instance-id.txt", identifier)
+        archive.writestr("progress.json", json.dumps({"status": "paused", "completed_epoch": 3}))
+        archive.writestr("resume-0.ckpt", b"opaque checkpoint")
+        archive.writestr("member-0/size-checkpoints/full.ckpt", b"best")
+    colab._resume_bundle(base, saved, target, identifier)
+    with zipfile.ZipFile(target) as archive:
+        assert archive.read("resume-0.ckpt") == b"opaque checkpoint"
+        assert archive.read("member-0/size-checkpoints/full.ckpt") == b"best"
+        assert archive.read("instance-id.txt").decode() == identifier
+    with pytest.raises(colab.ColabJobError):
+        colab._resume_bundle(base, saved, target, "b" * 32)
+    assert not colab._checkpoint_member("member-0/../source/evil.py")
+    assert not colab._checkpoint_member("source/nam/__init__.py")
+    compile(colab._pause_command_code("/content/test"), "<pause>", "exec")
+    compile(colab._checkpoint_code("/content/test"), "<checkpoint>", "exec")
+
+
+def test_pause_before_colab_launch(tmp_path):
+    (tmp_path / "command.json").write_text('{"action":"pause"}')
+    with pytest.raises(colab._PauseRequested):
+        colab._check_stop(tmp_path)

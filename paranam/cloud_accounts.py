@@ -260,7 +260,9 @@ def kaggle_login_dialog(parent):
         except (OSError, ValueError):
             data = {"ok": False}
         if data.get("ok") and data.get("username"):
-            QMessageBox.information(parent, "Kaggle", f"Signed in as {data['username']}.")
+            QMessageBox.information(parent, "Kaggle", f"Signed in as {data['username']}.\n\n"
+                "Verify your phone number in Kaggle account settings before using GPUs or Internet. "
+                "Signing in to ParaNAM alone does not enable these services.")
             return data["username"]
         if not canceled:
             QMessageBox.warning(parent, "Kaggle", "Sign-in did not complete. Retry or use existing Kaggle credentials.")

@@ -591,3 +591,21 @@ def test_kaggle_fallback_decodes_persisted_json_log_without_replay(tmp_path, mon
     rendered = (tmp_path / "worker.log").read_text()
     assert rendered.count("Traceback") == 1
     assert "stream_name" not in rendered
+
+
+
+def test_kaggle_stop_before_submission_keeps_data(tmp_path, monkeypatch):
+    remote._write(tmp_path / "command.json", {"action": "stop"})
+    remote._write(tmp_path / "instance.json", {"id": "test-instance", "kaggle_username": "test-user"})
+    monkeypatch.setattr(remote, "_cli", lambda *a, **k: pytest.fail("No Kaggle request expected"))
+    remote.run_kaggle(tmp_path)
+    assert remote._read(tmp_path / "progress.json")["status"] == "stopped"
+
+
+def test_kaggle_cancel_acknowledgement_is_terminal(tmp_path, monkeypatch):
+    monkeypatch.setattr(remote, "_poll_status", lambda *_: "cancel_acknowledged")
+    monkeypatch.setattr(remote, "_poll_kaggle_log", lambda *_: None)
+    remote.monitor_kaggle(tmp_path, "test-user/test-notebook/1", tmp_path)
+    progress = remote._read(tmp_path / "progress.json")
+    assert progress["status"] == "stopped"
+    assert progress["resume_available"] is False
