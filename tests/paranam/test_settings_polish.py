@@ -117,12 +117,12 @@ def test_rank_defaults_and_film_weight_mode_visibility(window, workspace):
     for architecture in ("HyperA2", "FiLMA2 Neural", "FiLMA2 Linear", "HyperA2"):
         recipe.setCurrentIndex(recipe.findData(architecture))
         window.apply_training_preset()
-        assert fields["hypernetwork_rank"].value() == 2
+        assert fields["hypernetwork_rank"].value() == (4 if architecture == "HyperA2" else 2)
         assert form.isRowVisible(fields["hypernetwork_mode"]) == (architecture == "HyperA2")
-    fields["hypernetwork_rank"].setValue(4)
+    fields["hypernetwork_rank"].setValue(2)
     window.save_preferences()
     from paranam.workspace import Workspace
-    assert Workspace(workspace.directory).training_options()["hypernetwork_rank"] == 4
+    assert Workspace(workspace.directory).training_options()["hypernetwork_rank"] == 2
 
 
 def test_steady_meter_holds_sine_peaks_across_telemetry_ticks_and_short_gaps(qapp, monkeypatch):

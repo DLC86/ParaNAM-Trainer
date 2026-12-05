@@ -212,11 +212,14 @@ def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(decay_locale,
     assert x("lr_decay_factor") == x("hypernetwork_lr_decay_factor")
     assert x("rate_preset") == x("hypernetwork_rate_preset")
     assert x("lr_decay") < x("lr_decay_factor") < x("rate_preset")
-    for key, factor in (("lr_decay", 0.5), ("hypernetwork_lr_decay", 2)):
+    for key, initial_factor, initial_suffix, factor in (
+        ("lr_decay", 4, "⁴", 0.5),
+        ("hypernetwork_lr_decay", 1, "", 2),
+    ):
         selector = fields[key + "_factor"]
         assert [selector.itemData(i) for i in range(selector.count())] == list(LR_DECAY_FACTORS)
-        assert selector.currentData() == 1
-        assert fields[key].suffix() == ""
+        assert selector.currentData() == initial_factor
+        assert fields[key].suffix() == initial_suffix
         selector.setCurrentIndex(selector.findData(factor))
     assert fields["lr_decay"].value() == 0.994
     factor_label, exponent = decay_locale
@@ -230,14 +233,17 @@ def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(decay_locale,
     spec = read_json(training.make_job(saved) / "spec.json")
     schedule = spec["model"]["lr_scheduler"]["kwargs"]
     assert schedule == {
-        "audio": {"interval": "step", "step_size": 62, "gamma": 0.994**0.5},
-        "hypernetwork": {"interval": "step", "step_size": 1000, "gamma": 0.998496613**2},
+        "audio": {"interval": "epoch", "step_size": 1, "gamma": 0.994**0.5},
+        "hypernetwork": {"interval": "step", "step_size": 1000, "gamma": 0.994**2},
     }
     assert "0.996995486" in window.rate_preview.text()
     window.reset_advanced_options()
-    assert fields["lr_decay_factor"].currentData() == 1
+    assert fields["lr_decay_factor"].currentData() == 4
     assert fields["hypernetwork_lr_decay_factor"].currentData() == 1
-    assert fields["lr_decay"].suffix() == ""
+    assert fields["lr_decay"].suffix() == "⁴"
+    assert fields["hypernetwork_lr_decay"].suffix() == ""
+    assert fields["rate_preset"].currentData() == "manual"
+    assert fields["hypernetwork_rate_preset"].currentData() == "manual"
 
 
 @pytest.mark.parametrize("old_presets", [False, True])
