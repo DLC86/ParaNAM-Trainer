@@ -178,14 +178,14 @@ class Audio:
     def spectral_states(self, count):
         """One native MRSTFT state per batch window (training windows only).
 
-        PARANAM_FAST_CPU_MRSTFT picks the implementation: native (default,
-        double-precision AudioFFT), pffft (float32 SIMD FFT, faster, less
-        accurate) or numpy (returns None; reproduces results from before the
-        native MRSTFT, which differs from it by float32 rounding).
+        PARANAM_FAST_CPU_MRSTFT picks the implementation: native-audiofft
+        (default, double precision, closest to a float64 reference),
+        native-pffft (float32 SIMD FFT, slightly faster) or numpy (returns None;
+        reproduces results from before the native MRSTFT exactly).
         """
-        choice = os.environ.get("PARANAM_FAST_CPU_MRSTFT", "native").lower()
-        if choice not in ("native", "pffft", "numpy"):
-            raise ValueError("PARANAM_FAST_CPU_MRSTFT must be native, pffft or numpy")
+        choice = os.environ.get("PARANAM_FAST_CPU_MRSTFT", "native-audiofft").lower()
+        if choice not in ("native-pffft", "native-audiofft", "numpy"):
+            raise ValueError("PARANAM_FAST_CPU_MRSTFT must be native-pffft, native-audiofft or numpy")
         if choice == "numpy":
             return None
         if not self.spectral and not has_native_mrstft():
@@ -195,7 +195,7 @@ class Audio:
                 self.warned_mrstft = True
             return None
         while len(self.spectral) < count:
-            self.spectral.append(Spectral(self.frames, choice == "pffft"))
+            self.spectral.append(Spectral(self.frames, choice == "native-pffft"))
         return self.spectral[:count]
 
     def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):

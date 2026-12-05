@@ -423,5 +423,6 @@ def test_mrstft_switch_and_old_library_fallback(monkeypatch, capsys):
     if library_path().exists():
         monkeypatch.setattr(training, "has_native_mrstft", lambda: True)
         assert len(training.Audio.spectral_states(audio, 4)) == 4
-        monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "pffft")
-        assert len(training.Audio.spectral_states(SimpleNamespace(spectral=[], frames=8192), 2)) == 2
+        for choice in ("native-pffft", "native-audiofft"):
+            monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", choice)
+            assert len(training.Audio.spectral_states(SimpleNamespace(spectral=[], frames=8192), 2)) == 2
