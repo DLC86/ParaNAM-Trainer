@@ -10,6 +10,13 @@ on:
       - packaging/make_gpu_manifest.py
       - paranam/fast_cpu_training.py
       - paranam/fast_cpu_loss.py
+      - paranam/fast_cpu_profile.py
+      - paranam/fast_cpu_model.py
+      - packaging/build_fast_cpu.py
+      - native/fast_cpu/**
+      - paranam/workspace.py
+      - paranam/wizard.py
+      - docs/release-0.9.2.md
       - paranam/cloud_accounts.py
       - paranam/colab_backend.py
       - paranam/remote_training.py
@@ -243,7 +250,8 @@ jobs:
       - name: Verify native and remote training
         run: >-
           python -m pytest -q -o addopts= --basetemp .test-temp-cloud
-          tests/paranam/test_fast_cpu.py tests/paranam/test_deterministic_training.py
+          tests/paranam/test_fast_cpu.py tests/paranam/test_fast_cpu_build.py tests/paranam/test_deterministic_training.py
+          tests/paranam/test_training_controls.py::test_fast_cpu_advanced_options_visibility_persistence_and_reset
           tests/paranam/test_remote_training.py tests/paranam/test_colab_backend.py
           tests/paranam/test_rate_controls.py::test_decay_speed_changes_effective_gamma_but_keeps_both_clocks
       - name: Upload installer

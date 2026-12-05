@@ -10,6 +10,8 @@ PRESET_SOURCE = "https://github.com/phillipmself/neural-amp-modeler-parametric/t
 
 FILM_PRESETS = {"FiLMA2 Neural": "neural", "FiLMA2 Linear": "linear"}
 DEFAULT_HYPERNETWORK_RANK = 2
+FAST_CPU_DEFAULTS = dict(fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False)
+FAST_CPU_MRSTFT_CHOICES = ("native-audiofft", "native-pffft", "numpy")
 LR_DECAY_FACTORS = (0.1, 0.125, 0.25, 0.5, 1, 2, 4, 8, 10)
 
 DATASET_RATE_PRESETS = ("a2_dataset", "a2_dataset_sqrt")
@@ -68,6 +70,7 @@ def training_preset(name):
         rate_preset="fixed_1000" if film else "manual",
         cudnn_benchmark=film,
         deterministic_training=False,
+        **FAST_CPU_DEFAULTS,
         hypernetwork_rate_preset="fixed_1000" if film else "manual",
         hypernetwork_lr_decay=0.95 if film else 0.994,
         hypernetwork_recipe=name,

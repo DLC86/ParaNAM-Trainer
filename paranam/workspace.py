@@ -1208,7 +1208,10 @@ class Workspace:
 
     def training_options(self, kind=None):
         kind = kind or self.preferences["capture_type"]
+        from .recipes import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
+
         defaults = dict(
+            **FAST_CPU_DEFAULTS,
             rate_preset="manual",
             cudnn_benchmark=True,
             deterministic_training=False,
@@ -1241,6 +1244,12 @@ class Workspace:
             synthetic_mute_reference_rms=False,
         )
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
+        if options["fast_cpu_mrstft"] not in FAST_CPU_MRSTFT_CHOICES:
+            options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
+        if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
+            options["fast_cpu_threads"] = 0
+        if type(options["fast_cpu_profile"]) is not bool:
+            options["fast_cpu_profile"] = False
         # Retire the old beta mute objectives without breaking older projects.
         options.pop("mute_training_mode", None)
         for legacy_key in ("mute_anchor_interval", "mute_anchor_batch_size", "mute_anchor_ny"):
@@ -1366,6 +1375,12 @@ class Workspace:
         data["settings"]["batch_size"] = self.training_batch_size()
         if include_advanced:
             options = self.training_options()
+            from .recipes import FAST_CPU_DEFAULTS
+            # These defaults did not exist in older snapshots. Do not change
+            # existing fingerprints or include unused native-only controls.
+            for key, default in FAST_CPU_DEFAULTS.items():
+                if self.preferences.get("device") != "fast_cpu" or options[key] == default:
+                    options.pop(key, None)
             for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
                 if options.get(key, 1) == 1:
                     options.pop(key, None)

@@ -1671,6 +1671,28 @@ class WizardWindow(
         self.advanced_fields["deterministic_training"] = deterministic
         advanced_form.addRow(deterministic)
         deterministic.toggled.connect(self._deterministic_changed)
+        fft = QComboBox()
+        for name, value in (("Native AudioFFT (FP64)", "native-audiofft"),
+                            ("Native PFFFT (FP32)", "native-pffft"), ("NumPy", "numpy")):
+            fft.addItem(name, value)
+        fft.setToolTip("FFT implementation for the Fast CPU MRSTFT loss. AudioFFT is the default; PFFFT uses float32 SIMD.")
+        self.advanced_fields["fast_cpu_mrstft"] = fft
+        advanced_form.addRow("MRSTFT backend", fft)
+        fft.currentIndexChanged.connect(self.save_preferences)
+        threads = QSpinBox()
+        threads.setRange(0, 256)
+        threads.setSpecialValueText("Automatic")
+        threads.setFixedWidth(260)
+        threads.setToolTip("Automatic uses up to 8 workers, limited by batch size and logical CPUs. Deterministic training always uses one worker.")
+        self.advanced_fields["fast_cpu_threads"] = threads
+        advanced_form.addRow("Training threads", threads)
+        profile = QCheckBox("Enable performance profiling")
+        profile.setToolTip("Write per-epoch timing statistics to the training log and fast-cpu-profile.jsonl.")
+        self.advanced_fields["fast_cpu_profile"] = profile
+        advanced_form.addRow(profile)
+        profile.toggled.connect(self.save_preferences)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+            advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
         weight_mode.addItem("Low rank", "low_rank")
@@ -1951,6 +1973,9 @@ class WizardWindow(
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], device == "fast_cpu")
+        self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 
     def _cuda_training_available(self):
@@ -1969,6 +1994,7 @@ class WizardWindow(
             benchmark.setChecked(False)
             benchmark.blockSignals(False)
         benchmark.setEnabled(not enabled)
+        self.advanced_fields["fast_cpu_threads"].setEnabled(not enabled)
         self.save_preferences()
 
     def _update_decay_exponent(self, key):
@@ -2014,6 +2040,7 @@ class WizardWindow(
             field.blockSignals(True)
             field.setChecked(False)
             field.blockSignals(False)
+        self.advanced_fields["fast_cpu_threads"].setEnabled(not options["deterministic_training"])
         self.refresh_hypernetwork_controls(kind)
         self.refresh_checkpoint_controls()
         self.refresh_rate_preview(kind)

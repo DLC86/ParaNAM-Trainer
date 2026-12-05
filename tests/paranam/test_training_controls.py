@@ -569,3 +569,36 @@ def test_fast_cpu_uses_same_advanced_panel_as_pytorch(window, workspace, kind):
     assert before == {key: (form.isRowVisible(window.advanced_fields[key]),
                             window.advanced_fields[key].isEnabled()) for key in keys}
     assert not form.isRowVisible(window.advanced_fields["cudnn_benchmark"])
+
+
+
+def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace, monkeypatch):
+    from paranam import fast_cpu_model
+    from paranam.recipes import FAST_CPU_DEFAULTS
+    window._attach(workspace)
+    fields = window.advanced_fields
+    engine = window.accelerator
+    index = engine.findData("fast_cpu")
+    engine.model().item(index).setEnabled(True)
+    engine.setCurrentIndex(engine.findData("cpu"))
+    for key in FAST_CPU_DEFAULTS:
+        assert fields[key].isHidden()
+    engine.setCurrentIndex(index)
+    for key in FAST_CPU_DEFAULTS:
+        assert not fields[key].isHidden()
+    fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
+    fields["fast_cpu_threads"].setValue(12)
+    fields["fast_cpu_profile"].setChecked(True)
+    fields["deterministic_training"].setChecked(True)
+    assert not fields["fast_cpu_threads"].isEnabled()
+    fields["deterministic_training"].setChecked(False)
+    assert fields["fast_cpu_threads"].isEnabled()
+    reopened = Workspace(workspace.directory)
+    opts = reopened.training_options()
+    assert (opts["fast_cpu_mrstft"], opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == ("native-pffft", 12, True)
+    engine.setCurrentIndex(engine.findData("cpu"))
+    assert fields["fast_cpu_threads"].isHidden()
+    engine.setCurrentIndex(index)
+    assert fields["fast_cpu_threads"].value() == 12
+    window.reset_advanced_options()
+    assert all(workspace.training_options()[key] == value for key, value in FAST_CPU_DEFAULTS.items())

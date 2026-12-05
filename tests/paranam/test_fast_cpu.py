@@ -426,3 +426,33 @@ def test_mrstft_switch_and_old_library_fallback(monkeypatch, capsys):
         for choice in ("native-pffft", "native-audiofft"):
             monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", choice)
             assert len(training.Audio.spectral_states(SimpleNamespace(spectral=[], frames=8192), 2)) == 2
+
+
+
+def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
+    from paranam.fast_cpu_training import effective_native_options
+    for name in ("MRSTFT", "THREADS", "PROFILE"):
+        monkeypatch.delenv("PARANAM_FAST_CPU_" + name, raising=False)
+    monkeypatch.setattr("paranam.fast_cpu_training.os.cpu_count", lambda: 24)
+    assert effective_native_options({}, 16, False) == ("native-audiofft", 8, False)
+    assert effective_native_options({}, 4, False) == ("native-audiofft", 4, False)
+    saved = dict(fast_cpu_mrstft="native-pffft", fast_cpu_threads=12, fast_cpu_profile=True)
+    assert effective_native_options(saved, 16, False) == ("native-pffft", 12, True)
+    assert effective_native_options(saved, 16, True) == ("native-pffft", 1, True)
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "20")
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "numpy")
+    monkeypatch.setenv("PARANAM_FAST_CPU_PROFILE", "0")
+    assert effective_native_options(saved, 16, False) == ("numpy", 20, False)
+    assert effective_native_options(saved, 16, True) == ("numpy", 1, False)
+
+
+def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
+    from types import SimpleNamespace
+    from paranam import fast_cpu_training as native
+    monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT", raising=False)
+    monkeypatch.setattr(native, "has_native_mrstft", lambda: True)
+    monkeypatch.setattr(native, "Spectral", lambda frames, fast: (frames, fast))
+    audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft")
+    assert native.Audio.spectral_states(audio, 2) == [(8192, True)] * 2
+    audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="numpy")
+    assert native.Audio.spectral_states(audio, 2) is None

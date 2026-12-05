@@ -183,7 +183,9 @@ class Audio:
         native-pffft (float32 SIMD FFT, slightly faster) or numpy (returns None;
         reproduces results from before the native MRSTFT exactly).
         """
-        choice = os.environ.get("PARANAM_FAST_CPU_MRSTFT", "native-audiofft").lower()
+        choice = getattr(self, "mrstft_backend", None)
+        if choice is None:
+            choice = os.environ.get("PARANAM_FAST_CPU_MRSTFT", "native-audiofft").lower()
         if choice not in ("native-pffft", "native-audiofft", "numpy"):
             raise ValueError("PARANAM_FAST_CPU_MRSTFT must be native-pffft, native-audiofft or numpy")
         if choice == "numpy":
@@ -279,6 +281,25 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             by_side[side][i] = result
     # Summed in window order, as before, so the totals are unchanged.
     return [np.sum(side, axis=0) for side in by_side]
+
+
+def effective_native_options(options, batch, deterministic):
+    """Freeze GUI settings per job; explicit developer env overrides remain supported."""
+    from .recipes import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
+
+    backend = os.environ.get("PARANAM_FAST_CPU_MRSTFT", options.get("fast_cpu_mrstft", FAST_CPU_DEFAULTS["fast_cpu_mrstft"])).lower()
+    if backend not in FAST_CPU_MRSTFT_CHOICES:
+        raise ValueError("Invalid Fast CPU MRSTFT backend")
+    requested = options.get("fast_cpu_threads", 0)
+    if type(requested) is not int or not 0 <= requested <= 256:
+        raise ValueError("Fast CPU training threads must be between 0 and 256")
+    workers = 1 if deterministic else requested or min(8, batch, os.cpu_count() or 1)
+    if not deterministic and os.environ.get("PARANAM_FAST_CPU_THREADS"):
+        workers = max(1, int(os.environ["PARANAM_FAST_CPU_THREADS"]))
+    profile = options.get("fast_cpu_profile", False)
+    if "PARANAM_FAST_CPU_PROFILE" in os.environ:
+        profile = os.environ["PARANAM_FAST_CPU_PROFILE"] == "1"
+    return backend, workers, profile
 
 
 def run(job):
@@ -393,6 +414,8 @@ def _run(job, spec, project, reporter):
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
+    backend, workers, profile = effective_native_options(options, batch, deterministic)
+    print(f"Fast CPU options: MRSTFT {backend} | Workers {workers} | Profiling {'on' if profile else 'off'}", flush=True)
     completed = list(progress.get("completed_members", []))
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
                    train_batches=None, batch_fraction=0)
@@ -402,6 +425,7 @@ def _run(job, spec, project, reporter):
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
         model = Model(template)
         audio = Audio(model, frames)
+        audio.mrstft_backend = backend
         params = model.payload["config"].get("params", [])
         splits = {}
         train_rows = []
@@ -477,10 +501,6 @@ def _run(job, spec, project, reporter):
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
-        workers = 1 if deterministic else min(8, batch, os.cpu_count() or 1)
-        if not deterministic and os.environ.get("PARANAM_FAST_CPU_THREADS"):
-            # Benchmark override; the default thread policy is unchanged.
-            workers = max(1, int(os.environ["PARANAM_FAST_CPU_THREADS"]))
         def epoch_limit():
             return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
         best_path = job / f"member-{member}" / ("model.nam" if capture else "model_parametric.pnam")
@@ -493,7 +513,7 @@ def _run(job, spec, project, reporter):
         if deterministic:
             from threadpoolctl import threadpool_limits
         timing = BatchTiming()
-        timer = PhaseTimer()
+        timer = PhaseTimer(enabled=profile)
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
             while epoch < epoch_limit():
                 seed = learning.get("seed", 938) if modern else 938
