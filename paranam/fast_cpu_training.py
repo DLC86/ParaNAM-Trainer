@@ -234,7 +234,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
         if spectral_weight and not synthetic:
             with timer("loss mrstft"):
-                gradient += spectral_weight*spectral_scale*spectral_gradient(pred, targets)
+                gradient += spectral_weight*spectral_scale*spectral_gradient(pred, targets, pool.map)
         gradients[:, i] = gradient * reduction
 
     def backward(i):

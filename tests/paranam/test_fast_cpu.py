@@ -26,6 +26,55 @@ def test_default_parametric_loss_gradient_matches_torch(pre, floor):
     np.testing.assert_allclose(result, ref.grad.numpy(), rtol=.0005, atol=1e-7)
 
 
+def _batch_spectral_gradient(pred, target):
+    """The original whole-batch formulation, kept as the parity reference."""
+    from scipy.fft import irfft, rfft
+    from paranam.fast_cpu_loss import RESOLUTIONS, hann
+    grad = np.zeros_like(pred)
+    for fft, hop, length in RESOLUTIONS:
+        pad = fft//2
+        window = hann(fft, length)
+
+        def transform(signal):
+            centered = np.pad(signal, ((0, 0), (pad, pad)), mode="reflect")
+            return rfft(np.lib.stride_tricks.sliding_window_view(centered, fft, axis=-1)[:, ::hop]*window)
+
+        spectrum = transform(pred)
+        energy = spectrum.real**2 + spectrum.imag**2
+        magnitude = np.sqrt(np.maximum(energy, 1e-8))
+        goal = np.maximum(np.abs(transform(target)), 1e-4)
+        difference = magnitude - goal
+        norm = np.linalg.norm(difference.ravel())
+        derivative = np.sign(difference)/(magnitude*magnitude.size)
+        if norm:
+            derivative += difference/(norm*np.linalg.norm(goal.ravel()))
+        adjoint = np.where(energy >= 1e-8, derivative/magnitude, 0)*spectrum
+        adjoint[..., (0, -1)] *= 2
+        frames = irfft(adjoint, n=fft)*(fft/2)*window
+        centered = np.zeros((pred.shape[0], pred.shape[-1]+2*pad), dtype=pred.dtype)
+        for i in range(frames.shape[1]):
+            centered[:, i*hop:i*hop+fft] += frames[:, i]
+        center = centered[:, pad:-pad]
+        center[:, 1:pad+1] += centered[:, :pad][:, ::-1]
+        center[:, -pad-1:-1] += centered[:, -pad:][:, ::-1]
+        grad += center
+    return grad / len(RESOLUTIONS)
+
+
+@pytest.mark.parametrize("samples", [2048, 8192 + 77])
+def test_windowed_spectral_gradient_matches_batch_formula_on_any_pool(samples):
+    from concurrent.futures import ThreadPoolExecutor
+    rng = np.random.default_rng(7)
+    target = rng.normal(0, .1, (5, samples)).astype("float32")
+    target[1] = 0  # Silent window exercises the magnitude floors.
+    pred = (target*.7 + rng.normal(0, .01, target.shape)).astype("float32")
+    serial = spectral_gradient(pred, target)
+    with ThreadPoolExecutor(3) as pool:
+        np.testing.assert_array_equal(spectral_gradient(pred, target, pool.map), serial)
+    expected = _batch_spectral_gradient(pred, target)
+    np.testing.assert_allclose(serial, expected, rtol=1e-4, atol=1e-6*np.abs(expected).max())
+
+
 def test_parametric_lr_groups_advance_at_their_frozen_boundaries():
     config = dict(**{"class": "IndependentGroupLR"}, kwargs=dict(
         audio=dict(interval="step", step_size=62, gamma=.994),

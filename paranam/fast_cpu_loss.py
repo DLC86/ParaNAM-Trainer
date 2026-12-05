@@ -67,40 +67,122 @@ def hann(n_fft, length):
     return np.pad(window, (left, n_fft-length-left))
 
 
-def spectral_gradient(pred, target):
-    grad = np.zeros_like(pred)
-    for fft, hop, length in RESOLUTIONS:
-        pad = fft//2
-        if pred.shape[-1] <= pad:
-            raise ValueError("MRSTFT requires NY greater than 1024 samples")
-        window = hann(fft, length)
+# The batch MRSTFT gradient is a series of elementwise passes over ~300 KB
+# spectra. On Windows a fresh temporary for each pass costs more than the
+# arithmetic, so every batch window keeps preallocated buffers and works in
+# place. scipy's float32 FFTs are faster than numpy's even without an out=.
 
-        def transform(signal):
-            centered = np.pad(signal, ((0, 0), (pad, pad)), mode="reflect")
-            frames = np.lib.stride_tricks.sliding_window_view(centered, fft, axis=-1)[:, ::hop]
-            return rfft(frames*window)
 
-        spectrum = transform(pred)
-        energy = spectrum.real**2 + spectrum.imag**2
-        magnitude = np.sqrt(np.maximum(energy, 1e-8))
-        goal = np.maximum(np.abs(transform(target)), 1e-4)
-        difference = magnitude - goal
-        norm = np.linalg.norm(difference.ravel())
-        derivative = np.sign(difference)/(magnitude*magnitude.size)
+class _Resolution:
+    def __init__(self, samples, fft, hop, length):
+        self.fft, self.hop, self.pad = fft, hop, fft//2
+        self.window = hann(fft, length)
+        self.scaled_window = self.window*np.float32(fft/2)
+        self.count = (samples + 2*self.pad - fft)//hop + 1
+        shape = (self.count, fft//2 + 1)
+        f32 = lambda *shape: np.empty(shape, np.float32)
+        self.padded = f32(samples + 2*self.pad)
+        self.frames = f32(self.count, fft)
+        self.spectrum, self.adjoint = np.empty(shape, np.complex64), np.empty(shape, np.complex64)
+        self.energy, self.magnitude, self.goal, self.difference, self.work = (f32(*shape) for _ in range(5))
+        self.mask = np.empty(shape, bool)
+        # Frames m apart never overlap, so m strided passes replace one
+        # Python step per frame in the overlap-add.
+        self.m = -(-fft // hop)
+        self.stride = self.m*hop
+        self.block = np.zeros((-(-self.count // self.m), self.stride), np.float32)
+        self.centered = f32(samples + 2*self.pad + 2*self.stride)
+
+    def transform(self, signal):
+        pad, padded = self.pad, self.padded
+        padded[pad:-pad] = signal
+        padded[:pad] = signal[pad:0:-1]
+        padded[-pad:] = signal[-2:-pad-2:-1]
+        view = np.lib.stride_tricks.sliding_window_view(padded, self.fft)[::self.hop]
+        np.multiply(view, self.window, out=self.frames)
+        return rfft(self.frames, workers=1)
+
+    def forward(self, pred, target):
+        """Keep this window's spectra; return its share of the batch norms."""
+        energy, magnitude, goal, work = self.energy, self.magnitude, self.goal, self.work
+        np.abs(self.transform(target), out=goal)
+        np.maximum(goal, 1e-4, out=goal)
+        self.spectrum[...] = spectrum = self.transform(pred)
+        np.multiply(spectrum.real, spectrum.real, out=energy)
+        np.multiply(spectrum.imag, spectrum.imag, out=work)
+        energy += work
+        np.maximum(energy, 1e-8, out=magnitude)
+        np.sqrt(magnitude, out=magnitude)
+        np.subtract(magnitude, goal, out=self.difference)
+        np.multiply(self.difference, self.difference, out=work)
+        error = float(work.sum(dtype=np.float64))
+        np.multiply(goal, goal, out=work)
+        return error, float(work.sum(dtype=np.float64))
+
+    def backward(self, norm, goal_norm, size, grad):
+        pad, hop, fft = self.pad, self.hop, self.fft
+        derivative, magnitude = self.work, self.magnitude
+        np.sign(self.difference, out=derivative)
+        derivative /= magnitude
+        derivative *= 1/size
         if norm:
-            derivative += difference/(norm*np.linalg.norm(goal.ravel()))
-        adjoint = np.where(energy >= 1e-8, derivative/magnitude, 0)*spectrum
+            np.multiply(self.difference, 1/(norm*goal_norm), out=self.goal)
+            derivative += self.goal
+        derivative /= magnitude
+        np.less(self.energy, 1e-8, out=self.mask)
+        np.copyto(derivative, 0, where=self.mask)
+        adjoint = np.multiply(self.spectrum, derivative, out=self.adjoint)
         # A one-sided real DFT has one DC/Nyquist term and pairs elsewhere.
-        adjoint[..., (0, -1)] *= 2
-        frames = irfft(adjoint, n=fft)*(fft/2)*window
-        centered = np.zeros((pred.shape[0], pred.shape[-1]+2*pad), dtype=pred.dtype)
-        for i in range(frames.shape[1]):
-            centered[:, i*hop:i*hop+fft] += frames[:, i]
-        center = centered[:, pad:-pad]
-        center[:, 1:pad+1] += centered[:, :pad][:, ::-1]
-        center[:, -pad-1:-1] += centered[:, -pad:][:, ::-1]
-        grad += center
-    return grad / len(RESOLUTIONS)
+        adjoint[:, 0] *= 2
+        adjoint[:, -1] *= 2
+        frames = np.multiply(irfft(adjoint, n=fft, workers=1), self.scaled_window, out=self.frames)
+        centered, block, m, stride = self.centered, self.block, self.m, self.stride
+        centered[:] = 0
+        for k in range(m):
+            part = frames[k::m]
+            block[:len(part), :fft] = part
+            centered[k*hop:k*hop + len(part)*stride] += block[:len(part)].ravel()
+        samples = len(grad)
+        grad += centered[pad:pad+samples]
+        grad[1:pad+1] += centered[:pad][::-1]
+        grad[-pad-1:-1] += centered[samples+pad:samples+2*pad][::-1]
+
+
+_workspaces = {}
+
+
+def spectral_gradient(pred, target, map=map):
+    """Gradient of the mean MRSTFT loss over a batch of windows.
+
+    Spectral convergence uses norms over the whole batch, so each window
+    first reports its partial sums, then computes its gradient. Pass a pool's
+    map to spread windows over threads; the result does not depend on it.
+    Calls must not overlap: windows reuse module-level buffers.
+    """
+    batch, samples = pred.shape
+    if samples <= RESOLUTIONS[1][0]//2:
+        raise ValueError("MRSTFT requires NY greater than 1024 samples")
+    if samples not in _workspaces:
+        _workspaces.clear()  # Keep only the current window length.
+        _workspaces[samples] = []
+    spaces = _workspaces[samples]
+    while len(spaces) < batch:
+        spaces.append([_Resolution(samples, *r) for r in RESOLUTIONS])
+    pred = np.ascontiguousarray(pred, np.float32)
+    target = np.ascontiguousarray(target, np.float32)
+    rows = range(batch)
+    sums = list(map(lambda i: [r.forward(pred[i], target[i]) for r in spaces[i]], rows))
+    norms = [(math.sqrt(sum(s[r][0] for s in sums)), math.sqrt(sum(s[r][1] for s in sums)))
+             for r in range(len(RESOLUTIONS))]
+    result = np.zeros((batch, samples), np.float32)
+
+    def backward(i):
+        for r, (norm, goal_norm) in zip(spaces[i], norms):
+            r.backward(norm, goal_norm, batch*r.magnitude.size, result[i])
+
+    list(map(backward, rows))
+    result /= len(RESOLUTIONS)
+    return result
 
 
 def rates_for_update(config, base_rates, epoch, completed_updates):
