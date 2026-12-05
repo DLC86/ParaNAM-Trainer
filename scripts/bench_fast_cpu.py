@@ -117,7 +117,10 @@ def main():
     progress = read(job / "progress.json")
     history = progress.get("esr_history", [])
     profile = [json.loads(line) for line in (job / "fast-cpu-profile.jsonl").read_text().splitlines()]
-    print(json.dumps(dict(wall_seconds=round(wall, 2), threads=args.threads,
+    import psutil
+    memory = psutil.Process().memory_info()
+    peak = getattr(memory, "peak_wset", None) or memory.rss
+    print(json.dumps(dict(wall_seconds=round(wall, 2), threads=args.threads, peak_mb=round(peak / 2**20),
                           iterations_per_second=progress.get("iterations_per_second"),
                           esr=history[-1] if history else None, profile=profile), indent=1))
 

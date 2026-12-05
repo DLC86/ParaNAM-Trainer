@@ -165,6 +165,14 @@ class Audio:
         self.model = model
         self.frames = frames
         self.local = threading.local()
+        self.batch = []
+
+    def batch_kernels(self, count):
+        """One Lite/Full kernel pair per batch window, so a backward reuses
+        the state of that window's forward whichever thread runs it."""
+        while len(self.batch) < count:
+            self.batch.append([Kernel(c, self.frames, scale) for c, scale in zip((3, 8), self.model.scales)])
+        return self.batch[:count]
 
     def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):
         size = len(target)
@@ -212,8 +220,10 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
                          timer=PhaseTimer(False)):
+    kernels = audio.batch_kernels(len(samples))
+
     def predict(i):
-        return audio.window(weights, samples[i], targets[i], None)
+        return [k.forward(w, samples[i]) for k, w in zip(kernels[i], weights)]
 
     with timer("native forward"):
         predictions = np.asarray(list(pool.map(predict, range(len(samples)))))
@@ -228,9 +238,9 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         gradients[:, i] = gradient * reduction
 
     def backward(i):
-        return audio.window(weights, samples[i], targets[i], True, gradients[i])
+        return [k.backward(g) for k, g in zip(kernels[i], gradients[i])]
 
-    with timer("native re-forward + backward"):
+    with timer("native backward"):
         by_window = list(pool.map(backward, range(len(samples))))
     return [np.sum(side, axis=0) for side in zip(*by_window)]
 
