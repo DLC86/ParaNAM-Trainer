@@ -1,8 +1,8 @@
-"""Native Cocoa GUI smoke check for the packaged macOS application.
+"""Native Qt GUI smoke check for the packaged desktop application.
 
 The ordinary bundle self-test uses the offscreen plugin and cannot exercise
-Cocoa accessibility lifetimes. This check is intentionally isolated in its
-own process so a native crash fails the installer build.
+native platform plugins or accessibility lifetimes. Run in an isolated
+process so a native crash fails the installer build.
 """
 import json
 import sys
@@ -12,8 +12,9 @@ import traceback
 def run(report):
     result = {"ok": False}
     try:
-        if sys.platform != "darwin":
-            raise RuntimeError("Cocoa smoke test is macOS-only")
+        expected = {"darwin": "cocoa", "win32": "windows", "linux": "xcb"}.get(sys.platform)
+        if expected is None:
+            raise RuntimeError("Unsupported native GUI smoke-test platform")
         from PySide6 import __version__ as pyside_version
         from PySide6.QtCore import QCoreApplication, QEvent, QTimer, qVersion
         from PySide6.QtGui import QAccessible
@@ -26,7 +27,7 @@ def run(report):
         app.setQuitOnLastWindowClosed(False)
         result.update(qt=qVersion(), pyside=pyside_version, platform=app.platformName())
         assert qVersion() == pyside_version == "6.12.1", "Expected patched Qt runtime"
-        assert app.platformName() == "cocoa", "Test must load the native Cocoa plugin"
+        assert app.platformName() == expected, f"Test must load native {expected} plugin"
         QAccessible.setActive(True)
         # Repeated creation, selection, resizing and destruction of table-backed
         # widgets inside a nested event loop. This is a smoke check, not a full
@@ -48,7 +49,7 @@ def run(report):
                 interface.childCount()
                 del interface
                 app.processEvents()
-            QTimer.singleShot(0, dialog.accept)
+            QTimer.singleShot(20, dialog.accept)
             dialog.exec()
             dialog.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

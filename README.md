@@ -56,7 +56,7 @@ installed. The GPU engine is downloaded from official sources, stored outside th
 app and reused across updates. A compatible NVIDIA driver is required. CPU
 training and the bundled capture signals work offline.
 
-macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The 0.9.2 macOS installers require macOS 14 (Sonoma) or newer: they include Qt 6.12.1 to fix Cocoa accessibility crashes. Windows and Linux retain their existing Qt runtime.
+All 0.9.2 desktop installers include PySide6/Qt 6.12.1. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
 Builds are unsigned, so macOS may require allowing the app through its normal
 security interface. Linux packages target Ubuntu 22.04 or newer and compatible
 system libraries.
@@ -361,7 +361,7 @@ These commands are for contributors; end users use the installer.
 python -m pip install -e '.[test]'
 python -m paranam
 python -m pytest tests/paranam -q
-python -m pip install pyinstaller Pillow
+python -m pip install PySide6==6.12.1 pyinstaller Pillow
 python packaging/build.py --flavor CPU
 ```
 
@@ -399,3 +399,5 @@ folder. No update replaces project recordings, queue data or checkpoints.
 Every audio routing selector also offers **None**; required capture/playback routes
 must be assigned before starting those operations. Unassigned Settings meter channels
 read silence and do not receive the test tone.
+
+Headless Linux installer builds also require `xvfb` and `xauth` for the frozen application's native XCB GUI smoke test. These are build/test tools, not end-user package dependencies.

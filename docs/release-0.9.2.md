@@ -72,4 +72,8 @@ The AMD optimization does not add a bundled ROCm installation to the standard in
 
 ### macOS stability (issue #12)
 
-- Update the Apple Silicon and Intel macOS bundles from PySide6/Qt 6.8.3 to 6.12.1. This includes Qt's Cocoa accessibility lifetime fixes (QTBUG-134784, QTBUG-137100, QTBUG-149612), addressing the likely cause of the reported main-thread Objective-C release crash. Native Cocoa GUI smoke testing now runs against the actual frozen app and the mounted DMG as well as existing offscreen tests. Accessibility is not disabled. The updated Qt wheels require macOS 14 or newer; Windows and Linux retain Qt 6.8.3. Confirmation on the affected Mac remains necessary.
+- Update the Apple Silicon and Intel macOS bundles from PySide6/Qt 6.8.3 to 6.12.1. This includes Qt's Cocoa accessibility lifetime fixes (QTBUG-134784, QTBUG-137100, QTBUG-149612), addressing the likely cause of the reported main-thread Objective-C release crash. Native Cocoa GUI smoke testing now runs against the actual frozen app and the mounted DMG as well as existing offscreen tests. Accessibility is not disabled. The updated Qt wheels require macOS 14 or newer. Confirmation on the affected Mac remains necessary.
+
+### Unified Qt desktop runtime
+
+- Update all current 0.9.2 installers and current-source CI tests to PySide6/Qt 6.12.1, including Windows and Linux. Verify the exact Qt and binding versions before building; exercise native Windows, Cocoa and XCB plugins in the actual frozen binaries in addition to offscreen tests. Headless Linux CI uses Xvfb. The old checkpoint-generation phase retains its historical Qt version for migration fidelity.

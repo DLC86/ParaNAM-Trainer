@@ -31,7 +31,9 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y clang libportaudio2 libegl1 libopengl0
       - run: python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
       # Use the same Qt runtime as the native installers.
-      - run: python -m pip install 'PySide6==6.8.3' -e '.[test,cloud]'
+      - run: python -m pip install 'PySide6==6.12.1' -e '.[test,cloud]'
+      - name: Verify unified Qt runtime
+        run: python -c "import PySide6; from PySide6.QtCore import qVersion; print('PySide6', PySide6.__version__, 'Qt', qVersion()); assert PySide6.__version__ == qVersion() == '6.12.1'"
       - name: Verify cloud client imports before full test suite
         run: python -c "from paranam.cloud_accounts import verify_cloud_clients; verify_cloud_clients()"
       - name: Use verified Eigen GitHub mirror instead of overloaded GitLab
@@ -99,6 +101,7 @@ jobs:
         run: |
           git worktree add --detach "$RUNNER_TEMP/previous" b26b1ab582366e5eef6fcfae19393e6e24869aa0
           python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          # Reproduce the actual previous environment; the resume phase uses current Qt.
           python -m pip install 'PySide6==6.8.3' -e "$RUNNER_TEMP/previous[test]"
           cd "$RUNNER_TEMP/previous"
           PYTHONPATH="$RUNNER_TEMP/previous" python "$GITHUB_WORKSPACE/tests/checkpoint_python_migration.py" create "$RUNNER_TEMP/migration"
@@ -108,5 +111,5 @@ jobs:
       - name: Resume the same training instance on Python 3.12
         run: |
           python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install 'PySide6==6.8.3' -e '.[test,cloud]'
+          python -m pip install 'PySide6==6.12.1' -e '.[test,cloud]'
           PYTHONPATH="$GITHUB_WORKSPACE" python tests/checkpoint_python_migration.py resume "$RUNNER_TEMP/migration"

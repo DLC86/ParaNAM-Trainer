@@ -32,20 +32,23 @@ def smoke_test(executable, report, environment):
         print(report.read_text(encoding="utf-8"), flush=True)
     if result.returncode != 0 or not report.exists() or not json.loads(report.read_text())["ok"]:
         raise RuntimeError(f"Frozen application smoke test failed: {executable}")
-    if sys.platform == "darwin":
-        # The usual self-test uses offscreen Qt and never loads libqcocoa.
-        # Exercise the actual macOS backend in the frozen bundle as well.
-        cocoa_report = report.with_name("cocoa-smoke.json")
-        cocoa_report.unlink(missing_ok=True)
-        cocoa_environment = dict(environment, QT_QPA_PLATFORM="cocoa")
-        cocoa_result = subprocess.run(
-            [str(executable), "--cocoa-smoke", str(cocoa_report)],
-            env=cocoa_environment, timeout=90,
-        )
-        if cocoa_report.exists():
-            print(cocoa_report.read_text(encoding="utf-8"), flush=True)
-        if cocoa_result.returncode or not cocoa_report.is_file() or not json.loads(cocoa_report.read_text())["ok"]:
-            raise RuntimeError("Frozen macOS Cocoa accessibility smoke test failed")
+    # The normal self-test uses offscreen Qt. Check the real desktop plugin
+    # and version in every frozen installer, including the mounted macOS DMG.
+    native_platform = {"darwin": "cocoa", "win32": "windows", "linux": "xcb"}[sys.platform]
+    native_report = report.with_name("native-gui-smoke.json")
+    native_report.unlink(missing_ok=True)
+    native_environment = dict(environment, QT_QPA_PLATFORM=native_platform)
+    command = [str(executable), "--native-gui-smoke", str(native_report)]
+    if sys.platform == "linux" and (os.environ.get("GITHUB_ACTIONS") or not native_environment.get("DISPLAY")):
+        xvfb = shutil.which("xvfb-run")
+        if not xvfb:
+            raise RuntimeError("Headless Linux installer builds require xvfb and xauth for native XCB validation")
+        command = [xvfb, "-a", *command]
+    native_result = subprocess.run(command, env=native_environment, timeout=90)
+    if native_report.exists():
+        print(native_report.read_text(encoding="utf-8"), flush=True)
+    if native_result.returncode or not native_report.is_file() or not json.loads(native_report.read_text())["ok"]:
+        raise RuntimeError(f"Frozen {native_platform} GUI smoke test failed")
     # Exercise the real isolated Kaggle entry point in the frozen process,
     # including no-console Windows builds, without credentials or network.
     cloud_report = report.with_name("kaggle-worker-smoke.json")
