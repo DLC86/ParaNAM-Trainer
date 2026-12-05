@@ -6,6 +6,24 @@ import threading
 import time
 
 
+def event_text(data):
+    return data if data.endswith("\n") else data + "\n"
+
+
+def decode_log_blob(content):
+    """Kaggle's persisted logs can be a JSON array of SSE-shaped events."""
+    if not content.lstrip().startswith(("[", "{")):
+        return content
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return content
+    entries = payload if isinstance(payload, list) else [payload]
+    if not entries or not all(isinstance(item, dict) and "data" in item for item in entries):
+        return content
+    return "".join(event_text(item["data"]) for item in entries if isinstance(item["data"], str))
+
+
 def _events(reference):
     from kaggle.api.kaggle_api_extended import KaggleApi
     api = KaggleApi()
@@ -74,7 +92,7 @@ class KaggleLogStream:
                 item = self.pending.get_nowait()
             except Empty:
                 break
-            data.append(item if item.endswith("\n") else item+"\n")
+            data.append(event_text(item))
         if not data:
             return
         tail = "".join(data)

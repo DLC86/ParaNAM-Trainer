@@ -327,7 +327,8 @@ class QueueActions:
             elif provider == "colab_auto":
                 QDesktopServices.openUrl(QUrl("https://colab.research.google.com/"))
             else:
-                reference = read_json(job / "remote.json", {}).get("reference")
+                remote_state = read_json(job / "remote.json", {})
+                reference = remote_state.get("kernel_reference", remote_state.get("reference"))
                 if reference:
                     QDesktopServices.openUrl(QUrl("https://www.kaggle.com/code/" + reference))
         elif import_colab is not None and selected == import_colab:

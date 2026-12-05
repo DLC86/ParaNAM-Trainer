@@ -14,6 +14,7 @@ on:
       - paranam/colab_backend.py
       - paranam/remote_training.py
       - paranam/kaggle_stream.py
+      - paranam/queue_ui.py
       - paranam/export_metadata.py
       - paranam/training.py
       - paranam/static_training.py

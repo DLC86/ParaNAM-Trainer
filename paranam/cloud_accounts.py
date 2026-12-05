@@ -112,7 +112,16 @@ def _kaggle_command(api, args):
         if str(result.status).lower() != "ok":
             raise RuntimeError("Kaggle rejected private dataset creation")
         return "Private dataset submitted"
+    if command == ("datasets", "version"):
+        result = api.dataset_create_version(
+            args[3], args[args.index("-m")+1], quiet=True, convert_to_csv=False,
+            delete_old_versions=False)
+        if str(result.status).lower() != "ok":
+            raise RuntimeError("Kaggle rejected private dataset version")
+        return "Private dataset version submitted"
     if command == ("datasets", "status"):
+        if "--format" in args:
+            return api.dataset_status(args[2], format=args[args.index("--format")+1])
         return api.dataset_status(args[2])
     if command == ("kernels", "list"):
         api.kernels_list_cli(mine=True, search=args[args.index("--search")+1], csv_display=True)

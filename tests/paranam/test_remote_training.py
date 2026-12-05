@@ -115,6 +115,10 @@ def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, t
             assert "--public" not in args
             metadata = remote._read(Path(args[3]) / "dataset-metadata.json")
             assert metadata["id"].startswith("test-user/paranam-")
+            with zipfile.ZipFile(Path(args[3]) / remote.INPUT) as archive:
+                assert "source.zip" not in archive.namelist()
+                assert "source/paranam/remote_worker.py" in archive.namelist()
+                assert "source/nam/__init__.py" in archive.namelist()
         elif args[:2] == ("datasets", "status"):
             return "ready"
         elif args[:2] == ("kernels", "push"):
@@ -404,3 +408,104 @@ def test_kaggle_existing_private_notebook_recovery_checks_job_dataset(tmp_path, 
     monkeypatch.setattr(remote, "_cli", cli)
     assert remote._owned_kernel_metadata(tmp_path, reference, dataset)["id_no"] == 42
     assert remote._owned_kernel_metadata(tmp_path, reference, "user/other-data") is None
+
+
+@pytest.mark.parametrize("layout", ["legacy_zip", "flat_zip", "flat_mount", "legacy_mount", "legacy_nested_mount"])
+def test_remote_bootstrap_stages_real_package_layouts(workspace, tmp_path, layout):
+    ready(workspace)
+    workspace.preferences.update(device="kaggle", kaggle_username="test-user")
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    bundle = remote.prepare(Path(entry["job"]), flat_source=layout.startswith("flat"))
+    if layout.endswith("mount"):
+        mounted = tmp_path / "mount"
+        with zipfile.ZipFile(bundle) as archive:
+            archive.extractall(mounted)
+        if layout.startswith("legacy"):
+            inner = mounted / "source.zip"
+            dest = mounted if layout == "legacy_mount" else mounted / "nested" / "source"
+            with zipfile.ZipFile(inner) as archive:
+                archive.extractall(dest)
+            inner.unlink()
+        bundle = mounted
+    namespace = {}
+    exec(compile(remote.BOOTSTRAP, "<cloud-bootstrap>", "exec"), namespace)
+    work = tmp_path / "runtime"
+    source = namespace["stage_paranam"](bundle, work)
+    assert (source / "paranam" / "remote_worker.py").is_file()
+    assert (source / "nam" / "__init__.py").is_file()
+    assert (work / "instance-id.txt").read_text() == entry["id"]
+    spec = remote._read(work / "spec.json")
+    for row in spec["data"]["train"]:
+        assert (work / "project" / row["y_path"]).is_file()
+
+
+def test_kaggle_failed_legacy_run_retry_updates_dataset_and_notebook(workspace, tmp_path, monkeypatch):
+    ready(workspace)
+    workspace.preferences.update(device="kaggle", kaggle_username="test-user")
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    dataset, kernel = "test-user/paranam-old", "test-user/paranam-train-old"
+    remote._write(job / remote.REMOTE_METADATA, dict(reference=dataset, title="paranam-old",
+                  kernel_reference=kernel, kernel_title="paranam-train-old",
+                  dataset_requested=True, kernel_requested=True, submitted=True, version="1"))
+    result = tmp_path / "result.zip"
+    _result(result, entry["id"])
+    uploaded = []
+    calls = []
+    def cli(*args, **kwargs):
+        calls.append(args[:2])
+        if args[:2] == ("kernels", "status"):
+            status = "COMPLETE" if args[2].endswith("/2") else "ERROR"
+            return f'{args[2]} has status "KernelWorkerStatus.{status}"'
+        if args[:2] == ("kernels", "pull"):
+            folder = Path(args[4])
+            remote._write(folder / "kernel-metadata.json", dict(id=kernel, id_no=42,
+                title="paranam-train-old", is_private=True, dataset_sources=[dataset], code_file="train.py"))
+            (folder / "train.py").write_text("run_paranam(bundles[0], work)\nparanam-result.zip")
+            return ""
+        if args[:2] == ("datasets", "status"):
+            assert args[2] == dataset
+            if "--format" in args:
+                return json.dumps(dict(status="ready", current_version_number=2 if uploaded else 1))
+            return "ready"
+        if args[:2] == ("datasets", "version"):
+            folder = Path(args[3])
+            assert remote._read(folder / "dataset-metadata.json")["id"] == dataset
+            with zipfile.ZipFile(folder / remote.INPUT) as archive:
+                assert "source/paranam/remote_worker.py" in archive.namelist()
+                assert "source.zip" not in archive.namelist()
+            uploaded.append(dataset)
+            return "Private dataset version submitted"
+        if args[:2] == ("kernels", "push"):
+            meta = remote._read(Path(args[3]) / "kernel-metadata.json")
+            assert meta["id"] == kernel and meta["id_no"] == 42
+            assert meta["dataset_sources"] == [dataset]
+            return "Kernel version 2 successfully pushed."
+        if args[:2] == ("kernels", "logs"):
+            return ""
+        if args[:2] == ("kernels", "output"):
+            assert args[2] == kernel + "/2"
+            (Path(args[4]) / remote.RESULT).write_bytes(result.read_bytes())
+            return ""
+        pytest.fail(str(args))
+    monkeypatch.setattr(remote, "_cli", cli)
+    monkeypatch.setattr(remote.time, "sleep", lambda _: None)
+    remote.run_kaggle(job)
+    state = remote._read(job / remote.REMOTE_METADATA)
+    assert state["version"] == "2" and state["dataset_layout"] == remote.KAGGLE_DATASET_LAYOUT
+    assert calls.count(("datasets", "version")) == calls.count(("kernels", "push")) == 1
+    assert ("datasets", "create") not in calls
+    assert remote._read(job / "progress.json")["status"] == "completed"
+
+
+def test_kaggle_fallback_decodes_persisted_json_log_without_replay(tmp_path, monkeypatch):
+    from paranam.kaggle_stream import decode_log_blob
+    lines = ["Traceback (most recent call last):\n", "FileNotFoundError: source.zip\n"]
+    log = json.dumps([dict(stream_name="stderr", time=i, data=line) for i, line in enumerate(lines)])
+    assert decode_log_blob(log) == "".join(lines)
+    remote.sync_remote_log(tmp_path, "".join(lines))
+    monkeypatch.setattr(remote, "_cli", lambda *args, **kwargs: log)
+    remote._poll_kaggle_log(tmp_path, "user/rig/1")
+    rendered = (tmp_path / "worker.log").read_text()
+    assert rendered.count("Traceback") == 1
+    assert "stream_name" not in rendered

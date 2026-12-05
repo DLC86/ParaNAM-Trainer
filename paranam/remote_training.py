@@ -19,6 +19,7 @@ RESULT = "paranam-result.zip"
 REMOTE_METADATA = "remote.json"
 COLAB_URL = "https://colab.research.google.com/#create=true"
 PROGRESS_LINE = "PARANAM_PROGRESS "
+KAGGLE_DATASET_LAYOUT = "flat-source-v1"
 
 
 def preferred_device(entry, spec):
@@ -147,7 +148,7 @@ def _relative_capture(project, value):
     return relative
 
 
-def prepare(job):
+def prepare(job, *, flat_source=False):
     job = Path(job)
     spec = _read(job / "spec.json")
     if spec["preferences"].get("mode") == "active_learning":
@@ -191,7 +192,19 @@ def prepare(job):
             archive.write(project / "capture_project.json", "project/capture_project.json")
             for path in sorted(paths):
                 archive.write(project / path, ("project" / path).as_posix())
-            archive.write(source, "source.zip")
+            if flat_source:
+                # Kaggle extracts archives during dataset ingestion, including
+                # nested ZIPs. Keep the actual source tree under source/ so
+                # neither the mount nor bootstrap depends on a nested ZIP.
+                with zipfile.ZipFile(source) as code:
+                    for member in code.infolist():
+                        if member.is_dir():
+                            continue
+                        with code.open(member) as reader, archive.open(
+                                "source/" + member.filename, "w", force_zip64=True) as writer:
+                            shutil.copyfileobj(reader, writer, length=1024**2)
+            else:
+                archive.write(source, "source.zip")
         os.replace(folder / INPUT, destination)
     return destination
 
@@ -205,29 +218,58 @@ import subprocess
 import sys
 import zipfile
 
-def run_paranam(bundle, work):
+def stage_paranam(bundle, work):
     work.mkdir(parents=True, exist_ok=True)
     if bundle.is_file():
         with zipfile.ZipFile(bundle) as archive:
             archive.extractall(work)
     else:
         shutil.copytree(bundle, work, dirs_exist_ok=True)
+
+    def is_source(root):
+        return ((root / "paranam" / "remote_worker.py").is_file()
+                and (root / "nam" / "__init__.py").is_file())
+
     source = work / "source"
-    with zipfile.ZipFile(work / "source.zip") as archive:
-        archive.extractall(source)
+    if not is_source(source):
+        nested = work / "source.zip"
+        if nested.is_file():
+            with zipfile.ZipFile(nested) as archive:
+                archive.extractall(source)
+        elif is_source(work):
+            source = work
+        else:
+            # Previously uploaded Kaggle datasets may have unpacked the
+            # nested source archive into a different subdirectory.
+            roots = {worker.parent.parent for worker in work.rglob("remote_worker.py")
+                     if worker.parent.name == "paranam"
+                     and is_source(worker.parent.parent)}
+            if len(roots) == 1:
+                source = roots.pop()
+    if not is_source(source):
+        raise RuntimeError("ParaNAM source tree missing from the training package. Retry with an updated dataset.")
+    for required in ("spec.json", "instance-id.txt", "project/capture_project.json", "project/paranam.json"):
+        if not (work / required).is_file():
+            raise RuntimeError("ParaNAM training package missing " + required)
+    print("ParaNAM training package verified; starting Python " + sys.version.split()[0], flush=True)
+    return source
+
+def run_paranam(bundle, work):
+    source = stage_paranam(bundle, work)
     dependencies = {
         "pytorch_lightning": "pytorch-lightning<=2.6.1", "wavio": "wavio>=0.0.5",
         "sounddevice": "sounddevice", "tensorboard": "tensorboard", "tqdm": "tqdm",
         "filelock": "filelock", "psutil": "psutil", "librosa": "librosa", "requests": "requests",
         "pydantic": "pydantic>=2.0.0", "matplotlib": "matplotlib",
+        "soundfile": "soundfile", "scipy": "scipy", "numpy": "numpy",
     }
     missing = [requirement for module, requirement in dependencies.items()
                if importlib.util.find_spec(module) is None]
     if missing:
         subprocess.run([sys.executable, "-m", "pip", "install", *missing], check=True)
     environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
-    subprocess.run([sys.executable, "-m", "paranam.remote_worker", str(work)],
-                   env=environment, check=True)
+    subprocess.run([sys.executable, "-m", "paranam.remote_worker", str(work.resolve())],
+                   cwd=str(source), env=environment, check=True)
 '''
 
 
@@ -464,6 +506,79 @@ def _reconcile_kernel_conflict(job, reference, error):
     ) from None
 
 
+def _kaggle_dataset_info(reference):
+    data = json.loads(_cli("datasets", "status", reference, "--format", "json"))
+    version = data.get("current_version_number")
+    if type(version) is not int or version < 1:
+        raise RuntimeError("Kaggle did not return a valid dataset version")
+    return str(data.get("status", "")).lower(), version
+
+
+def _upload_kaggle_package(job, state, *, upgrade=False):
+    """Upload the flat package, leaving previous private dataset versions intact."""
+    state_path = job / REMOTE_METADATA
+    remote_dir = job / "remote"
+    bundle = prepare(job, flat_source=True)
+    with TemporaryDirectory(dir=remote_dir) as folder:
+        folder = Path(folder)
+        try:
+            os.link(bundle, folder / INPUT)
+        except OSError:
+            shutil.copyfile(bundle, folder / INPUT)
+        _write(folder / "dataset-metadata.json", {
+            "id": state["reference"], "title": state["title"], "licenses": [{"name": "other"}],
+        })
+        if upgrade:
+            _, old_version = _kaggle_dataset_info(state["reference"])
+            state["dataset_upgrade_from"] = old_version
+            _write(state_path, state)
+            _cli("datasets", "version", "-p", str(folder), "-m",
+                 "ParaNAM flat source package", "--keep-tabular", "--quiet", timeout=7200)
+        else:
+            state["dataset_requested"] = True
+            state["dataset_layout"] = KAGGLE_DATASET_LAYOUT
+            _write(state_path, state)
+            _cli("datasets", "create", "-p", str(folder), "--keep-tabular", "--quiet", timeout=7200)
+
+
+def _finish_dataset_upgrade(job, state):
+    deadline = time.monotonic() + 1800
+    while True:
+        status, version = _kaggle_dataset_info(state["reference"])
+        if status in ("ready", "complete", "completed") and version > state["dataset_upgrade_from"]:
+            state["dataset_layout"] = KAGGLE_DATASET_LAYOUT
+            state.pop("dataset_upgrade_from", None)
+            _write(job / REMOTE_METADATA, state)
+            return
+        if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
+            raise RuntimeError("Kaggle updated dataset did not become ready; inspect its version before retrying.")
+        time.sleep(8)
+
+
+def _prepare_failed_kaggle_retry(job, state, reference):
+    # Retry must not reattach to a terminal failed version forever. Verify the
+    # exact submitted version first, and never submit while it is active.
+    previous = reference + ("/" + state["version"] if state.get("version") else "")
+    status = _poll_status("kernels", previous)
+    if status not in ("error", "failed", "cancelled", "canceled"):
+        return
+    existing = _owned_kernel_metadata(job, reference, state["reference"])
+    if existing is None:
+        raise KaggleRequestError(
+            f"Kaggle could not verify the failed notebook {reference} belongs to this job; "
+            "no new version was submitted.")
+    state.update(submitted=False, retry_kernel_id=existing["id_no"],
+                 retry_kernel_title=existing["title"])
+    state.pop("version", None)
+    state.pop("id_recovery_attempted", None)
+    _write(job / REMOTE_METADATA, state)
+    # Do not replay old logs or display the previous version's progress.
+    (job / "remote-output.log").unlink(missing_ok=True)
+    _progress(job, status="running", epoch=0, completed_epoch=0, batch_fraction=0,
+              iterations_per_second=None, best_esr=None, best_train_esr=None,
+              esr_history=[], eta=None, message="Restarting failed Kaggle notebook with updated training code")
+
+
 def run_kaggle(job):
     job = Path(job)
     remote_dir = job / "remote"
@@ -486,7 +601,17 @@ def run_kaggle(job):
     reference = state.get("kernel_reference", dataset_reference)
     title = state.get("kernel_title", dataset_title)
     _progress(job, status="running", message="Checking private Kaggle dataset")
+    if state.get("submitted"):
+        _prepare_failed_kaggle_retry(job, state, reference)
     if not state.get("submitted"):
+        # A failed legacy run used the nested source ZIP. Update its private
+        # dataset once before pushing the corrected notebook version.
+        if "dataset_upgrade_from" in state:
+            _finish_dataset_upgrade(job, state)
+        elif state.get("retry_kernel_id") and state.get("dataset_layout") != KAGGLE_DATASET_LAYOUT:
+            _progress(job, status="running", message="Uploading corrected training package to existing private Kaggle dataset")
+            _upload_kaggle_package(job, state, upgrade=True)
+            _finish_dataset_upgrade(job, state)
         status = None
         if state.get("dataset_requested"):
             try:
@@ -496,19 +621,7 @@ def run_kaggle(job):
                     raise
         if status is None:
             _progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
-            bundle = prepare(job)
-            with TemporaryDirectory(dir=remote_dir) as folder:
-                folder = Path(folder)
-                try:
-                    os.link(bundle, folder / INPUT)
-                except OSError:
-                    shutil.copyfile(bundle, folder / INPUT)
-                _write(folder / "dataset-metadata.json", {
-                    "id": dataset_reference, "title": dataset_title, "licenses": [{"name": "other"}],
-                })
-                state["dataset_requested"] = True
-                _write(state_path, state)
-                _cli("datasets", "create", "-p", str(folder), "--keep-tabular", "--quiet", timeout=7200)
+            _upload_kaggle_package(job, state)
             status = "pending"
         deadline = time.monotonic() + 1800
         while status not in ("ready", "complete", "completed"):
@@ -555,11 +668,15 @@ run_paranam(bundles[0], work)
 shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
 '''
                 (folder / "train.py").write_text(code, encoding="utf-8")
-                _write(folder / "kernel-metadata.json", {
+                metadata = {
                     "id": reference, "code_file": "train.py", "title": title, "language": "python",
                     "kernel_type": "script", "is_private": True, "enable_internet": True,
                     "enable_gpu": True, "dataset_sources": [dataset_reference],
-                })
+                }
+                if state.get("retry_kernel_id"):
+                    metadata.update(id_no=state["retry_kernel_id"],
+                                    title=state["retry_kernel_title"])
+                _write(folder / "kernel-metadata.json", metadata)
                 state["kernel_requested"] = True
                 _write(state_path, state)
                 _progress(job, status="running", message=f"Submitting private Kaggle notebook ({reference})")
@@ -623,6 +740,8 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                         raise RuntimeError("Kaggle did not confirm the notebook version")
                     state["version"] = match[1]
         state["submitted"] = True
+        state.pop("retry_kernel_id", None)
+        state.pop("retry_kernel_title", None)
         _write(state_path, state)
     if state.get("version"):
         reference += "/" + state["version"]
@@ -645,6 +764,8 @@ def _poll_kaggle_log(job, reference):
         logs = _cli("kernels", "logs", reference)
     except (RuntimeError, subprocess.TimeoutExpired):
         return
+    from .kaggle_stream import decode_log_blob
+    logs = decode_log_blob(logs)
     sync_remote_log(job, logs)
     _read_kaggle_metrics(job, logs)
 
