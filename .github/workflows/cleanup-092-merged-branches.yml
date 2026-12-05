@@ -1,0 +1,32 @@
+name: Remove merged 0.9.2 development branches
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/cleanup-092-merged-branches.yml'
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify both branch tips are in main, then delete atomically
+        shell: bash
+        run: |
+          set -euo pipefail
+          fast=3f0153b83d970b4eae1ce1e7f0b55ce77773172b
+          cloud=ded7e35a3066b62616ecff0ce05c0b052d29244b
+          git fetch origin main
+          main=$(git rev-parse origin/main)
+          test "$(git ls-remote --heads origin refs/heads/fast-cpu-native-loop | cut -f1)" = "$fast"
+          test "$(git ls-remote --heads origin refs/heads/release/0.9.2-cloud | cut -f1)" = "$cloud"
+          git merge-base --is-ancestor "$fast" "$main"
+          git merge-base --is-ancestor "$cloud" "$main"
+          git push --atomic \
+            --force-with-lease="refs/heads/fast-cpu-native-loop:$fast" \
+            --force-with-lease="refs/heads/release/0.9.2-cloud:$cloud" \
+            origin :refs/heads/fast-cpu-native-loop :refs/heads/release/0.9.2-cloud
+          test -z "$(git ls-remote --heads origin refs/heads/fast-cpu-native-loop refs/heads/release/0.9.2-cloud)"

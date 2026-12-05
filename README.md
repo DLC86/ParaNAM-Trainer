@@ -3,11 +3,19 @@
 Capture your gear, train a model, and compare it with the real rig in one desktop app.
 ParaNAM supports parametric models with knobs and switches, and batches of static models.
 
-**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [0.9.0 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.0)
+**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [Latest published release: 0.9.1](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.1) · [0.9.2 release notes](docs/release-0.9.2.md)
 
-**New in 0.9.0:** The new **Dual File-normalized ESR loss (Faverooo)** and revised default HyperWavenet A2 training recipe can substantially reduce ESR, including on unseen validation captures, compared with 0.8.5. Existing projects can adopt the new recipe using **Reset to default** in Advanced training settings. Results depend on the rig and dataset.
+This README describes the **0.9.2 development version**. Until 0.9.2 is published, the download link points to the latest public release.
 
-Other highlights include simultaneous multi-input capture, calibrated multiple sends, a persistent native audio engine with improved recording-integrity checks, experimental FiLMA2 models, bundled Faverooo CaptureStimulus and bulk queue management.
+**Highlights in 0.9.2**
+
+- **Fast CPU (Mike Oliphant)**: native A2 training for static A2, HyperWavenet A2 and both FiLMA2 architectures, with optimized parallel execution, selectable native MRSTFT backends, thread control and optional performance profiling.
+- **Cloud GPU training**: bundled Kaggle and automatic Google Colab clients, browser authentication, concurrent local and remote jobs, live progress/logs, and automatic Colab checkpoint pause/resume.
+- **Faster AMD GPU training**: ROCm convolution backward optimization contributed by [IllusionFpv](https://github.com/IllusionFpv). Optimized native Compare playback includes AVX2/FMA and AArch64 NEON inference kernels.
+- **Updated HyperWavenet A2 recipe**: independent per-epoch decay, low-rank 4 hypernetwork, 80 dB relative energy floor. Existing projects can adopt it using **Reset to default**; frozen jobs retain their settings.
+- **Audio and installer improvements**: independent Core Audio input/output devices, system mono-audio protection, Python 3.12 and Qt 6.12.1, and safer NVIDIA runtime upgrades and disk-space checks.
+
+The Dual File-normalized ESR loss from Faverooo and revised training recipe introduced in 0.9.0 can substantially reduce ESR on unseen validation captures compared with 0.8.5. Results depend on the rig and dataset. Simultaneous multi-input capture, calibrated multiple sends, improved recording-integrity checks, experimental FiLMA2 models, bundled Faverooo CaptureStimulus and bulk queue management remain available.
 
 | Model type | Result |
 | --- | --- |
@@ -26,6 +34,9 @@ and **[Steven Atkinson](https://github.com/sdatkinson)**'s
 [Neural Amp Modeler](https://github.com/sdatkinson/neural-amp-modeler).
 Special thanks to **[Faverooo](https://github.com/Faverooo)** for the Dual File-normalized ESR objective, the training recipe that inspired the FiLMA2 presets, and the bundled [ParametricNAM-Capture CaptureStimulus](https://github.com/Faverooo/ParametricNAM-Capture).
 
+Special thanks to **[Mike Oliphant](https://github.com/mikeoliphant)** for [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer), the inspiration and source of the native A2 forward/backward kernels used by ParaNAM's Fast CPU backend. ParaNAM adapts his work to its own parametric conditioning, Full/Lite training, loss functions and checkpoint workflow.
+Thanks also to **[IllusionFpv](https://github.com/IllusionFpv)** for the AMD ROCm training optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)).
+
 Native playback also derives from Phillip Self's NAM Parametric Plugin and
 NeuralAmpModelerCoreParametric. This fork's desktop application and extensions
 are maintained by [DLC86](https://github.com/DLC86).
@@ -39,11 +50,13 @@ Choose the package for your computer from the linked release:
 
 | System | Package | Training options |
 | --- | --- | --- |
-| Windows 10/11 x64 | Setup `.exe` | CPU; optional NVIDIA GPU support |
-| macOS Apple Silicon | `.dmg` | Apple Metal or CPU |
-| macOS Intel | `.dmg` | CPU |
-| Ubuntu/Debian-compatible Linux x64 | `.deb` | CPU; optional NVIDIA GPU support |
-| Other compatible Linux x64 desktops | Portable `.tar.gz` | CPU; optional NVIDIA GPU support |
+| Windows 10/11 x64 | Setup `.exe` | CPU, Fast CPU (AVX2); optional NVIDIA GPU support |
+| macOS Apple Silicon | `.dmg` | Apple Metal, CPU, Fast CPU (where available) |
+| macOS Intel | `.dmg` | CPU, Fast CPU (where available) |
+| Ubuntu/Debian-compatible Linux x64 | `.deb` | CPU, Fast CPU (where available); optional NVIDIA GPU support |
+| Other compatible Linux x64 desktops | Portable `.tar.gz` | CPU, Fast CPU (where available); optional NVIDIA GPU support |
+
+Kaggle and Colab cloud GPU training are available on all supported desktop platforms with an eligible account and Internet connection. The app disables Fast CPU when the native library or required CPU features are unavailable.
 
 The installers include Python, Qt, PyTorch, the audio libraries and the bundled
 capture signals. End users do not need Anaconda, a CUDA toolkit, build tools or a
@@ -56,7 +69,7 @@ installed. The GPU engine is downloaded from official sources, stored outside th
 app and reused across updates. A compatible NVIDIA driver is required. CPU
 training and the bundled capture signals work offline.
 
-All 0.9.2 desktop installers include PySide6/Qt 6.12.1. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
+All 0.9.2 desktop installers include CPython 3.12 and PySide6/Qt 6.12.1. Managed NVIDIA runtime upgrades remove obsolete components safely, preserve compatible cached downloads and check peak required disk space. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
 Builds are unsigned, so macOS may require allowing the app through its normal
 security interface. Linux packages target Ubuntu 22.04 or newer and compatible
 system libraries.
@@ -105,6 +118,9 @@ A persistent duplex stream serves meters, Test connection, calibration and captu
 Guided level calibration uses the shared stream. Select a physical send, measure its RMS voltage and enter it to establish the output reference; connect the measured signal directly to the selected return or Instrument input to calibrate its input reference. Frequency and level are adjustable. Output level supports three decimal places and −inf (mute); changing it scales the Send references, loopback playback and remembered measured voltage.
 
 Calibrated additional sends compensate their output relative to Send 1 during capture and Test connection; uncalibrated sends apply no offset. The available output level is automatically limited to prevent compensated sends exceeding digital full scale.
+
+On macOS, Core Audio supports independently selected input and output devices as well as duplex and aggregate devices. Separate endpoint pairs retain their own routing and calibration. Use a matching sample rate and stable clock.
+System stereo-to-mono mixing is detected read-only: on macOS it blocks calibration, connection tests and captures (including discarding affected active takes). On Windows and supported PipeWire systems the protection depends on the selected audio host API; direct routes are not blocked merely by the system setting.
 
 Routing and calibration are remembered per interface and driver, including an explicit **None** interface selection. Capture calibration is retained in each recording/project and frozen training instance, so later Settings changes do not rewrite previous captures.
 
@@ -187,20 +203,36 @@ FiLMA2 jointly trains nested Full (8-channel) and Lite (3-channel) networks, wit
 | Optimizer | Adam | Adam | Adam |
 | Audio LR | 0.004 | 0.002 | Official NAM A2 recipe |
 | Hypernetwork/conditioner LR | 0.001 | 0.002 | — |
-| Audio / conditioner decay | 0.994 / 0.998496613 per 62 updates | 0.95 / 0.95 per 1,000 updates | Official NAM A2 recipe |
+| Audio / conditioner decay | 0.994⁴ / 0.994 per epoch | 0.95 / 0.95 per 1,000 updates | Official NAM A2 recipe |
 | Batch size | 16 | 12 | 16 |
 | NY | 8192 | 48000 | 8192 |
 | Waveform loss | Dual File-normalized ESR | Dual File-normalized ESR | Official NAM A2 recipe |
-| Pre-emphasis / raw weight / relative floor | 0 / 1 / 40 dB | 0.85 / 1 / 30 dB | — |
+| Pre-emphasis / raw weight / relative floor | 0 / 1 / 80 dB | 0.85 / 1 / 30 dB | — |
 
-New HyperWavenet A2 projects use 100 epochs, rank 2, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and no weight decay. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, no weight decay and traditional RMS/SNR weighting off.
+New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and no weight decay. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, no weight decay and traditional RMS/SNR weighting off.
 
 Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0, cuDNN benchmarking off and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
 
 **Reset to default** restores the selected architecture's current recipe and batch size. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
+#### Training devices and Fast CPU
+
+Select **Automatic** for a supported local GPU, **CPU** for the standard PyTorch CPU backend, **Fast CPU (Mike Oliphant)** for native A2 training, or one of the remote GPU providers described below. Automatic GPU training uses the optimized convolution backward path on compatible AMD ROCm installations; no ROCm installation is bundled.
+
+Fast CPU supports static A2, HyperWavenet A2, FiLMA2 Neural and FiLMA2 Linear. It uses native A2 kernels, parallel training windows, reused forward/backward state and native spectral-loss computation. Conditioning and Adam/AdamW updates are performed outside PyTorch. Architecture-specific objectives, Full/Lite checkpoint selection, RMS/SNR options and learning-rate schedules remain available as appropriate.
+
+Selecting Fast CPU reveals three additional **Advanced training settings**:
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| MRSTFT backend | Native AudioFFT (FP64) | Native AudioFFT, Native PFFFT (FP32 SIMD), or NumPy; changes the spectral loss implementation, not the precision of the whole model. |
+| Training threads | Automatic | Uses min(8, batch size, logical CPU count); manual values 1–256 are available. |
+| Enable performance profiling | Off | Writes per-epoch phase timings to the training log and `fast-cpu-profile.jsonl` in the job directory. |
+
+**Deterministic training** forces one native worker and disables the Training threads control without erasing its saved value. Results are reproducible only within the supported software/hardware environment. Settings are saved separately for static and parametric projects and frozen in new training jobs. Developer environment overrides remain available; native checkpoints are distinct from PyTorch checkpoints. See [Fast CPU implementation and build documentation](native/fast_cpu/README.md).
+
 **Train · add to queue** creates a new independent training instance. It does not
-replace an earlier run. See the [0.9.0 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.0) for the current recipes and architecture details.
+replace an earlier run. See the [0.9.2 release notes](docs/release-0.9.2.md) for the current recipes and architecture details.
 
 ![Train — v0.9.0 model metadata, CPU training and independent queue submission](docs/screenshots/train.png)
 
@@ -215,21 +247,21 @@ replace an earlier run. See the [0.9.0 release notes](https://github.com/DLC86/P
 
 ### Queue — manage jobs, progress and exports
 
-The **Device** column shows where a training job runs. A local job and a Kaggle
-job can run at the same time. Remote training supports static `.nam` and
-parametric `.pnam` exports.
+The **Device** column shows where a training job runs. One local job, one Kaggle
+job and one automatic Colab job can run concurrently. Remote training supports static `.nam` and
+parametric `.pnam` exports, with live progress, ESR and log updates.
 
 - **Kaggle.** The desktop installer includes the official [Kaggle CLI](https://github.com/Kaggle/kaggle-cli).
   Select **Kaggle — remote GPU**, click **Kaggle account…** and sign in in your browser.
-  ParaNAM obtains the username from the authenticated account. Starting the queue creates a private dataset
-  for the selected captures and a private GPU notebook. ParaNAM tracks the
-  notebook and imports its completed models. To stop it, use **Open Kaggle
-  notebook** from the queue row and stop it on Kaggle. The remote notebook and
-  dataset remain in your Kaggle account.
+  ParaNAM obtains the username from the authenticated account. Verify your phone number on Kaggle to enable GPU and Internet access. Starting the queue creates a private dataset
+  for the selected captures and a private GPU notebook requesting a T4 GPU runtime. ParaNAM tracks the
+  notebook, streams logs when available and imports its completed models. Cancel stops preparation before submission;
+  after submission, it opens the associated notebook to cancel the run on Kaggle. The Queue detects confirmed cancellation.
+  The remote notebook and dataset remain in your Kaggle account. Resume after cancellation starts a fresh notebook version using the existing dataset, not a checkpoint.
 - **Colab (automatic).** Select **Colab — automatic remote GPU**, authorize the Google
   Colab CLI client in **Colab account and GPU…**, paste Google's consent code and
   select a GPU. Start the queue to allocate, upload, train, monitor and import
-  automatically. Use Stop to release the runtime. An interrupted connection may
+  automatically. Use Stop to release the runtime, or **Pause selected training** to save and download a durable training checkpoint before releasing the GPU. **Resume** allocates a new runtime and restores the checkpoint (the frozen capture package is uploaded again). An interrupted connection may
   require Retry or disconnecting the runtime in Colab Manage sessions. Compute
   units may be consumed; free access is not guaranteed. A working system keyring
   is required.
@@ -240,9 +272,7 @@ parametric `.pnam` exports.
   When Colab downloads the result ZIP, select **Import Colab results…** on the
   same row. The Colab run continues independently of training on your computer.
 
-Remote runs use the frozen ParaNAM PyTorch recipe. Live pause and resume from
-remote checkpoints are unavailable. Kaggle **Retry** reconnects to an existing
-notebook. Use **Retrain** to start a new notebook after a terminal training error.
+Remote runs use the frozen ParaNAM PyTorch recipe. Automatic Colab supports checkpoint pause/resume; Kaggle and manual Colab do not. Kaggle Retry reconnects to an existing run or retries a failed version while reusing the private capture dataset. Both automatic cloud providers check CUDA and run a forward/backward GPU probe before training. Provider quotas, runtime availability and account eligibility remain outside ParaNAM's control; real cloud checkpoint recovery requires account-level validation.
 
 The queue accepts static batches and parametric jobs and retains completed jobs.
 Every instance keeps its own snapshot of recordings, settings and calibration.
@@ -260,8 +290,7 @@ iterations per second (it/s). **Full ESR chart**, **Lite ESR chart** and **Train
 sizes separately. Checkpoint selection uses **Validation Full ESR**; both sizes'
 scores are retained in exported metadata. Train ESR uses held-out audio from
 training captures, while Validation ESR uses the separate validation captures.
-While processing, **Start queue** becomes **Pause queue**. It pauses the current
-job and leaves the remaining jobs waiting. **Start queue** resumes that job first.
+While processing, **Start queue** becomes **Pause queue**. It stops scheduling new jobs and pauses the current local job; already submitted remote jobs continue independently unless explicitly paused or cancelled using their supported controls. **Start queue** resumes the paused local job first.
 Hover over either chart to inspect the nearest completed epoch: a vertical cursor
 and the legend show that epoch's Validation and Train ESR values.
 
@@ -277,7 +306,7 @@ paused or stopped jobs. The button caption follows the selected job's model type
 
 </details>
 
-Pause takes effect at the next train/validation batch boundary. Resume restores
+For local training, Pause takes effect at the next train/validation batch boundary. Resume restores
 the last complete checkpoint and restarts the incomplete epoch; it is tied to the
 queue instance, not whichever project is open. Recovery is also available after
 an interrupted or failed run when a valid checkpoint exists. You can lower batch
@@ -287,6 +316,8 @@ requires a new training run.
 Capture-count recommendations are starting guidelines, not accuracy guarantees. Checkpoint selection and resume behavior depend on the architecture and frozen job settings; FiLMA2 uses a shared selected checkpoint for Full and Lite.
 
 ### Compare — play the model and the real gear
+
+Native Compare playback uses optimized AVX2/FMA and AArch64 NEON inference kernels for supported A2, HyperWavenet A2 and FiLMA2 models with automatic capability fallback. Existing model files do not need conversion or retraining.
 
 The **Compare** sidebar page opens **Play & Compare**. Load a `.nam` or `.pnam`,
 select **Full** or **Lite** where supported, then press the **guitar button** for
@@ -343,7 +374,9 @@ Models retain gear metadata, available level calibration and Full/Lite ESR infor
 
 ## More information
 
-- [0.9.0 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.0) — current features and training recipes
+- [0.9.2 release notes](docs/release-0.9.2.md) — current development features and training recipes
+- [0.9.1 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.1) — latest published release
+- [Fast CPU native training](native/fast_cpu/README.md)
 - [All published releases](https://github.com/DLC86/ParaNAM-Trainer/releases)
 - [External capture dataset format](docs/capture-dataset.md)
 - [Level calibration](docs/level_calibration.md)
@@ -370,7 +403,7 @@ and Linux uses `dpkg-deb`; the native installer workflow provisions these tools.
 Windows/Linux bundles use CPU PyTorch with an optional managed NVIDIA engine.
 macOS builds use `--flavor Metal`; Intel uses the last official Intel-compatible
 PyTorch 2.2.2. The optional Fast CPU backend uses Mike Oliphant's native A2
-training kernels. The Windows Fast CPU engine requires AVX2.
+training kernels from [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer). The Windows Fast CPU engine requires AVX2; native builds prefer clang-cl 19 or newer with Ninja and fall back to MSVC. See [native build instructions](native/fast_cpu/README.md).
 
 ParaNAM is based on DLC86's `Knobs+Switch` trainer branch. The original
 documentation is retained in [README_UPSTREAM.md](README_UPSTREAM.md).
