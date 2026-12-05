@@ -85,7 +85,19 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(training, "run_job", run_on_test_device)
-    remote_worker.main(cloud)
+    # Even if the desktop test environment has sounddevice installed, the
+    # actual relocated training worker must not attempt to import it.
+    import builtins
+    original_import = builtins.__import__
+
+    def no_audio_driver(name, *args, **kwargs):
+        if name.split(".")[0] == "sounddevice":
+            raise ModuleNotFoundError("sounddevice is unavailable in headless training")
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", no_audio_driver)
+        remote_worker.main(cloud)
     remote.import_result(job, cloud / remote.RESULT)
     progress = remote._read(job / "progress.json")
     assert progress["status"] == "completed"
@@ -408,6 +420,45 @@ def test_kaggle_existing_private_notebook_recovery_checks_job_dataset(tmp_path, 
     monkeypatch.setattr(remote, "_cli", cli)
     assert remote._owned_kernel_metadata(tmp_path, reference, dataset)["id_no"] == 42
     assert remote._owned_kernel_metadata(tmp_path, reference, "user/other-data") is None
+
+
+@pytest.mark.parametrize("missing", [None, "wavio"])
+def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
+    import subprocess
+    from types import SimpleNamespace
+
+    namespace = {}
+    exec(compile(remote.BOOTSTRAP, "<cloud-bootstrap>", "exec"), namespace)
+    calls = []
+    checked = []
+    source = tmp_path / "source"
+
+    def find_spec(name):
+        checked.append(name)
+        return None if name in ("sounddevice", missing) else object()
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if "pip" in command:
+            raise subprocess.CalledProcessError(1, command)
+
+    namespace["stage_paranam"] = lambda bundle, work: source
+    namespace["importlib"] = SimpleNamespace(util=SimpleNamespace(find_spec=find_spec))
+    namespace["subprocess"] = SimpleNamespace(
+        run=run, CalledProcessError=subprocess.CalledProcessError
+    )
+    if missing is None:
+        namespace["run_paranam"](tmp_path / "bundle", tmp_path)
+        assert len(calls) == 1
+        assert calls[0][1:3] == ["-m", "paranam.remote_worker"]
+    else:
+        with pytest.raises(RuntimeError, match="required training dependencies: wavio.*PyPI"):
+            namespace["run_paranam"](tmp_path / "bundle", tmp_path)
+        assert len(calls) == 1
+        assert calls[0][1:4] == ["-m", "pip", "install"]
+        assert calls[0][-1] == "wavio>=0.0.5"
+    assert "sounddevice" not in checked
+    assert all("sounddevice" not in command for command in calls)
 
 
 @pytest.mark.parametrize("layout", ["legacy_zip", "flat_zip", "flat_mount", "legacy_mount", "legacy_nested_mount"])

@@ -256,9 +256,11 @@ def stage_paranam(bundle, work):
 
 def run_paranam(bundle, work):
     source = stage_paranam(bundle, work)
+    # Training consumes existing WAVs, not audio devices. The capture backend
+    # imports sounddevice lazily; never install desktop audio drivers in the cloud.
     dependencies = {
         "pytorch_lightning": "pytorch-lightning<=2.6.1", "wavio": "wavio>=0.0.5",
-        "sounddevice": "sounddevice", "tensorboard": "tensorboard", "tqdm": "tqdm",
+        "tensorboard": "tensorboard", "tqdm": "tqdm",
         "filelock": "filelock", "psutil": "psutil", "librosa": "librosa", "requests": "requests",
         "pydantic": "pydantic>=2.0.0", "matplotlib": "matplotlib",
         "soundfile": "soundfile", "scipy": "scipy", "numpy": "numpy",
@@ -266,7 +268,14 @@ def run_paranam(bundle, work):
     missing = [requirement for module, requirement in dependencies.items()
                if importlib.util.find_spec(module) is None]
     if missing:
-        subprocess.run([sys.executable, "-m", "pip", "install", *missing], check=True)
+        print("Missing training dependencies: " + ", ".join(missing), flush=True)
+        try:
+            subprocess.run([sys.executable, "-m", "pip", "install", "--retries", "1", "--timeout", "15", *missing], check=True)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                "Could not install required training dependencies: " + ", ".join(missing)
+                + ". Check the notebook Internet setting and PyPI connectivity, then retry."
+            ) from error
     environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
     subprocess.run([sys.executable, "-m", "paranam.remote_worker", str(work.resolve())],
                    cwd=str(source), env=environment, check=True)
