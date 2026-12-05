@@ -35,7 +35,7 @@ and **[Steven Atkinson](https://github.com/sdatkinson)**'s
 Special thanks to **[Faverooo](https://github.com/Faverooo)** for the Dual File-normalized ESR objective, the training recipe that inspired the FiLMA2 presets, and the bundled [ParametricNAM-Capture CaptureStimulus](https://github.com/Faverooo/ParametricNAM-Capture).
 
 Special thanks to **[Mike Oliphant](https://github.com/mikeoliphant)** for [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer), the inspiration and source of the native A2 forward/backward kernels used by ParaNAM's Fast CPU backend. ParaNAM adapts his work to its own parametric conditioning, Full/Lite training, loss functions and checkpoint workflow.
-Thanks also to **[IllusionFpv](https://github.com/IllusionFpv)** for the AMD ROCm training optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)).
+Thanks also to **[IllusionFpv](https://github.com/IllusionFpv)** for further optimizing the Fast CPU training backend and for the AMD ROCm training optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)).
 
 Native playback also derives from Phillip Self's NAM Parametric Plugin and
 NeuralAmpModelerCoreParametric. This fork's desktop application and extensions

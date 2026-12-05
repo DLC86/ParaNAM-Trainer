@@ -30,7 +30,7 @@ attribution; this summary does not replace it.
 
 **[Mike Oliphant](https://github.com/mikeoliphant)** — [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer) is the inspiration and source of the native A2 forward/backward kernels used by Fast CPU. ParaNAM integrates the pinned trainer and its dependencies with its own static and parametric Full/Lite training, conditioning and losses. See [native/fast_cpu](native/fast_cpu/README.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the pinned source, original licenses and attribution.
 
-**[IllusionFpv](https://github.com/IllusionFpv)** — contributed the AMD ROCm convolution backward optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)).
+**[IllusionFpv](https://github.com/IllusionFpv)** — contributed further performance optimizations to the Fast CPU training backend, as well as the AMD ROCm convolution backward optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)).
 
 **[Faverooo](https://github.com/Faverooo)** — source of the Dual File-normalized
 ESR objective and inspiration for the Colab-based FiLMA2 training presets. The
