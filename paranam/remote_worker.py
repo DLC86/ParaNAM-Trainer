@@ -50,6 +50,10 @@ def main(job):
         stop.set()
         observer.join()
     progress = _read(progress_path)
+    if progress["status"] == "paused":
+        # The automatic Colab controller downloads the durable checkpoints
+        # before releasing the runtime. A pause is not a training failure.
+        return
     if progress["status"] != "completed":
         raise RuntimeError(progress.get("message", "The remote training did not complete"))
     files = progress.get("exports") or [progress["export"]]

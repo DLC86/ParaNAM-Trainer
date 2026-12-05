@@ -174,3 +174,79 @@ def test_pause_before_colab_launch(tmp_path):
     (tmp_path / "command.json").write_text('{"action":"pause"}')
     with pytest.raises(colab._PauseRequested):
         colab._check_stop(tmp_path)
+
+
+
+def test_colab_pause_downloads_before_releasing_runtime(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import zipfile
+    pytest.importorskip("colab_cli.client")
+    import colab_cli.contents
+    import colab_cli.runtime
+    from datetime import datetime, timezone
+    from paranam import remote_training as remote
+
+    identifier = "a" * 32
+    remote._write(tmp_path / "instance.json", {"id": identifier})
+    remote._write(tmp_path / "spec.json", {"preferences": {"colab_accelerator": "T4"}})
+    remote._write(tmp_path / "colab.json", {"endpoint": "runtime", "contents_prefix": "test", "released": False})
+    remote._write(tmp_path / "command.json", {"action": "pause"})
+    work = tmp_path / "fake-runtime" / "work"
+    work.mkdir(parents=True)
+    (work / "instance-id.txt").write_text(identifier)
+    (work / "resume-0.ckpt").write_bytes(b"checkpoint")
+    (work / "progress.json").write_text(json.dumps({"status": "running", "epoch": 3}))
+    calls = []
+    proxy = SimpleNamespace(url="https://test.invalid", token="private",
+                            expires_at=lambda: datetime.now(timezone.utc))
+    assignment = SimpleNamespace(endpoint="runtime", runtime_proxy_info=proxy)
+    class Client:
+        def list_assignments(self):
+            return [assignment]
+        def unassign(self, endpoint):
+            assert (tmp_path / "remote" / colab.CHECKPOINT).is_file()
+            calls.append("release")
+    pause_code = colab._pause_command_code
+    checkpoint_code = colab._checkpoint_code
+    monkeypatch.setattr(colab, "_pause_command_code", lambda _: pause_code(str(work.parent)))
+    monkeypatch.setattr(colab, "_checkpoint_code", lambda _: checkpoint_code(str(work.parent)))
+    class Runtime:
+        def __init__(self, *_):
+            pass
+        def execute_code(self, code, timeout):
+            exec(compile(code, "<fake-runtime>", "exec"), {})
+            if "command.json" in code:
+                assert json.loads((work / "command.json").read_text()) == {"action": "pause"}
+                (work / "progress.json").write_text(json.dumps({"status": "paused", "epoch": 3}))
+                calls.append("pause")
+            else:
+                calls.append("archive")
+            return []
+        def stop(self, shutdown_kernel=False):
+            pass
+    class Contents:
+        def __init__(self, *_):
+            pass
+        def _request(self, method, path, **kwargs):
+            if path.endswith("launched.json"):
+                return {"content": {"pid": 1}}
+            if path.endswith("progress.json"):
+                return {"content": json.loads((work / "progress.json").read_text())}
+            if path.endswith("exit.json") and "pause" in calls:
+                return {"content": {"code": 0}}
+            raise FileNotFoundError()
+        def download(self, source, destination):
+            assert source.endswith(colab.CHECKPOINT)
+            shutil.copyfile(work.parent / colab.CHECKPOINT, destination)
+            calls.append("download")
+    monkeypatch.setattr(colab, "_new_client", Client)
+    monkeypatch.setattr(colab_cli.contents, "ContentsClient", Contents)
+    monkeypatch.setattr(colab_cli.runtime, "ColabRuntime", Runtime)
+    monkeypatch.setattr(colab.time, "sleep", lambda _: None)
+    colab.run_colab(tmp_path)
+    assert calls == ["pause", "archive", "download", "release"]
+    assert remote._read(tmp_path / "progress.json")["status"] == "paused"
+    assert remote._read(tmp_path / "colab.json")["released"]
+    with zipfile.ZipFile(tmp_path / "remote" / colab.CHECKPOINT) as archive:
+        assert archive.read("resume-0.ckpt") == b"checkpoint"

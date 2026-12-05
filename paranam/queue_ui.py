@@ -190,6 +190,8 @@ class QueueActions:
             try:
                 self.queue_controller.stop(self.selected_job_id)
             except ValueError as error:
+                if entry and entry.get("device") == "kaggle":
+                    self.open_remote_notebook()
                 self.notify_error(error)
             self.refresh_training()
 
@@ -797,7 +799,8 @@ class QueueActions:
         cloud_active = bool(entry and entry.get("device") in ("kaggle", "colab_auto")
                             and self.queue_controller.is_active(entry["id"]))
         self.stop_button.setEnabled(
-            not multiple and (state == "queued" or (running or cloud_active) and state not in ("pausing", "stopping"))
+            not multiple and (state == "queued" or running and state != "stopping"
+                or cloud_active and state not in ("pausing", "stopping"))
         )
         provider = entry.get("device") if entry else None
         self.open_remote_button.setVisible(not multiple and provider in REMOTE_DEVICES)

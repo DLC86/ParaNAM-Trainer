@@ -755,8 +755,17 @@ shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
                 _write(folder / "kernel-metadata.json", metadata)
                 if _kaggle_stop_before_submit(job, state):
                     return
+                already_requested = bool(state.get("kernel_requested"))
                 state["kernel_requested"] = True
                 _write(state_path, state)
+                # Close the race between the GUI accepting Stop and publishing
+                # the durable submission intent. No API call has occurred yet.
+                if not already_requested:
+                    before = dict(state, kernel_requested=False)
+                    if _kaggle_stop_before_submit(job, before):
+                        state["kernel_requested"] = False
+                        _write(state_path, state)
+                        return
                 _progress(job, status="running", message=f"Submitting private Kaggle notebook ({reference})")
                 try:
                     pushed = _cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4")
