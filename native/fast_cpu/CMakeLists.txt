@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
-project(paranam_fast_cpu LANGUAGES CXX)
+project(paranam_fast_cpu LANGUAGES C CXX)
 set(MIKE_TRAINER "" CACHE PATH "Recursive checkout of mikeoliphant/nam-cpu-trainer at 562e61e")
 set(grad "${MIKE_TRAINER}/deps/cpugrad")
 set(audio "${grad}/deps/NeuralAudio")
-# AudioFFT (Ooura) provides the real FFT for the MRSTFT gradient.
-add_library(paranam_fast_cpu SHARED engine.cpp "${MIKE_TRAINER}/deps/cpugrad/deps/AudioFFT/AudioFFT.cpp")
+# AudioFFT (Ooura, double) and PFFFT (float32) provide the real FFT for the MRSTFT gradient.
+add_library(paranam_fast_cpu SHARED engine.cpp "${MIKE_TRAINER}/deps/cpugrad/deps/AudioFFT/AudioFFT.cpp"
+            "${MIKE_TRAINER}/deps/cpugrad/deps/pffft/pffft.c")
 # The final layer's audio conditioning reaches further back than its layer input.
 # Match the conditioning slice used in ForwardNoLayerOutput().
 file(READ "${MIKE_TRAINER}/NAM.h" nam_header)
@@ -21,7 +22,7 @@ string(REPLACE "#include <format>" "" backprop_header "${backprop_header}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/BackpropModel.h" "${backprop_header}")
 target_include_directories(paranam_fast_cpu BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(paranam_fast_cpu PRIVATE cxx_std_20)
-target_include_directories(paranam_fast_cpu PRIVATE "${grad}/cpugrad" "${grad}/deps/AudioFFT" "${audio}/NeuralAudio" "${audio}/deps/RTNeural/modules/Eigen")
+target_include_directories(paranam_fast_cpu PRIVATE "${grad}/cpugrad" "${grad}/deps/AudioFFT" "${grad}/deps/pffft" "${audio}/NeuralAudio" "${audio}/deps/RTNeural/modules/Eigen")
 if(MSVC)
   target_compile_options(paranam_fast_cpu PRIVATE /bigobj /arch:AVX2)
 endif()

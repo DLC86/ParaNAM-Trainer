@@ -76,13 +76,14 @@ def test_windowed_spectral_gradient_matches_batch_formula_on_any_pool(samples):
     if not library_path().exists():
         return
     from paranam.fast_cpu_model import Spectral
-    states = [Spectral(samples) for _ in range(len(pred))]
-    native = spectral_gradient(pred, target, native=states)
-    with ThreadPoolExecutor(3) as pool:
-        np.testing.assert_array_equal(spectral_gradient(pred, target, pool.map, states), native)
-    # The library's FFT runs in double precision; float32 NumPy differs by
-    # rounding near the window edges (both within ~4e-4 of a float64 reference).
-    np.testing.assert_allclose(native, expected, rtol=1e-3, atol=1e-3*np.abs(expected).max())
+    for fast in (False, True):  # AudioFFT (double) and PFFFT (float32)
+        states = [Spectral(samples, fast) for _ in range(len(pred))]
+        native = spectral_gradient(pred, target, native=states)
+        with ThreadPoolExecutor(3) as pool:
+            np.testing.assert_array_equal(spectral_gradient(pred, target, pool.map, states), native)
+        # Different FFTs round differently near the window edges (all within
+        # ~4e-4 of a float64 reference), so compare with a tolerance.
+        np.testing.assert_allclose(native, expected, rtol=1e-3, atol=1e-3*np.abs(expected).max())
 
 
 def test_parametric_lr_groups_advance_at_their_frozen_boundaries():
@@ -422,3 +423,5 @@ def test_mrstft_switch_and_old_library_fallback(monkeypatch, capsys):
     if library_path().exists():
         monkeypatch.setattr(training, "has_native_mrstft", lambda: True)
         assert len(training.Audio.spectral_states(audio, 4)) == 4
+        monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "pffft")
+        assert len(training.Audio.spectral_states(SimpleNamespace(spectral=[], frames=8192), 2)) == 2

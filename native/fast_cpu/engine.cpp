@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 #include "AudioFFT.h"
+#include "pffft.h"
 #include "NAM.h"
 
 #ifdef _WIN32
@@ -99,22 +101,77 @@ PUBLIC int a2_backward(Kernel* k, const float* error, float* result) noexcept {
 namespace {
 constexpr size_t kResolutions[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}};
 
+// Real FFT on split re/im bins 0..n/2 with a normalized inverse. AudioFFT
+// (Ooura) computes in double precision; PFFFT is single-precision SIMD,
+// faster but less accurate (as cpugrad describes its two backends).
+class RealFft {
+public:
+    RealFft(size_t n, bool fast) : n(n) {
+        if (fast) {
+            setup = pffft_new_setup(int(n), PFFFT_REAL);
+            if (!setup) throw std::invalid_argument("FFT size not supported by PFFFT");
+            in = Allocate(n);
+            out = Allocate(n);
+            work = Allocate(n);
+        } else {
+            ooura.init(n);
+        }
+    }
+    ~RealFft() {
+        if (setup) pffft_destroy_setup(setup);
+        for (float* b : {in, out, work}) pffft_aligned_free(b);
+    }
+    RealFft(const RealFft&) = delete;
+    RealFft& operator=(const RealFft&) = delete;
+
+    void Forward(const float* time, float* re, float* im) {
+        if (!setup) return ooura.fft(time, re, im);
+        std::copy_n(time, n, in);
+        // Ordered output: interleaved bins 0..n/2-1, Nyquist in bin 0's imaginary slot.
+        pffft_transform_ordered(setup, in, out, work, PFFFT_FORWARD);
+        re[0] = out[0]; im[0] = 0.f;
+        re[n / 2] = out[1]; im[n / 2] = 0.f;
+        for (size_t k = 1; k < n / 2; k++) { re[k] = out[2 * k]; im[k] = out[2 * k + 1]; }
+    }
+
+    void Inverse(const float* re, const float* im, float* time) {
+        if (!setup) return ooura.ifft(time, re, im);
+        in[0] = re[0]; in[1] = re[n / 2];
+        for (size_t k = 1; k < n / 2; k++) { in[2 * k] = re[k]; in[2 * k + 1] = im[k]; }
+        pffft_transform_ordered(setup, in, out, work, PFFFT_BACKWARD);
+        const float scale = 1.f / float(n);  // PFFFT's inverse is unnormalized
+        for (size_t k = 0; k < n; k++) time[k] = out[k] * scale;
+    }
+
+private:
+    float* Allocate(size_t count) {
+        auto buffer = static_cast<float*>(pffft_aligned_malloc(count * sizeof(float)));
+        if (!buffer) throw std::bad_alloc();
+        return buffer;
+    }
+
+    size_t n;
+    audiofft::AudioFFT ooura;
+    PFFFT_Setup* setup = nullptr;
+    float *in = nullptr, *out = nullptr, *work = nullptr;
+};
+
 struct Resolution {
     size_t fft, hop, pad, count, bins;
     std::vector<float> window, scaled, padded, frame, re, im, spectrumRe, spectrumIm, goal, centered;
-    audiofft::AudioFFT engine;
+    RealFft engine;
 
-    Resolution(size_t samples, size_t n, size_t step, size_t length)
+    Resolution(size_t samples, size_t n, size_t step, size_t length, bool fast)
         // Frames: (samples + 2 * pad - n) / step + 1, and 2 * pad == n.
         : fft(n), hop(step), pad(n / 2), count(samples / step + 1), bins(n / 2 + 1),
           window(n, 0.f), scaled(n), padded(samples + n), frame(n), re(n / 2 + 1), im(n / 2 + 1),
-          spectrumRe(count * bins), spectrumIm(count * bins), goal(count * bins), centered(samples + n) {
+          spectrumRe(count * bins), spectrumIm(count * bins), goal(count * bins), centered(samples + n),
+          engine(n, fast) {
         const double pi = 3.14159265358979323846;
         size_t left = (n - length) / 2;
         for (size_t i = 0; i < length; i++)
             window[left + i] = static_cast<float>(.5 - .5 * std::cos(2 * pi * double(i) / double(length)));
         for (size_t i = 0; i < n; i++) scaled[i] = window[i] * static_cast<float>(n / 2);
-        engine.init(n);
     }
 
     // Reflect padding as numpy.pad(mode="reflect").
@@ -129,7 +186,7 @@ struct Resolution {
     void Transform(size_t f) {
         const float* start = padded.data() + f * hop;
         for (size_t k = 0; k < fft; k++) frame[k] = start[k] * window[k];
-        engine.fft(frame.data(), re.data(), im.data());
+        engine.Forward(frame.data(), re.data(), im.data());
     }
 
     void Forward(const float* pred, const float* target, size_t samples, double* sums) {
@@ -175,7 +232,7 @@ struct Resolution {
                 re[b] = spectrumRe[i] * derivative * pair;
                 im[b] = spectrumIm[i] * derivative * pair;
             }
-            engine.ifft(frame.data(), re.data(), im.data());
+            engine.Inverse(re.data(), im.data(), frame.data());
             float* out = centered.data() + f * hop;
             for (size_t k = 0; k < fft; k++) out[k] += frame[k] * scaled[k];
         }
@@ -193,12 +250,13 @@ struct Spectral {
 };
 }
 
-PUBLIC Spectral* mrstft_create(int samples) noexcept {
+// fast: 0 for AudioFFT (double precision), 1 for PFFFT (float32 SIMD).
+PUBLIC Spectral* mrstft_create(int samples, int fast) noexcept {
     try {
         if (samples <= 1024) return nullptr;
         auto s = new Spectral{size_t(samples), {}};
         for (auto& r : kResolutions)
-            s->resolutions.push_back(std::make_unique<Resolution>(size_t(samples), r[0], r[1], r[2]));
+            s->resolutions.push_back(std::make_unique<Resolution>(size_t(samples), r[0], r[1], r[2], fast != 0));
         return s;
     } catch (...) { return nullptr; }
 }

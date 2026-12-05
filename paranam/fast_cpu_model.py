@@ -74,23 +74,26 @@ def has_native_mrstft():
 
 
 class Spectral:
-    """One window's native MRSTFT state; see mrstft_* in engine.cpp."""
+    """One window's native MRSTFT state; see mrstft_* in engine.cpp.
+
+    fast selects PFFFT (float32 SIMD) instead of AudioFFT (double precision).
+    """
     RESOLUTIONS = 3
 
-    def __init__(self, samples):
+    def __init__(self, samples, fast=False):
         self.samples = samples
         self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
         handle = ctypes.c_void_p
         floats = np.ctypeslib.ndpointer(np.float32, ndim=1, flags="C_CONTIGUOUS")
         doubles = np.ctypeslib.ndpointer(np.float64, ndim=1, flags="C_CONTIGUOUS")
-        lib.mrstft_create.argtypes = [ctypes.c_int]
+        lib.mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.mrstft_create.restype = handle
         lib.mrstft_destroy.argtypes = [handle]
         lib.mrstft_destroy.restype = None
         lib.mrstft_count.argtypes = [handle, ctypes.c_int]
         lib.mrstft_forward.argtypes = [handle, floats, floats, doubles]
         lib.mrstft_backward.argtypes = [handle, doubles, doubles, floats]
-        self.handle = lib.mrstft_create(samples)
+        self.handle = lib.mrstft_create(samples, int(fast))
         if not self.handle:
             raise RuntimeError("Could not allocate the native MRSTFT state")
         # Spectrum elements per window and resolution, for the batch mean.
