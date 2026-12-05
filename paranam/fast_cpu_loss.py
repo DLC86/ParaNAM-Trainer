@@ -151,17 +151,20 @@ class _Resolution:
 _workspaces = {}
 
 
-def spectral_gradient(pred, target, map=map):
+def spectral_gradient(pred, target, map=map, native=None):
     """Gradient of the mean MRSTFT loss over a batch of windows.
 
     Spectral convergence uses norms over the whole batch, so each window
     first reports its partial sums, then computes its gradient. Pass a pool's
     map to spread windows over threads; the result does not depend on it.
-    Calls must not overlap: windows reuse module-level buffers.
+    Calls must not overlap: windows reuse module-level buffers. With native,
+    a list of fast_cpu_model.Spectral (one per window), the library does it.
     """
     batch, samples = pred.shape
     if samples <= RESOLUTIONS[1][0]//2:
         raise ValueError("MRSTFT requires NY greater than 1024 samples")
+    if native is not None:
+        return _native_spectral_gradient(pred, target, map, native[:batch])
     if samples not in _workspaces:
         _workspaces.clear()  # Keep only the current window length.
         _workspaces[samples] = []
@@ -181,6 +184,26 @@ def spectral_gradient(pred, target, map=map):
             r.backward(norm, goal_norm, batch*r.magnitude.size, result[i])
 
     list(map(backward, rows))
+    result /= len(RESOLUTIONS)
+    return result
+
+
+def _native_spectral_gradient(pred, target, map, states):
+    """The same two passes in the Fast CPU library (one Spectral per window)."""
+    batch, samples = pred.shape
+    if any(s.samples != samples for s in states):
+        raise ValueError("Native MRSTFT state does not match the window length")
+    pred = np.ascontiguousarray(pred, np.float32)
+    target = np.ascontiguousarray(target, np.float32)
+    rows = range(batch)
+    sums = list(map(lambda i: states[i].forward(pred[i], target[i]), rows))
+    totals = np.zeros(2*len(RESOLUTIONS))
+    for part in sums:  # Window order, so the result does not depend on the pool.
+        totals += part
+    norms = np.sqrt(totals)
+    sizes = batch*states[0].counts
+    result = np.zeros((batch, samples), np.float32)
+    list(map(lambda i: states[i].backward(norms, sizes, result[i]), rows))
     result /= len(RESOLUTIONS)
     return result
 

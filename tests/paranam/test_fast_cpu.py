@@ -73,6 +73,16 @@ def test_windowed_spectral_gradient_matches_batch_formula_on_any_pool(samples):
         np.testing.assert_array_equal(spectral_gradient(pred, target, pool.map), serial)
     expected = _batch_spectral_gradient(pred, target)
     np.testing.assert_allclose(serial, expected, rtol=1e-4, atol=1e-6*np.abs(expected).max())
+    if not library_path().exists():
+        return
+    from paranam.fast_cpu_model import Spectral
+    states = [Spectral(samples) for _ in range(len(pred))]
+    native = spectral_gradient(pred, target, native=states)
+    with ThreadPoolExecutor(3) as pool:
+        np.testing.assert_array_equal(spectral_gradient(pred, target, pool.map, states), native)
+    # The library's FFT runs in double precision; float32 NumPy differs by
+    # rounding near the window edges (both within ~4e-4 of a float64 reference).
+    np.testing.assert_allclose(native, expected, rtol=1e-3, atol=1e-3*np.abs(expected).max())
 
 
 def test_parametric_lr_groups_advance_at_their_frozen_boundaries():

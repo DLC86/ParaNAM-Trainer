@@ -68,6 +68,47 @@ class Kernel:
         return result
 
 
+class Spectral:
+    """One window's native MRSTFT state; see mrstft_* in engine.cpp."""
+    RESOLUTIONS = 3
+
+    def __init__(self, samples):
+        self.samples = samples
+        self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
+        handle = ctypes.c_void_p
+        floats = np.ctypeslib.ndpointer(np.float32, ndim=1, flags="C_CONTIGUOUS")
+        doubles = np.ctypeslib.ndpointer(np.float64, ndim=1, flags="C_CONTIGUOUS")
+        lib.mrstft_create.argtypes = [ctypes.c_int]
+        lib.mrstft_create.restype = handle
+        lib.mrstft_destroy.argtypes = [handle]
+        lib.mrstft_destroy.restype = None
+        lib.mrstft_count.argtypes = [handle, ctypes.c_int]
+        lib.mrstft_forward.argtypes = [handle, floats, floats, doubles]
+        lib.mrstft_backward.argtypes = [handle, doubles, doubles, floats]
+        self.handle = lib.mrstft_create(samples)
+        if not self.handle:
+            raise RuntimeError("Could not allocate the native MRSTFT state")
+        # Spectrum elements per window and resolution, for the batch mean.
+        self.counts = np.array([lib.mrstft_count(self.handle, r) for r in range(self.RESOLUTIONS)], np.float64)
+
+    def __del__(self):
+        if getattr(self, "handle", None):
+            self.lib.mrstft_destroy(self.handle)
+
+    def forward(self, pred, target):
+        """Keep this window's spectra; return its error and target energy per resolution."""
+        sums = np.empty(2*self.RESOLUTIONS, np.float64)
+        if self.lib.mrstft_forward(self.handle, np.ascontiguousarray(pred, np.float32),
+                                   np.ascontiguousarray(target, np.float32), sums):
+            raise RuntimeError("Native MRSTFT forward failed")
+        return sums
+
+    def backward(self, norms, sizes, grad):
+        """Add the gradient (not yet averaged over resolutions) into grad."""
+        if self.lib.mrstft_backward(self.handle, norms, sizes, grad):
+            raise RuntimeError("Native MRSTFT backward failed")
+
+
 class Conditioner:
     """Linear/ReLU MLP in PNAM's serialized tensor order."""
     def __init__(self, state, shapes):
