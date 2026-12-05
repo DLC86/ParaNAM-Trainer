@@ -19,6 +19,7 @@ on:
       - packaging/build.py
       - paranam/export_metadata.py
       - paranam/training.py
+      - paranam/recipes.py
       - paranam/static_training.py
       - paranam/queue_controller.py
       - paranam/training_log.py

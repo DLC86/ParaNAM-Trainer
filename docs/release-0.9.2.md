@@ -25,7 +25,7 @@
 - The Device column identifies CPU, GPU, Fast CPU, Kaggle, and Colab jobs.
 - A private Kaggle GPU job can run in parallel with a local job. ParaNAM uses your authenticated Kaggle CLI to submit the captures, check the notebook and import completed models.
 - Colab creates a notebook and input ZIP for you to run in a Google account. Import the downloaded output ZIP from the queue row.
-- HyperWaveNet A2 now applies the same recipe as Reset to default. The two learning-rate decay controls have independent speed factors, displayed as exponents when active.
+- HyperWavenet A2 now applies the same recipe as new parametric projects and Reset to default: Adam, batch 16, learning rates 0.004 / 0.001, independent per-epoch decay (0.994⁴ audio and 0.994 hypernetwork), NY 8192, MRSTFT 0.0005, dual file-normalized ESR with 80 dB relative energy floor, low rank 4, hidden size 16 and one hidden layer. Other presets, static defaults, existing projects and frozen jobs retain their settings.
 
 ## Fast CPU (Mike Oliphant)
 

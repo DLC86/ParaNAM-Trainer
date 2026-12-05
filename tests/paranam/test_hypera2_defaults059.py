@@ -19,11 +19,12 @@ def requested_settings():
         "hypernetwork_recipe": "HyperA2",
         "checkpoint_method": "validation",
         "checkpoint_alpha": 0.75,
-        "rate_preset": "a2_updates",
-        "hypernetwork_rate_preset": "a2_updates",
+        "rate_preset": "manual",
+        "hypernetwork_rate_preset": "manual",
         "hypernetwork_learning_rate": 0.001,
-        "hypernetwork_lr_decay": 0.998496613,
-        "hypernetwork_rank": 2,
+        "lr_decay_factor": 4,
+        "hypernetwork_lr_decay": 0.994,
+        "hypernetwork_rank": 4,
         "hypernetwork_hidden_size": 16,
         "hypernetwork_hidden_layers": 1,
         "branch_loss_reduction": "sum",
@@ -34,7 +35,7 @@ def requested_settings():
         "waveform_loss": "dual_file_esr",
         "dual_pre_emphasis": 0.0,
         "dual_raw_weight": 1.0,
-        "dual_floor_db": 40.0,
+        "dual_floor_db": 80.0,
         "weight_decay": 0.0,
         "rms_level_weight": 0.01,
         "rms_level_min_rms_dbfs": -58.0,
@@ -62,14 +63,14 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     assert model["optimizer"]["weight_decay"] == 0.0
     assert model["optimizer"]["lr"] * model["hypernet_lr_scale"] == 0.001
     assert model["lr_scheduler"]["kwargs"] == {
-        "audio": {"interval": "step", "step_size": 62, "gamma": 0.994},
-        "hypernetwork": {"interval": "step", "step_size": 62, "gamma": 0.998496613},
+        "audio": {"interval": "epoch", "step_size": 1, "gamma": 0.994**4},
+        "hypernetwork": {"interval": "epoch", "step_size": 1, "gamma": 0.994},
     }
     learning = spec["learning"]
     assert learning["waveform_loss"] == "dual_file_esr"
     assert learning["dual_pre_emphasis"] == 0.0
     assert learning["dual_raw_weight"] == 1.0
-    assert learning["dual_floor_db"] == 40.0
+    assert learning["dual_floor_db"] == 80.0
 
     from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset
     from paranam.recipes import normalize_training_architecture
@@ -105,7 +106,7 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
         activation="LeakyReLU",
         selector={"exclude_suffixes": ["_conv.weight"]},
         mode="low_rank",
-        rank=2,
+        rank=4,
     )
     assert spec["model"]["optimizer"] == {
         "class": "Adam",
@@ -115,12 +116,11 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
     assert spec["model"]["hypernet_lr_scale"] == 0.25
     assert spec["model"]["loss"]["training_recipe"] == "a2"
     assert spec["model"]["loss"]["mrstft_weight"] == 0.0005
-    steps = spec["preferences"]["rate_schedule"]["audio"]["steps_per_epoch"]
     assert spec["model"]["lr_scheduler"] == {
         "class": "IndependentGroupLR",
         "kwargs": {
-            "audio": {"interval": "step", "step_size": 62, "gamma": 0.994},
-            "hypernetwork": {"interval": "step", "step_size": 62, "gamma": 0.998496613},
+            "audio": {"interval": "epoch", "step_size": 1, "gamma": 0.994**4},
+            "hypernetwork": {"interval": "epoch", "step_size": 1, "gamma": 0.994},
         },
     }
     assert spec["learning"]["trainer"]["gradient_clip_val"] == 1.0

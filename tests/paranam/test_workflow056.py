@@ -442,28 +442,35 @@ def test_new_project_defaults_and_existing_saved_settings_are_preserved(
     assert fresh.project.train_input == "input_trunc.wav"
     assert fresh.training_batch_size() == 16
     assert options["hypernetwork_recipe"] == "HyperA2"
-    assert options["rate_preset"] == "a2_updates"
+    assert options["rate_preset"] == options["hypernetwork_rate_preset"] == "manual"
+    assert options["lr_decay"] == 0.994 and options["lr_decay_factor"] == 4
+    assert options.get("hypernetwork_lr_decay_factor", 1) == 1
+    assert options["hypernetwork_rank"] == 4
     assert options["optimizer"] == "Adam"
     assert options["hypernetwork_mode"] == "low_rank"
     assert not options["condition_dilated_convolutions"]
     assert options["learning_rate"] == 0.004
     assert options["hypernetwork_learning_rate"] == 0.001
-    assert options["hypernetwork_lr_decay"] == 0.998496613
+    assert options["hypernetwork_lr_decay"] == 0.994
     assert options["waveform_loss"] == "dual_file_esr"
     assert options["dual_pre_emphasis"] == 0.0
     assert options["dual_raw_weight"] == 1.0
-    assert options["dual_floor_db"] == 40.0
+    assert options["dual_floor_db"] == 80.0
     assert options["weight_decay"] == 0.0
     window._attach(fresh)
     assert window.epochs.value() == 100
     assert window.advanced_fields["hypernetwork_recipe"].currentData() == "HyperA2"
-    assert window.advanced_fields["rate_preset"].currentData() == "a2_updates"
+    assert window.advanced_fields["rate_preset"].currentData() == "manual"
+    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "manual"
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["hypernetwork_lr_decay_factor"].currentData() == 1
+    assert window.advanced_fields["hypernetwork_rank"].value() == 4
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
-    assert window.advanced_fields["hypernetwork_lr_decay"].value() == 0.998496613
+    assert window.advanced_fields["hypernetwork_lr_decay"].value() == 0.994
     assert window.advanced_fields["waveform_loss"].currentData() == "dual_file_esr"
     assert window.advanced_fields["dual_pre_emphasis"].value() == 0.0
     assert window.advanced_fields["dual_raw_weight"].value() == 1.0
-    assert window.advanced_fields["dual_floor_db"].value() == 40.0
+    assert window.advanced_fields["dual_floor_db"].value() == 80.0
     assert window.advanced_fields["weight_decay"].value() == 0.0
     fresh.preferences.update(
         epochs=250,

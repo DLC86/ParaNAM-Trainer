@@ -264,15 +264,17 @@ def test_compare_panel_reserves_height_for_wrapped_rows(window, workspace, qapp)
 def test_hypernetwork_lr_decay_widget_has_full_nine_digit_default(window):
     field = window.advanced_fields["hypernetwork_lr_decay"]
     assert field.decimals() == 9
-    assert field.value() == 0.998496613
+    assert field.value() == 0.994
 
 
 def test_new_recipe_and_independent_epoch_budgets(window, workspace):
     recipe = training_preset("HyperA2")
     assert recipe["hypernetwork_learning_rate"] == 0.001
-    assert recipe["hypernetwork_lr_decay"] == 0.998496613
+    assert recipe["hypernetwork_lr_decay"] == 0.994
     assert recipe["branch_loss_reduction"] == "sum"
-    assert recipe["rate_preset"] == recipe["hypernetwork_rate_preset"] == "a2_updates"
+    assert recipe["rate_preset"] == recipe["hypernetwork_rate_preset"] == "manual"
+    assert recipe["lr_decay_factor"] == 4
+    assert recipe.get("hypernetwork_lr_decay_factor", 1) == 1
     assert not recipe["cudnn_benchmark"]
     window._attach(workspace)
     window.epochs.setValue(57)

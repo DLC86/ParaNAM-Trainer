@@ -104,6 +104,12 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     assert window.advanced_fields["learning_rate"].value() == 0.004
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
     assert window.advanced_fields["optimizer"].currentData() == "Adam"
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["hypernetwork_lr_decay_factor"].currentData() == 1
+    assert window.advanced_fields["rate_preset"].currentData() == "manual"
+    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "manual"
+    assert window.advanced_fields["dual_floor_db"].value() == 80.0
+    assert window.advanced_fields["hypernetwork_rank"].value() == 4
     window.advanced_fields["hypernetwork_learning_rate"].setValue(0.0013)
     window.advanced_fields["learning_rate"].setValue(0.003)
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.0013
@@ -112,7 +118,7 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     ready(reopened)
     spec = read_json(training.make_job(reopened) / "spec.json")
     hyper = spec["model"]["net"]["config"]["hypernet"]
-    assert hyper["mode"] == "low_rank" and hyper["rank"] == 2
+    assert hyper["mode"] == "low_rank" and hyper["rank"] == 4
     assert hyper["selector"] == {"exclude_suffixes": ["_conv.weight"]}
     assert spec["model"]["loss"]["training_recipe"] == "a2"
     configured = _ParametricLightningModule.init_from_config(
@@ -121,7 +127,7 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     optimizers, schedules = configured
     assert optimizers[0].param_groups[-1]["lr"] == pytest.approx(0.0013)
     assert len(schedules) == 2
-    assert all(schedule["interval"] == "step" for schedule in schedules)
+    assert all(schedule["interval"] == "epoch" for schedule in schedules)
     selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
     assert window.batch_size.value() == 16
@@ -129,9 +135,16 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     assert preset_options == training_preset("HyperA2")
     window.batch_size.setValue(8)
     window.advanced_fields["learning_rate"].setValue(0.01)
+    window.advanced_fields["lr_decay_factor"].setCurrentIndex(
+        window.advanced_fields["lr_decay_factor"].findData(1))
+    window.advanced_fields["hypernetwork_rank"].setValue(2)
+    window.advanced_fields["dual_floor_db"].setValue(40)
     window.reset_advanced_options()
     assert window.batch_size.value() == 16
     assert workspace.training_options() == preset_options
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["hypernetwork_rank"].value() == 4
+    assert window.advanced_fields["dual_floor_db"].value() == 80.0
 
 
 def test_043_resume_keeps_saved_recipe_when_controls_are_default(workspace):
