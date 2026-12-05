@@ -4,6 +4,8 @@ on:
     branches: [fast-cpu-native-loop]
     paths:
       - '.github/workflows/build-fast-cpu-windows-artifact.yml'
+      - 'packaging/build_fast_cpu.py'
+      - 'native/fast_cpu/**'
   workflow_dispatch:
 permissions:
   contents: read
