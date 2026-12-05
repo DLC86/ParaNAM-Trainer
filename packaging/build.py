@@ -32,6 +32,20 @@ def smoke_test(executable, report, environment):
         print(report.read_text(encoding="utf-8"), flush=True)
     if result.returncode != 0 or not report.exists() or not json.loads(report.read_text())["ok"]:
         raise RuntimeError(f"Frozen application smoke test failed: {executable}")
+    if sys.platform == "darwin":
+        # The usual self-test uses offscreen Qt and never loads libqcocoa.
+        # Exercise the actual macOS backend in the frozen bundle as well.
+        cocoa_report = report.with_name("cocoa-smoke.json")
+        cocoa_report.unlink(missing_ok=True)
+        cocoa_environment = dict(environment, QT_QPA_PLATFORM="cocoa")
+        cocoa_result = subprocess.run(
+            [str(executable), "--cocoa-smoke", str(cocoa_report)],
+            env=cocoa_environment, timeout=90,
+        )
+        if cocoa_report.exists():
+            print(cocoa_report.read_text(encoding="utf-8"), flush=True)
+        if cocoa_result.returncode or not cocoa_report.is_file() or not json.loads(cocoa_report.read_text())["ok"]:
+            raise RuntimeError("Frozen macOS Cocoa accessibility smoke test failed")
     # Exercise the real isolated Kaggle entry point in the frozen process,
     # including no-console Windows builds, without credentials or network.
     cloud_report = report.with_name("kaggle-worker-smoke.json")

@@ -69,3 +69,7 @@ The AMD optimization does not add a bundled ROCm installation to the standard in
 - Prefer the official Kaggle SSE log stream for live progress, reconnect with replay suppression and fall back to periodic log reads when unavailable. Status and final export stay independently polled. Improve HTTP 409 classification and recover a verified private notebook using its server-assigned numeric ID when possible.
 
 - Package Kaggle source directly under `source/` (no nested ZIP), validate the actual mounted/extracted training package, and support legacy extraction layouts. Retrying a failed notebook verifies the prior session, upgrades a legacy private dataset in place, and submits a corrected version of the same notebook. Decode persisted Kaggle JSON log events into plain text without replaying SSE history. Fix Open Kaggle notebook to use the notebook reference rather than the dataset slug.
+
+### macOS stability (issue #12)
+
+- Update the Apple Silicon and Intel macOS bundles from PySide6/Qt 6.8.3 to 6.12.1. This includes Qt's Cocoa accessibility lifetime fixes (QTBUG-134784, QTBUG-137100, QTBUG-149612), addressing the likely cause of the reported main-thread Objective-C release crash. Native Cocoa GUI smoke testing now runs against the actual frozen app and the mounted DMG as well as existing offscreen tests. Accessibility is not disabled. The updated Qt wheels require macOS 14 or newer; Windows and Linux retain Qt 6.8.3. Confirmation on the affected Mac remains necessary.

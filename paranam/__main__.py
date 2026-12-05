@@ -194,6 +194,9 @@ def main():
             result["error"] = str(error)
         report.write_text(json.dumps(result), encoding="utf-8")
         return 0 if result["ok"] else 1
+    if args and args[0] == "--cocoa-smoke":
+        from .cocoa_smoke import run
+        return run(Path(args[1]))
     if args and args[0] == "--self-test":
         os.environ["PARANAM_DISABLE_UPDATE_CHECK"] = "1"
         if sys.stdout is None:

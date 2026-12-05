@@ -86,5 +86,6 @@ if sys.platform == "darwin":
                  icon=str(root / "packaging" / "icon.icns"),
                  info_plist={"CFBundleShortVersionString":VERSION, "CFBundleVersion":VERSION,
                              "NSMicrophoneUsageDescription":"Record your rig and timing loopback to create an amp model.",
-                             "NSHighResolutionCapable":True})
+                             "NSHighResolutionCapable":True,
+                              "LSMinimumSystemVersion":"14.0"})
 

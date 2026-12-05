@@ -56,7 +56,7 @@ installed. The GPU engine is downloaded from official sources, stored outside th
 app and reused across updates. A compatible NVIDIA driver is required. CPU
 training and the bundled capture signals work offline.
 
-macOS uses Metal where supported, with separate Apple Silicon and Intel packages.
+macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The 0.9.2 macOS installers require macOS 14 (Sonoma) or newer: they include Qt 6.12.1 to fix Cocoa accessibility crashes. Windows and Linux retain their existing Qt runtime.
 Builds are unsigned, so macOS may require allowing the app through its normal
 security interface. Linux packages target Ubuntu 22.04 or newer and compatible
 system libraries.
