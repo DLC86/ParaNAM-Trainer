@@ -220,13 +220,21 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
                          timer=PhaseTimer(False)):
-    kernels = audio.batch_kernels(len(samples))
+    count = len(samples)
+    kernels = audio.batch_kernels(count)
+    # Lite and Full of each window are separate tasks, Full (about 4x the
+    # work) first, so workers finish together when the batch is not a
+    # multiple of the worker count.
+    tasks = [(i, side) for side in (1, 0) for i in range(count)]
 
-    def predict(i):
-        return [k.forward(w, samples[i]) for k, w in zip(kernels[i], weights)]
+    def predict(task):
+        i, side = task
+        return kernels[i][side].forward(weights[side], samples[i])
 
     with timer("native forward"):
-        predictions = np.asarray(list(pool.map(predict, range(len(samples)))))
+        predictions = np.empty((count, 2, len(targets[0])), np.float32)
+        for (i, side), output in zip(tasks, pool.map(predict, tasks)):
+            predictions[i, side] = output
     gradients = np.empty_like(predictions)
     for i in range(2):
         pred = predictions[:, i].copy()
@@ -237,12 +245,16 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 gradient += spectral_weight*spectral_scale*spectral_gradient(pred, targets, pool.map)
         gradients[:, i] = gradient * reduction
 
-    def backward(i):
-        return [k.backward(g) for k, g in zip(kernels[i], gradients[i])]
+    def backward(task):
+        i, side = task
+        return kernels[i][side].backward(gradients[i, side])
 
     with timer("native backward"):
-        by_window = list(pool.map(backward, range(len(samples))))
-    return [np.sum(side, axis=0) for side in zip(*by_window)]
+        by_side = [[None]*count, [None]*count]
+        for (i, side), result in zip(tasks, pool.map(backward, tasks)):
+            by_side[side][i] = result
+    # Summed in window order, as before, so the totals are unchanged.
+    return [np.sum(side, axis=0) for side in by_side]
 
 
 def run(job):

@@ -36,7 +36,7 @@ def synth(rng, seconds, drive, tone):
     return x, y
 
 
-def build(out, captures, seconds, validation, epochs, deterministic):
+def build(out, captures, seconds, validation, epochs, deterministic, preset="HyperA2"):
     from paranam.fast_cpu_prepare import build_template
     from paranam.fast_cpu_training import save
     from paranam.recipes import training_preset
@@ -65,13 +65,19 @@ def build(out, captures, seconds, validation, epochs, deterministic):
     from paranam.evaluation import reserve_validation_audio
     reserve_validation_audio(data)
 
-    options = training_preset("HyperA2")
+    from paranam.recipes import FILM_PRESETS, preset_batch_size
+    options = training_preset(preset)
     options["deterministic_training"] = deterministic
-    config = dict(params=params, head_scale=.01, size="full", sample_rate=float(RATE),
-                  hypernet=dict(hidden_sizes=[options["hypernetwork_hidden_size"]], activation="LeakyReLU",
-                                mode=options["hypernetwork_mode"], rank=options["hypernetwork_rank"],
-                                selector={"exclude_suffixes": ["_conv.weight"]}))
-    model = dict(net=dict(name="HyperA2", config=config),
+    config = dict(params=params, head_scale=.01, size="full", sample_rate=float(RATE))
+    if preset in FILM_PRESETS:
+        config["conditioning"] = FILM_PRESETS[preset]
+        name = "ParametricSlimmableContainer"
+    else:
+        config["hypernet"] = dict(hidden_sizes=[options["hypernetwork_hidden_size"]], activation="LeakyReLU",
+                                  mode=options["hypernetwork_mode"], rank=options["hypernetwork_rank"],
+                                  selector={"exclude_suffixes": ["_conv.weight"]})
+        name = "HyperA2"
+    model = dict(net=dict(name=name, config=config),
                  loss=dict(val_loss="esr", mrstft_weight=options["mrstft_weight"], training_recipe="a2"),
                  optimizer={"class": "Adam", "lr": options["learning_rate"], "weight_decay": 0.},
                  lr_scheduler={"class": "ExponentialLR", "kwargs": {"gamma": options["lr_decay"]}},
@@ -85,7 +91,7 @@ def build(out, captures, seconds, validation, epochs, deterministic):
                     rms_loss_normalization_exponent=options["rms_loss_normalization_exponent"],
                     trainer=dict(gradient_clip_val=options["gradient_clip_val"], deterministic=deterministic))
     spec = dict(project=str(out), model=model, learning=learning, data=data,
-                preferences=dict(device="fast_cpu", batch_size=16, epochs=epochs, advanced_training=options))
+                preferences=dict(device="fast_cpu", batch_size=preset_batch_size(preset), epochs=epochs, advanced_training=options))
     job = out / "job"
     save(job / "spec.json", spec)
     save(job / "fast-cpu-template.json", template)
@@ -101,11 +107,12 @@ def main():
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--threads", type=int)
     parser.add_argument("--deterministic", action="store_true")
+    parser.add_argument("--preset", default="HyperA2", help="HyperA2, 'FiLMA2 Neural' or 'FiLMA2 Linear'")
     args = parser.parse_args()
     os.environ["PARANAM_FAST_CPU_PROFILE"] = "1"
     if args.threads:
         os.environ["PARANAM_FAST_CPU_THREADS"] = str(args.threads)
-    job = build(args.out.resolve(), args.captures, args.seconds, args.validation, args.epochs, args.deterministic)
+    job = build(args.out.resolve(), args.captures, args.seconds, args.validation, args.epochs, args.deterministic, args.preset)
     # Loudness metadata on export runs torch; keep it out of the measurement.
     import nam.models.base
     import torch
