@@ -13,6 +13,7 @@ import numpy as np
 import soundfile as sf
 
 from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel
+from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
 from .model_names import model_basename
 from .batch_timing import BatchTiming
@@ -209,23 +210,28 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
 
 
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
-                         synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.):
+                         synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
+                         timer=PhaseTimer(False)):
     def predict(i):
         return audio.window(weights, samples[i], targets[i], None)
 
-    predictions = np.asarray(list(pool.map(predict, range(len(samples)))))
+    with timer("native forward"):
+        predictions = np.asarray(list(pool.map(predict, range(len(samples)))))
     gradients = np.empty_like(predictions)
     for i in range(2):
         pred = predictions[:, i].copy()
-        gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
+        with timer("loss waveform"):
+            gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
         if spectral_weight and not synthetic:
-            gradient += spectral_weight*spectral_scale*spectral_gradient(pred, targets)
+            with timer("loss mrstft"):
+                gradient += spectral_weight*spectral_scale*spectral_gradient(pred, targets)
         gradients[:, i] = gradient * reduction
 
     def backward(i):
         return audio.window(weights, samples[i], targets[i], True, gradients[i])
 
-    by_window = list(pool.map(backward, range(len(samples))))
+    with timer("native re-forward + backward"):
+        by_window = list(pool.map(backward, range(len(samples))))
     return [np.sum(side, axis=0) for side in zip(*by_window)]
 
 
@@ -426,6 +432,9 @@ def _run(job, spec, project, reporter):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
         workers = 1 if deterministic else min(8, batch, os.cpu_count() or 1)
+        if not deterministic and os.environ.get("PARANAM_FAST_CPU_THREADS"):
+            # Benchmark override; the default thread policy is unchanged.
+            workers = max(1, int(os.environ["PARANAM_FAST_CPU_THREADS"]))
         def epoch_limit():
             return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
         best_path = job / f"member-{member}" / ("model.nam" if capture else "model_parametric.pnam")
@@ -438,6 +447,7 @@ def _run(job, spec, project, reporter):
         if deterministic:
             from threadpoolctl import threadpool_limits
         timing = BatchTiming()
+        timer = PhaseTimer()
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
             while epoch < epoch_limit():
                 seed = learning.get("seed", 938) if modern else 938
@@ -481,7 +491,8 @@ def _run(job, spec, project, reporter):
                     batch_started = time.monotonic()
                     index = windows[0][0]
                     x, y, p = train[index]
-                    weights = model.forward(p)
+                    with timer("conditioner forward"):
+                        weights = model.forward(p)
                     samples = [x[pos:pos+frames+6346] for _, pos in windows]
                     targets = np.stack([y[pos+6346:pos+6346+frames] for _, pos in windows])
                     if modern and (waveform == "mse" or index in synthetic_indices) and (
@@ -490,17 +501,21 @@ def _run(job, spec, project, reporter):
                         # MSE has a local per-window gradient; avoid a second
                         # native forward when no batch spectral objective is needed.
                         scale = (1. if index in synthetic_indices and waveform != "mse" else scales[index]) * reduction
-                        grads = list(pool.map(lambda row: audio.window(
-                            weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
-                        acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                        with timer("native forward + backward (mse)"):
+                            grads = list(pool.map(lambda row: audio.window(
+                                weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
+                            acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
                     elif use_recipe:
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
-                            index in synthetic_indices, scales[index], spectral_weight, reduction, spectral_scales[index])
+                            index in synthetic_indices, scales[index], spectral_weight, reduction, spectral_scales[index],
+                            timer=timer)
                     else:
-                        grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
-                        acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
-                    gradients = model.backward(acoustic)
+                        with timer("native forward + backward (mse)"):
+                            grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
+                            acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                    with timer("conditioner backward"):
+                        gradients = model.backward(acoustic)
                     if model_config.get("check_nonfinite_gradients") and not all(
                             np.isfinite(g).all() for g in gradients):
                         if modern:
@@ -515,11 +530,13 @@ def _run(job, spec, project, reporter):
                              for group in model.groups for i in range(len(group))]
                     step += 1
                     schedule_step += 1
-                    optimize(model.params, gradients, moments, step, rates, optimizer, clip, validate=not modern)
+                    with timer("adam"):
+                        optimize(model.params, gradients, moments, step, rates, optimizer, clip, validate=not modern)
                     report_batch(done, batch_started)
                 metrics = {}
                 validation_started = time.monotonic()
                 for split in ("validation", "train_evaluation"):
+                    split_started = time.perf_counter()
                     phase = "Validation ESR" if split == "validation" else "Train ESR"
                     progress_write(message=phase, batch_fraction=1)
                     print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, phase,
@@ -550,7 +567,9 @@ def _run(job, spec, project, reporter):
                     if not scores:
                         raise ValueError("Validation requires non-silent audio")
                     metrics[split] = np.mean(scores, axis=0).tolist()
+                    timer.add(split, time.perf_counter()-split_started)
                 timing.validation_times.append(time.monotonic()-validation_started)
+                checkpoint_started = time.perf_counter()
                 progress_write(message="Saving checkpoint")
                 epoch += 1
                 lite, full = metrics["validation"]
@@ -625,6 +644,8 @@ def _run(job, spec, project, reporter):
                         if path.name not in retained:
                             path.unlink(missing_ok=True)
                 save(job / f"resume-{member}.json", dict(completed_epoch=epoch, best_esr=best))
+                timer.add("checkpoint", time.perf_counter()-checkpoint_started)
+                timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
                 history = progress.get("esr_history", []) if progress.get("esr_history_member") == member else []
                 history = [r for r in history if r["epoch"] < epoch] + [record]
                 progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
