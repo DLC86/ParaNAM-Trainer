@@ -541,8 +541,10 @@ def _run(job, spec, project, reporter):
                     progress_write(message=phase, batch_fraction=1)
                     print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, phase,
                                             timing.iterations_per_second), end="", flush=True)
-                    scores = []
-                    last_report = 0.
+                    # Every window of every capture is queued at once so all
+                    # workers stay busy; errors are summed afterwards in the
+                    # serial window order, keeping the float64 totals identical.
+                    queued = []
                     for i, (x, y, p) in enumerate(splits[split]):
                         if split == "validation" and i in excluded_validation:
                             continue
@@ -551,14 +553,23 @@ def _run(job, spec, project, reporter):
                         if power == 0:
                             continue
                         w = model.forward(p)
+                        queued.append((i, power, [
+                            pool.submit(audio.window, w, x[pos:pos+frames+6346], target[pos:pos+frames], False)
+                            for pos in range(0, len(target), frames)]))
+                    scores = []
+                    last_report = 0.
+                    for i, power, windows in queued:
                         error = np.zeros(2)
-                        for pos in range(0, len(target), frames):
+                        for n, future in enumerate(windows, 1):
                             if interrupted():
+                                for _, _, pending in queued:
+                                    for f in pending:
+                                        f.cancel()
                                 return
-                            error += audio.window(w, x[pos:pos+frames+6346], target[pos:pos+frames], False)
+                            error += future.result()
                             now = time.monotonic()
                             if now-last_report >= .5:
-                                message = f"{phase}: capture {i+1}/{len(splits[split])}, {min(100, 100*(pos+frames)/len(target)):.0f}%"
+                                message = f"{phase}: capture {i+1}/{len(splits[split])}, {100*n/len(windows):.0f}%"
                                 progress_write(message=message)
                                 print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, message,
                                                         timing.iterations_per_second), end="", flush=True)
