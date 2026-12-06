@@ -25,5 +25,9 @@ target_compile_features(paranam_fast_cpu PRIVATE cxx_std_20)
 target_include_directories(paranam_fast_cpu PRIVATE "${grad}/cpugrad" "${grad}/deps/AudioFFT" "${grad}/deps/pffft" "${audio}/NeuralAudio" "${audio}/deps/RTNeural/modules/Eigen")
 if(MSVC)
   target_compile_options(paranam_fast_cpu PRIVATE /bigobj /arch:AVX2)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  # Same baseline as /arch:AVX2 on Windows. Without it Clang targets plain x86-64 and Eigen falls back to SSE2,
+  # which made a HyperA2 epoch about 2.7x slower on a Kaggle CPU session.
+  target_compile_options(paranam_fast_cpu PRIVATE -mavx2 -mfma)
 endif()
 install(TARGETS paranam_fast_cpu RUNTIME DESTINATION . LIBRARY DESTINATION .)
