@@ -1054,10 +1054,10 @@ class WizardWindow(
         self.signal_mode.addItem("TTS input v11 — bundled", "tts")
         self.signal_mode.addItem("Truncated (Phillip Self)", "trunc")
         self.signal_mode.addItem("Faverooo CaptureStimulus (bundled)", "faverooo")
+        self.signal_mode.addItem("Custom — fixed anchor + rotating chunks", "chunks")
         self.signal_mode.addItem(
             "Custom — choose a training WAV from this computer", "custom"
         )
-        self.signal_mode.addItem("Custom — fixed anchor + rotating chunks", "chunks")
         signal_form.addRow("Training input", self.signal_mode)
         # A selectable single-line path avoids clipped word-wrapped labels
         # in macOS QFormLayout rows.
@@ -1226,6 +1226,8 @@ class WizardWindow(
         self.mode.currentIndexChanged.connect(self.save_preferences)
 
     def _capture(self, layout):
+        # Leave vertical room for the recordings table as the window grows.
+        layout.setSpacing(16)
         options = QHBoxLayout()
         self.capture_order = QComboBox()
         self.capture_order.addItem("Fewer control changes", "controls")
@@ -1312,10 +1314,11 @@ class WizardWindow(
         capture_heading.addWidget(self.capture_status, 1)
         capture_heading.addWidget(self.capture_order, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(capture_heading)
-        self.capture_repeat = QCheckBox("Repeat the first training setting at the end (drift check)")
-        self.capture_repeat.setToolTip("Records the same input at the first setting again. Kept for comparison and excluded from training.")
+        self.capture_repeat = QCheckBox("Repeat first setting")
+        self.capture_repeat.setFixedHeight(26)
+        self.capture_repeat.setToolTip("Drift check: repeat the first training setting at the end with exactly the same input. Kept for comparison and excluded from training.")
         self.capture_repeat.toggled.connect(self._capture_repeat_changed)
-        layout.addWidget(self.capture_repeat)
+        capture_heading.insertWidget(capture_heading.count() - 1, self.capture_repeat)
         self.mark_mute_button = button(
             "Mark as mute", lambda: self.classify_selected_capture("mute")
         )
