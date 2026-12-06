@@ -56,7 +56,7 @@ def input_signature(directory, preferences):
     root = Path(directory)
     source, start, stop = source_region(root, preferences)
     stat = (root / source).stat()
-    return dict(strategy_version=3, custom_input=source,
+    return dict(strategy_version=4, custom_input=source,
                 source_mode=preferences.get("input_mode", "custom"),
                 source_start=start, source_stop=stop,
                 chunk_samples=chunk_frames(preferences, stop - start),
@@ -77,17 +77,33 @@ def _samples(path, start, stop):
     return audio
 
 
+def custom_anchor_limit(directory, preferences):
+    """Leave at least one full second for the rotating chunk."""
+    source = source_for_chunks(directory, preferences)
+    frames = _info(Path(directory) / source).frames
+    if frames < 2 * RATE:
+        raise ValueError("Anchor + chunks requires a custom input at least two seconds long")
+    return (frames - RATE) / RATE
+
+
 def source_region(directory, preferences):
     root = Path(directory)
     source = source_for_chunks(root, preferences)
     info = _info(root / source)
-    # Stock inputs already contain the held-out initial/final references.
-    # Custom chunk sources are raw WAVs, without those generated references.
     stock = preferences.get("input_mode") in STOCK_INPUTS
-    start = 10 * RATE if stock else 0
-    stop = info.frames - (9 * RATE if stock else 0)
-    if stop <= start:
-        raise ValueError("The selected training WAV has no training region")
+    if stock:
+        # Preserve the selected input's original 10 s lead and final 9 s ESR
+        # reference. The rotating chunk is exclusively from the middle.
+        start, stop = 10 * RATE, info.frames - 9 * RATE
+    else:
+        limit = custom_anchor_limit(root, preferences)
+        seconds = preferences.get("anchor_seconds", 10.0)
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 1:
+            raise ValueError("Fixed anchor duration must be at least one second")
+        start = min(round(seconds * RATE), round(limit * RATE))
+        stop = info.frames
+    if stop - start < RATE:
+        raise ValueError("The selected training WAV must have at least one second after the anchor")
     return source, start, stop
 
 
@@ -106,29 +122,32 @@ def chunk_frames(preferences, limit):
 def chunk_plan(directory, preferences):
     root = Path(directory)
     source, source_start, source_stop = source_region(root, preferences)
-    anchor_frames = source_stop - source_start
-    frames = chunk_frames(preferences, anchor_frames)
+    anchor_frames = source_start
+    remaining_frames = source_stop - source_start
+    frames = chunk_frames(preferences, remaining_frames)
+    stock = preferences.get("input_mode") in STOCK_INPUTS
     stat = (root / source).stat()
-    config = dict(strategy_version=3, source=source,
+    config = dict(strategy_version=4, source=source,
                   source_stat=[stat.st_size, stat.st_mtime_ns],
                   source_start=source_start, source_stop=source_stop,
                   chunk_samples=frames, anchor_samples=anchor_frames, sample_rate=RATE)
-    anchor_start = source_start
+    anchor_start = 0
     digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
     folder = Path("signals") / ("chunks-" + digest)
     manifest_path = root / folder / "manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
-        count = (anchor_frames + frames - 1) // frames
+        count = (remaining_frames + frames - 1) // frames
         # Equal-length slices, with their starts distributed uniformly between
         # the first and last possible start. Any necessary overlap is spread
         # across the entire source, not concentrated at the end.
         starts = [source_start] if count == 1 else [
-            source_start + i * (anchor_frames - frames) // (count - 1)
+            source_start + i * (remaining_frames - frames) // (count - 1)
             for i in range(count)
         ]
-        manifest = dict(version=3, **config, lead_samples=10 * RATE, tail_samples=9 * RATE,
+        manifest = dict(version=4, **config, stock_input=stock,
+                        lead_samples=0 if stock else 10 * RATE, tail_samples=9 * RATE,
                         anchor_start=anchor_start, chunks=[
                             dict(start=start, stop=start + frames,
                                  input_path=(folder / f"chunk-{index:05d}.wav").as_posix())
@@ -145,10 +164,17 @@ def ensure_chunk(directory, preferences, manifest, index):
     if not path.is_file():
         anchor_path = root / manifest["source"]
         anchor_start = manifest["anchor_start"]
-        with sf.SoundFile(asset_path("standard.wav")) as standard:
-            lead = standard.read(10 * RATE, dtype="float64")
-            standard.seek(len(standard) - 9 * RATE)
-            tail = standard.read(9 * RATE, dtype="float64")
+        if manifest["stock_input"]:
+            # The anchor IS the original lead: do not duplicate it.
+            lead = np.empty(0, dtype="float64")
+            tail = _samples(anchor_path, manifest["source_stop"], manifest["source_stop"] + 9 * RATE)
+        else:
+            # Custom files need the normal timing pre-roll and fixed held-out
+            # ESR reference, independent of the user-selected anchor length.
+            with sf.SoundFile(asset_path("standard.wav")) as standard:
+                lead = standard.read(10 * RATE, dtype="float64")
+                standard.seek(len(standard) - 9 * RATE)
+                tail = standard.read(9 * RATE, dtype="float64")
         audio = np.concatenate((
             lead,
             _samples(anchor_path, anchor_start, anchor_start + manifest["anchor_samples"]),

@@ -11,20 +11,20 @@ updates that preset; deleting it leaves the current project's settings intact.
 ## Fixed anchor + rotating chunks — #9
 
 The separate capture signal strategy is available for every parametric training
-input. The fixed anchor is always the entire usable training region of the selected
-input; rotating chunks come from that same WAV. Only Chunk duration is adjustable,
-limited to the available training region. Equal-length sections are spaced
-uniformly across the source and automatically distributed across physical
-training takes, including sparse plans. The exact sample range and dry WAV
-association are saved per capture, retained when reordering, and carried into
-local and remote training snapshots. Unstable replacements inherit the omitted
-take's chunk. No separate anchor or chunk WAV is selected by the user. Older generated dry WAVs are retained; changing to the new strategy requires
-regenerating the capture plan.
+input. Bundled inputs preserve their original first 10 seconds as the fixed
+anchor/lead and their final 9 seconds for Train ESR; rotating chunks are
+drawn exclusively from the intermediate training region. Custom inputs expose
+Fixed anchor duration: the initial part of the selected WAV is the anchor and
+chunks are drawn from the remaining audio. Custom captures retain the standard
+timing pre-roll and final held-out reference. Chunk duration is limited to the
+remaining source; at least one second is reserved for each custom section.
 
-The normal initial and final reference segments are added automatically. Training
-uses the anchor and chunk; held-out evaluation uses the final reference segment.
-A project-local manifest records the source sample ranges. Each dry chunk WAV is
-shared across captures, and queue snapshots freeze the exact input for every row.
+Equal-length chunks are evenly distributed across physical training takes.
+Every capture saves its exact source sample range and dry WAV association;
+local/remote queue snapshots retain the exact dry files. Unstable replacements
+inherit the omitted take's chunk. No separate WAV for the anchor or chunks is
+required. Previously generated recordings remain untouched; regenerate plans
+created with older draft implementations to use the new strategy.
 
 ## A2 training flavor — #10
 

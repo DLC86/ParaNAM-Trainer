@@ -113,10 +113,9 @@ def _snapshot_workspace(workspace, root, *, editable):
             preferences["chunk_source_overrides"] = {mode: frozen_source}
         # Do not relabel an already captured legacy plan as the new strategy.
         # Frozen jobs retain their exact recorded dry WAVs even after migration.
-        if preferences.get("chunk_applied_settings", {}).get("strategy_version") == 3:
+        if preferences.get("chunk_applied_settings", {}).get("strategy_version") == 4:
             preferences["chunk_applied_settings"] = input_signature(destination, preferences)
         preferences.pop("chunk_anchor", None)
-        preferences.pop("anchor_seconds", None)
         preferences["chunk_applied_input"] = project.train_input
     else:
         if preferences["input_mode"] == "faverooo":

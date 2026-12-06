@@ -1081,6 +1081,13 @@ class WizardWindow(
         self.chunk_seconds.setValue(10)
         self.chunk_seconds.setSuffix(" s")
         self.chunk_seconds.valueChanged.connect(self.save_preferences)
+        self.anchor_seconds = QDoubleSpinBox()
+        self.anchor_seconds.setDecimals(6)
+        self.anchor_seconds.setRange(1, 1e9)
+        self.anchor_seconds.setValue(10)
+        self.anchor_seconds.setSuffix(" s")
+        self.anchor_seconds.valueChanged.connect(self.save_preferences)
+        signal_form.addRow("Fixed anchor duration", self.anchor_seconds)
         signal_form.addRow("Chunk duration", self.chunk_seconds)
         self.signal_form = signal_form
         validation_label = label("validation.wav · bundled fixed reference", "muted")
@@ -1092,7 +1099,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks uses the complete training region of the selected input as the fixed anchor, followed by one rotating chunk from that same input. The fixed reference segments are added automatically; the last partial chunk uses the final full interval.",
+                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks uses the first 10 seconds of bundled inputs as the fixed lead, rotating chunks from the middle, and the original final ESR reference. For Custom input, choose the length of its initial anchor; chunks use only the remaining audio. Timing and ESR references are added automatically for Custom.",
                 "muted",
             )
         )
@@ -2599,6 +2606,8 @@ class WizardWindow(
             self.signal_strategy.setCurrentIndex(
                 max(0, self.signal_strategy.findData(prefs.get("signal_strategy", "full")))
             )
+            self.anchor_seconds.setRange(1, 1e9)
+            self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
             self.accelerator.setCurrentIndex(
@@ -3040,10 +3049,19 @@ class WizardWindow(
         prefs = self.workspace.preferences
         if prefs["capture_type"] != "parametric" or prefs["signal_strategy"] != "chunks":
             return
-        from .chunk_signals import duration_limit
+        from .chunk_signals import custom_anchor_limit, duration_limit
         try:
+            if prefs["input_mode"] == "custom":
+                anchor_limit = custom_anchor_limit(self.workspace.directory, prefs)
+                maximum_anchor = math.floor(anchor_limit * 1e6 + 1e-8) / 1e6
+                with QSignalBlocker(self.anchor_seconds):
+                    self.anchor_seconds.setEnabled(True)
+                    self.anchor_seconds.setRange(1, maximum_anchor)
+                    self.anchor_seconds.setValue(min(prefs.get("anchor_seconds", 10), maximum_anchor))
+                prefs["anchor_seconds"] = self.anchor_seconds.value()
             limit = duration_limit(self.workspace.directory, prefs)
         except (ValueError, OSError, RuntimeError):
+            self.anchor_seconds.setEnabled(False)
             self.chunk_seconds.setEnabled(False)
             return
         maximum = math.floor(limit * 1e6 + 1e-8) / 1e6
@@ -4020,6 +4038,7 @@ class WizardWindow(
             input_mode=self.signal_mode.currentData(),
             signal_strategy=self.signal_strategy.currentData(),
             chunk_seconds=self.chunk_seconds.value(),
+            anchor_seconds=self.anchor_seconds.value(),
         )
         self._refresh_chunk_duration_limit()
         static = prefs["capture_type"] == "static"
@@ -4087,6 +4106,7 @@ class WizardWindow(
         self.signal_form.setRowVisible(self.custom_label, custom)
         self.signal_form.setRowVisible(self.custom_button, custom)
         self.signal_form.setRowVisible(self.signal_strategy, not static)
+        self.signal_form.setRowVisible(self.anchor_seconds, custom and not static and prefs["signal_strategy"] == "chunks")
         self.signal_form.setRowVisible(self.chunk_seconds, not static and prefs["signal_strategy"] == "chunks")
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
