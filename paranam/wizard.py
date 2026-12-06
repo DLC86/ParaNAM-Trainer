@@ -5005,7 +5005,7 @@ class WizardWindow(
             self.job / "export-request.json",
             {"id": str(time.time_ns()), "path": filename},
         )
-        if self.selected_job_id == self.queue_controller.active_id:
+        if self.queue_controller.is_local_active(self.selected_job_id):
             self.export_status.setText(
                 "Export requested; waiting for the next training batch boundary."
             )

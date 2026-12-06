@@ -1,4 +1,4 @@
-"""One local worker and one independent worker per cloud provider."""
+"""Independent local CPU/GPU workers and one worker per cloud provider."""
 
 import copy
 import os
@@ -56,9 +56,12 @@ class QueueController(QObject):
     def __init__(self, directory, parent=None):
         super().__init__(parent)
         self.store = TrainingQueue(directory)
-        self.guard = FileLock(str(self.store.directory / "runner.lock"))
-        self.process = None
-        self.active_id = None
+        self.local_ids = {"cpu": None, "gpu": None}
+        self.local_processes = {"cpu": None, "gpu": None}
+        self.local_guards = {
+            "cpu": FileLock(str(self.store.directory / "runner.lock")),
+            "gpu": FileLock(str(self.store.directory / "gpu-runner.lock")),
+        }
         self.remote_processes = {"colab": None, "kaggle": None}
         self.remote_ids = {"colab": None, "kaggle": None}
         self.remote_guards = {
@@ -68,15 +71,60 @@ class QueueController(QObject):
         self.enabled = False
         self.preparing = None
         self.control_path = self.store.directory / "queue-control.json"
-        self.paused_queue_id = read_json(self.control_path, {}).get("paused_job")
+        control = read_json(self.control_path, {})
+        self.paused_queue_ids = list(control.get("paused_jobs") or
+                                     ([control["paused_job"]] if control.get("paused_job") else []))
         self.reconcile_interrupted()
 
     @staticmethod
     def _provider(device):
         return "kaggle" if device == "kaggle" else "colab"
 
+    @property
+    def active_id(self):
+        # The primary local job is retained for existing UI/navigation clients.
+        return next((identifier for identifier in self.local_ids.values() if identifier), None)
+
+    @active_id.setter
+    def active_id(self, identifier):
+        # Compatibility with legacy clients that tracked one local job.
+        self.local_ids["cpu"] = identifier
+
+    @property
+    def process(self):
+        return self.process_for(self.active_id)
+
+    @property
+    def paused_queue_id(self):
+        return self.paused_queue_ids[0] if self.paused_queue_ids else None
+
+    def process_for(self, identifier):
+        return next((self.local_processes[slot] for slot, active in self.local_ids.items()
+                     if identifier is not None and active == identifier), None)
+
+    def is_local_active(self, identifier):
+        return identifier is not None and identifier in self.local_ids.values()
+
     def is_active(self, identifier):
-        return identifier is not None and (identifier == self.active_id or identifier in self.remote_ids.values())
+        return self.is_local_active(identifier) or (
+            identifier is not None and identifier in self.remote_ids.values())
+
+    @staticmethod
+    def _auto_has_gpu():
+        from . import gpu_runtime
+
+        if gpu_runtime.ready():
+            return True
+        import torch
+        return bool(torch.cuda.is_available() or torch.backends.mps.is_available())
+
+    def _local_slot(self, entry):
+        device = entry.get("device", "auto")
+        if device in ("cpu", "fast_cpu"):
+            return "cpu"
+        if device in ("gpu", "cuda", "mps"):
+            return "gpu"
+        return "gpu" if self._auto_has_gpu() else "cpu"
 
     def reconcile_interrupted(self):
         from .recovery import RecoveryRequired
@@ -99,7 +147,8 @@ class QueueController(QObject):
                             pass
                     continue
                 if process_alive(entry):
-                    self.active_id = entry["id"]
+                    slot = entry.get("local_slot") or self._local_slot(entry)
+                    self.local_ids[slot] = entry["id"]
                 else:
                     progress = training.job_progress(entry["job"])
                     state = progress.get("status")
@@ -131,12 +180,14 @@ class QueueController(QObject):
         from .recovery import require_resolved
 
         require_resolved(self.store.path)
-        if self.paused_queue_id:
-            entry = self.store.get(self.paused_queue_id)
-            if resume_paused and entry and entry["state"] in ("paused", "interrupted", "failed"):
-                self.store.prepare_resume(entry["id"])
-                self.store.prioritize(entry["id"])
-            self.paused_queue_id = None
+        if self.paused_queue_ids:
+            if resume_paused:
+                for identifier in reversed(self.paused_queue_ids):
+                    entry = self.store.get(identifier)
+                    if entry and entry["state"] in ("paused", "interrupted", "failed"):
+                        self.store.prepare_resume(identifier)
+                        self.store.prioritize(identifier)
+            self.paused_queue_ids = []
             atomic_write_json(self.control_path, {})
         self.enabled = True
         self.tick()
@@ -145,40 +196,60 @@ class QueueController(QObject):
         # Disable scheduling before issuing the pause: the worker can exit and
         # emit changed/finished immediately, and must never launch its successor.
         self.enabled = False
-        self.paused_queue_id = self.active_id
-        atomic_write_json(self.control_path, {"paused_job": self.paused_queue_id})
-        if self.active_id:
-            self.pause(self.active_id)
+        self.paused_queue_ids = [identifier for identifier in self.local_ids.values() if identifier]
+        atomic_write_json(self.control_path, {"paused_jobs": self.paused_queue_ids})
+        for identifier in self.paused_queue_ids:
+            self.pause(identifier)
         self.changed.emit()
 
     def tick(self):
-        self._tick_remote()
-        if self.active_id:
-            entry = self.store.get(self.active_id)
-            progress = training.job_progress(entry["job"])
-            if self.process is None and not process_alive(entry):
-                self._finish(0)
-            elif progress.get("status") in FINISHED and self.process is None:
-                self._finish(0)
+        if getattr(self, "_ticking", False):
             return
+        self._ticking = True
+        try:
+            self._tick()
+        finally:
+            self._ticking = False
+
+    def _tick(self):
+        self._tick_remote()
+        for slot, identifier in tuple(self.local_ids.items()):
+            if identifier and self.local_processes[slot] is None:
+                entry = self.store.get(identifier)
+                if not entry or not process_alive(entry):
+                    self._finish_local(slot, 0, identifier)
+                elif training.job_progress(entry["job"]).get("status") in FINISHED:
+                    self._finish_local(slot, 0, identifier)
         if not self.enabled:
             return
-        entries = [e for e in self.store.entries() if e["state"] == "queued"]
-        entry = next((e for e in entries if e.get("device") not in REMOTE_DEVICES), None)
-        if not entry:
-            self.enabled = self.preparing is not None or bool(entries) or any(self.remote_ids.values())
-            return
+        entries = [e for e in self.store.entries() if e["state"] == "queued"
+                   and e.get("device") not in REMOTE_DEVICES
+                   and not self.is_active(e["id"])]
+        for entry in entries:
+            if not self.enabled:
+                break
+            slot = self._local_slot(entry)
+            if self.local_ids[slot] is None:
+                self._start_local(slot, entry)
+        if not any(self.local_ids.values()):
+            self.enabled = (self.preparing is not None
+                            or any(e["state"] == "queued" for e in self.store.entries())
+                            or any(self.remote_ids.values()))
+
+    def _start_local(self, slot, entry):
+        guard = self.local_guards[slot]
         try:
-            self.guard.acquire(timeout=0)
+            guard.acquire(timeout=0)
         except Timeout:
             return
-        self.active_id = entry["id"]
+        identifier = entry["id"]
+        self.local_ids[slot] = identifier
         try:
-            self.store.update(entry["id"], state="starting")
+            self.store.update(identifier, state="starting", local_slot=slot)
         except StopIteration:
-            self.active_id = None
-            self.guard.release()
-            return  # Another app window removed this waiting instance.
+            self.local_ids[slot] = None
+            guard.release()
+            return
         job = Path(entry["job"])
         spec = read_json(job / "spec.json", {}, tolerate_corrupt=True)
         from .recovery import is_blocked
@@ -190,7 +261,7 @@ class QueueController(QObject):
         )
         if not spec or not Path(spec.get("project", "")).is_dir() or recovery_blocked:
             self.store.update(
-                entry["id"],
+                identifier,
                 state="failed",
                 error=(
                     "This instance needs state recovery. Use Review recovery before resuming."
@@ -198,8 +269,8 @@ class QueueController(QObject):
                     else "Training files are unavailable. Reconnect this project's drive, then Resume."
                 ),
             )
-            self.active_id = None
-            self.guard.release()
+            self.local_ids[slot] = None
+            guard.release()
             self.changed.emit()
             return
         process = QProcess(self)
@@ -210,20 +281,25 @@ class QueueController(QObject):
             environment.insert(
                 "PYTHONPATH",
                 str(Path(__file__).resolve().parent.parent)
-                + os.pathsep
-                + environment.value("PYTHONPATH"),
+                + os.pathsep + environment.value("PYTHONPATH"),
             )
+        # Never let an Automatic worker silently occupy the other resource slot.
+        environment.remove("PARANAM_FORCE_CPU")
+        if slot == "cpu" and spec["preferences"]["device"] == "auto":
+            environment.insert("PARANAM_FORCE_CPU", "1")
         process.setProcessEnvironment(environment)
         process.readyReadStandardOutput.connect(lambda: process.readAllStandardOutput())
-        process.started.connect(self._started)
-        process.finished.connect(self._finish)
-        process.errorOccurred.connect(self._error)
-        self.process = process
+        process.started.connect(lambda: self._started_local(slot, identifier))
+        process.finished.connect(lambda code, *_: self._finish_local(slot, code, identifier))
+        process.errorOccurred.connect(lambda error: self._error_local(slot, error, identifier))
+        self.local_processes[slot] = process
         args = ["--train-worker", str(job)]
         from . import gpu_runtime
 
-        if spec["preferences"]["device"] == "auto" and gpu_runtime.ready():
-            args.append("--gpu-runtime")
+        if slot == "gpu":
+            args.append("--require-gpu")
+            if spec["preferences"]["device"] == "auto" and gpu_runtime.ready():
+                args.append("--gpu-runtime")
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam"] + args
         process.start(sys.executable, args)
@@ -330,50 +406,51 @@ class QueueController(QObject):
             if guard.is_locked:
                 guard.release()
 
-    def _started(self):
+    def _started_local(self, slot, identifier):
         import psutil
 
+        if self.local_ids[slot] != identifier:
+            return
         try:
-            process = psutil.Process(self.process.processId())
+            process = psutil.Process(self.local_processes[slot].processId())
         except psutil.NoSuchProcess:
-            return  # A very short-lived worker will be handled by finished/error.
-        self.store.update(
-            self.active_id,
-            state="running",
-            pid=process.pid,
-            pid_started=process.create_time(),
-        )
+            return
+        self.store.update(identifier, state="running", pid=process.pid,
+                          pid_started=process.create_time())
         self.changed.emit()
 
-    def _error(self, error):
-        if error == QProcess.ProcessError.FailedToStart:
-            if self.active_id:
-                self.store.update(self.active_id, error=self.process.errorString())
-            self._finish(1)
+    def _error_local(self, slot, error, identifier):
+        if error == QProcess.ProcessError.FailedToStart and self.local_ids[slot] == identifier:
+            self.store.update(identifier, error=self.local_processes[slot].errorString())
+            self._finish_local(slot, 1, identifier)
 
-    def _finish(self, code=0, *_):
-        if not self.active_id:
+    def _finish_local(self, slot, code=0, identifier=None):
+        current = self.local_ids[slot]
+        if not current or (identifier is not None and identifier != current):
             return
-        entry = self.store.get(self.active_id)
-        progress = training.job_progress(entry["job"])
-        state = progress.get("status")
-        if state not in FINISHED:
-            state = "failed" if code else "interrupted"
-            progress.update(
-                status=state,
-                message=entry.get("error")
-                or "Worker interrupted; resume restarts the last incomplete epoch.",
-            )
-            try:
-                atomic_write_json(Path(entry["job"]) / "progress.json", progress)
-            except OSError:
-                pass  # A disconnected project drive must not block other projects.
-        self.store.update(self.active_id, state=state, pid=None, pid_started=None)
-        self.active_id = None
-        if self.process:
-            self.process.deleteLater()
-            self.process = None
-        self.guard.release()
+        entry = self.store.get(current)
+        if entry:
+            progress = training.job_progress(entry["job"])
+            state = progress.get("status")
+            if state not in FINISHED:
+                state = "failed" if code else "interrupted"
+                progress.update(
+                    status=state,
+                    message=entry.get("error")
+                    or "Worker interrupted; resume restarts the last incomplete epoch.",
+                )
+                try:
+                    atomic_write_json(Path(entry["job"]) / "progress.json", progress)
+                except OSError:
+                    pass
+            self.store.update(current, state=state, pid=None, pid_started=None)
+        self.local_ids[slot] = None
+        if self.local_processes[slot]:
+            self.local_processes[slot].deleteLater()
+            self.local_processes[slot] = None
+        guard = self.local_guards[slot]
+        if guard.is_locked:
+            guard.release()
         self.changed.emit()
 
     def pause(self, identifier):
@@ -384,7 +461,7 @@ class QueueController(QObject):
             if entry.get("device") != "colab_auto" or entry["state"] not in ACTIVE - {"pausing", "stopping"}:
                 return
         training.command(entry["job"], "pause")
-        if identifier == self.active_id or entry["state"] in ACTIVE:
+        if self.is_local_active(identifier) or entry["state"] in ACTIVE:
             self.store.update(identifier, state="pausing")
         elif entry["state"] == "queued":
             self.store.update(identifier, state="paused")
@@ -410,7 +487,7 @@ class QueueController(QObject):
         if entry.get("device") in REMOTE_DEVICES and entry["state"] in ACTIVE | {"awaiting_colab"}:
             raise ValueError("Use the provider's notebook to stop the remote run.")
         training.command(entry["job"], "stop")
-        if identifier == self.active_id or entry["state"] in ACTIVE:
+        if self.is_local_active(identifier) or entry["state"] in ACTIVE:
             self.store.update(identifier, state="stopping")
         else:
             self.store.update(identifier, state="stopped")

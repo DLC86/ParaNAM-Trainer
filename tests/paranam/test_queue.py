@@ -1107,3 +1107,56 @@ def test_resume_legacy_retrained_job(workspace, tmp_path, state):
         assert after["data"] == spec["data"]
         assert Workspace(project).fingerprint() == after["fingerprint"]
     assert (job / "resume-0.ckpt").read_bytes() == before
+
+
+def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
+    from paranam.queue_controller import QueueController
+    from paranam.workspace import read_json
+
+    controller = QueueController(tmp_path / "queue")
+    entries = [
+        dict(id="cpu1", device="fast_cpu", state="queued"),
+        dict(id="cpu2", device="cpu", state="queued"),
+        dict(id="gpu1", device="auto", state="queued"),
+        dict(id="gpu2", device="auto", state="queued"),
+    ]
+    monkeypatch.setattr(controller.store, "entries", lambda: entries)
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    started = []
+
+    def launch(slot, entry):
+        started.append((slot, entry["id"]))
+        entry["state"] = "running"
+        controller.local_ids[slot] = entry["id"]
+        controller.local_processes[slot] = object()
+
+    monkeypatch.setattr(controller, "_start_local", launch)
+    controller.enabled = True
+    controller.tick()
+    assert started == [("cpu", "cpu1"), ("gpu", "gpu1")]
+    assert controller.is_local_active("cpu1") and controller.is_local_active("gpu1")
+    assert controller.process_for("gpu1") is controller.local_processes["gpu"]
+    controller.local_ids["cpu"] = None
+    controller.local_processes["cpu"] = None
+    controller.tick()
+    assert started[-1] == ("cpu", "cpu2")
+    assert controller.local_ids["gpu"] == "gpu1"
+    paused = []
+    monkeypatch.setattr(controller, "pause", paused.append)
+    controller.pause_queue()
+    assert paused == ["cpu2", "gpu1"]
+    assert read_json(controller.control_path)["paused_jobs"] == paused
+    controller.tick()
+    assert not controller.enabled
+    assert started == [("cpu", "cpu1"), ("gpu", "gpu1"), ("cpu", "cpu2")]
+
+
+def test_automatic_without_gpu_uses_cpu_slot(tmp_path, monkeypatch):
+    from paranam.queue_controller import QueueController
+
+    controller = QueueController(tmp_path / "queue")
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    assert controller._local_slot({"device": "auto"}) == "cpu"
+    assert controller._local_slot({"device": "fast_cpu"}) == "cpu"
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    assert controller._local_slot({"device": "auto"}) == "gpu"

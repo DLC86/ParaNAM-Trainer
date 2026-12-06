@@ -443,3 +443,5 @@ must be assigned before starting those operations. Unassigned Settings meter cha
 read silence and do not receive the test tone.
 
 Headless Linux installer builds also require `xvfb` and `xauth` for the frozen application's native XCB GUI smoke test. These are build/test tools, not end-user package dependencies.
+
+Local queue scheduling supports one CPU (including Fast CPU) and one GPU training instance concurrently, alongside independent remote providers. Automatic uses the CPU slot if no GPU is available. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.

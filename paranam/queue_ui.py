@@ -31,7 +31,7 @@ class QueueActions:
 
     def _can_pause_queue_entry(self, entry):
         return entry["state"] == "queued" or (
-            (entry["id"] == self.queue_controller.active_id or
+            (self.queue_controller.is_local_active(entry["id"]) or
              (entry.get("device") == "colab_auto" and self.queue_controller.is_active(entry["id"])))
             and entry["state"] not in ("pausing", "stopping")
         )
@@ -554,11 +554,7 @@ class QueueActions:
         # Do not auto-fit columns on polling or selection: even for idle queues
         # it forces synchronous O(rows * columns) measurements every 600 ms.
         self.job = Path(selected["job"]) if selected else None
-        self.process = (
-            self.queue_controller.process
-            if selected and selected["id"] == self.queue_controller.active_id
-            else None
-        )
+        self.process = self.queue_controller.process_for(selected["id"]) if selected else None
         if selected and getattr(self, "_resume_entry_id", None) != selected["id"]:
             spec = self._cached_job_json(self.job, "spec.json")
             self.resume_batch_size.setValue(
@@ -607,7 +603,8 @@ class QueueActions:
         active_id = self.queue_controller.active_id
         previous_active = getattr(self, "_last_active_id", None)
         if active_id and not getattr(self, "_queue_selection_empty", False) and len(self._selected_queue_ids()) <= 1 and (
-            not self.selected_job_id or self.selected_job_id == previous_active
+            not self.selected_job_id or (self.selected_job_id == previous_active
+                                        and not self.queue_controller.is_local_active(self.selected_job_id))
         ):
             self.selected_job_id = active_id
         self._last_active_id = active_id
@@ -774,7 +771,7 @@ class QueueActions:
         entries = self.queue_controller.store.entries()
         entry = next((e for e in entries if e["id"] == self.selected_job_id), None)
         state = entry["state"] if entry else None
-        running = bool(entry and entry["id"] == self.queue_controller.active_id)
+        running = bool(entry and self.queue_controller.is_local_active(entry["id"]))
         selected = self._queue_action_entries(entries)
         multiple = len(selected) > 1
         queue_running = bool(self.queue_controller.enabled or self.queue_controller.active_id)
@@ -911,8 +908,9 @@ class QueueActions:
             or getattr(self, "export_worker", None)
         ):
             self._close_after_pause = True
-            if self.queue_controller.active_id:
-                self.queue_controller.pause(self.queue_controller.active_id)
+            for identifier in tuple(self.queue_controller.local_ids.values()):
+                if identifier:
+                    self.queue_controller.pause(identifier)
             if self.worker:
                 self.cancel_capture()
             event.ignore()

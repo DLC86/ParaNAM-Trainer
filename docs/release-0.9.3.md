@@ -49,3 +49,8 @@ is excluded from the training and validation datasets.
 
 Windows x64, Linux x86_64 (DEB and tar.gz), macOS Apple Silicon and macOS Intel.
 This release is prepared as a draft for review.
+
+### Local parallel training and Intel Mac compatibility
+
+- Run one local CPU (including Fast CPU) job and one local GPU job simultaneously. The queue keeps independent progress, pause/resume, checkpoints and exports for each slot; cloud jobs remain independent. Automatic uses the CPU slot if no GPU is available.
+- Intel macOS installers use Qt/PySide6 6.8.3, Monterey-compatible dependency wheels and a macOS 12 deployment target. All bundled Intel Mach-O binaries must pass the minimum-version audit before packaging. Other platforms retain Qt 6.12.1.
