@@ -31,9 +31,9 @@ class TrainingPresets:
         except (ValueError, TypeError):
             return {}
 
-    def refresh_training_presets(self, selected=None):
+    def refresh_training_presets(self, selected=None, *, kind=None):
         field = self.saved_training_preset
-        kind = self.workspace.preferences["capture_type"] if self.workspace else "parametric"
+        kind = kind or (self.workspace.preferences["capture_type"] if self.workspace else "parametric")
         with QSignalBlocker(field):
             field.clear()
             field.addItem("Current settings", None)

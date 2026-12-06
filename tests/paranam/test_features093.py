@@ -94,6 +94,54 @@ def test_saved_training_preset_survives_another_project(window, workspace, monke
     assert window.saved_training_preset.currentData() == "My tuning"
 
 
+def test_saved_presets_follow_capture_type_changes_immediately(window, workspace):
+    import json
+    window._attach(workspace)
+    recipes = {kind: dict(capture_type=kind, epochs=42, batch_size=3,
+                         options=workspace.training_options(kind))
+               for kind in ("parametric", "static")}
+    window.settings.setValue("training_presets_v1", json.dumps(recipes))
+    for kind in ("static", "parametric", "static"):
+        window.capture_kind.setCurrentIndex(window.capture_kind.findData(kind))
+        field = window.saved_training_preset
+        assert [field.itemData(i) for i in range(field.count())] == [None, kind]
+        field.setCurrentIndex(1)
+        window.load_saved_training_preset()
+        assert workspace.preferences["epochs"] == 42
+        assert workspace.training_batch_size() == 3
+
+
+def test_remote_chunk_package_contains_each_exact_dry_input(workspace, tmp_path):
+    import json
+    import zipfile
+    from paranam import remote_training
+    from paranam.training_queue import TrainingQueue
+    from paranam.workspace import Workspace
+    x = np.sin(np.arange(25 * 48000) * .03) * .1
+    sf.write(workspace.directory / "custom.wav", x, 48000, subtype="PCM_24")
+    workspace.preferences.update(input_mode="chunks", custom_input="custom.wav", device="colab")
+    workspace.generate_plan()
+    for entry in workspace.project.entries:
+        source = workspace.directory / workspace.project.input_for_entry(entry)
+        target = workspace.directory / entry.y_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        samples, rate = sf.read(source)
+        sf.write(target, samples * .5, rate, subtype="PCM_24")
+        entry.status, entry.delay = "captured", 0
+    workspace.save()
+    queued = TrainingQueue(tmp_path / "remote-queue").add(workspace)
+    bundle = remote_training.prepare(Path(queued["job"]))
+    relocated = tmp_path / "relocated"
+    with zipfile.ZipFile(bundle) as archive:
+        spec = json.loads(archive.read("spec.json"))
+        for split in ("train", "validation", "train_evaluation"):
+            for row in spec["data"][split]:
+                assert "project/" + row["x_path"] in archive.namelist()
+        archive.extractall(relocated)
+    remote_workspace = Workspace(relocated / "project")
+    assert remote_workspace.fingerprint()
+
+
 @pytest.mark.parametrize("recipe", ["HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"])
 @pytest.mark.parametrize("flavor", ["full", "lite"])
 def test_single_a2_width_forward_backward_and_weight_roundtrip(workspace, recipe, flavor):

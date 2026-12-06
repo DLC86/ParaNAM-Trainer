@@ -2086,7 +2086,7 @@ class WizardWindow(
         self.refresh_hypernetwork_controls(kind)
         self.refresh_checkpoint_controls()
         self.refresh_rate_preview(kind)
-        self.refresh_training_presets()
+        self.refresh_training_presets(kind=kind)
 
     def refresh_loss_normalization_controls(self, parametric=None):
         from nam.models.losses import DUAL_FILE_ESR_MODES, RMS_LEVEL_LOSS_MODE
