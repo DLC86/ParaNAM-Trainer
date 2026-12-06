@@ -132,6 +132,8 @@ jobs:
       - name: Verify simultaneous capture and input selector UI
         run: python -m pytest tests/paranam/test_multi_input_capture.py tests/paranam/test_additional_sends.py tests/paranam/test_settings_polish.py tests/paranam/test_interface_calibration.py tests/paranam/test_input_calibration.py tests/paranam/test_settings_audio.py tests/paranam/test_hypernetwork_trunk.py -q -o addopts= --basetemp .test-temp-multi
       - name: Freeze application and package installer
+        # Includes the native Cocoa smoke test with the Intel Qt 6.8.3 pin,
+        # and the Monterey Mach-O deployment-target audit.
         run: python packaging/build.py --flavor ${{ matrix.flavor }}
       - name: Verify native and remote training
         run: >-

@@ -5,6 +5,7 @@ native platform plugins or accessibility lifetimes. Run in an isolated
 process so a native crash fails the installer build.
 """
 import json
+import platform
 import sys
 import traceback
 
@@ -26,7 +27,13 @@ def run(report):
         app = QApplication.instance() or QApplication([])
         app.setQuitOnLastWindowClosed(False)
         result.update(qt=qVersion(), pyside=pyside_version, platform=app.platformName())
-        assert qVersion() == pyside_version == "6.12.1", "Expected patched Qt runtime"
+        # The Intel macOS bundle deliberately retains Qt 6.8.3 for
+        # Monterey. Keep the exact-version check and all native GUI exercises
+        # on every platform; do not accept arbitrary older Qt builds.
+        expected_qt = "6.8.3" if sys.platform == "darwin" and platform.machine() == "x86_64" else "6.12.1"
+        assert qVersion() == pyside_version == expected_qt, (
+            f"Expected Qt/PySide6 {expected_qt} for {sys.platform}/{platform.machine()}"
+        )
         assert app.platformName() == expected, f"Test must load native {expected} plugin"
         QAccessible.setActive(True)
         # Repeated creation, selection, resizing and destruction of table-backed
