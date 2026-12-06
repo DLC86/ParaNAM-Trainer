@@ -17,6 +17,12 @@ on:
       - paranam/workspace.py
       - paranam/wizard.py
       - docs/release-0.9.2.md
+      - packaging/release_source_guard.py
+      - tests/paranam/test_release_source_guard.py
+      - README.md
+      - CREDITS.md
+      - LICENSE
+      - THIRD_PARTY_NOTICES.md
       - paranam/cloud_accounts.py
       - paranam/colab_backend.py
       - paranam/remote_training.py
@@ -49,6 +55,8 @@ jobs:
       release_id: ${{ steps.draft.outputs.release_id }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Create or locate only the 0.9.2 draft
         id: draft
         env:
@@ -58,11 +66,9 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/release/0.9.2-cloud ]]
-          branch_head=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
-          if [[ "$branch_head" != "$GITHUB_SHA" ]]; then
-            echo "::error::Ref advanced to $branch_head; refusing to publish installers for stale commit $GITHUB_SHA."
-            exit 1
-          fi
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.2
           gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > releases.json
           jq '[.[][] | select(.tag_name == "v0.9.2" or .name == "ParaNAM Trainer 0.9.2")]' releases.json > candidates.json
@@ -298,11 +304,9 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/release/0.9.2-cloud ]]
-          branch_head=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
-          if [[ "$branch_head" != "$GITHUB_SHA" ]]; then
-            echo "::error::Ref advanced to $branch_head; refusing to publish installers for stale commit $GITHUB_SHA."
-            exit 1
-          fi
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           conclusion=""
           for attempt in $(seq 1 240); do
             conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '[.workflow_runs[] | select(.name == "ParaNAM tests")][0].conclusion // ""')
@@ -316,11 +320,9 @@ jobs:
             echo "::error::Exact-source tests did not complete successfully before the deadline."
             exit 1
           fi
-          branch_head=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
-          if [[ "$branch_head" != "$GITHUB_SHA" ]]; then
-            echo "::error::Ref advanced to $branch_head; refusing to publish installers for stale commit $GITHUB_SHA."
-            exit 1
-          fi
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           packages=(
             installers/ParaNAM-Trainer-0.9.2-Windows-x64-Setup.exe
             installers/ParaNAM-Trainer-0.9.2-Linux-amd64.deb
@@ -333,7 +335,7 @@ jobs:
           gh api "$endpoint" > before.json
           jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.9.2" and (.tag_name == "v0.9.2" or (.tag_name | startswith("untagged-")))' before.json
           old_target=$(jq -er .target_commitish before.json)
-          git merge-base --is-ancestor "$old_target" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$old_target" "$publish_head"
           declare -A staged original
           asset_api="repos/$GH_REPO/releases/assets"
           for package in "${packages[@]}"; do
@@ -354,6 +356,10 @@ jobs:
             jq -e --arg name "$staging_name" --arg digest "$digest" '.name == $name and .digest == $digest and .state == "uploaded"' uploaded.json
             staged[$name]=$(jq -er .id uploaded.json)
           done
+          # Recheck the live ref immediately before swapping staged assets.
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           # Keep the existing downloads available until all replacements are uploaded and verified.
           for package in "${packages[@]}"; do
             name="${package##*/}"
@@ -374,10 +380,11 @@ jobs:
               gh api --method DELETE "$asset_api/$existing" --silent
             fi
           done
-          jq -n --arg sha "$GITHUB_SHA" --rawfile notes docs/release-0.9.2.md \
+          git show "$publish_head:docs/release-0.9.2.md" > release-notes.md
+          jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
             '{tag_name:"v0.9.2",target_commitish:$sha,draft:true,body:$notes}' \
             | gh api --method PATCH "$endpoint" --input - > verified.json
-          jq -e --arg sha "$GITHUB_SHA" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.2" and (.assets | length == 5)' verified.json
+          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.2" and (.assets | length == 5)' verified.json
           for package in "${packages[@]}"; do
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
             jq -e --arg name "${package##*/}" --arg digest "$digest" '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' verified.json
