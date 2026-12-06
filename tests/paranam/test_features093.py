@@ -330,3 +330,15 @@ def test_real_single_width_training_exports_only_trained_model(workspace, monkey
     assert payload["architecture"] == ("WaveNet" if kind == "static" else "HyperWaveNet" if recipe == "HyperA2" else "FiLMA2")
     assert "submodels" not in payload["config"]
     assert payload["config"]["layers"][0]["channels"] == (3 if flavor == "lite" else 8)
+
+
+def test_capture_pass_preference_does_not_change_plan(window, workspace):
+    workspace.generate_plan()
+    window._attach(workspace)
+    before = [e.model_dump() for e in workspace.project.entries]
+    for count in (2, 4, 1):
+        window.capture_passes.setCurrentIndex(window.capture_passes.findData(count))
+        assert workspace.preferences["capture_passes"] == count
+        assert [e.model_dump() for e in workspace.project.entries] == before
+        assert not workspace.plan_changed()
+    assert window.capture_table.horizontalHeaderItem(window.capture_table.columnCount() - 1).text() == "Passes"

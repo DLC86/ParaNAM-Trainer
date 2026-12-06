@@ -1316,6 +1316,14 @@ class WizardWindow(
         capture_heading.addWidget(self.capture_status, 1)
         capture_heading.addWidget(self.capture_order, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(capture_heading)
+        self.capture_passes = QComboBox()
+        for title, count in (("Single pass", 1), ("2 passes", 2), ("4 passes", 4)):
+            self.capture_passes.addItem(title, count)
+        self.capture_passes.setFixedHeight(26)
+        self.capture_passes.setAccessibleName("Capture passes")
+        self.capture_passes.setToolTip("Record the same setting repeatedly, check and align each recording, then average the samples. Volume calibration keeps its dedicated procedure.")
+        self.capture_passes.currentIndexChanged.connect(self._capture_passes_changed)
+        capture_heading.insertWidget(capture_heading.count() - 1, self.capture_passes)
         self.capture_repeat = QCheckBox("Tube drift/wear check")
         self.capture_repeat.setFixedHeight(26)
         self.capture_repeat.setToolTip("Drift check: repeat the first training setting at the end with exactly the same input. Kept for comparison and excluded from training.")
@@ -1340,7 +1348,7 @@ class WizardWindow(
         self.mark_capture_actions = (
             self.mark_mute_button, self.mark_avoid_button,
         )
-        self.capture_table = CaptureTable(0, 6)
+        self.capture_table = CaptureTable(0, 7)
         corner = self.capture_table.findChild(QAbstractButton)
         if corner:
             corner.setText("#")
@@ -1352,13 +1360,14 @@ class WizardWindow(
                 "Latency",
                 "Peak (dBFS)",
                 "Warnings",
+                "Passes",
             ]
         )
         header = self.capture_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(55)
-        for column, width in enumerate((70, 220, 85, 200, 110, 230)):
+        for column, width in enumerate((70, 220, 85, 200, 110, 230, 70)):
             self.capture_table.setColumnWidth(column, width)
         saved = self.settings.value("capture_columns")
         if saved is not None:
@@ -3176,6 +3185,7 @@ class WizardWindow(
         )
         self.worker.finished.connect(self._audio_finished)
         self.verify_asio_timing.setEnabled(False)
+        self.capture_passes.setEnabled(False)
         self.worker.start()
         self.update_enabled()
 
@@ -3186,6 +3196,7 @@ class WizardWindow(
         self.worker = None
         self.cancel_token = None
         self.verify_asio_timing.setEnabled(True)
+        self.capture_passes.setEnabled(True)
         if self._pending_capture_metadata is not None:
             metadata = self._pending_capture_metadata
             self._pending_capture_metadata = None
@@ -4177,6 +4188,11 @@ class WizardWindow(
             self.workspace.save()
             self.apply_plan()
 
+    def _capture_passes_changed(self):
+        if self.workspace and not self._loading and not self.busy():
+            self.workspace.preferences["capture_passes"] = self.capture_passes.currentData()
+            self.workspace.save()
+
     def _capture_order_changed(self):
         if self.workspace and not self._loading and not self.busy():
             self.workspace.preferences["capture_order"] = self.capture_order.currentData()
@@ -4323,6 +4339,11 @@ class WizardWindow(
         blocker.unblock()
         with QSignalBlocker(self.capture_repeat):
             self.capture_repeat.setChecked(self.workspace.preferences.get("repeat_capture_reference", False))
+        with QSignalBlocker(self.capture_passes):
+            self.capture_passes.setCurrentIndex(max(0, self.capture_passes.findData(
+                self.workspace.preferences.get("capture_passes", 1)
+            )))
+        self.capture_passes.setEnabled(not self.busy())
         self.capture_repeat.setVisible(project.capture_type == "parametric")
         self.capture_repeat.setEnabled(not self.busy())
         self.capture_order.setEnabled(self.worker is None and project.capture_type == "parametric")
@@ -4358,7 +4379,7 @@ class WizardWindow(
                 next((e for e in group if e.status != "captured"), group[0])
                 for group in groups
             ]
-            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings"]
+            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings", "Passes"]
         else:
             planned_entries = tuple(project.entries)
             from nam.capture.input_routes import display_take_groups, input_selector
@@ -4376,6 +4397,7 @@ class WizardWindow(
                 "Latency",
                 "Peak (dBFS)",
                 "Tags/Warnings",
+                "Passes",
             ]
         self._capture_entries = entries
         # Legacy captures can store params with Linear Volume (or a fixed
@@ -4402,7 +4424,7 @@ class WizardWindow(
         )
         self.capture_table.setHorizontalHeaderLabels(headers)
         if changed_kind:
-            sizes = (160, 85, 260, 120, 290) if static else (70, 220, 85, 200, 110, 230)
+            sizes = (160, 85, 260, 120, 290, 70) if static else (70, 220, 85, 200, 110, 230, 70)
             for column, width in enumerate(sizes):
                 header.resizeSection(column, width)
             saved = self.settings.value("capture_columns/" + kind)
@@ -4484,6 +4506,12 @@ class WizardWindow(
                 if static
                 else metrics[2] not in ("—", "")
             )
+            pass_rows = group if static else take
+            counts = sorted({
+                e.capture_passes or 1 for e in pass_rows
+                if e.status == "captured" and not e.synthetic_mute and not e.validation_from_tail
+            })
+            columns.append(" / ".join(map(str, counts)) if counts else "—")
             for col, text in enumerate(columns):
                 item = self.capture_table.item(row, col)
                 if item is None:
@@ -4786,6 +4814,7 @@ class WizardWindow(
             self.capture_progress.setValue(0)
             self._recorded_control_values = dict(entry.params)
             self._recorded_capture_path = entry.y_path
+            selected_passes = self.capture_passes.currentData()
 
             def capture_signals(progress, cancel):
                 if static:
@@ -4801,13 +4830,15 @@ class WizardWindow(
                 results = []
                 for split in dict.fromkeys(e.split for e in captures):
                     batch = [e for e in captures if e.split == split]
-                    self.capture_stage.emit(f"Recording {split} · {len(batch)} input(s) simultaneously")
+                    passes = 1 if split == "gain" else selected_passes
+                    self.capture_stage.emit(f"Recording {split} · {len(batch)} input(s) simultaneously · {passes} pass(es)")
                     if progress:
                         progress(0.0)
+                    options = {"passes": passes} if passes != 1 else {}
                     if len(batch) > 1:
-                        results.extend(session.capture_entries(batch, progress=progress, cancel=cancel))
+                        results.extend(session.capture_entries(batch, progress=progress, cancel=cancel, **options))
                     else:
-                        results.append(session.capture_entry(batch[0], progress=progress, cancel=cancel))
+                        results.append(session.capture_entry(batch[0], progress=progress, cancel=cancel, **options))
                     if progress:
                         progress(1.0)
                 return results if static or len(results) > 1 else results[0]

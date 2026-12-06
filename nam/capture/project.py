@@ -431,6 +431,7 @@ class CaptureEntryModel(_BaseModel):
     # explicitly uncalibrated take; None identifies a legacy recording.
     return_calibration: _Optional[dict[str, float]] = None
     validation_from_tail: bool = False  # Static WAV import reserves the last 9 seconds.
+    capture_passes: _Optional[Literal[1, 2, 4]] = None  # Actual physical recording count, if known.
     user_metadata: dict[str, _Any] = _Field(default_factory=dict)
     split: Literal["train", "validation", "gain"]
     params: dict[str, float | str]

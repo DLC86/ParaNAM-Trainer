@@ -57,6 +57,7 @@ DEFAULTS = {
     "anchor_seconds": 10.0,
     "chunk_anchor": "",
     "repeat_capture_reference": False,
+    "capture_passes": 1,
 }
 
 
@@ -863,7 +864,7 @@ class Workspace:
                 if entry.split == "train" and entry.is_corner is None:
                     entry.is_corner = False
                 for field in ("y_path", "status", "delay", "captured_at", "qa",
-                              "stream_config", "validation_from_tail", "return_calibration"):
+                              "stream_config", "validation_from_tail", "return_calibration", "capture_passes"):
                     setattr(entry, field, getattr(recorded, field))
                 if entry.split == "gain":
                     entry.user_metadata = dict(recorded.user_metadata)
@@ -1120,7 +1121,7 @@ class Workspace:
                 ):
                     for field in (
                         "y_path", "status", "delay", "captured_at",
-                        "qa", "stream_config", "is_corner",
+                        "qa", "stream_config", "is_corner", "capture_passes",
                     ):
                         setattr(match, field, getattr(old, field))
         from nam.capture.output_gain import initialize_calibration

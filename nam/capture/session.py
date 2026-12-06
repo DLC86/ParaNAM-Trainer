@@ -548,7 +548,28 @@ def pre_blip_noise_power(capture_path: _Path, sample_rate: int) -> float:
         raw = wav_to_np(raw_dir / raw_name, rate=sample_rate)
         if not 0 <= start < stop <= len(raw):
             raise ValueError("Raw recording has no usable pre-blip silence")
-        noise = float(_np.mean(_np.square(raw[start:stop], dtype=_np.float64)))
+        passes = record.get("passes")
+        if passes:
+            # SNR weighting must measure the noise of the mean, not the first take.
+            from .resample import apply_fractional_delay
+            summed = _np.zeros(stop - start, dtype=_np.float64)
+            for take in passes:
+                name = take["raw"]
+                if not isinstance(name, str) or _Path(name).name != name:
+                    raise ValueError("Invalid raw pass filename")
+                shift = float(take["alignment_shift"])
+                whole = int(round(shift))
+                samples = wav_to_np(raw_dir / name, rate=sample_rate)
+                left, right = start - whole, stop - whole
+                if not 0 <= left < right <= len(samples):
+                    raise ValueError("Raw pass has no usable aligned pre-blip silence")
+                segment = samples[left:right]
+                if shift != whole:
+                    segment = apply_fractional_delay(segment, shift - whole)
+                summed += segment
+            noise = float(_np.mean(_np.square(summed / len(passes))))
+        else:
+            noise = float(_np.mean(_np.square(raw[start:stop], dtype=_np.float64)))
         if not _np.isfinite(noise):
             raise ValueError("Non-finite pre-blip noise power")
         return noise
@@ -1261,7 +1282,7 @@ class CaptureSession:
             effective_buffer_size=getattr(self._recorder, "actual_blocksize", None),
         )
 
-    def capture_entries(self, entries, progress=None, cancel=None):
+    def capture_entries(self, entries, progress=None, cancel=None, *, passes=1):
         """Play once and process each return with its own QA and raw recording."""
         from .input_routes import entry_channel, simultaneous_entries
         entries = list(entries)
@@ -1273,6 +1294,10 @@ class CaptureSession:
         channels = tuple(entry_channel(self.project, e) for e in entries)
         if len(set(channels)) != len(channels) or None in channels:
             raise CaptureSessionError("Choose distinct capture input channels")
+        if passes not in (1, 2, 4):
+            raise ValueError("Capture passes must be 1, 2 or 4")
+        if passes != 1:
+            return self._capture_multiple(entries, passes, progress, cancel, channels=channels)
         self._simultaneous_batch = {"channels": channels, "recorded": None}
         try:
             return [self.capture_entry(e, progress=progress, cancel=cancel) for e in entries]
@@ -1285,6 +1310,9 @@ class CaptureSession:
         entry: _CaptureEntryModel,
         progress: _Optional[_Callable[[float], None]] = None,
         cancel: _Optional[_Callable[[], bool]] = None,
+        *,
+        passes=1,
+        _defer=False,
     ) -> _QAModel:
         """
         Record one planned entry and persist everything. Returns the QA report; the
@@ -1296,6 +1324,10 @@ class CaptureSession:
         unplugged cable). That case is not a QA flag on a saved capture: the delay
         cannot be trusted as coming from the loopback at all, so nothing is saved.
         """
+        if passes not in (1, 2, 4):
+            raise ValueError("Capture passes must be 1, 2 or 4")
+        if passes != 1:
+            return self._capture_multiple([entry], passes, progress, cancel)[0]
         # Resolved before anything is played: a project whose recorded timebase cannot be
         # honoured is refused now rather than after the user has sat through a capture.
         from .output_gain import volume_control
@@ -1414,6 +1446,11 @@ class CaptureSession:
             or qa.clock_drift_samples is None
             or abs(qa.clock_drift_samples) >= drift_limit - 1e-9
         ):
+            if _defer:
+                raise CaptureSessionError(
+                    "Capture pass discarded: timing could not be verified or drift exceeded "
+                    "the allowed variation. No averaged capture was saved."
+                )
             self._use_local_capture_path(entry)
             self._write_raw_recordings(
                 entry,
@@ -1470,6 +1507,15 @@ class CaptureSession:
                 preamble.n_samples, latency.peak_delay, cancel,
             )
 
+        if _defer:
+            if qa.clipping or len(y) != len(x) or not _np.isfinite(y).all():
+                raise CaptureSessionError("Invalid or clipped capture pass; no averaged capture was saved.")
+            return dict(
+                main=main, loopback=loopback, sample_rate=sample_rate, preamble=preamble,
+                input_samples=len(played_input), main_playback=main_playback,
+                loopback_playback=loopback_playback, latency=latency, delay=delay,
+                shift=shift, qa=qa,
+            )
         self._use_local_capture_path(entry)
         self._write_raw_recordings(
             entry,
@@ -1511,12 +1557,131 @@ class CaptureSession:
             qa=qa,
             stream_config=self._capture_fingerprint(),
         )
+        entry.capture_passes = 1
         # Unmark only after a successful capture; a failed attempt retains
         # its Mute/Unstable warning and never enters the dataset.
         self.project.clear_capture_classification(entry)
         _save_project(self.project, self.project_dir)
         _update_data_json(self.project, self.project_dir)
         return qa
+
+    def _capture_multiple(self, entries, passes, progress, cancel, *, channels=None):
+        """Run complete timing/QA for every playback before publishing one mean WAV.
+
+        Keep raw streams in temporary files rather than holding four long stereo
+        playbacks in memory. All channels in a simultaneous take share each playback.
+        """
+        from .audio import CaptureCancelled
+        from .input_routes import entry_channel
+        from .input_calibration import channel_reference
+
+        if any(e.split == "gain" or e.synthetic_mute for e in entries):
+            raise CaptureSessionError("Multi-pass is for real neural/diagnostic captures, not volume calibration or synthetic Mutes.")
+
+        def check_cancel():
+            if cancel is not None and cancel():
+                raise CaptureCancelled()
+
+        accumulators = [None] * len(entries)
+        staged = [[] for _ in entries]
+        references = [None] * len(entries)
+        arrays = ("main", "loopback", "main_playback", "loopback_playback")
+        with _tempfile.TemporaryDirectory(prefix="capture-passes-", dir=self.project_dir) as temporary:
+            try:
+                for pass_index in range(passes):
+                    check_cancel()
+                    self._simultaneous_batch = (
+                        {"channels": channels, "recorded": None} if channels is not None else None
+                    )
+                    def pass_progress(value):
+                        if progress is not None:
+                            progress((pass_index + value) / passes)
+                    for index, entry in enumerate(entries):
+                        check_cancel()
+                        take = self.capture_entry(entry, progress=pass_progress, cancel=cancel, _defer=True)
+                        latency = take["latency"]
+                        if take["delay"] is None or latency.peak_delay is None or not _math.isfinite(latency.peak_delay):
+                            raise CaptureSessionError("Capture pass has no reliable sub-sample timing reference.")
+                        if references[index] is None:
+                            references[index] = (latency, take["shift"], take["delay"], take["loopback"] is not None)
+                        first, first_shift, _, first_loopback = references[index]
+                        if (take["loopback"] is not None) != first_loopback:
+                            raise CaptureSessionError("Loopback routing changed between capture passes.")
+                        # The normal alignment retains a different integer delay label
+                        # for every take. Remove that relative offset too, so the raw
+                        # returns are aligned to the FIRST take before averaging.
+                        shift = first_shift + first.peak_delay - latency.peak_delay
+                        start = take["preamble"].n_samples - int(round(shift))
+                        length = take["input_samples"]
+                        if start < 0 or start + length > len(take["main"]):
+                            raise CaptureSessionError("Capture pass cannot be aligned without truncating audio.")
+                        y = self._aligned_target(take["main"], take["preamble"], length, shift)
+                        if len(y) != length or not _np.isfinite(y).all():
+                            raise CaptureSessionError("Invalid aligned capture pass.")
+                        if accumulators[index] is None:
+                            accumulators[index] = _np.zeros(length, dtype=_np.float64)
+                        if len(accumulators[index]) != length:
+                            raise CaptureSessionError("Capture input length changed between passes.")
+                        accumulators[index] += y
+                        take["mean_shift"] = shift
+                        for key in arrays:
+                            if take[key] is not None:
+                                path = _Path(temporary) / f"{index}-{pass_index}-{key}.npy"
+                                _np.save(path, take[key], allow_pickle=False)
+                                take[key] = path
+                        staged[index].append(take)
+                    self._simultaneous_batch = None
+                check_cancel()
+                # Nothing above publishes a training WAV or marks an entry captured.
+                # A failed or cancelled pass therefore leaves the previous take intact.
+                results = []
+                for index, entry in enumerate(entries):
+                    self._capture_input_channel = entry_channel(self.project, entry)
+                    self._use_local_capture_path(entry)
+                    first, first_shift, first_delay, loopback_used = references[index]
+                    delay = self._alignment(first, loopback_used, self._alignment_lead())[0] if loopback_used else first_delay
+                    mean = accumulators[index] / passes
+                    qa = staged[index][0]["qa"].model_copy(deep=True)
+                    qa.peak = _peak_to_dbfs(float(_np.max(_np.abs(mean))))
+                    qa.messages = [
+                        f"Pass {n}: {message}" for n, take in enumerate(staged[index], 1)
+                        for message in take["qa"].messages
+                    ]
+                    raw_records = []
+                    token = _time.time_ns()
+                    for n, take in enumerate(staged[index], 1):
+                        raw_entry = entry if n == 1 else entry.model_copy(update={
+                            "y_path": _Path(entry.y_path).with_stem(
+                                _Path(entry.y_path).stem + f"-pass-{n}-{token}"
+                            ).as_posix()
+                        })
+                        loaded = {key: (_np.load(take[key], mmap_mode="r") if take[key] is not None else None) for key in arrays}
+                        record = self._write_raw_recordings(
+                            raw_entry, loaded["main"], loaded["loopback"], take["sample_rate"],
+                            preamble_samples=take["preamble"].n_samples,
+                            input_samples=take["input_samples"], main_playback=loaded["main_playback"],
+                            loopback_playback=loaded["loopback_playback"], publish=False,
+                        )
+                        raw_records.append(dict(record, alignment_shift=take["mean_shift"], qa=take["qa"].model_dump(mode="json")))
+                        del loaded
+                    record = dict(raw_records[0], passes=raw_records)
+                    self._write_capture_wav(entry, mean, staged[index][0]["sample_rate"])
+                    update_raw_manifest(self.project_dir, record, note=_predates_raw_recording_note(self.project))
+                    reference = channel_reference(self.project, self._capture_input_channel)
+                    entry.return_calibration = {} if reference is None else {"output_level_dbu": reference}
+                    entry.validation_from_tail = False
+                    _mark_captured(entry, delay=delay, qa=qa, stream_config=self._capture_fingerprint())
+                    entry.capture_passes = passes
+                    self.project.clear_capture_classification(entry)
+                    results.append(qa)
+                _save_project(self.project, self.project_dir)
+                _update_data_json(self.project, self.project_dir)
+                if progress is not None:
+                    progress(1.0)
+                return results
+            finally:
+                self._simultaneous_batch = None
+                self._capture_input_channel = None
 
     def import_static_return(self, capture_id, path):
         """Import the selected sweep's aligned return; validation uses its held-out tail."""
@@ -1569,6 +1734,7 @@ class CaptureSession:
         for source in stale:
             source.unlink()
         entry.validation_from_tail = True
+        entry.capture_passes = None
         from .input_calibration import channel_reference
         from .input_routes import entry_channel
         reference = channel_reference(self.project, entry_channel(self.project, entry))
@@ -1882,7 +2048,8 @@ class CaptureSession:
         input_samples: int,
         main_playback: _np.ndarray,
         loopback_playback: _Optional[_np.ndarray],
-    ) -> None:
+        publish=True,
+    ) -> dict:
         """
         Save the recordings as they came off the interface: the whole stream, blips and
         tail included, with no delay applied, no alignment shift and no resampling, and
@@ -1906,9 +2073,7 @@ class CaptureSession:
         playback_name = main_playback_name
         if loopback is not None and loopback_playback is not None:
             playback_name = self._archive_playback(loopback_playback, sample_rate)
-        update_raw_manifest(
-            self.project_dir,
-            {
+        record = {
                 "y_path": entry.y_path,
                 "x_path": x_path,
                 "playback": playback_name,
@@ -1920,9 +2085,10 @@ class CaptureSession:
                 "postamble_samples": _BlipPreamble(sample_rate).n_samples,
                 "input_samples": input_samples,
                 "tail_samples": len(main) - preamble_samples - input_samples,
-            },
-            note=_predates_raw_recording_note(self.project),
-        )
+        }
+        if publish:
+            update_raw_manifest(self.project_dir, record, note=_predates_raw_recording_note(self.project))
+        return record
 
     def _archive_playback(self, playback: _np.ndarray, sample_rate: int) -> str:
         # Many takes send the same samples. Share their WAV by content while

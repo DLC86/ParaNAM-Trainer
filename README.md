@@ -170,7 +170,7 @@ Capture planning normally uses the Normal workflow. In Static mode, parametric p
 
 ### Capture — set the gear and record
 
-For a parametric project, the diagram shows the knob and switch positions for the selected capture. Set the real gear to match, confirm the checkbox, then choose **Record this setting**. **Capture order** can minimize control changes or alternate high/low gain and volume settings (a scheduling heuristic, not a guarantee of reduced valve wear).
+For a parametric project, the diagram shows the knob and switch positions for the selected capture. Set the real gear to match, confirm the checkbox, then choose **Record this setting**. **Capture passes** supports one, two or four independently timing-checked recordings of the same setting, averaged sample by sample without increasing the signal level. **Capture order** can minimize control changes or alternate high/low gain and volume settings (a scheduling heuristic, not a guarantee of reduced valve wear).
 
 Simultaneous-input selectors record all assigned inputs in one duplex stream for each physical setting. The app preserves independent raw recordings, targets and quality checks. Static projects show named captures with one or more selected inputs; each input produces a separate model. Recording a new static Train take also records fresh Validation audio. If validation is interrupted, the previous take is excluded. Individual static captures can be deleted with optional WAV removal; shared and external files are protected.
 
