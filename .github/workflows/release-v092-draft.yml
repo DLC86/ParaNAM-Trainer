@@ -357,9 +357,18 @@ jobs:
             staged[$name]=$(jq -er .id uploaded.json)
           done
           # Recheck the live ref immediately before swapping staged assets.
-          git fetch --no-tags origin "$GITHUB_REF"
-          branch_head=$(git rev-parse FETCH_HEAD)
-          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
+          # If the branch advanced incompatibly, discard only this run's staged
+          # files. The original verified downloads remain untouched.
+          if ! git fetch --no-tags origin "$GITHUB_REF" ||
+             ! branch_head=$(git rev-parse FETCH_HEAD) ||
+             ! publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head") ||
+             ! git show "$publish_head:docs/release-0.9.2.md" > release-notes.md; then
+            for id in "${staged[@]}"; do
+              gh api --method DELETE "$asset_api/$id" --silent ||
+                echo "::warning::Could not remove this run's staged asset $id"
+            done
+            exit 1
+          fi
           # Keep the existing downloads available until all replacements are uploaded and verified.
           for package in "${packages[@]}"; do
             name="${package##*/}"
@@ -380,7 +389,6 @@ jobs:
               gh api --method DELETE "$asset_api/$existing" --silent
             fi
           done
-          git show "$publish_head:docs/release-0.9.2.md" > release-notes.md
           jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
             '{tag_name:"v0.9.2",target_commitish:$sha,draft:true,body:$notes}' \
             | gh api --method PATCH "$endpoint" --input - > verified.json
