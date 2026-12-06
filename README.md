@@ -21,7 +21,7 @@ See the [0.9.3 release notes](docs/release-0.9.3.md).
 - **Fast CPU (Mike Oliphant)**: native A2 training for static A2, HyperWavenet A2 and both FiLMA2 architectures, with optimized parallel execution, selectable native MRSTFT backends, thread control and optional performance profiling.
 - **Cloud GPU training**: bundled Kaggle and automatic Google Colab clients, browser authentication, concurrent local and remote jobs, live progress/logs, and automatic Colab checkpoint pause/resume.
 - **Faster AMD GPU training**: ROCm convolution backward optimization contributed by [IllusionFpv](https://github.com/IllusionFpv). Optimized native Compare playback includes AVX2/FMA and AArch64 NEON inference kernels.
-- **Updated HyperWavenet A2 recipe**: independent per-epoch decay, low-rank 4 hypernetwork, 80 dB relative energy floor. Existing projects can adopt it using **Reset to default**; frozen jobs retain their settings.
+- **Updated HyperWavenet A2 recipe**: independent per-epoch decay, low-rank 4 hypernetwork, 80 dB relative energy floor. Existing projects can adopt it using **Default** in the Training preset selector; frozen jobs retain their settings.
 - **Audio and installer improvements**: independent Core Audio input/output devices, system mono-audio protection, Python 3.12 and Qt 6.12.1, and safer NVIDIA runtime upgrades and disk-space checks.
 
 The Dual File-normalized ESR loss from Faverooo and revised training recipe introduced in 0.9.0 can substantially reduce ESR on unseen validation captures compared with 0.8.5. Results depend on the rig and dataset. Simultaneous multi-input capture, calibrated multiple sends, improved recording-integrity checks, experimental FiLMA2 models, bundled Faverooo CaptureStimulus and bulk queue management remain available.
@@ -222,7 +222,7 @@ New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-l
 
 Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0, cuDNN benchmarking off and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
 
-**Reset to default** restores the selected architecture's current recipe and batch size. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
+**Default** in the Training preset selector restores the capture type's default advanced settings and batch size. Personal presets save only the Advanced training settings; epochs and training device are independent. Unsaved advanced settings are labelled **(not saved)**. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
 #### Training devices and Fast CPU
 

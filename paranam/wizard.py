@@ -1402,7 +1402,6 @@ class WizardWindow(
         )
         self.training_settings, box = card("Training settings")
         form = QFormLayout()
-        self.build_training_presets(form)
         self.epochs = QSpinBox()
         self.epochs.setRange(1, 100000)
         self.epochs.setValue(100)
@@ -1626,7 +1625,7 @@ class WizardWindow(
         flavor.addItem("Only Lite", "lite")
         flavor.setToolTip("Train and export only the selected A2 width. Changing flavor starts an independent training job.")
         self.advanced_fields["a2_flavor"] = flavor
-        advanced_form.insertRow(0, "A2 training flavor", flavor)
+        advanced_form.insertRow(0, "Model size", flavor)
         flavor.currentIndexChanged.connect(self.save_preferences)
         advanced_form.insertRow(0, "Submodel architecture", preset)
         preset.activated.connect(self.apply_training_preset)
@@ -1824,8 +1823,7 @@ class WizardWindow(
             if isinstance(field, (QSpinBox, QDoubleSpinBox)):
                 field.valueChanged.connect(self.save_training_numeric_preferences)
         rank.valueChanged.connect(lambda *_: self.refresh_hypernetwork_controls())
-        self.reset_advanced_button = button("Reset to default", self.reset_advanced_options)
-        advanced_form.addRow(self.reset_advanced_button)
+        self.build_training_presets(advanced_form)
         box.addWidget(self.advanced_panel)
         self.advanced_panel.hide()
         self.native_advanced_panel = QWidget()
@@ -2352,7 +2350,8 @@ class WizardWindow(
         with QSignalBlocker(self.batch_size):
             self.batch_size.setValue(batch_size)
         self.load_advanced_options(kind)
-        self.workspace.save()
+        self.save_preferences(refresh_capture_recommendation=False)
+        self.refresh_training_presets()
 
     def busy(self):
         return self.worker is not None or getattr(
@@ -4076,6 +4075,7 @@ class WizardWindow(
         if refresh_capture_recommendation:
             self.refresh_recommendation()
         self.refresh_rate_preview()
+        self.refresh_training_presets(kind=next_type)
         custom = prefs["input_mode"] == "custom"
         self.custom_button.setEnabled(custom)
         self.signal_form.setRowVisible(self.custom_label, custom)

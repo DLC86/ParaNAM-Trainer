@@ -127,10 +127,13 @@ def test_saved_training_preset_survives_another_project(window, workspace, monke
     window.save_training_preset()
     second = Workspace.create(tmp_path / "Other", "Other")
     window._attach(second)
+    window.epochs.setValue(73)
+    window.accelerator.setCurrentIndex(window.accelerator.findData("cpu"))
     field = window.saved_training_preset
     field.setCurrentIndex(field.findData("My tuning"))
     window.load_saved_training_preset()
-    assert second.preferences["epochs"] == 42
+    assert second.preferences["epochs"] == 73
+    assert second.preferences["device"] == "cpu"
     assert second.training_batch_size() == 3
     assert second.training_options()["learning_rate"] == pytest.approx(.00123)
     assert second.training_options()["a2_flavor"] == "lite"
@@ -140,17 +143,20 @@ def test_saved_training_preset_survives_another_project(window, workspace, monke
 def test_saved_presets_follow_capture_type_changes_immediately(window, workspace):
     import json
     window._attach(workspace)
-    recipes = {kind: dict(capture_type=kind, epochs=42, batch_size=3,
+    recipes = {kind: dict(capture_type=kind, epochs=42, device="colab", batch_size=3,
                          options=workspace.training_options(kind))
                for kind in ("parametric", "static")}
     window.settings.setValue("training_presets_v1", json.dumps(recipes))
     for kind in ("static", "parametric", "static"):
         window.capture_kind.setCurrentIndex(window.capture_kind.findData(kind))
         field = window.saved_training_preset
-        assert [field.itemData(i) for i in range(field.count())] == [None, kind]
+        assert [field.itemText(i) for i in range(2)] == ["Default", kind]
+        window.epochs.setValue(73)
+        window.accelerator.setCurrentIndex(window.accelerator.findData("cpu"))
         field.setCurrentIndex(1)
         window.load_saved_training_preset()
-        assert workspace.preferences["epochs"] == 42
+        assert workspace.preferences["epochs"] == 73
+        assert workspace.preferences["device"] == "cpu"
         assert workspace.training_batch_size() == 3
 
 
@@ -342,3 +348,38 @@ def test_capture_pass_preference_does_not_change_plan(window, workspace):
         assert [e.model_dump() for e in workspace.project.entries] == before
         assert not workspace.plan_changed()
     assert window.capture_table.horizontalHeaderItem(window.capture_table.columnCount() - 1).text() == "Passes"
+
+
+def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeypatch):
+    from paranam import training_presets
+    from paranam.workspace import new_project_training_defaults
+
+    window._attach(workspace)
+    field = window.saved_training_preset
+    window.reset_advanced_options()
+    assert field.currentText() == "Default"
+    form = window.advanced_panel.layout()
+    assert form.itemAt(0, form.ItemRole.LabelRole).widget().text() == "Training preset"
+    assert form.labelForField(window.advanced_fields["a2_flavor"]).text() == "Model size"
+    window.epochs.setValue(87)
+    window.accelerator.setCurrentIndex(window.accelerator.findData("cpu"))
+    assert field.currentText() == "Default"
+    window.batch_size.setValue(3)
+    assert field.currentText() == "(not saved)"
+    monkeypatch.setattr(training_presets.QInputDialog, "getText", lambda *a: ("Small batch", True))
+    window.save_training_preset()
+    assert field.currentText() == "Small batch"
+    saved = window.training_presets()["Small batch"]
+    assert "epochs" not in saved and "device" not in saved
+    window.advanced_fields["learning_rate"].setValue(.00123)
+    assert field.currentText() == "(not saved)"
+    field.setCurrentIndex(field.findText("Default"))
+    window.load_saved_training_preset()
+    assert field.currentText() == "Default"
+    assert workspace.training_batch_size() == new_project_training_defaults("parametric")[0]
+    assert workspace.preferences["epochs"] == 87
+    assert workspace.preferences["device"] == "cpu"
+    field.setCurrentIndex(field.findText("Small batch"))
+    window.load_saved_training_preset()
+    assert field.currentText() == "Small batch"
+    assert workspace.training_batch_size() == 3
