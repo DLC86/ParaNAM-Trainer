@@ -20,6 +20,7 @@ def requested_settings():
         "fast_cpu_threads": 0,
         "fast_cpu_profile": False,
         "hypernetwork_recipe": "HyperA2",
+        "a2_flavor": "packed",
         "checkpoint_method": "validation",
         "checkpoint_alpha": 0.75,
         "rate_preset": "manual",
@@ -84,6 +85,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace.save()
     assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
         legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
+        a2_flavor="packed",
         fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False,
     ))
     workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2
