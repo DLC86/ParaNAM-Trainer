@@ -10,7 +10,7 @@ from nam.capture.project import CaptureEntryModel
 from paranam.capture_order import order_captures
 
 
-@pytest.mark.parametrize("mode", ["knobs", "monotonic", "serpentine", "random"])
+@pytest.mark.parametrize("mode", ["knobs", "monotonic"])
 def test_capture_orders_preserve_entries_and_group_switches(mode):
     controls = [SwitchSpec("Mode", ("A", "B")), KnobSpec("Sustain", 0, 2), KnobSpec("Tone", 0, 2)]
     entries = [CaptureEntryModel(index=i, split="train", y_path=f"captures/{i}.wav",
@@ -18,10 +18,24 @@ def test_capture_orders_preserve_entries_and_group_switches(mode):
                for i, values in enumerate(product(("A", "B"), range(3), range(3)))]
     ordered = order_captures(entries, controls, mode)
     assert {id(e) for e in ordered} == {id(e) for e in entries}
-    if mode in ("monotonic", "serpentine"):
+    if mode == "monotonic":
         assert [e.params["Sustain"] for e in ordered] == sorted(e.params["Sustain"] for e in ordered)
         assert all(ordered[i].params["Tone"] == ordered[i + 1].params["Tone"] for i in range(0, len(ordered), 2))
     assert order_captures(entries, controls, mode) == ordered
+
+
+@pytest.mark.parametrize("retired_mode", ["serpentine", "random"])
+def test_retired_capture_order_migrates_without_changing_plan(workspace, retired_mode):
+    from paranam.workspace import Workspace
+    workspace.generate_plan()
+    original = [e.y_path for e in workspace.project.entries]
+    workspace.preferences["capture_order"] = retired_mode
+    workspace.save()
+    reopened = Workspace(workspace.directory)
+    assert reopened.preferences["capture_order"] == "controls"
+    assert [e.y_path for e in reopened.project.entries] == original
+    with pytest.raises(ValueError, match="Unknown capture order"):
+        order_captures(reopened.project.entries, reopened.controls(), retired_mode)
 
 
 def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_path):
@@ -62,10 +76,10 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
 
 def test_optional_drift_capture_is_last_and_excluded_from_training(workspace):
     from nam.capture.export import build_data_config
-    workspace.preferences.update(repeat_capture_reference=True, capture_order="serpentine")
+    workspace.preferences.update(repeat_capture_reference=True, capture_order="monotonic")
     workspace.generate_plan()
     reference, = [e for e in workspace.project.entries if e.user_metadata.get("drift_reference")]
-    ordered = order_captures(workspace.project.entries, workspace.controls(), "serpentine")
+    ordered = order_captures(workspace.project.entries, workspace.controls(), "monotonic")
     assert ordered[-1] is reference
     assert reference not in workspace.training_capture_entries()
     reference.status = "captured"

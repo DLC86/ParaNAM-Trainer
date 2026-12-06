@@ -166,6 +166,9 @@ class Workspace:
         self.project._global_capture_audio_options = True
         stored = read_json(self.directory / "paranam.json", {})
         self.preferences = {**DEFAULTS, **stored}
+        # Retired ordering modes must not invalidate an existing capture plan.
+        if self.preferences.get("capture_order") not in (None, "controls", "alternate", "knobs", "monotonic"):
+            self.preferences["capture_order"] = "controls"
         if ("include_default_as_additional_capture" not in stored
                 and self.project.include_default_as_additional_capture is not None):
             self.preferences["include_default_as_additional_capture"] = (

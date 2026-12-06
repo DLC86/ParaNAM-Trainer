@@ -44,20 +44,20 @@ def _edge(a, b, knob_mask):
     return changes, knob_travel, switch_travel
 
 
-def _sweep(points, knobs, *, serpentine):
+def _sweep(points, knobs):
     """Nested sweeps: slow knobs first, switches cycle at each knob stop."""
     dimensions = [i for i, knob in enumerate(knobs) if knob]
     dimensions += [i for i, knob in enumerate(knobs) if not knob]
 
-    def visit(indices, depth, reverse=False):
+    def visit(indices, depth):
         if depth == len(dimensions):
             return indices
         dimension = dimensions[depth]
-        values = sorted({points[i][dimension] for i in indices}, reverse=reverse)
+        values = sorted({points[i][dimension] for i in indices})
         result = []
-        for n, value in enumerate(values):
+        for value in values:
             group = [i for i in indices if points[i][dimension] == value]
-            result.extend(visit(group, depth + 1, (reverse ^ bool(n % 2)) if serpentine else False))
+            result.extend(visit(group, depth + 1))
         return result
 
     return visit(list(range(len(points))), 0)
@@ -136,7 +136,7 @@ def order_captures(entries, controls, mode="controls"):
     Return the original entry objects in display order. Never mutate project data,
     filenames, dataset ordering, checkpoints, or the caller's list.
     """
-    if mode not in ("controls", "alternate", "knobs", "monotonic", "serpentine", "random"):
+    if mode not in ("controls", "alternate", "knobs", "monotonic"):
         raise ValueError("Unknown capture order")
     entries, controls = list(entries), tuple(controls)
     completed = sorted(
@@ -180,14 +180,8 @@ def order_captures(entries, controls, mode="controls"):
     for entry in pending:
         groups.setdefault(_point(entry.params, controls), []).append(entry)
     points = list(groups)
-    if mode in ("monotonic", "serpentine"):
-        route = _sweep(points, knob_mask, serpentine=mode == "serpentine")
-        return completed + [e for i in route for e in groups[points[i]]]
-    if mode == "random":
-        # Stable across refreshes and resumable without touching the planner RNG.
-        import random
-        route = list(range(len(points)))
-        random.Random(0).shuffle(route)
+    if mode == "monotonic":
+        route = _sweep(points, knob_mask)
         return completed + [e for i in route for e in groups[points[i]]]
     if mode == "knobs":
         # Knob moves cost ten switch flips; normalized travel breaks ties.
