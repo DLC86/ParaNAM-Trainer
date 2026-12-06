@@ -1160,3 +1160,42 @@ def test_automatic_without_gpu_uses_cpu_slot(tmp_path, monkeypatch):
     assert controller._local_slot({"device": "fast_cpu"}) == "cpu"
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
     assert controller._local_slot({"device": "auto"}) == "gpu"
+
+
+def test_local_process_signals_are_routed_to_the_correct_slot(qapp, tmp_path, monkeypatch):
+    import sys
+    from PySide6.QtCore import QProcess, QCoreApplication, QEvent
+    from paranam.queue_controller import QueueController
+
+    controller = QueueController(tmp_path / "queue")
+    finished = []
+    started = []
+    monkeypatch.setattr(controller, "_started_local",
+                        lambda slot, identifier: started.append((slot, identifier)))
+
+    def finish(slot, code, identifier):
+        finished.append((slot, code, identifier))
+        process = controller.local_processes[slot]
+        controller.local_processes[slot] = None
+        controller.local_ids[slot] = None
+        process.blockSignals(True)
+        process.deleteLater()
+
+    monkeypatch.setattr(controller, "_finish_local", finish)
+    for slot in ("cpu", "gpu"):
+        process = QProcess(controller)
+        controller.local_ids[slot] = slot + "-job"
+        controller.local_processes[slot] = process
+        process.started.connect(controller._local_started_signal)
+        process.readyReadStandardOutput.connect(controller._local_output_signal)
+        process.finished.connect(controller._local_finished_signal)
+        process.errorOccurred.connect(controller._local_error_signal)
+        process.start(sys.executable, ["-c", "print('worker')"])
+    deadline = time.monotonic() + 15
+    while controller.active_id and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert sorted(started) == [("cpu", "cpu-job"), ("gpu", "gpu-job")]
+    assert sorted(finished) == [("cpu", 0, "cpu-job"), ("gpu", 0, "gpu-job")]
+    assert controller.active_id is None
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

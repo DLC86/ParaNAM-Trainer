@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from filelock import FileLock, Timeout
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, Signal, Slot
 
 from nam.capture.project import atomic_write_json
 from . import training
@@ -288,11 +288,13 @@ class QueueController(QObject):
         if slot == "cpu" and spec["preferences"]["device"] == "auto":
             environment.insert("PARANAM_FORCE_CPU", "1")
         process.setProcessEnvironment(environment)
-        process.readyReadStandardOutput.connect(lambda: process.readAllStandardOutput())
-        process.started.connect(lambda: self._started_local(slot, identifier))
-        process.finished.connect(lambda code, *_: self._finish_local(slot, code, identifier))
-        process.errorOccurred.connect(lambda error: self._error_local(slot, error, identifier))
         self.local_processes[slot] = process
+        # Bound QObject slots have a receiver lifetime. Avoid Python closures
+        # capturing the process/controller across deferred QObject deletion.
+        process.readyReadStandardOutput.connect(self._local_output_signal)
+        process.started.connect(self._local_started_signal)
+        process.finished.connect(self._local_finished_signal)
+        process.errorOccurred.connect(self._local_error_signal)
         args = ["--train-worker", str(job)]
         from . import gpu_runtime
 
@@ -406,6 +408,36 @@ class QueueController(QObject):
             if guard.is_locked:
                 guard.release()
 
+    def _local_sender_slot(self):
+        sender = self.sender()
+        return next((slot for slot, process in self.local_processes.items()
+                     if process is not None and process is sender), None)
+
+    @Slot()
+    def _local_output_signal(self):
+        slot = self._local_sender_slot()
+        if slot is not None:
+            self.local_processes[slot].readAllStandardOutput()
+
+    @Slot()
+    def _local_started_signal(self):
+        slot = self._local_sender_slot()
+        if slot is not None:
+            self._started_local(slot, self.local_ids[slot])
+
+    @Slot(int, QProcess.ExitStatus)
+    def _local_finished_signal(self, code, exit_status):
+        slot = self._local_sender_slot()
+        if slot is not None:
+            self._finish_local(slot, code or int(exit_status == QProcess.ExitStatus.CrashExit),
+                               self.local_ids[slot])
+
+    @Slot(QProcess.ProcessError)
+    def _local_error_signal(self, error):
+        slot = self._local_sender_slot()
+        if slot is not None:
+            self._error_local(slot, error, self.local_ids[slot])
+
     def _started_local(self, slot, identifier):
         import psutil
 
@@ -445,9 +477,11 @@ class QueueController(QObject):
                     pass
             self.store.update(current, state=state, pid=None, pid_started=None)
         self.local_ids[slot] = None
-        if self.local_processes[slot]:
-            self.local_processes[slot].deleteLater()
-            self.local_processes[slot] = None
+        process = self.local_processes[slot]
+        self.local_processes[slot] = None
+        if process is not None:
+            process.blockSignals(True)
+            process.deleteLater()
         guard = self.local_guards[slot]
         if guard.is_locked:
             guard.release()
