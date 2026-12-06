@@ -189,7 +189,9 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
     table = window.queue_table
     assert table.horizontalHeaderItem(7).text() == "Device"
     assert [table.item(row, 7).text() for row in range(2)] == ["CPU", "Kaggle"]
-    controller._finish(1)
+    controller._finish_local("cpu", 1, local["id"])
+    assert not controller.is_local_active(local["id"])
+    assert controller.remote_ids["kaggle"] == cloud["id"]
     controller._finish_remote("kaggle", 1)
 
 
