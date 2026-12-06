@@ -54,8 +54,6 @@ DEFAULTS = {
     "signal_strategy": "full",
     "custom_input": "",
     "chunk_seconds": 10.0,
-    "anchor_seconds": 10.0,
-    "chunk_anchor": "",
     "repeat_capture_reference": False,
     "capture_passes": 1,
 }
@@ -168,6 +166,10 @@ class Workspace:
         self.project._global_capture_audio_options = True
         stored = read_json(self.directory / "paranam.json", {})
         self.preferences = {**DEFAULTS, **stored}
+        # Only the selected training input is used for new anchor/chunk plans.
+        # Existing dry WAVs and queued snapshots are never modified in place.
+        self.preferences.pop("anchor_seconds", None)
+        self.preferences.pop("chunk_anchor", None)
         # Retired ordering modes must not invalidate an existing capture plan.
         if self.preferences.get("capture_order") not in (None, "controls", "alternate", "knobs", "monotonic"):
             self.preferences["capture_order"] = "controls"

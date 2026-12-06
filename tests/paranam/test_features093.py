@@ -55,9 +55,10 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
     assert rows[0].input_path == rows[3].input_path
     for index, row in enumerate(rows):
         x, rate = sf.read(workspace.directory / row.input_path)
-        assert len(x) == 39 * RATE
+        assert len(x) == 54 * RATE
         start = manifest["chunks"][index % 3]["start"]
-        np.testing.assert_allclose(x[20 * RATE:30 * RATE], source[start:start + 10 * RATE], atol=2e-7)
+        np.testing.assert_allclose(x[10 * RATE:35 * RATE], source, atol=2e-7)
+        np.testing.assert_allclose(x[35 * RATE:45 * RATE], source[start:start + 10 * RATE], atol=2e-7)
         row.status = "captured"
         row.delay = 0
         (workspace.directory / row.y_path).parent.mkdir(parents=True, exist_ok=True)
@@ -82,6 +83,8 @@ def test_chunk_strategy_accepts_bundled_sources(workspace, mode):
     manifest = chunk_plan(workspace.directory, workspace.preferences)
     assert manifest["chunks"][0]["start"] == 10 * RATE
     assert manifest["chunks"][-1]["stop"] == manifest["source_stop"]
+    assert manifest["anchor_start"] == manifest["source_start"]
+    assert manifest["anchor_samples"] == manifest["source_stop"] - manifest["source_start"]
     assert workspace.project.train_input == workspace.desired_train_input()
 
 
@@ -402,3 +405,32 @@ def test_add_to_queue_is_compact_training_footer_action(window, workspace):
     assert not window.next_button.isHidden()
     window.navigate(4)
     assert window.train_button.isHidden()
+
+
+def test_chunks_have_only_one_source_and_one_duration_setting(window, workspace):
+    from paranam.chunk_signals import RATE, chunk_plan, ensure_chunk
+
+    source = np.sin(np.arange(13 * RATE) * .03) * .1
+    sf.write(workspace.directory / "selected.wav", source, RATE, subtype="FLOAT")
+    workspace.preferences.update(input_mode="custom", parametric_input_mode="custom",
+                                 custom_input="selected.wav", signal_strategy="chunks")
+    window._attach(workspace)
+    assert not hasattr(window, "anchor_seconds")
+    assert not hasattr(window, "chunk_anchor_button")
+    assert window.chunk_seconds.maximum() == 13
+    window.chunk_seconds.setValue(100)
+    assert window.chunk_seconds.value() == 13
+    # Even old preferences cannot request a separate or shorter anchor.
+    workspace.preferences.update(chunk_anchor="missing.wav", anchor_seconds=2)
+    manifest = chunk_plan(workspace.directory, workspace.preferences)
+    assert manifest["anchor_samples"] == manifest["chunk_samples"] == 13 * RATE
+    x, _ = sf.read(workspace.directory / ensure_chunk(workspace.directory, workspace.preferences, manifest, 0))
+    np.testing.assert_allclose(x[10 * RATE:23 * RATE], source, atol=2e-7)
+    np.testing.assert_allclose(x[23 * RATE:36 * RATE], source, atol=2e-7)
+    sf.write(workspace.directory / "shorter.wav", source[:7 * RATE], RATE, subtype="FLOAT")
+    workspace.preferences["custom_input"] = "shorter.wav"
+    window.save_preferences()
+    assert window.chunk_seconds.maximum() == window.chunk_seconds.value() == 7
+    workspace.preferences["chunk_seconds"] = 900
+    manifest = chunk_plan(workspace.directory, workspace.preferences)
+    assert manifest["anchor_samples"] == manifest["chunk_samples"] == 7 * RATE

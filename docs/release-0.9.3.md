@@ -10,10 +10,13 @@ updates that preset; deleting it leaves the current project's settings intact.
 
 ## Fixed anchor + rotating chunks — #9
 
-The new custom input mode combines a fixed anchor (10 seconds or longer) with
-successive sample-exact chunks of a user-supplied mono 48 kHz WAV. Choose a custom
-anchor or use the bundled standard signal. Chunk duration is adjustable; a short
-final chunk uses the final full interval, and captures then cycle from the start.
+The separate capture signal strategy is available for every parametric training
+input. The fixed anchor is always the entire usable training region of the selected
+input; rotating chunks come from that same WAV. Only Chunk duration is adjustable,
+limited to the available training region. The final partial chunk uses the final
+full interval, and captures then cycle from the start. No separate anchor WAV is
+needed. Older generated dry WAVs are retained; changing to the new strategy requires
+regenerating the capture plan.
 
 The normal initial and final reference segments are added automatically. Training
 uses the anchor and chunk; held-out evaluation uses the final reference segment.

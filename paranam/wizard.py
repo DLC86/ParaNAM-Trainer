@@ -1076,24 +1076,12 @@ class WizardWindow(
         self.custom_button = button("Choose custom training WAV…", self.import_inputs)
         signal_form.addRow(self.custom_button)
         self.chunk_seconds = QDoubleSpinBox()
-        self.chunk_seconds.setRange(1, 600)
+        self.chunk_seconds.setDecimals(6)
+        self.chunk_seconds.setRange(1, 1e9)
         self.chunk_seconds.setValue(10)
         self.chunk_seconds.setSuffix(" s")
         self.chunk_seconds.valueChanged.connect(self.save_preferences)
         signal_form.addRow("Chunk duration", self.chunk_seconds)
-        self.anchor_seconds = QDoubleSpinBox()
-        self.anchor_seconds.setRange(10, 600)
-        self.anchor_seconds.setValue(10)
-        self.anchor_seconds.setSuffix(" s")
-        self.anchor_seconds.valueChanged.connect(self.save_preferences)
-        signal_form.addRow("Fixed anchor duration", self.anchor_seconds)
-        self.chunk_anchor_button = button("Choose anchor WAV…", lambda: self.import_inputs(anchor=True))
-        signal_form.addRow(self.chunk_anchor_button)
-        self.chunk_anchor_label = QLineEdit("Bundled standard anchor")
-        self.chunk_anchor_label.setReadOnly(True)
-        signal_form.addRow("Anchor file", self.chunk_anchor_label)
-        self.chunk_anchor_reset = button("Use bundled anchor", self.reset_chunk_anchor)
-        signal_form.addRow(self.chunk_anchor_reset)
         self.signal_form = signal_form
         validation_label = label("validation.wav · bundled fixed reference", "muted")
         validation_label.setWordWrap(False)
@@ -1104,7 +1092,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks adds those segments automatically: training hears the fixed anchor and one rotating chunk; the last partial chunk uses the final full interval.",
+                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks uses the complete training region of the selected input as the fixed anchor, followed by one rotating chunk from that same input. The fixed reference segments are added automatically; the last partial chunk uses the final full interval.",
                 "muted",
             )
         )
@@ -2611,8 +2599,8 @@ class WizardWindow(
             self.signal_strategy.setCurrentIndex(
                 max(0, self.signal_strategy.findData(prefs.get("signal_strategy", "full")))
             )
+            self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
-            self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.accelerator.setCurrentIndex(
                 max(0, self.accelerator.findData(prefs["device"]))
             )
@@ -3048,17 +3036,31 @@ class WizardWindow(
             self._sync_capture_audio_hold()
             self._sync_settings_audio()
 
-    def reset_chunk_anchor(self):
-        if self.workspace and not self.busy():
-            self.workspace.preferences["chunk_anchor"] = ""
-            self.workspace.save()
-            self.save_preferences()
+    def _refresh_chunk_duration_limit(self):
+        prefs = self.workspace.preferences
+        if prefs["capture_type"] != "parametric" or prefs["signal_strategy"] != "chunks":
+            return
+        from .chunk_signals import duration_limit
+        try:
+            limit = duration_limit(self.workspace.directory, prefs)
+        except (ValueError, OSError, RuntimeError):
+            self.chunk_seconds.setEnabled(False)
+            return
+        maximum = math.floor(limit * 1e6 + 1e-8) / 1e6
+        if maximum < 1:
+            self.chunk_seconds.setEnabled(False)
+            return
+        with QSignalBlocker(self.chunk_seconds):
+            self.chunk_seconds.setEnabled(True)
+            self.chunk_seconds.setRange(1, maximum)
+            self.chunk_seconds.setValue(min(prefs.get("chunk_seconds", 10), maximum))
+        prefs["chunk_seconds"] = self.chunk_seconds.value()
 
-    def import_inputs(self, *, anchor=False):
+    def import_inputs(self):
         if not self.workspace or self.busy():
             return
         path, _ = self.choose_open_file(
-            "Choose anchor WAV (mono, 48 kHz)" if anchor else "Choose custom training WAV (mono, 48 kHz)", "WAV audio (*.wav)"
+            "Choose custom training WAV (mono, 48 kHz)", "WAV audio (*.wav)"
         )
         if not path:
             return
@@ -3079,7 +3081,7 @@ class WizardWindow(
             folder.mkdir(exist_ok=True)
             relative = "signals/custom-" + uuid.uuid4().hex[:8] + ".wav"
             shutil.copy2(path, self.workspace.directory / relative)
-            self.workspace.preferences["chunk_anchor" if anchor else "custom_input"] = relative
+            self.workspace.preferences["custom_input"] = relative
             self.custom_label.setText(Path(path).name)
             self.workspace.save()
             self.save_preferences()
@@ -4018,8 +4020,8 @@ class WizardWindow(
             input_mode=self.signal_mode.currentData(),
             signal_strategy=self.signal_strategy.currentData(),
             chunk_seconds=self.chunk_seconds.value(),
-            anchor_seconds=self.anchor_seconds.value(),
         )
+        self._refresh_chunk_duration_limit()
         static = prefs["capture_type"] == "static"
         self._refresh_engine_settings()
         self._diagram()
@@ -4085,9 +4087,7 @@ class WizardWindow(
         self.signal_form.setRowVisible(self.custom_label, custom)
         self.signal_form.setRowVisible(self.custom_button, custom)
         self.signal_form.setRowVisible(self.signal_strategy, not static)
-        for field in (self.chunk_seconds, self.anchor_seconds, self.chunk_anchor_button, self.chunk_anchor_label, self.chunk_anchor_reset):
-            self.signal_form.setRowVisible(field, not static and prefs["signal_strategy"] == "chunks")
-        self.chunk_anchor_label.setText(prefs.get("chunk_anchor") or "Bundled standard anchor")
+        self.signal_form.setRowVisible(self.chunk_seconds, not static and prefs["signal_strategy"] == "chunks")
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
     def apply_plan(self):
