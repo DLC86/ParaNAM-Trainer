@@ -2350,7 +2350,7 @@ class WizardWindow(
         with QSignalBlocker(self.batch_size):
             self.batch_size.setValue(batch_size)
         self.load_advanced_options(kind)
-        self.save_preferences(refresh_capture_recommendation=False)
+        self.workspace.save()
         self.refresh_training_presets()
 
     def busy(self):
