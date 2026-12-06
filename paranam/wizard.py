@@ -171,7 +171,11 @@ class AudioInterfaceCombo(QComboBox):
         return raw if raw.index == output.index else CoreAudioDevicePair(raw, output)
 
 
+from .training_presets import TrainingPresets
+
+
 class WizardWindow(
+    TrainingPresets,
     UIPreferences,
     ReturnInputsActions,
     SendOutputsActions,
@@ -1053,6 +1057,7 @@ class WizardWindow(
         self.signal_mode.addItem(
             "Custom — choose a training WAV from this computer", "custom"
         )
+        self.signal_mode.addItem("Custom — fixed anchor + rotating chunks", "chunks")
         signal_form.addRow("Training input", self.signal_mode)
         # A selectable single-line path avoids clipped word-wrapped labels
         # in macOS QFormLayout rows.
@@ -1065,6 +1070,26 @@ class WizardWindow(
         signal_form.addRow("Custom file", self.custom_label)
         self.custom_button = button("Choose custom training WAV…", self.import_inputs)
         signal_form.addRow(self.custom_button)
+        self.chunk_seconds = QDoubleSpinBox()
+        self.chunk_seconds.setRange(1, 600)
+        self.chunk_seconds.setValue(10)
+        self.chunk_seconds.setSuffix(" s")
+        self.chunk_seconds.valueChanged.connect(self.save_preferences)
+        signal_form.addRow("Chunk duration", self.chunk_seconds)
+        self.anchor_seconds = QDoubleSpinBox()
+        self.anchor_seconds.setRange(10, 600)
+        self.anchor_seconds.setValue(10)
+        self.anchor_seconds.setSuffix(" s")
+        self.anchor_seconds.valueChanged.connect(self.save_preferences)
+        signal_form.addRow("Fixed anchor duration", self.anchor_seconds)
+        self.chunk_anchor_button = button("Choose anchor WAV…", lambda: self.import_inputs(anchor=True))
+        signal_form.addRow(self.chunk_anchor_button)
+        self.chunk_anchor_label = QLineEdit("Bundled standard anchor")
+        self.chunk_anchor_label.setReadOnly(True)
+        signal_form.addRow("Anchor file", self.chunk_anchor_label)
+        self.chunk_anchor_reset = button("Use bundled anchor", self.reset_chunk_anchor)
+        signal_form.addRow(self.chunk_anchor_reset)
+        self.signal_form = signal_form
         validation_label = label("validation.wav · bundled fixed reference", "muted")
         validation_label.setWordWrap(False)
         validation_label.setToolTip(
@@ -1074,7 +1099,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom input must be mono at 48 kHz and retain the standard initial/final validation segments. The bundled Faverooo stimulus includes these validation segments automatically. Training excludes the first 10 and final 9 seconds.",
+                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks adds those segments automatically: training hears the fixed anchor and one rotating chunk; the last partial chunk uses the final full interval.",
                 "muted",
             )
         )
@@ -1204,11 +1229,15 @@ class WizardWindow(
         options = QHBoxLayout()
         self.capture_order = QComboBox()
         self.capture_order.addItem("Fewer control changes", "controls")
+        self.capture_order.addItem("Fewer knob moves (knobs ×10)", "knobs")
+        self.capture_order.addItem("Knobs low → high (reset from below)", "monotonic")
+        self.capture_order.addItem("Serpentine knob / switch sweeps", "serpentine")
+        self.capture_order.addItem("Randomized settings", "random")
         self.capture_order.addItem("Alternate high / low gain and volume", "alternate")
         self.capture_order.setFixedWidth(225)
         self.capture_order.setFixedHeight(26)
         self.capture_order.setStyleSheet("QComboBox { min-height: 0; padding: 0 4px; }")
-        self.capture_order.setToolTip("Alternate uses normalized Gain/Drive and Volume/Master settings. It estimates levels, not valve temperature or wear.")
+        self.capture_order.setToolTip("Knob moves cost 10 switch flips. Low → high sweeps require resetting inner knobs from below. Serpentine alternates sweep direction. Alternate estimates gain / volume levels.")
         self.capture_order.currentIndexChanged.connect(self._capture_order_changed)
         self.capture_order.setAccessibleName("Capture order")
         options.addStretch(1)
@@ -1283,6 +1312,10 @@ class WizardWindow(
         capture_heading.addWidget(self.capture_status, 1)
         capture_heading.addWidget(self.capture_order, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(capture_heading)
+        self.capture_repeat = QCheckBox("Repeat the first training setting at the end (drift check)")
+        self.capture_repeat.setToolTip("Records the same input at the first setting again. Kept for comparison and excluded from training.")
+        self.capture_repeat.toggled.connect(self._capture_repeat_changed)
+        layout.addWidget(self.capture_repeat)
         self.mark_mute_button = button(
             "Mark as mute", lambda: self.classify_selected_capture("mute")
         )
@@ -1355,6 +1388,7 @@ class WizardWindow(
         )
         self.training_settings, box = card("Training settings")
         form = QFormLayout()
+        self.build_training_presets(form)
         self.epochs = QSpinBox()
         self.epochs.setRange(1, 100000)
         self.epochs.setValue(100)
@@ -1569,9 +1603,17 @@ class WizardWindow(
         preset.addItem("FiLMA2 Neural (experimental)", "FiLMA2 Neural")
         preset.addItem("FiLMA2 Linear (experimental)", "FiLMA2 Linear")
         preset.setToolTip(
-            "Selecting a submodel architecture resets its advanced values and batch size. You can customize them afterwards. All architectures train Full and Lite."
+            "Selecting a submodel architecture resets its advanced values and batch size. You can customize them afterwards."
         )
         self.advanced_fields["hypernetwork_recipe"] = preset
+        flavor = QComboBox()
+        flavor.addItem("Packed — Full + Lite", "packed")
+        flavor.addItem("Only Full", "full")
+        flavor.addItem("Only Lite", "lite")
+        flavor.setToolTip("Train and export only the selected A2 width. Changing flavor starts an independent training job.")
+        self.advanced_fields["a2_flavor"] = flavor
+        advanced_form.insertRow(0, "A2 training flavor", flavor)
+        flavor.currentIndexChanged.connect(self.save_preferences)
         advanced_form.insertRow(0, "Submodel architecture", preset)
         preset.activated.connect(self.apply_training_preset)
         rate_preset = QComboBox()
@@ -2044,6 +2086,7 @@ class WizardWindow(
         self.refresh_hypernetwork_controls(kind)
         self.refresh_checkpoint_controls()
         self.refresh_rate_preview(kind)
+        self.refresh_training_presets()
 
     def refresh_loss_normalization_controls(self, parametric=None):
         from nam.models.losses import DUAL_FILE_ESR_MODES, RMS_LEVEL_LOSS_MODE
@@ -2548,6 +2591,8 @@ class WizardWindow(
             self.custom_label.setText(
                 "Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected"
             )
+            self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
+            self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.accelerator.setCurrentIndex(
                 max(0, self.accelerator.findData(prefs["device"]))
             )
@@ -2983,11 +3028,17 @@ class WizardWindow(
             self._sync_capture_audio_hold()
             self._sync_settings_audio()
 
-    def import_inputs(self):
+    def reset_chunk_anchor(self):
+        if self.workspace and not self.busy():
+            self.workspace.preferences["chunk_anchor"] = ""
+            self.workspace.save()
+            self.save_preferences()
+
+    def import_inputs(self, *, anchor=False):
         if not self.workspace or self.busy():
             return
         path, _ = self.choose_open_file(
-            "Choose custom training WAV (mono, 48 kHz)", "WAV audio (*.wav)"
+            "Choose anchor WAV (mono, 48 kHz)" if anchor else "Choose custom training WAV (mono, 48 kHz)", "WAV audio (*.wav)"
         )
         if not path:
             return
@@ -3008,9 +3059,10 @@ class WizardWindow(
             folder.mkdir(exist_ok=True)
             relative = "signals/custom-" + uuid.uuid4().hex[:8] + ".wav"
             shutil.copy2(path, self.workspace.directory / relative)
-            self.workspace.preferences["custom_input"] = relative
+            self.workspace.preferences["chunk_anchor" if anchor else "custom_input"] = relative
             self.custom_label.setText(Path(path).name)
             self.workspace.save()
+            self.save_preferences()
         except Exception as error:
             self.notify_error(error)
 
@@ -3942,6 +3994,8 @@ class WizardWindow(
             lhs_method=self.lhs_method.currentData(),
             validation_method=self.validation_method.currentData(),
             input_mode=self.signal_mode.currentData(),
+            chunk_seconds=self.chunk_seconds.value(),
+            anchor_seconds=self.anchor_seconds.value(),
         )
         static = prefs["capture_type"] == "static"
         self._refresh_engine_settings()
@@ -3956,9 +4010,11 @@ class WizardWindow(
         self.plan_card.setVisible(not static)
         self.rules_card.setVisible(not static)
         self.model_format.setText(
-            "Model format: A2 Full + Lite nested · one standard .nam per named capture"
+            ("Model format: A2 Full + Lite nested · one standard .nam per named capture"
+             if self.advanced_fields["a2_flavor"].currentData() == "packed" else f"Model format: A2 {self.advanced_fields['a2_flavor'].currentText()} · one standard .nam per named capture")
             if static
-            else "Model format: ParametricSlimmableContainer · Full + Lite in one .pnam file"
+            else ("Model format: ParametricSlimmableContainer · Full + Lite in one .pnam file"
+                  if self.advanced_fields["a2_flavor"].currentData() == "packed" else f"Model format: {self.advanced_fields['a2_flavor'].currentText()} in one .pnam file")
         )
         self.mode.setEnabled(not static)
         for widget in (
@@ -4000,7 +4056,10 @@ class WizardWindow(
         if refresh_capture_recommendation:
             self.refresh_recommendation()
         self.refresh_rate_preview()
-        self.custom_button.setEnabled(prefs["input_mode"] == "custom")
+        self.custom_button.setEnabled(prefs["input_mode"] in ("custom", "chunks"))
+        for field in (self.chunk_seconds, self.anchor_seconds, self.chunk_anchor_button, self.chunk_anchor_label, self.chunk_anchor_reset):
+            self.signal_form.setRowVisible(field, prefs["input_mode"] == "chunks")
+        self.chunk_anchor_label.setText(prefs.get("chunk_anchor") or "Bundled standard anchor")
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
     def apply_plan(self):
@@ -4098,6 +4157,12 @@ class WizardWindow(
                 self.refresh_captures()
             except Exception as error:
                 self.notify_error(error)
+
+    def _capture_repeat_changed(self, checked):
+        if self.workspace and not self._loading:
+            self.workspace.preferences["repeat_capture_reference"] = checked
+            self.workspace.save()
+            self.apply_plan()
 
     def _capture_order_changed(self):
         if self.workspace and not self._loading and not self.busy():
@@ -4243,6 +4308,10 @@ class WizardWindow(
         blocker = QSignalBlocker(self.capture_order)
         self.capture_order.setCurrentIndex(max(0, self.capture_order.findData(self.workspace.preferences.get("capture_order", "controls"))))
         blocker.unblock()
+        with QSignalBlocker(self.capture_repeat):
+            self.capture_repeat.setChecked(self.workspace.preferences.get("repeat_capture_reference", False))
+        self.capture_repeat.setVisible(project.capture_type == "parametric")
+        self.capture_repeat.setEnabled(not self.busy())
         self.capture_order.setEnabled(self.worker is None and project.capture_type == "parametric")
         self.volume_check_button.setVisible(
             project.output_gain_state.get("screen_decision") == "warning"
@@ -4374,7 +4443,7 @@ class WizardWindow(
                     )
                 )
                 columns = [
-                    "Volume" if entry.split == "gain" else entry.split.title(),
+                    "Drift check" if entry.user_metadata.get("drift_reference") else "Volume" if entry.split == "gain" else entry.split.title(),
                     params,
                     entry.status.title(),
                     *(metrics := self._capture_metrics(entry)),
@@ -4442,7 +4511,7 @@ class WizardWindow(
             f"{sum(e.synthetic_mute for e in project.entries)} Mute captures / "
             f"{len(project.avoided_settings)} Unstable settings (still listed). "
             + ("Alternating high / low gain and volume." if self.capture_order.currentData() == "alternate"
-             else "Ordered to change fewer controls and turn knobs less.")
+             else self.capture_order.currentText() + ".")
         )
         if entries:
             row = next(
@@ -4956,7 +5025,8 @@ class WizardWindow(
             self.train_progress.setValue(0)
             self.update_enabled()
             return
-        self.esr_chart.set_history(progress.get("esr_history", []), total_epochs)
+        from .a2_flavors import flavor_for
+        self.esr_chart.set_history(progress.get("esr_history", []), total_epochs, flavor_for(spec))
         status = progress.get("status", "starting")
         selected = (
             self.queue_controller.store.get(self.selected_job_id)

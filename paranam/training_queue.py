@@ -95,6 +95,7 @@ def _snapshot_workspace(workspace, root, *, editable):
             shutil.copy2(original, target)
         return relative
 
+    chunk_source = preferences.get("custom_input") if preferences["input_mode"] == "chunks" else None
     project.train_input = freeze(project.train_input, {
         "standard": "input_standard.wav", "tts": "input_tts_v11.wav",
         "trunc": "input_trunc.wav", "faverooo": "input_faverooo.wav",
@@ -106,9 +107,22 @@ def _snapshot_workspace(workspace, root, *, editable):
         if preferences["input_mode"] != "standard"
         else preferences.get("custom_input", "")
     )
+    if chunk_source:
+        preferences["custom_input"] = freeze(chunk_source, "signals/chunk-source.wav")
+        if preferences.get("chunk_anchor"):
+            preferences["chunk_anchor"] = freeze(preferences["chunk_anchor"], "signals/chunk-anchor.wav")
+        from .chunk_signals import input_signature
+        preferences["chunk_applied_settings"] = input_signature(destination, preferences)
+        preferences["chunk_applied_input"] = project.train_input
     project.validation_input = freeze(project.validation_input, "input_validation.wav")
     synthetic_refs = {}
+    input_refs = {}
     for index, entry in enumerate(project.entries):
+        if entry.input_path:
+            source = entry.input_path
+            if source not in input_refs:
+                input_refs[source] = freeze(source, f"signals/chunk-{len(input_refs):05d}.wav")
+            entry.input_path = input_refs[source]
         if entry.y_path and entry.status == "captured":
             if entry.synthetic_mute:
                 source = entry.y_path

@@ -197,7 +197,7 @@ def init_from_nam(config) -> _BaseNet:
     ...     config = json.load(fp)
     ...     model = init_from_nam(config)
     """
-    if config["architecture"] in ("HyperA2", "ParametricSlimmableContainer"):
+    if config["architecture"] in ("HyperWaveNet", "FiLMA2", "HyperA2", "ParametricSlimmableContainer"):
         from . import parametric  # Register the parametric constructors.
         from .factory import init
 

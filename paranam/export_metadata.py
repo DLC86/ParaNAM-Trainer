@@ -41,8 +41,11 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
     from nam.models.exportable import Exportable, _compact_model_weights
     from nam.models.parametric import HyperA2, FiLMA2
     from .training import annotate_validation_metadata
+    from .a2_flavors import flavor_for, select_export
 
     payload = deepcopy(payload)
+    if not spec.get("static_captures"):
+        payload = select_export(payload, flavor_for(spec), finalize=False)
     metadata = payload.setdefault("metadata", {})
     training = metadata.get("training", {})
     static = payload["architecture"] == "SlimmableContainer"
@@ -73,7 +76,8 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
             cls = FiLMA2 if "conditioning" in config else HyperA2
             net = cls.init_from_config(config).cpu().eval()
             net.import_weights(payload["weights"])
-            net.set_size(payload["config"].get("size", "full"))
+            flavor = flavor_for(spec)
+            net.set_size(flavor if flavor != "packed" else payload["config"].get("size", "full"))
             metadata.update(net._get_non_user_metadata())
     if training.get("validation_esr_full") is not None:
         full, lite = training["validation_esr_full"], training["validation_esr_lite"]
@@ -102,4 +106,4 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
             metadata["training"]["intermediate"] = True
     # Native trainable tensors are float32. The shared helper keeps any value
     # changed by output compensation at its original non-float32 precision.
-    return _compact_model_weights(payload, include_untagged=True)
+    return _compact_model_weights(select_export(payload, flavor_for(spec)), include_untagged=True)

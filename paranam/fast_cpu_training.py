@@ -167,6 +167,7 @@ class Audio:
         self.local = threading.local()
         self.batch = []
         self.spectral = []
+        self.active_sides = (0, 1)
 
     def batch_kernels(self, count):
         """One Lite/Full kernel pair per batch window, so a backward reuses
@@ -212,6 +213,9 @@ class Audio:
             cache[size] = [Kernel(c, size, scale) for c, scale in zip((3, 8), self.model.scales)]
         result = []
         for i, (k, w) in enumerate(zip(cache[size], weights)):
+            if i not in self.active_sides:
+                result.append(None)
+                continue
             prediction = k.forward(w, x)
             if train is None:
                 result.append(prediction)
@@ -221,6 +225,10 @@ class Audio:
                 continue
             diff = prediction - target
             result.append(k.backward(diff * (2*mse_multiplier/size)) if train else float(np.sum(diff**2, dtype=np.float64)))
+        if len(self.active_sides) == 1:
+            selected = self.active_sides[0]
+            other = 1 - selected
+            result[other] = (np.zeros_like(weights[other]) if train or output_gradient is not None else result[selected])
         return result
 
 
@@ -251,7 +259,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
     # Lite and Full of each window are separate tasks, Full (about 4x the
     # work) first, so workers finish together when the batch is not a
     # multiple of the worker count.
-    tasks = [(i, side) for side in (1, 0) for i in range(count)]
+    tasks = [(i, side) for side in (1, 0) if side in audio.active_sides for i in range(count)]
 
     def predict(task):
         i, side = task
@@ -262,7 +270,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         for (i, side), output in zip(tasks, pool.map(predict, tasks)):
             predictions[i, side] = output
     gradients = np.empty_like(predictions)
-    for i in range(2):
+    for i in audio.active_sides:
         pred = predictions[:, i].copy()
         with timer("loss waveform"):
             gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
@@ -280,7 +288,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         for (i, side), result in zip(tasks, pool.map(backward, tasks)):
             by_side[side][i] = result
     # Summed in window order, as before, so the totals are unchanged.
-    return [np.sum(side, axis=0) for side in by_side]
+    return [np.sum(by_side[i], axis=0) if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
 
 
 def effective_native_options(options, batch, deterministic):
@@ -410,6 +418,9 @@ def _run(job, spec, project, reporter):
     synthetic_indices = set(learning.get("synthetic_mute_train_indices", []))
     excluded_validation = set(learning.get("synthetic_mute_validation_indices", []))
     reduction = .5 if loss_config.get("training_recipe") == "legacy" else 1.
+    flavor = options.get("a2_flavor", "packed")
+    if flavor != "packed":
+        reduction = 1.
     members = spec.get("static_captures") or [None]
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
@@ -425,6 +436,8 @@ def _run(job, spec, project, reporter):
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
         model = Model(template)
         audio = Audio(model, frames)
+        if flavor != "packed":
+            audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
         params = model.payload["config"].get("params", [])
         splits = {}

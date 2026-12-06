@@ -3,11 +3,20 @@
 Capture your gear, train a model, and compare it with the real rig in one desktop app.
 ParaNAM supports parametric models with knobs and switches, and batches of static models.
 
-**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [Latest published release: 0.9.1](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.1) · [0.9.2 release notes](docs/release-0.9.2.md)
+**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [Latest published release: 0.9.2](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.2) · [0.9.2 release notes](docs/release-0.9.2.md)
 
-This README describes the **0.9.2 development version**. Until 0.9.2 is published, the download link points to the latest public release.
+This README describes the **0.9.3 development version**. The download link points to the latest published release; 0.9.3 is being prepared as a draft.
 
-**Highlights in 0.9.2**
+**Highlights in 0.9.3**
+
+- Save personal training presets and recall all hyperparameters in another project.
+- Choose Packed, Only Full or Only Lite for A2 training and export.
+- Capture custom training signals with a fixed anchor and rotating sample-exact chunks.
+- Prioritize knob moves over switch flips, use low-to-high or serpentine sweeps, and optionally repeat the first setting to check drift.
+
+See the [0.9.3 release notes](docs/release-0.9.3.md).
+
+**Included from 0.9.2**
 
 - **Fast CPU (Mike Oliphant)**: native A2 training for static A2, HyperWavenet A2 and both FiLMA2 architectures, with optimized parallel execution, selectable native MRSTFT backends, thread control and optional performance profiling.
 - **Cloud GPU training**: bundled Kaggle and automatic Google Colab clients, browser authentication, concurrent local and remote jobs, live progress/logs, and automatic Colab checkpoint pause/resume.
@@ -69,7 +78,7 @@ installed. The GPU engine is downloaded from official sources, stored outside th
 app and reused across updates. A compatible NVIDIA driver is required. CPU
 training and the bundled capture signals work offline.
 
-All 0.9.2 desktop installers include CPython 3.12 and PySide6/Qt 6.12.1. Managed NVIDIA runtime upgrades remove obsolete components safely, preserve compatible cached downloads and check peak required disk space. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
+All 0.9.3 desktop installers include CPython 3.12 and PySide6/Qt 6.12.1. Managed NVIDIA runtime upgrades remove obsolete components safely, preserve compatible cached downloads and check peak required disk space. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
 Builds are unsigned, so macOS may require allowing the app through its normal
 security interface. Linux packages target Ubuntu 22.04 or newer and compatible
 system libraries.

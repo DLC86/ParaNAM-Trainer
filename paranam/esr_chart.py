@@ -16,8 +16,9 @@ class ESRCharts(QTabWidget):
             self.charts[size] = chart
             self.addTab(chart, f"{size.title()} ESR chart")
 
-    def set_history(self, history, total_epochs=None):
-        for chart in self.charts.values():
+    def set_history(self, history, total_epochs=None, flavor="packed"):
+        for size, chart in self.charts.items():
+            self.setTabVisible(self.indexOf(chart), flavor == "packed" or flavor == size)
             chart.set_history(history, total_epochs)
 
 

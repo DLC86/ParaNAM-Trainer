@@ -86,10 +86,11 @@ def train(data_config, model_config, learning, output, callback):
             for entry in saved_sizes.get("submodels", [])
             if Path(entry["checkpoint_path"]).is_file()
         }
+        reference_index = len(model.net.submodel_names) - 1
         best = pl.callbacks.ModelCheckpoint(
-            monitor="ESR_packed_1",
+            monitor=f"ESR_packed_{reference_index}",
             save_top_k=1,
-            filename="{epoch:04d}_{step}_ESR_full={ESR_packed_1:.3e}",
+            filename="{epoch:04d}_{step}",
         )
         trainer = pl.Trainer(
             callbacks=[
@@ -238,7 +239,8 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             member >= len(exports) or exports[member] != str(target)
         ):
             target = export_root / capture["id"] / f"{safe_name}.nam"
-        atomic_write_json(target, model)
+        from .a2_flavors import flavor_for, select_export
+        atomic_write_json(target, select_export(model, flavor_for(spec)))
         if member < len(exports):
             exports[member] = str(target)
         else:

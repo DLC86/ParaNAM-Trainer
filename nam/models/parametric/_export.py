@@ -264,6 +264,20 @@ def _make_parametric_scale_hook(
     )
 
 
+class _SingleA2ExportHook:
+    def apply(self, model_dict):
+        config = model_dict.get("config", {})
+        children = config.get("submodels", [])
+        if model_dict["architecture"] not in ("HyperA2", "ParametricSlimmableContainer") or len(children) != 1:
+            return model_dict
+        child = children[0]
+        start = child["weight_offset"]
+        model_dict["weights"] = model_dict["weights"][start:start + child["weight_count"]]
+        model_dict["architecture"] = child["architecture"]
+        model_dict["config"] = child["config"]
+        return model_dict
+
+
 def export_parametric(
     model: _ParametricNet,
     outdir: _Path,
@@ -303,6 +317,10 @@ def export_parametric(
     temporary_hooks.sort(
         key=lambda hook: bool(getattr(hook, "is_output_gain_hook", False))
     )
+    if len(getattr(model, "sizes", ())) == 1:
+        # Use the existing standalone branch format so previous plugin releases
+        # can read single-width exports without a new container schema.
+        temporary_hooks.append(_SingleA2ExportHook())
     model.export_model_dict_post_hooks = temporary_hooks
     try:
         model.export(

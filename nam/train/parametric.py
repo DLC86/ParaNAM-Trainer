@@ -1508,6 +1508,12 @@ class _ParametricLightningModule(_LightningModule):
             monitored[f"ESR_{size}"] = scores["ESR"]
             if "ESR_worst" in scores:
                 monitored[f"ESR_worst_{size}"] = scores["ESR_worst"]
+        if len(size_results) == 1:
+            # Existing checkpoint selectors use two slots. A single-width job
+            # aliases that slot internally; its export contains one width only.
+            scores = next(iter(size_results.values()))
+            for size in ("lite", "full"):
+                monitored[f"ESR_{size}"] = scores["ESR"]
         monitored["val_loss"] = metrics[val_loss_key]
         self.log_dict(monitored)
 
@@ -1905,7 +1911,7 @@ def main(
                 **_ParametricLightningModule.parse_config(model_config),
             )
         net = _get_parametric_net(model)
-        if isinstance(net, _HyperA2) and learning_config.get(
+        if isinstance(net, _HyperA2) and len(net.sizes) == 2 and learning_config.get(
             "separate_size_checkpoints"
         ):
             lite_checkpoint = (

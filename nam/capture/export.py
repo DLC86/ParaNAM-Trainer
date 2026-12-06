@@ -145,6 +145,8 @@ def build_data_config(project: CaptureProject, *, include_synthetic=True) -> dic
         if project.capture_type == "static" and e.split == "train" and e.validation_from_tail
     }
     for entry in project.captured_entries(include_synthetic=include_synthetic):
+        if entry.user_metadata.get("drift_reference"):
+            continue
         if entry.split not in splits or (
             entry.split == "validation" and entry.capture_id in imported
         ):
@@ -152,7 +154,7 @@ def build_data_config(project: CaptureProject, *, include_synthetic=True) -> dic
         window = project.window_for_split(entry.split)
         splits[entry.split].append(
             {
-                "x_path": project.input_for_split(entry.split),
+                "x_path": project.input_for_entry(entry),
                 "y_path": entry.y_path,
                 "delay": 0 if entry.delay is None else entry.delay,
                 **(

@@ -73,12 +73,19 @@ class TrainEvaluator:
                         if hasattr(net, "forward_sizes")
                         else net(*batch[:-1], pad_start=False)
                     )
-                    for slot, size in enumerate(("lite", "full")):
+                    sizes = getattr(net, "sizes", None)
+                    if sizes is None:
+                        names = getattr(net, "submodel_names", ("lite", "full"))
+                        sizes = tuple("lite" if "3" in name or "lite" in name.lower() else "full" for name in names)
+                    for slot, size in enumerate(sizes):
                         totals[size].append(esr(predictions[:, slot, :], target).item())
         finally:
             for module, mode in modes:
                 module.training = mode
-        return {size: sum(values) / len(values) for size, values in totals.items()}
+        result = {size: sum(values) / len(values) for size, values in totals.items() if values}
+        if len(result) == 1:
+            result = dict.fromkeys(("lite", "full"), next(iter(result.values())))
+        return result
 
     def close(self):
         self.dataset.teardown()

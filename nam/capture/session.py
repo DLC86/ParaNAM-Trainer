@@ -850,6 +850,18 @@ class CaptureSession:
         assert self.project.sample_rate is not None
         return self._inputs[split], self.project.sample_rate
 
+    def _input_for_entry(self, entry):
+        if not entry.input_path:
+            return self._input_for_split(entry.split)
+        if not self._inputs:
+            self.load_inputs()
+        from ..data import wav_to_np
+
+        x, info = wav_to_np(self.project_dir / entry.input_path, info=True)
+        if info.rate != self.project.sample_rate:
+            raise CaptureSessionError("Chunk input must match the project sample rate")
+        return _np.asarray(x, dtype=_np.float32).squeeze(), int(info.rate)
+
     def _resolve_devices(self) -> dict[str, _Optional[int]]:
         from .audio import find_device
 
@@ -1302,7 +1314,7 @@ class CaptureSession:
             )
         lead = self._alignment_lead()
 
-        x, sample_rate = self._input_for_split(entry.split)
+        x, sample_rate = self._input_for_entry(entry)
         # Two consecutive passes during a single recording. A silent gap
         # prevents the first pass's tail from contaminating the second.
         # Only the first pass enters the calibration curve and capture list.
@@ -1889,7 +1901,7 @@ class CaptureSession:
         if loopback is not None:
             self._write_wav(loopback_path, loopback, sample_rate)
 
-        x_path = self.project.input_for_split(entry.split)
+        x_path = self.project.input_for_entry(entry)
         main_playback_name = self._archive_playback(main_playback, sample_rate)
         playback_name = main_playback_name
         if loopback is not None and loopback_playback is not None:

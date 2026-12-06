@@ -421,6 +421,7 @@ class QAModel(_BaseModel):
 
 class CaptureEntryModel(_BaseModel):
     index: int
+    input_path: _Optional[str] = None  # Shared dry signal for anchor/chunk captures.
     capture_id: _Optional[str] = None
     capture_name: _Optional[str] = None
     input_channel: _Optional[int] = _Field(default=None, ge=1)
@@ -605,6 +606,9 @@ class CaptureProject(_BaseModel):
 
     def input_for_split(self, split: Literal["train", "validation", "gain"]) -> str:
         return self.train_input if split == "train" else self.validation_input
+
+    def input_for_entry(self, entry: CaptureEntryModel) -> str:
+        return entry.input_path or self.input_for_split(entry.split)
 
     def window_for_split(
         self, split: Literal["train", "validation", "gain"]

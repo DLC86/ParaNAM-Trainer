@@ -1,13 +1,21 @@
 """Freeze the app's model schema and initial weights when a native job is queued."""
 import torch
+from copy import deepcopy
 
 
 def build_template(model, metadata, sample_rate, seed=938):
     from nam.models.parametric import HyperA2, FiLMA2
     from nam.models.wavenet import PackedWaveNet
 
-    config = model["net"]["config"]
+    config = deepcopy(model["net"]["config"])
     kind = model["net"]["name"]
+    # Native state keeps its two-slot checkpoint ABI. The worker evaluates only
+    # the selected slot and finalization removes the unused export branch.
+    config.pop("sizes", None)
+    config["size"] = "full"
+    if kind == "PackedWaveNet":
+        from nam.train.core import _get_packed_model_config
+        config = _get_packed_model_config()["net"]["config"]
     cls = PackedWaveNet if kind == "PackedWaveNet" else (
         FiLMA2 if "conditioning" in config else HyperA2)
     with torch.random.fork_rng(devices=[]), torch.no_grad():

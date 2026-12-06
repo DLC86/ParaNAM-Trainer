@@ -66,6 +66,7 @@ def training_preset(name):
     # Each recipe is explicit; frozen jobs keep their own effective options.
     film = name in FILM_PRESETS
     return dict(
+        a2_flavor="packed",
         rate_preset="fixed_1000" if film else "manual",
         cudnn_benchmark=film,
         deterministic_training=False,

@@ -1,0 +1,241 @@
+from itertools import product
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from nam.capture.params import KnobSpec, SwitchSpec
+from nam.capture.project import CaptureEntryModel
+from paranam.capture_order import order_captures
+
+
+@pytest.mark.parametrize("mode", ["knobs", "monotonic", "serpentine", "random"])
+def test_capture_orders_preserve_entries_and_group_switches(mode):
+    controls = [SwitchSpec("Mode", ("A", "B")), KnobSpec("Sustain", 0, 2), KnobSpec("Tone", 0, 2)]
+    entries = [CaptureEntryModel(index=i, split="train", y_path=f"captures/{i}.wav",
+                                params=dict(zip((c.name for c in controls), values)))
+               for i, values in enumerate(product(("A", "B"), range(3), range(3)))]
+    ordered = order_captures(entries, controls, mode)
+    assert {id(e) for e in ordered} == {id(e) for e in entries}
+    if mode in ("monotonic", "serpentine"):
+        assert [e.params["Sustain"] for e in ordered] == sorted(e.params["Sustain"] for e in ordered)
+        assert all(ordered[i].params["Tone"] == ordered[i + 1].params["Tone"] for i in range(0, len(ordered), 2))
+    assert order_captures(entries, controls, mode) == ordered
+
+
+def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_path):
+    from paranam.chunk_signals import RATE, chunk_plan
+    from paranam.training_queue import snapshot_workspace
+    from paranam.workspace import Workspace
+    from nam.capture.export import build_data_config
+
+    source = np.arange(25 * RATE, dtype=np.float64) / (50 * RATE)
+    sf.write(workspace.directory / "custom.wav", source, RATE, subtype="FLOAT")
+    workspace.preferences.update(input_mode="chunks", custom_input="custom.wav", chunk_seconds=10,
+                                 n_train=5, corners=True)
+    workspace.generate_plan()
+    manifest = chunk_plan(workspace.directory, workspace.preferences)
+    assert [(r["start"], r["stop"]) for r in manifest["chunks"]] == [(0, 10 * RATE), (10 * RATE, 20 * RATE), (15 * RATE, 25 * RATE)]
+    rows = [e for e in workspace.project.entries if e.split == "train"]
+    assert rows[0].input_path == rows[3].input_path
+    for index, row in enumerate(rows):
+        x, rate = sf.read(workspace.directory / row.input_path)
+        assert len(x) == 39 * RATE
+        start = manifest["chunks"][index % 3]["start"]
+        np.testing.assert_allclose(x[20 * RATE:30 * RATE], source[start:start + 10 * RATE], atol=2e-7)
+        row.status = "captured"
+        row.delay = 0
+        (workspace.directory / row.y_path).parent.mkdir(parents=True, exist_ok=True)
+        sf.write(workspace.directory / row.y_path, x * .5, rate, subtype="PCM_24")
+    data = build_data_config(workspace.project)
+    assert [r["x_path"] for r in data["train"]] == [r.input_path for r in rows]
+    frozen = snapshot_workspace(workspace, tmp_path / "queue")
+    frozen = frozen if isinstance(frozen, Workspace) else Workspace(frozen)
+    for entry in frozen.project.entries:
+        if entry.input_path:
+            assert (frozen.directory / entry.input_path).is_file()
+    assert len(set(e.input_path for e in frozen.project.entries if e.split == "train")) <= 3
+    assert frozen.desired_train_input() == frozen.project.train_input
+    assert (frozen.directory / frozen.preferences["custom_input"]).is_file()
+
+
+def test_optional_drift_capture_is_last_and_excluded_from_training(workspace):
+    from nam.capture.export import build_data_config
+    workspace.preferences.update(repeat_capture_reference=True, capture_order="serpentine")
+    workspace.generate_plan()
+    reference, = [e for e in workspace.project.entries if e.user_metadata.get("drift_reference")]
+    ordered = order_captures(workspace.project.entries, workspace.controls(), "serpentine")
+    assert ordered[-1] is reference
+    assert reference not in workspace.training_capture_entries()
+    reference.status = "captured"
+    assert all(r["y_path"] != reference.y_path for r in build_data_config(workspace.project)["train"])
+
+
+def test_saved_training_preset_survives_another_project(window, workspace, monkeypatch, tmp_path):
+    from paranam import training_presets
+    from paranam.workspace import Workspace
+    window._attach(workspace)
+    window.epochs.setValue(42)
+    window.batch_size.setValue(3)
+    window.advanced_fields["learning_rate"].setValue(.00123)
+    window.advanced_fields["a2_flavor"].setCurrentIndex(2)
+    monkeypatch.setattr(training_presets.QInputDialog, "getText", lambda *a: ("My tuning", True))
+    window.save_training_preset()
+    second = Workspace.create(tmp_path / "Other", "Other")
+    window._attach(second)
+    field = window.saved_training_preset
+    field.setCurrentIndex(field.findData("My tuning"))
+    window.load_saved_training_preset()
+    assert second.preferences["epochs"] == 42
+    assert second.training_batch_size() == 3
+    assert second.training_options()["learning_rate"] == pytest.approx(.00123)
+    assert second.training_options()["a2_flavor"] == "lite"
+    assert window.saved_training_preset.currentData() == "My tuning"
+
+
+@pytest.mark.parametrize("recipe", ["HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"])
+@pytest.mark.parametrize("flavor", ["full", "lite"])
+def test_single_a2_width_forward_backward_and_weight_roundtrip(workspace, recipe, flavor):
+    import torch
+    from nam.capture.export import build_hyper_a2_model_config
+    from nam.models.parametric import HyperA2, FiLMA2
+    from paranam.recipes import FILM_PRESETS
+
+    config = build_hyper_a2_model_config(workspace.project)["net"]["config"]
+    config.update(sizes=[flavor], size=flavor)
+    cls = HyperA2
+    if recipe in FILM_PRESETS:
+        config.pop("hypernet")
+        config["conditioning"] = FILM_PRESETS[recipe]
+        cls = FiLMA2
+    net = cls.init_from_config(config)
+    net.set_uniform_batch_params(True)
+    assert net.sizes == (flavor,)
+    x = torch.randn(1, net.receptive_field + 31) * .1
+    params = net.nominal_params.unsqueeze(0)
+    output = net.forward_sizes(x, params)
+    assert output.shape == (1, 1, 32)
+    output.square().mean().backward()
+    assert any(p.grad is not None and torch.count_nonzero(p.grad) for p in net.parameters())
+    exported = net._export_config()
+    assert [c["name"] for c in exported["submodels"]] == [flavor]
+    restored = cls.init_from_config(exported)
+    restored.import_weights(net._export_weights())
+    torch.testing.assert_close(restored.forward_sizes(x, params), output.detach(), rtol=2e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("kind", ["static", "parametric"])
+@pytest.mark.parametrize("flavor", ["packed", "full", "lite"])
+def test_training_job_freezes_flavor_and_checks_resume(workspace, kind, flavor):
+    from paranam import training
+    from paranam.workspace import read_json
+    workspace.preferences["capture_type"] = kind
+    workspace.preferences["advanced_" + kind] = dict(a2_flavor=flavor)
+    workspace.generate_plan()
+    for row in workspace.project.entries:
+        target = workspace.directory / row.y_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"recorded")
+        row.status, row.delay = "captured", 0
+    workspace.save()
+    job = training.make_job(workspace)
+    spec = read_json(job / "spec.json")
+    assert spec["preferences"]["advanced_training"]["a2_flavor"] == flavor
+    config = spec["model"]["net"]["config"]
+    if kind == "static":
+        assert len(config["submodels"]) == (2 if flavor == "packed" else 1)
+    else:
+        assert config.get("sizes", ["lite", "full"]) == (["lite", "full"] if flavor == "packed" else [flavor])
+    (job / "resume-0.ckpt").touch()
+    assert training.job_can_resume(workspace, job)
+    workspace.preferences["advanced_" + kind]["a2_flavor"] = "lite" if flavor == "full" else "full"
+    assert not training.job_can_resume(workspace, job)
+
+
+@pytest.mark.parametrize("conditioning", [None, "linear", "neural"])
+@pytest.mark.parametrize("flavor", ["full", "lite"])
+def test_single_width_export_plays_in_native_engine(tmp_path, conditioning, flavor):
+    import torch
+    from nam.models.parametric import HyperA2, FiLMA2, export_parametric
+    from paranam.playback import NativeModel, runtime_path
+    try:
+        runtime_path()
+    except RuntimeError:
+        pytest.skip("Build the native playback engine first")
+    config = dict(sample_rate=48000, params=[dict(name="Drive", min=0, max=10, default=5)], sizes=[flavor], size=flavor)
+    cls = HyperA2
+    if conditioning:
+        config["conditioning"] = conditioning
+        cls = FiLMA2
+    net = cls.init_from_config(config).eval()
+    export_parametric(net, tmp_path, basename="single")
+    import json
+    from nam.models._from_nam import init_from_nam
+    payload = json.loads((tmp_path / "single.pnam").read_text())
+    restored = init_from_nam(payload)
+    assert payload["architecture"] == ("FiLMA2" if conditioning else "HyperWaveNet")
+    native = NativeModel(tmp_path / "single.pnam", block_size=64, lite=flavor == "lite")
+    try:
+        x = np.random.default_rng(42).normal(0, .1, 256).astype("float32")
+        native.parameters([5.0])
+        with torch.no_grad():
+            expected = net(torch.from_numpy(x), torch.tensor([5.0])).numpy()
+            np.testing.assert_allclose(restored(torch.from_numpy(x), torch.tensor([5.0])).numpy(), expected, atol=1e-7)
+        np.testing.assert_allclose(native.process(x), expected, atol=2e-5, rtol=2e-4)
+    finally:
+        native.close()
+
+
+@pytest.mark.parametrize("backend", ["cpu", "fast_cpu"])
+@pytest.mark.parametrize("recipe", ["static", "HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"])
+@pytest.mark.parametrize("flavor", ["full", "lite"])
+def test_real_single_width_training_exports_only_trained_model(workspace, monkeypatch, backend, recipe, flavor):
+    import torch
+    from nam.capture.project import atomic_write_json
+    from paranam import training
+    from paranam.workspace import read_json
+    if backend == "fast_cpu":
+        from paranam.fast_cpu_model import available
+        if not available():
+            pytest.skip("Build the Fast CPU engine first")
+    kind = "static" if recipe == "static" else "parametric"
+    workspace.preferences.update(capture_type=kind, epochs=1, batch_size=1, static_batch_size=1, device=backend)
+    workspace.preferences["advanced_" + kind] = dict(a2_flavor=flavor, hypernetwork_recipe="HyperA2" if kind == "static" else recipe,
+        ny=32, fit_mrstft=False, waveform_loss="mse", hypernetwork_mode="low_rank", hypernetwork_rank=2,
+        hypernetwork_hidden_size=4, cudnn_benchmark=False)
+    workspace.generate_plan()
+    x = (.1 * np.sin(np.arange(6500) * .03)).astype("float32")
+    sf.write(workspace.directory / "tiny.wav", x, 48000, subtype="PCM_24")
+    for row in workspace.project.entries:
+        path = workspace.directory / row.y_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(path, np.tanh(2*x), 48000, subtype="PCM_24")
+        row.status, row.delay = "captured", 0
+    workspace.save()
+    job = training.make_job(workspace)
+    spec = read_json(job / "spec.json")
+    train = next(e for e in workspace.project.entries if e.split == "train")
+    validation = next(e for e in workspace.project.entries if e.split == "validation")
+    params = {} if kind == "static" else {"params": train.params}
+    spec["data"] = dict(type="dataset" if kind == "static" else "parametric",
+        common=dict(x_path="tiny.wav", delay=0, ny=32, require_input_pre_silence=None),
+        train=[dict(y_path=train.y_path, **params)],
+        validation=[dict(y_path=validation.y_path, **params)],
+        train_evaluation=[dict(y_path=train.y_path, ny=None, **params)])
+    spec["learning"]["trainer"].update(limit_train_batches=1, limit_val_batches=1)
+    atomic_write_json(job / "spec.json", spec)
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness", lambda *a, **k: -20.)
+    monkeypatch.setattr("nam.models.base._Base._metadata_gain", lambda *a, **k: .5)
+    monkeypatch.chdir(workspace.directory)
+    if backend == "fast_cpu":
+        from paranam.fast_cpu_training import run
+        run(job)
+    else:
+        training.run_job(job)
+    progress = training.job_progress(job)
+    assert progress["status"] == "completed", progress
+    payload = read_json(Path(progress["export"]))
+    assert payload["architecture"] == ("WaveNet" if kind == "static" else "HyperWaveNet" if recipe == "HyperA2" else "FiLMA2")
+    assert "submodels" not in payload["config"]
+    assert payload["config"]["layers"][0]["channels"] == (3 if flavor == "lite" else 8)

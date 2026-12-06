@@ -24,6 +24,7 @@ USER_FIELDS = (
     "input_level_dbu", "output_level_dbu", "input_z", "notes",
 )
 PARAMETRIC_ARCHITECTURES = {
+    "FiLMA2",
     "HyperWaveNet", "HyperA2", "ParametricSlimmableContainer",
     "ConcatWaveNet", "ConcatLSTM", "ParametricOutputGain",
 }

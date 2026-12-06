@@ -43,14 +43,14 @@ def _template_config(channels, head_scale):
 class SlimmableA2(_ParametricNet):
     @property
     def sizes(self):
-        return tuple(_CHANNELS)
+        return getattr(self, "_available_sizes", tuple(_CHANNELS))
 
     @property
     def size(self):
         return self._size
 
     def set_size(self, size):
-        if size not in _CHANNELS:
+        if size not in self.sizes:
             raise ValueError(f"A2 size must be 'lite' or 'full'; got {size!r}")
         self._size = size
 
@@ -72,16 +72,17 @@ class HyperA2(SlimmableA2):
     """
 
     def __init__(self, *, branches, size="full", sample_rate=None):
-        if tuple(branches) != tuple(_CHANNELS):
-            raise ValueError("HyperA2 requires branches ordered lite, full")
-        specs = branches["full"].param_specs
+        if tuple(branches) not in (("lite", "full"), ("lite",), ("full",)):
+            raise ValueError("HyperA2 requires lite, full, or both branches in that order")
+        self._available_sizes = tuple(branches)
+        specs = next(iter(branches.values())).param_specs
         if any(branch.param_specs != specs for branch in branches.values()):
             raise ValueError(
                 "HyperA2 branches must have identical parameter definitions"
             )
         super().__init__(param_specs=specs, sample_rate=sample_rate)
         self._branches = _nn.ModuleDict(branches)
-        self.set_size(size)
+        self.set_size(size if size in self.sizes else self.sizes[-1])
 
     @classmethod
     def parse_config(cls, config):
@@ -93,10 +94,15 @@ class HyperA2(SlimmableA2):
         hypernet = config.pop("hypernet", {})
         head_scale = config.pop("head_scale", 0.01)
         exported_submodels = config.pop("submodels", None)
+        sizes = tuple(config.pop("sizes", ("lite", "full")))
+        if sizes not in (("lite", "full"), ("lite",), ("full",)):
+            raise ValueError("Choose lite, full, or both A2 sizes")
         if config:
             raise ValueError(f"Unexpected HyperA2 config keys: {sorted(config)}")
         branches = {}
         for name, channels in _CHANNELS.items():
+            if name not in sizes:
+                continue
             branch_config = _template_config(channels, head_scale)
             branch_config.update(
                 params=[spec.to_dict() for spec in specs],
@@ -123,7 +129,7 @@ class HyperA2(SlimmableA2):
 
     @property
     def receptive_field(self):
-        return self.branch("full").receptive_field
+        return self.branch(self.sizes[-1]).receptive_field
 
     @property
     def requires_uniform_batch_params(self):
@@ -135,7 +141,7 @@ class HyperA2(SlimmableA2):
 
     def forward_sizes(self, x, params, pad_start=False):
         """Evaluate both sizes together for capture-homogeneous training batches."""
-        if self.requires_uniform_batch_params:
+        if self.requires_uniform_batch_params and len(self.sizes) == 2:
             from ._packed_hyper_a2 import PackedHyperA2Execution
 
             cache = getattr(self, "_packed_execution_cache", None)
@@ -168,8 +174,9 @@ class HyperA2(SlimmableA2):
         return "ParametricSlimmableContainer"
 
     def _export_inner_config(self):
-        branch = self.branch("full")
+        branch = self.branch(self.sizes[-1])
         return {
+            **({"sizes": list(self.sizes)} if len(self.sizes) == 1 else {}),
             "size": self.size,
             "head_scale": branch._template._head_scale,
             "hypernet": _deepcopy(branch._hypernet.config),
