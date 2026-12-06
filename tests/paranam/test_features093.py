@@ -50,13 +50,16 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
                                  n_train=5, corners=True)
     workspace.generate_plan()
     manifest = chunk_plan(workspace.directory, workspace.preferences)
-    assert [(r["start"], r["stop"]) for r in manifest["chunks"]] == [(0, 10 * RATE), (10 * RATE, 20 * RATE), (15 * RATE, 25 * RATE)]
+    assert [(r["start"], r["stop"]) for r in manifest["chunks"]] == [(0, 10 * RATE), (750 * RATE // 100, 1750 * RATE // 100), (15 * RATE, 25 * RATE)]
     rows = [e for e in workspace.project.entries if e.split == "train"]
     assert rows[0].input_path == rows[3].input_path
     for index, row in enumerate(rows):
         x, rate = sf.read(workspace.directory / row.input_path)
         assert len(x) == 54 * RATE
-        start = manifest["chunks"][index % 3]["start"]
+        chunk = row.user_metadata["input_chunk"]
+        start = manifest["chunks"][chunk["index"]]["start"]
+        assert chunk["start_sample"] == start
+        assert chunk["stop_sample"] == start + 10 * RATE
         np.testing.assert_allclose(x[10 * RATE:35 * RATE], source, atol=2e-7)
         np.testing.assert_allclose(x[35 * RATE:45 * RATE], source[start:start + 10 * RATE], atol=2e-7)
         row.status = "captured"
@@ -67,9 +70,11 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
     assert [r["x_path"] for r in data["train"]] == [r.input_path for r in rows]
     frozen = snapshot_workspace(workspace, tmp_path / "queue")
     frozen = frozen if isinstance(frozen, Workspace) else Workspace(frozen)
-    for entry in frozen.project.entries:
+    for original, entry in zip(workspace.project.entries, frozen.project.entries):
         if entry.input_path:
             assert (frozen.directory / entry.input_path).is_file()
+            assert entry.user_metadata["input_chunk"] == original.user_metadata["input_chunk"]
+            assert (frozen.directory / entry.input_path).read_bytes() == (workspace.directory / original.input_path).read_bytes()
     assert len(set(e.input_path for e in frozen.project.entries if e.split == "train")) <= 3
     assert frozen.desired_train_input() == frozen.project.train_input
     assert (frozen.directory / frozen.preferences["custom_input"]).is_file()
@@ -434,3 +439,39 @@ def test_chunks_have_only_one_source_and_one_duration_setting(window, workspace)
     workspace.preferences["chunk_seconds"] = 900
     manifest = chunk_plan(workspace.directory, workspace.preferences)
     assert manifest["anchor_samples"] == manifest["chunk_samples"] == 7 * RATE
+
+
+@pytest.mark.parametrize("takes,chunks", [(2, 10), (3, 10), (12, 5), (15, 5), (1, 7)])
+def test_chunk_assignment_spreads_sparse_plans_and_balances_repeated_chunks(takes, chunks):
+    from collections import Counter
+    from paranam.chunk_signals import _balanced_indices
+
+    indices = _balanced_indices(takes, chunks)
+    assert len(indices) == takes
+    assert all(0 <= i < chunks for i in indices)
+    counts = Counter(indices)
+    assert max(counts.get(i, 0) for i in range(chunks)) - min(
+        counts.get(i, 0) for i in range(chunks)) <= 1
+    if 1 < takes < chunks:
+        assert indices[0] == 0 and indices[-1] == chunks - 1
+        gaps = np.diff(indices)
+        assert max(gaps) - min(gaps) <= 1
+
+
+def test_unstable_chunk_capture_replacement_keeps_exact_dry_input(workspace):
+    from nam.capture.project import classify_capture
+    from paranam.chunk_signals import RATE
+
+    sf.write(workspace.directory / "selected.wav", np.sin(np.arange(25 * RATE) * .03) * .1,
+             RATE, subtype="FLOAT")
+    workspace.preferences.update(input_mode="custom", signal_strategy="chunks",
+                                 custom_input="selected.wav", chunk_seconds=10, n_train=5)
+    workspace.generate_plan()
+    original = next(row for row in workspace.project.entries if row.split == "train")
+    replacement, added = classify_capture(workspace.project, original, "avoid")
+    assert added
+    for row in added:
+        if row.split == "train":
+            assert row.input_path == original.input_path
+            assert row.user_metadata["input_chunk"] == original.user_metadata["input_chunk"]
+            assert replacement.input_for_entry(row) == original.input_path

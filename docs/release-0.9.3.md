@@ -13,9 +13,12 @@ updates that preset; deleting it leaves the current project's settings intact.
 The separate capture signal strategy is available for every parametric training
 input. The fixed anchor is always the entire usable training region of the selected
 input; rotating chunks come from that same WAV. Only Chunk duration is adjustable,
-limited to the available training region. The final partial chunk uses the final
-full interval, and captures then cycle from the start. No separate anchor WAV is
-needed. Older generated dry WAVs are retained; changing to the new strategy requires
+limited to the available training region. Equal-length sections are spaced
+uniformly across the source and automatically distributed across physical
+training takes, including sparse plans. The exact sample range and dry WAV
+association are saved per capture, retained when reordering, and carried into
+local and remote training snapshots. Unstable replacements inherit the omitted
+take's chunk. No separate anchor or chunk WAV is selected by the user. Older generated dry WAVs are retained; changing to the new strategy requires
 regenerating the capture plan.
 
 The normal initial and final reference segments are added automatically. Training

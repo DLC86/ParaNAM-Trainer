@@ -856,6 +856,12 @@ def classify_capture(
             index=planned.index, split=split, params=planned.params,
             y_path=planned.y_path, is_corner=corner,
             replaces_avoided_capture=old.y_path if classification == "avoid" else None,
+            # Replace the omitted training take using its exact dry stimulus.
+            # This keeps the original chunk quota and never falls back to the
+            # project's first/default chunk for a dynamically added setting.
+            input_path=old.input_path if split == old.split else None,
+            user_metadata=({"input_chunk": dict(old.user_metadata["input_chunk"])}
+                           if split == old.split and "input_chunk" in old.user_metadata else {}),
         )
         before = next(
             (i for i, existing in enumerate(draft.entries)

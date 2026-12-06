@@ -56,7 +56,7 @@ def input_signature(directory, preferences):
     root = Path(directory)
     source, start, stop = source_region(root, preferences)
     stat = (root / source).stat()
-    return dict(strategy_version=2, custom_input=source,
+    return dict(strategy_version=3, custom_input=source,
                 source_mode=preferences.get("input_mode", "custom"),
                 source_start=start, source_stop=stop,
                 chunk_samples=chunk_frames(preferences, stop - start),
@@ -109,7 +109,7 @@ def chunk_plan(directory, preferences):
     anchor_frames = source_stop - source_start
     frames = chunk_frames(preferences, anchor_frames)
     stat = (root / source).stat()
-    config = dict(strategy_version=2, source=source,
+    config = dict(strategy_version=3, source=source,
                   source_stat=[stat.st_size, stat.st_mtime_ns],
                   source_start=source_start, source_stop=source_stop,
                   chunk_samples=frames, anchor_samples=anchor_frames, sample_rate=RATE)
@@ -120,10 +120,15 @@ def chunk_plan(directory, preferences):
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
-        starts = list(range(source_start, source_stop, frames))
-        # A partial final chunk reuses the last full chunk, sample exactly.
-        starts = list(dict.fromkeys(min(start, source_stop - frames) for start in starts))
-        manifest = dict(version=2, **config, lead_samples=10 * RATE, tail_samples=9 * RATE,
+        count = (anchor_frames + frames - 1) // frames
+        # Equal-length slices, with their starts distributed uniformly between
+        # the first and last possible start. Any necessary overlap is spread
+        # across the entire source, not concentrated at the end.
+        starts = [source_start] if count == 1 else [
+            source_start + i * (anchor_frames - frames) // (count - 1)
+            for i in range(count)
+        ]
+        manifest = dict(version=3, **config, lead_samples=10 * RATE, tail_samples=9 * RATE,
                         anchor_start=anchor_start, chunks=[
                             dict(start=start, stop=start + frames,
                                  input_path=(folder / f"chunk-{index:05d}.wav").as_posix())
@@ -159,21 +164,99 @@ def ensure_chunk(directory, preferences, manifest, index):
     return chunk["input_path"]
 
 
+def _spread_indices(count, total):
+    """Select evenly spaced indices, including both ends when possible."""
+    if count <= 0:
+        return []
+    if count == 1:
+        return [(total - 1) // 2]
+    return [i * (total - 1) // (count - 1) for i in range(count)]
+
+
+def _balanced_indices(group_count, chunk_count):
+    cycles, extra = divmod(group_count, chunk_count)
+    return list(range(chunk_count)) * cycles + _spread_indices(extra, chunk_count)
+
+
 def assign_chunks(project, directory, preferences, existing=None):
     if project.capture_type != "parametric" or not chunks_enabled(preferences):
         return
-    manifest = chunk_plan(directory, preferences)
-    # Simultaneous input routes share one physical playback at each setting.
+    root = Path(directory)
+    manifest = chunk_plan(root, preferences)
+    chunks = manifest["chunks"]
+    # All channels recorded in the same physical take must use the same dry
+    # signal, regardless of the virtual input-selector value.
     mapped = {c.name for c in project.control_specs() if getattr(c, "input_channels", None)}
-    groups = {}
     def key_for(entry):
         return (entry.capture_id, tuple(sorted((k, v) for k, v in entry.params.items() if k not in mapped)))
-    retained = {}
-    if existing is not None and preferences.get("chunk_applied_settings") == input_signature(directory, preferences):
-        retained = {key_for(e): e.input_path for e in existing.entries if e.split == "train" and e.input_path}
+    groups = {}
     for entry in project.entries:
-        if entry.split != "train":
+        if entry.split == "train" and not entry.user_metadata.get("drift_reference"):
+            groups.setdefault(key_for(entry), []).append(entry)
+
+    prior = {}
+    if existing is not None and preferences.get("chunk_applied_settings") == input_signature(root, preferences):
+        for entry in existing.entries:
+            if (entry.split == "train" and not entry.user_metadata.get("drift_reference")
+                    and entry.input_path and (root / entry.input_path).is_file()
+                    and entry.status == "captured" and not entry.synthetic_mute
+                    and existing.classification_for_entry(entry) is None):
+                prior[key_for(entry)] = entry
+
+    # Count physical non-classified takes, not channels, muted/avoided rows or
+    # the repeated tube-drift reference. Keep recorded dry associations intact
+    # and fill remaining slots to make the distribution as even as possible.
+    active = [key for key, rows in groups.items()
+              if any(project.classification_for_entry(row) is None for row in rows)]
+    desired = _balanced_indices(len(active), len(chunks))
+    quotas = [desired.count(i) for i in range(len(chunks))]
+    usage = [0] * len(chunks)
+    assigned = {}
+    path_index = {chunk["input_path"]: i for i, chunk in enumerate(chunks)}
+    for key in active:
+        old = prior.get(key)
+        if old is None:
             continue
-        key = key_for(entry)
-        index = groups.setdefault(key, len(groups))
-        entry.input_path = retained.get(key) or ensure_chunk(directory, preferences, manifest, index)
+        index = path_index.get(old.input_path)
+        if index is None:
+            metadata = old.user_metadata.get("input_chunk") or {}
+            index = next((i for i, chunk in enumerate(chunks)
+                          if chunk["start"] == metadata.get("start_sample")
+                          and chunk["stop"] == metadata.get("stop_sample")), None)
+        if index is not None:
+            assigned[key] = (index, old.input_path)
+            usage[index] += 1
+
+    # Follow the round-robin sequence, skipping quotas already filled by
+    # retained recordings. A changed plan can have unavoidable imbalances
+    # because captured recordings must never be reassigned to another input.
+    remaining = list(desired)
+    for index, count in enumerate(usage):
+        for _ in range(min(count, quotas[index])):
+            remaining.remove(index)
+    for key in active:
+        if key in assigned:
+            continue
+        index = remaining.pop(0) if remaining else min(
+            range(len(chunks)), key=lambda i: (usage[i], i))
+        assigned[key] = (index, ensure_chunk(root, preferences, manifest, index))
+        usage[index] += 1
+    for key, rows in groups.items():
+        if key not in assigned:
+            # Classified entries still need a valid dry WAV if re-recorded or
+            # used as a synthetic mute. They do not consume a physical quota.
+            index = min(range(len(chunks)), key=lambda i: (usage[i], i))
+            assigned[key] = (index, ensure_chunk(root, preferences, manifest, index))
+        index, path = assigned[key]
+        chunk = chunks[index]
+        for entry in rows:
+            entry.input_path = path
+            entry.user_metadata["input_chunk"] = {
+                "index": index,
+                "count": len(chunks),
+                "start_sample": chunk["start"],
+                "stop_sample": chunk["stop"],
+                "anchor_start_sample": manifest["anchor_start"],
+                "anchor_stop_sample": manifest["anchor_start"] + manifest["anchor_samples"],
+                "sample_rate": RATE,
+            }
