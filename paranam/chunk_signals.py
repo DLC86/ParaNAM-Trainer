@@ -9,15 +9,57 @@ import numpy as np
 import soundfile as sf
 
 from nam.capture.project import atomic_write_json
-from .signals import asset_path
+from .signals import asset_path, install_signals
 
 RATE = 48000
+
+
+STOCK_INPUTS = {
+    "standard": ("input_standard.wav", {}),
+    "tts": ("input_tts_v11.wav", {"include_tts": True}),
+    "trunc": ("input_trunc.wav", {"include_trunc": True}),
+    "faverooo": ("input_faverooo.wav", {"include_faverooo": True}),
+}
+
+
+def chunks_enabled(preferences):
+    return preferences.get("capture_type", "parametric") == "parametric" and (
+        preferences.get("signal_strategy") == "chunks"
+        or preferences.get("input_mode") == "chunks"
+    )
+
+
+def source_for_chunks(directory, preferences):
+    root = Path(directory)
+    mode = preferences.get("input_mode", "custom")
+    if mode in ("custom", "chunks"):
+        source = preferences.get("custom_input")
+        if not source or not (root / source).is_file():
+            raise ValueError("Choose a custom training WAV for Anchor + chunks")
+        return source
+    if mode not in STOCK_INPUTS:
+        raise ValueError("Unknown training input")
+    override = preferences.get("chunk_source_overrides", {}).get(mode)
+    if override and (root / override).is_file():
+        return override
+    if mode == "faverooo":
+        legacy = preferences.get("faverooo_input")
+        if legacy and (root / legacy).is_file():
+            return legacy
+    source, options = STOCK_INPUTS[mode]
+    if not (root / source).is_file():
+        install_signals(root, **options)
+    return source
 
 
 def input_signature(directory, preferences):
     root = Path(directory)
     result = {key: preferences.get(key, default) for key, default in (
         ("custom_input", ""), ("chunk_anchor", ""), ("chunk_seconds", 10.0), ("anchor_seconds", 10.0))}
+    result["custom_input"] = source_for_chunks(directory, preferences)
+    mode = preferences.get("input_mode", "custom")
+    if mode not in ("custom", "chunks"):
+        result["source_mode"] = mode
     for key in ("custom_input", "chunk_anchor"):
         if result[key]:
             path = root / result[key]
@@ -44,16 +86,20 @@ def _samples(path, start, stop):
 
 def chunk_plan(directory, preferences):
     root = Path(directory)
-    source = preferences.get("custom_input")
-    if not source or not (root / source).is_file():
-        raise ValueError("Choose a custom training WAV for Anchor + chunks")
+    source = source_for_chunks(root, preferences)
     seconds = preferences.get("chunk_seconds", 10.0)
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 1 <= seconds <= 600:
         raise ValueError("Chunk length must be between 1 and 600 seconds")
     frames = round(seconds * RATE)
     info = _info(root / source)
-    if info.frames < frames:
-        raise ValueError("The custom training WAV must be at least one full chunk long")
+    # The bundled inputs include the fixed 10 s lead and 9 s evaluation tail.
+    # Preserve the existing raw-custom chunk behavior for older projects.
+    stock = preferences.get("input_mode") in STOCK_INPUTS
+    source_start = 10 * RATE if stock else 0
+    source_stop = info.frames - (9 * RATE if stock else 0)
+    if source_stop <= source_start:
+        raise ValueError("The selected training WAV has no training region")
+    frames = min(frames, source_stop - source_start)
     anchor = preferences.get("chunk_anchor") or None
     anchor_seconds = preferences.get("anchor_seconds", 10.0)
     if isinstance(anchor_seconds, bool) or not isinstance(anchor_seconds, (int, float)) or not math.isfinite(anchor_seconds) or not 10 <= anchor_seconds <= 600:
@@ -71,15 +117,17 @@ def chunk_plan(directory, preferences):
     config = dict(source=source, source_stat=signature(root / source),
                   anchor=anchor, anchor_stat=signature(anchor_path),
                   chunk_samples=frames, anchor_samples=anchor_frames, sample_rate=RATE)
+    if stock:
+        config.update(source_start=source_start, source_stop=source_stop)
     digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
     folder = Path("signals") / ("chunks-" + digest)
     manifest_path = root / folder / "manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
-        starts = list(range(0, info.frames, frames))
+        starts = list(range(source_start, source_stop, frames))
         # A partial final chunk reuses the last full chunk, sample exactly.
-        starts = list(dict.fromkeys(min(start, info.frames - frames) for start in starts))
+        starts = list(dict.fromkeys(min(start, source_stop - frames) for start in starts))
         manifest = dict(version=1, **config, lead_samples=10 * RATE, tail_samples=9 * RATE,
                         anchor_start=anchor_start, chunks=[
                             dict(start=start, stop=start + frames,
@@ -118,7 +166,7 @@ def ensure_chunk(directory, preferences, manifest, index):
 
 
 def assign_chunks(project, directory, preferences, existing=None):
-    if preferences.get("input_mode") != "chunks":
+    if project.capture_type != "parametric" or not chunks_enabled(preferences):
         return
     manifest = chunk_plan(directory, preferences)
     # Simultaneous input routes share one physical playback at each setting.

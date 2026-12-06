@@ -46,7 +46,7 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
 
     source = np.arange(25 * RATE, dtype=np.float64) / (50 * RATE)
     sf.write(workspace.directory / "custom.wav", source, RATE, subtype="FLOAT")
-    workspace.preferences.update(input_mode="chunks", custom_input="custom.wav", chunk_seconds=10,
+    workspace.preferences.update(input_mode="custom", signal_strategy="chunks", custom_input="custom.wav", chunk_seconds=10,
                                  n_train=5, corners=True)
     workspace.generate_plan()
     manifest = chunk_plan(workspace.directory, workspace.preferences)
@@ -72,6 +72,35 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
     assert len(set(e.input_path for e in frozen.project.entries if e.split == "train")) <= 3
     assert frozen.desired_train_input() == frozen.project.train_input
     assert (frozen.directory / frozen.preferences["custom_input"]).is_file()
+
+
+@pytest.mark.parametrize("mode", ["standard", "tts", "trunc", "faverooo"])
+def test_chunk_strategy_accepts_bundled_sources(workspace, mode):
+    from paranam.chunk_signals import RATE, chunk_plan
+    workspace.preferences.update(input_mode=mode, signal_strategy="chunks", n_train=5)
+    workspace.generate_plan()
+    manifest = chunk_plan(workspace.directory, workspace.preferences)
+    assert manifest["chunks"][0]["start"] == 10 * RATE
+    assert manifest["chunks"][-1]["stop"] == manifest["source_stop"]
+    assert workspace.project.train_input == workspace.desired_train_input()
+
+
+def test_chunk_strategy_controls_are_independent_and_static_hidden(window, workspace):
+    window._attach(workspace)
+    window.signal_mode.setCurrentIndex(window.signal_mode.findData("standard"))
+    window.signal_strategy.setCurrentIndex(window.signal_strategy.findData("chunks"))
+    assert workspace.preferences["input_mode"] == "standard"
+    assert workspace.preferences["signal_strategy"] == "chunks"
+    assert window.custom_label.isHidden()
+    window.signal_mode.setCurrentIndex(window.signal_mode.findData("custom"))
+    assert not window.custom_label.isHidden()
+    assert window.signal_strategy.currentData() == "chunks"
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
+    assert window.signal_strategy.isHidden()
+    assert window.chunk_seconds.isHidden()
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
+    assert not window.signal_strategy.isHidden()
+    assert window.signal_strategy.currentData() == "chunks"
 
 
 def test_optional_drift_capture_is_last_and_excluded_from_training(workspace):
@@ -133,7 +162,7 @@ def test_remote_chunk_package_contains_each_exact_dry_input(workspace, tmp_path)
     from paranam.workspace import Workspace
     x = np.sin(np.arange(25 * 48000) * .03) * .1
     sf.write(workspace.directory / "custom.wav", x, 48000, subtype="PCM_24")
-    workspace.preferences.update(input_mode="chunks", custom_input="custom.wav", device="colab")
+    workspace.preferences.update(input_mode="custom", signal_strategy="chunks", custom_input="custom.wav", device="colab")
     workspace.generate_plan()
     for entry in workspace.project.entries:
         source = workspace.directory / workspace.project.input_for_entry(entry)

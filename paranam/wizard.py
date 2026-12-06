@@ -1054,11 +1054,14 @@ class WizardWindow(
         self.signal_mode.addItem("TTS input v11 — bundled", "tts")
         self.signal_mode.addItem("Truncated (Phillip Self)", "trunc")
         self.signal_mode.addItem("Faverooo CaptureStimulus (bundled)", "faverooo")
-        self.signal_mode.addItem("Custom — fixed anchor + rotating chunks", "chunks")
         self.signal_mode.addItem(
             "Custom — choose a training WAV from this computer", "custom"
         )
         signal_form.addRow("Training input", self.signal_mode)
+        self.signal_strategy = QComboBox()
+        self.signal_strategy.addItem("Full length", "full")
+        self.signal_strategy.addItem("Fixed anchor + rotating chunks", "chunks")
+        signal_form.addRow("Capture signal strategy", self.signal_strategy)
         # A selectable single-line path avoids clipped word-wrapped labels
         # in macOS QFormLayout rows.
         self.custom_label = QLineEdit("No custom file selected")
@@ -1104,6 +1107,7 @@ class WizardWindow(
             )
         )
         self.signal_mode.currentIndexChanged.connect(self.save_preferences)
+        self.signal_strategy.currentIndexChanged.connect(self.save_preferences)
         layout.addWidget(self.signal_card)
         self.metadata_card, metadata_box = card(
             "Model metadata / defaults for static captures"
@@ -2592,6 +2596,9 @@ class WizardWindow(
             self.custom_label.setText(
                 "Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected"
             )
+            self.signal_strategy.setCurrentIndex(
+                max(0, self.signal_strategy.findData(prefs.get("signal_strategy", "full")))
+            )
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
             self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.accelerator.setCurrentIndex(
@@ -3995,6 +4002,7 @@ class WizardWindow(
             lhs_method=self.lhs_method.currentData(),
             validation_method=self.validation_method.currentData(),
             input_mode=self.signal_mode.currentData(),
+            signal_strategy=self.signal_strategy.currentData(),
             chunk_seconds=self.chunk_seconds.value(),
             anchor_seconds=self.anchor_seconds.value(),
         )
@@ -4057,9 +4065,13 @@ class WizardWindow(
         if refresh_capture_recommendation:
             self.refresh_recommendation()
         self.refresh_rate_preview()
-        self.custom_button.setEnabled(prefs["input_mode"] in ("custom", "chunks"))
+        custom = prefs["input_mode"] == "custom"
+        self.custom_button.setEnabled(custom)
+        self.signal_form.setRowVisible(self.custom_label, custom)
+        self.signal_form.setRowVisible(self.custom_button, custom)
+        self.signal_form.setRowVisible(self.signal_strategy, not static)
         for field in (self.chunk_seconds, self.anchor_seconds, self.chunk_anchor_button, self.chunk_anchor_label, self.chunk_anchor_reset):
-            self.signal_form.setRowVisible(field, prefs["input_mode"] == "chunks")
+            self.signal_form.setRowVisible(field, not static and prefs["signal_strategy"] == "chunks")
         self.chunk_anchor_label.setText(prefs.get("chunk_anchor") or "Bundled standard anchor")
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 

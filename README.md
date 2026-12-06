@@ -11,7 +11,7 @@ This README describes the **0.9.3 development version**. The download link point
 
 - Save personal training presets and recall all hyperparameters in another project.
 - Choose Packed, Only Full or Only Lite for A2 training and export.
-- Capture custom training signals with a fixed anchor and rotating sample-exact chunks.
+- Choose full-length or fixed-anchor + rotating sample-exact chunks for any parametric training input.
 - Prioritize knob moves over switch flips, use low-to-high sweeps, and optionally enable Tube drift/wear check to repeat the first setting.
 
 See the [0.9.3 release notes](docs/release-0.9.3.md).

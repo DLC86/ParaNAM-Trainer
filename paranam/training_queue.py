@@ -95,25 +95,34 @@ def _snapshot_workspace(workspace, root, *, editable):
             shutil.copy2(original, target)
         return relative
 
-    chunk_source = preferences.get("custom_input") if preferences["input_mode"] == "chunks" else None
-    project.train_input = freeze(project.train_input, {
+    from .chunk_signals import chunks_enabled, input_signature, source_for_chunks
+    chunked = chunks_enabled(preferences)
+    chunk_source = source_for_chunks(workspace.directory, preferences) if chunked else None
+    if preferences["input_mode"] == "chunks":
+        preferences.update(input_mode="custom", parametric_input_mode="custom", signal_strategy="chunks")
+    project.train_input = freeze(project.train_input, "signals/anchor-chunks.wav" if chunked else {
         "standard": "input_standard.wav", "tts": "input_tts_v11.wav",
         "trunc": "input_trunc.wav", "faverooo": "input_faverooo.wav",
     }.get(preferences["input_mode"], "input_custom.wav"))
-    if preferences["input_mode"] == "faverooo":
-        preferences["faverooo_input"] = project.train_input
-    preferences["custom_input"] = (
-        project.train_input
-        if preferences["input_mode"] != "standard"
-        else preferences.get("custom_input", "")
-    )
-    if chunk_source:
-        preferences["custom_input"] = freeze(chunk_source, "signals/chunk-source.wav")
+    if chunked:
+        frozen_source = freeze(chunk_source, "signals/chunk-source.wav")
+        mode = preferences["input_mode"]
+        if mode == "custom":
+            preferences["custom_input"] = frozen_source
+        else:
+            preferences["chunk_source_overrides"] = {mode: frozen_source}
         if preferences.get("chunk_anchor"):
             preferences["chunk_anchor"] = freeze(preferences["chunk_anchor"], "signals/chunk-anchor.wav")
-        from .chunk_signals import input_signature
         preferences["chunk_applied_settings"] = input_signature(destination, preferences)
         preferences["chunk_applied_input"] = project.train_input
+    else:
+        if preferences["input_mode"] == "faverooo":
+            preferences["faverooo_input"] = project.train_input
+        preferences["custom_input"] = (
+            project.train_input
+            if preferences["input_mode"] != "standard"
+            else preferences.get("custom_input", "")
+        )
     project.validation_input = freeze(project.validation_input, "input_validation.wav")
     synthetic_refs = {}
     input_refs = {}

@@ -51,6 +51,7 @@ DEFAULTS = {
     "lhs_method": "sobol",
     "validation_method": "independent",
     "input_mode": "trunc",
+    "signal_strategy": "full",
     "custom_input": "",
     "chunk_seconds": 10.0,
     "anchor_seconds": 10.0,
@@ -179,6 +180,12 @@ class Workspace:
         if "validation_method" not in stored:
             self.preferences["validation_method"] = self.project.validation_method
         current_kind = stored.get("capture_type", self.project.capture_type)
+        # 0.9.3 drafts encoded chunks as a source rather than a strategy.
+        if any(stored.get(k) == "chunks" for k in ("input_mode", "parametric_input_mode")):
+            self.preferences["signal_strategy"] = "chunks"
+        for key in ("input_mode", "parametric_input_mode", "static_input_mode"):
+            if self.preferences.get(key) == "chunks":
+                self.preferences[key] = "custom"
         if "input_mode" not in stored and current_kind == "static":
             self.preferences["input_mode"] = "standard"
         for kind, default_mode in (("parametric", "trunc"), ("static", "standard")):
@@ -687,7 +694,8 @@ class Workspace:
         self.save()
 
     def desired_train_input(self):
-        if self.preferences["input_mode"] == "chunks":
+        from .chunk_signals import chunks_enabled
+        if chunks_enabled(self.preferences):
             from .chunk_signals import chunk_plan, ensure_chunk, input_signature
             applied = self.preferences.get("chunk_applied_input")
             if applied and (self.directory / applied).is_file() and self.preferences.get("chunk_applied_settings") == input_signature(self.directory, self.preferences):
@@ -1127,7 +1135,8 @@ class Workspace:
 
         install_signals(self.directory)
         self.project = replacement
-        if self.preferences["input_mode"] == "chunks":
+        from .chunk_signals import chunks_enabled
+        if chunks_enabled(self.preferences):
             from .chunk_signals import input_signature
             self.preferences["chunk_applied_settings"] = input_signature(self.directory, self.preferences)
             self.preferences["chunk_applied_input"] = replacement.train_input
