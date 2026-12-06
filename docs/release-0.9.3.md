@@ -54,3 +54,4 @@ This release is prepared as a draft for review.
 
 - Run one local CPU (including Fast CPU) job and one local GPU job simultaneously. The queue keeps independent progress, pause/resume, checkpoints and exports for each slot; cloud jobs remain independent. Automatic uses the CPU slot if no GPU is available.
 - Intel macOS installers use Qt/PySide6 6.8.3, Monterey-compatible dependency wheels and a macOS 12 deployment target. All bundled Intel Mach-O binaries must pass the minimum-version audit before packaging. Other platforms retain Qt 6.12.1.
+- Training page: compact **Add to queue** button in the right-hand footer, on the same row as Back.

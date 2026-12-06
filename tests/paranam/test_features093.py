@@ -383,3 +383,22 @@ def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeyp
     window.load_saved_training_preset()
     assert field.currentText() == "Small batch"
     assert workspace.training_batch_size() == 3
+
+
+def test_add_to_queue_is_compact_training_footer_action(window, workspace):
+    from PySide6.QtWidgets import QSizePolicy
+
+    window._attach(workspace)
+    window.navigate(3)
+    footer = window.footer_bar.itemAt(1).layout()
+    assert footer.indexOf(window.back_button) == 0
+    assert footer.indexOf(window.train_button) == footer.count() - 1
+    assert window.train_button.text() == "Add to queue"
+    assert window.train_button.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Fixed
+    assert not window.train_button.isHidden()
+    assert window.next_button.isHidden()
+    window.navigate(2)
+    assert window.train_button.isHidden()
+    assert not window.next_button.isHidden()
+    window.navigate(4)
+    assert window.train_button.isHidden()

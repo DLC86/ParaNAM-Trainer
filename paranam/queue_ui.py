@@ -766,7 +766,7 @@ class QueueActions:
         )
         self.train_button.setEnabled(ready and not active and not preparing)
         self.train_button.setText(
-            "Preparing training…" if preparing else "Train · add to queue"
+            "Preparing training…" if preparing else "Add to queue"
         )
         entries = self.queue_controller.store.entries()
         entry = next((e for e in entries if e["id"] == self.selected_job_id), None)

@@ -59,6 +59,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QToolButton,
     QTabWidget,
+    QSizePolicy,
 )
 
 from nam.capture.audio import (
@@ -467,6 +468,7 @@ class WizardWindow(
         self.play_transport_bar.hide()
         footer.addStretch(1)
         footer.addWidget(self.next_button)
+        footer.addWidget(self.train_button, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.footer_bar.addLayout(footer)
         content.addLayout(self.footer_bar)
         root.addWidget(right, 1)
@@ -1866,8 +1868,9 @@ class WizardWindow(
             self.gpu_setup_button = button("Add NVIDIA GPU support", self.configure_gpu)
             box.addWidget(self.gpu_setup_button)
             self.refresh_gpu_button()
-        self.train_button = button("Train · add to queue", self.start_training, True)
-        layout.addWidget(self.train_button)
+        self.train_button = button("Add to queue", self.start_training, True)
+        self.train_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.train_button.hide()
         self.epochs.valueChanged.connect(self.save_training_numeric_preferences)
         self.batch_size.valueChanged.connect(self.save_training_numeric_preferences)
         self.accelerator.currentIndexChanged.connect(self.save_preferences)
@@ -2413,6 +2416,7 @@ class WizardWindow(
             step.setChecked(i == index)
         self.back_button.setEnabled(index > 0)
         self.next_button.setVisible(index < 3)
+        self.train_button.setVisible(index == 3)
         self.next_button.setText("Train →" if index == 2 else "Next →")
         self.update_enabled()
 
