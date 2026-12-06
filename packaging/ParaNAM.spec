@@ -1,6 +1,7 @@
 # Build on the target OS; all Python/Qt/Torch dependencies live inside this bundle.
 import os
 import sys
+import platform
 import runpy
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs, copy_metadata
@@ -87,5 +88,5 @@ if sys.platform == "darwin":
                  info_plist={"CFBundleShortVersionString":VERSION, "CFBundleVersion":VERSION,
                              "NSMicrophoneUsageDescription":"Record your rig and timing loopback to create an amp model.",
                              "NSHighResolutionCapable":True,
-                              "LSMinimumSystemVersion":"14.0"})
+                              "LSMinimumSystemVersion":("12.0" if platform.machine() == "x86_64" else "14.0")})
 

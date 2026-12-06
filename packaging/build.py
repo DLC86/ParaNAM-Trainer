@@ -78,6 +78,8 @@ def main():
     )
     installers = ROOT / "installers"
     installers.mkdir(exist_ok=True)
+    if sys.platform == "darwin" and platform.machine() == "x86_64":
+        os.environ["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
     if not args.skip_freeze:
         from build_fast_cpu import build as build_cpu_trainer
         from native_engine import build as build_playback
@@ -150,6 +152,8 @@ def main():
             raise RuntimeError(
                 "macOS bundle version does not match the application version"
             )
+    if sys.platform == "darwin" and arch == "x86_64":
+        run(sys.executable, "packaging/verify_monterey.py", executable.parents[2])
     # Test the frozen bundle, not the developer's Python environment.
     smoke = ROOT / "build" / "bundle-smoke.json"
     from validate_bundle import (
