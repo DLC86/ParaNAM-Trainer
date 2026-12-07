@@ -431,6 +431,13 @@ def _run(job, spec, project, reporter):
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
                    train_batches=None, batch_fraction=0)
     for member, capture in enumerate(members):
+        saved = read(job / f"resume-{member}.json", {})
+        target_epochs = read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
+        if member in completed and int(saved.get("completed_epoch") or 0) >= target_epochs:
+            continue
+        if member in completed:
+            completed.remove(member)
+            progress_write(completed_members=list(completed))
         label = f"A2 Full + Lite: {capture['name']}" if capture else template["model"]["architecture"]
         progress_write(member=member, message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
@@ -733,7 +740,8 @@ def _run(job, spec, project, reporter):
                     for path in candidates.glob("epoch-*.json"):
                         if path.name not in retained:
                             path.unlink(missing_ok=True)
-                save(job / f"resume-{member}.json", dict(completed_epoch=epoch, best_esr=best))
+                save(job / f"resume-{member}.json", dict(completed_epoch=epoch, restart_epoch=epoch+1,
+                    global_step=schedule_step, adam_step=step, best_esr=best))
                 timer.add("checkpoint", time.perf_counter()-checkpoint_started)
                 timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
                 history = progress.get("esr_history", []) if progress.get("esr_history_member") == member else []
