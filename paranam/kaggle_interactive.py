@@ -1,0 +1,600 @@
+"""Interactive Kaggle GPU training with durable epoch-boundary switches.
+
+New sessions use the official SDK. Old submitted batch versions keep the
+legacy monitor. A separate worker process leaves Jupyter available for control.
+"""
+import base64
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
+import zipfile
+
+from . import remote_training as remote
+from .colab_backend import _checkpoint_code, _checkpoint_entries, _pause_command_code
+
+
+class KaggleSessionError(RuntimeError):
+    """Credential-free queue errors."""
+
+
+def supported():
+    if os.environ.get("PARANAM_KAGGLE_CLI") or os.environ.get("PARANAM_KAGGLE_BATCH"):
+        return False
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiCreateKernelSessionRequest
+        from jupyter_kernel_client import JupyterKernelClient
+        return ApiCreateKernelSessionRequest is not None and JupyterKernelClient is not None
+    except ImportError:
+        return False
+
+
+def _action(job):
+    path = job / "command.json"
+    return remote._read(path).get("action") if path.is_file() else None
+
+
+def _sdk():
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    api = KaggleApi()
+    api.authenticate()
+    return api.build_kaggle_client()
+
+
+def _plain(value):
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_plain(v) for v in value]
+    if hasattr(value, "to_dict"):
+        return _plain(value.to_dict())
+    return value
+
+
+def _walk(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield key.replace("_", "").lower(), child
+            yield from _walk(child)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from _walk(child)
+
+
+def _endpoint(url):
+    if not isinstance(url, str):
+        raise ValueError("Invalid Kaggle Jupyter endpoint")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if (parts.scheme != "https" or not host.endswith(".jupyter-proxy.kaggle.net")
+            or parts.username or parts.password or parts.port not in (None, 443) or parts.fragment):
+        raise ValueError("Invalid Kaggle Jupyter endpoint")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", "")), parse_qs(parts.query).get("token", [""])[0]
+
+
+def _operation_details(operation):
+    items = list(_walk({"response": _plain(operation.response), "metadata": _plain(operation.metadata)}))
+    session_id = next((int(v) for k, v in items if k in ("kernelsessionid", "sessionid")
+                       and str(v).isdigit() and int(v) > 0), None)
+    urls = []
+    for key, value in items:
+        if key in ("jupyterurl", "tokenizedjupyterurl"):
+            try:
+                urls.append(_endpoint(value))
+            except (TypeError, ValueError):
+                continue
+    token = next((token for _, token in urls if token), "")
+    candidates = list(dict.fromkeys([(url, own or token) for url, own in urls] + urls))
+    return session_id, candidates
+
+
+def _credential_path(identifier):
+    # The proxy path may contain a bearer credential. Do not store it in
+    # a job's project directory, worker log or portable archive.
+    root = Path(os.environ.get("KAGGLE_CONFIG_DIR", Path.home() / ".kaggle")) / "paranam-sessions"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return root / (identifier + ".json")
+
+
+def _save_secret(identifier, candidates):
+    data = json.dumps(candidates)
+    try:
+        import keyring
+        keyring.set_password("ParaNAM Kaggle Jupyter", identifier, data)
+        return
+    except Exception:
+        pass
+    path = _credential_path(identifier)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".session-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(data)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _read_secret(identifier):
+    try:
+        import keyring
+        value = keyring.get_password("ParaNAM Kaggle Jupyter", identifier)
+        if value:
+            return json.loads(value)
+    except Exception:
+        pass
+    path = _credential_path(identifier)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+
+def _delete_secret(identifier):
+    try:
+        import keyring
+        keyring.delete_password("ParaNAM Kaggle Jupyter", identifier)
+    except Exception:
+        pass
+    _credential_path(identifier).unlink(missing_ok=True)
+
+
+def _release(job, state, identifier):
+    if state.get("released"):
+        return
+    if state.get("session_id"):
+        from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
+        try:
+            with _sdk() as client:
+                request = ApiCancelKernelSessionRequest()
+                request.kernel_session_id = state["session_id"]
+                response = client.kernels.kernels_api_client.cancel_kernel_session(request)
+                if getattr(response, "error_message", ""):
+                    raise KaggleSessionError("Kaggle did not confirm session release")
+        except Exception:
+            raise KaggleSessionError("Could not release the Kaggle session; retry or stop it in Kaggle.") from None
+    elif state.get("session_requested"):
+        raise KaggleSessionError("The session ID is unknown. Check Kaggle active sessions before retrying.")
+    state["released"] = True
+    remote._write(job / remote.REMOTE_METADATA, state)
+    _delete_secret(identifier)
+
+
+def _create_session(job, state, identifier):
+    from kagglesdk.kernels.types.kernels_api_service import ApiCreateKernelSessionRequest
+    from kagglesdk.common.types.operations_service import GetOperationRequest
+    metadata = job / remote.REMOTE_METADATA
+    if state.get("session_id") and _read_secret(identifier):
+        return
+    try:
+        with _sdk() as client:
+            if not state.get("operation"):
+                if state.get("session_requested"):
+                    raise KaggleSessionError("Previous session creation is unconfirmed; check Kaggle active sessions.")
+                state["session_requested"] = True
+                remote._write(metadata, state)
+                request = ApiCreateKernelSessionRequest()
+                request.slug = state["kernel_reference"]
+                request.language = "python"
+                request.kernel_type = "notebook"
+                request.machine_shape = "NvidiaTeslaT4"
+                request.enable_internet = True
+                operation = client.kernels.kernels_api_client.create_kernel_session(request)
+                state["operation"] = operation.name
+                remote._write(metadata, state)
+            else:
+                request = GetOperationRequest()
+                request.name = state["operation"]
+                operation = client.common.operations_client.get_operation(request)
+            deadline = time.monotonic() + 600
+            while not operation.done:
+                if not operation.name or time.monotonic() >= deadline:
+                    raise KaggleSessionError("Kaggle session allocation is not yet confirmed; Retry will reconnect.")
+                time.sleep(3)
+                request = GetOperationRequest()
+                request.name = operation.name
+                operation = client.common.operations_client.get_operation(request)
+            if getattr(operation.error, "message", ""):
+                state.update(session_requested=False, released=True)
+                remote._write(metadata, state)
+                raise KaggleSessionError("Kaggle rejected interactive session allocation; check GPU quota and account.")
+            session_id, candidates = _operation_details(operation)
+            if session_id:
+                state["session_id"] = session_id
+                remote._write(metadata, state)
+            if not session_id or not candidates:
+                if session_id:
+                    _release(job, state, identifier)
+                raise KaggleSessionError("Kaggle did not return a usable interactive Jupyter session.")
+            _save_secret(identifier, candidates)
+    except KaggleSessionError:
+        raise
+    except Exception:
+        raise KaggleSessionError("Kaggle interactive session request failed; check the account and active sessions.") from None
+
+
+class Jupyter:
+    def __init__(self, base, token):
+        import requests
+        _endpoint(base)
+        self.base = base.rstrip("/")
+        self.token = token
+        self.http = requests.Session()
+        if token:
+            self.http.headers["Authorization"] = "token " + token
+        self.kernel = None
+
+    def request(self, method, path, **kwargs):
+        try:
+            result = self.http.request(method, self.base + path, timeout=90,
+                                       allow_redirects=False, **kwargs)
+            if result.status_code == 404:
+                return None
+            if not 200 <= result.status_code < 300:
+                raise KaggleSessionError(f"Kaggle Jupyter HTTP {result.status_code}")
+            return result.json() if result.content else {}
+        except KaggleSessionError:
+            raise
+        except Exception:
+            raise KaggleSessionError("Kaggle Jupyter connection failed") from None
+
+    def get(self, path, **params):
+        return self.request("GET", "/api/contents/" + quote(path, safe="/"), params=params)
+
+    def json(self, path):
+        data = self.get(path, content=1)
+        if data is None:
+            return None
+        value = data.get("content")
+        if data.get("format") == "base64":
+            value = base64.b64decode(value).decode("utf-8")
+        return json.loads(value) if isinstance(value, str) else value
+
+    def put(self, path, data):
+        response = self.request("PUT", "/api/contents/" + quote(path, safe="/"),
+            json=dict(type="file", format="base64", content=base64.b64encode(data).decode("ascii")))
+        if response is None:
+            raise KaggleSessionError("Kaggle Jupyter upload failed")
+
+    def start(self, kernel_id=None):
+        from jupyter_kernel_client import JupyterKernelClient
+        logger = logging.Logger("paranam.kaggle.jupyter", level=logging.CRITICAL + 1)
+        try:
+            self.kernel = JupyterKernelClient(server_url=self.base, token=self.token,
+                                              kernel_id=kernel_id, log=logger)
+            self.kernel.start(timeout=90)
+            self.kernel._own_kernel = False
+            return self.kernel.kernel_id
+        except Exception:
+            raise KaggleSessionError("Kaggle Jupyter kernel could not be connected") from None
+
+    def execute(self, code):
+        try:
+            reply = self.kernel.execute(code, timeout=300, stop_on_error=True)
+            if reply.get("status") != "ok":
+                raise KaggleSessionError("Kaggle preparation cell failed")
+        except KaggleSessionError:
+            raise
+        except Exception:
+            raise KaggleSessionError("Kaggle preparation cell failed") from None
+
+    def close(self):
+        if self.kernel is not None:
+            try:
+                self.kernel.stop(shutdown_kernel=False)
+            except Exception:
+                pass
+        self.http.close()
+
+
+def _connect(job, state, identifier):
+    for base, token in _read_secret(identifier):
+        connection = None
+        try:
+            connection = Jupyter(base, token)
+            if connection.request("GET", "/api/kernels") is None:
+                raise KaggleSessionError("Kaggle Jupyter kernel API unavailable")
+            kernel_id = connection.start(state.get("control_kernel"))
+            state["control_kernel"] = kernel_id
+            remote._write(job / remote.REMOTE_METADATA, state)
+            return connection
+        except KaggleSessionError:
+            if connection is not None:
+                connection.close()
+    raise KaggleSessionError("Kaggle Jupyter proxy is unavailable; Retry or stop the session in Kaggle.")
+
+
+def _ensure_notebook(job, state):
+    metadata = job / remote.REMOTE_METADATA
+    if not state.get("dataset_requested"):
+        remote._progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
+        remote._upload_kaggle_package(job, state)
+    deadline = time.monotonic() + 1800
+    while True:
+        if _action(job) in ("pause", "stop", "switch_device"):
+            return False
+        status = remote._poll_status("datasets", state["reference"])
+        if status in ("ready", "complete", "completed"):
+            break
+        if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
+            raise KaggleSessionError("The private Kaggle dataset did not become ready.")
+        time.sleep(8)
+    if state.get("notebook_saved"):
+        return True
+    with tempfile.TemporaryDirectory(dir=job / "remote") as directory:
+        folder = Path(directory)
+        notebook = dict(nbformat=4, nbformat_minor=5, metadata={
+            "kernelspec": {"display_name":"Python 3", "language":"python", "name":"python3"}},
+            cells=[{"cell_type":"markdown","id":"paranam-job","metadata":{},
+                    "source":["ParaNAM Trainer interactive GPU session. Training is controlled by the desktop application."]}])
+        remote._write(folder / "train.ipynb", notebook)
+        remote._write(folder / "kernel-metadata.json", {
+            "id":state["kernel_reference"], "title":state["kernel_title"], "code_file":"train.ipynb",
+            "language":"python", "kernel_type":"notebook", "is_private":True, "enable_internet":True,
+            "enable_gpu":True, "enable_tpu":False, "machine_shape":"NvidiaTeslaT4",
+            "docker_image_pinning_type":"latest", "dataset_sources":[state["reference"]]})
+        if state.get("notebook_requested"):
+            with tempfile.TemporaryDirectory(dir=job / "remote") as verify:
+                remote._cli("kernels", "pull", state["kernel_reference"], "-p", verify, "-m")
+                saved = remote._read(Path(verify) / "kernel-metadata.json")
+                if (saved.get("id") != state["kernel_reference"] or saved.get("is_private") is not True
+                        or saved.get("dataset_sources") != [state["reference"]]):
+                    raise KaggleSessionError("Could not verify the private Kaggle notebook")
+        else:
+            state["notebook_requested"] = True
+            remote._write(metadata, state)
+            remote._cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4", "--no-run")
+        state["notebook_saved"] = True
+        remote._write(metadata, state)
+    return True
+
+
+def _upload(connection, prefix, directory, source, job):
+    digest = hashlib.sha256()
+    names = []
+    with source.open("rb") as stream:
+        while data := stream.read(4*1024**2):
+            if _action(job) in ("pause", "stop", "switch_device"):
+                return False
+            name = f"checkpoint-part-{len(names):08d}"
+            connection.put(prefix + "/" + name, data)
+            names.append(name)
+            digest.update(data)
+    connection.execute(f"""
+from pathlib import Path
+import hashlib
+root = Path({directory!r})
+temporary = root / 'incoming-checkpoint.tmp'
+digest = hashlib.sha256()
+with temporary.open('wb') as out:
+    for name in {names!r}:
+        part = root / name
+        data = part.read_bytes()
+        digest.update(data)
+        out.write(data)
+        part.unlink()
+assert digest.hexdigest() == {digest.hexdigest()!r}
+temporary.replace(root / 'incoming-checkpoint.zip')
+""")
+    return True
+
+
+def _download(connection, prefix, directory, filename, target):
+    # Bound Jupyter JSON/base64 transfers. The remote idle kernel writes
+    # chunks and a checksum manifest, without exposing proxy credentials.
+    connection.execute(f"""
+from pathlib import Path
+import hashlib, json
+root = Path({directory!r})
+source = root / {filename!r}
+digest = hashlib.sha256()
+parts = []
+with source.open('rb') as stream:
+    while data := stream.read(4*1024**2):
+        name = f'download-part-{{len(parts):08d}}'
+        (root / name).write_bytes(data)
+        parts.append(name)
+        digest.update(data)
+(root / 'download-manifest.json').write_text(json.dumps({{'parts':parts,'sha256':digest.hexdigest()}}))
+""")
+    manifest = connection.json(prefix + "/download-manifest.json")
+    partial = target.with_suffix(".partial")
+    try:
+        digest = hashlib.sha256()
+        with partial.open("wb") as stream:
+            for index, name in enumerate(manifest["parts"]):
+                if name != f"download-part-{index:08d}":
+                    raise KaggleSessionError("Invalid download manifest")
+                data = connection.get(prefix + "/" + name, content=1, format="base64")
+                raw = base64.b64decode(data["content"], validate=True)
+                digest.update(raw)
+                stream.write(raw)
+        if digest.hexdigest() != manifest["sha256"]:
+            raise KaggleSessionError("Kaggle checkpoint download checksum failed")
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+    connection.execute(f"from pathlib import Path; root=Path({directory!r}); [p.unlink() for p in root.glob('download-part-*')]")
+
+
+def _launch(directory, identifier, epochs):
+    bootstrap = remote.BOOTSTRAP + f"""
+import json
+root = Path({directory!r})
+try:
+    inputs = Path('/kaggle/input')
+    bundles = list(inputs.rglob({remote.INPUT!r}))
+    if not bundles:
+        bundles = [p.parent for p in inputs.rglob('instance-id.txt')
+                   if p.read_text().strip() == {identifier!r}]
+    if len(bundles) != 1:
+        raise RuntimeError('The private ParaNAM training package is missing or ambiguous')
+    checkpoint = root / 'incoming-checkpoint.zip'
+    run_paranam(bundles[0], root / 'work', checkpoint=checkpoint if checkpoint.is_file() else None,
+                expected_id={identifier!r}, epoch_target={epochs!r})
+    status = 0
+except BaseException:
+    import traceback
+    traceback.print_exc()
+    status = 1
+temporary = root / 'exit.tmp'
+temporary.write_text(json.dumps({{'code':status}}))
+temporary.replace(root / 'exit.json')
+"""
+    return f"""
+from pathlib import Path
+import json, subprocess, sys
+root = Path({directory!r})
+marker = root / 'launched.json'
+if not marker.exists():
+    (root / 'runner.py').write_text({bootstrap!r}, encoding='utf-8')
+    with marker.open('x') as out:
+        out.write('{{"starting":true}}')
+    try:
+        with (root / 'training.log').open('ab') as log:
+            process = subprocess.Popen([sys.executable,str(root/'runner.py')], cwd=str(root),
+                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        temporary = root / 'launched.tmp'
+        temporary.write_text(json.dumps({{'pid':process.pid}}))
+        temporary.replace(marker)
+    except BaseException:
+        (root/'exit.json').write_text('{{"code":1}}')
+        raise
+"""
+
+
+def run(job, state):
+    job = Path(job)
+    identifier = remote._read(job / "instance.json")["id"]
+    if not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise KaggleSessionError("Invalid Kaggle training instance")
+    metadata = job / remote.REMOTE_METADATA
+    local = job / "remote"
+    checkpoint = local / remote.KAGGLE_CHECKPOINT
+    result = local / remote.RESULT
+    if not state:
+        instance = remote._read(job / "instance.json")
+        user = instance.get("kaggle_username") or remote.kaggle_username()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", user, re.I):
+            raise KaggleSessionError("Enter your Kaggle username before adding the job")
+        generation = remote._read(job / "spec.json").get("kaggle_transfer_generation", "")
+        suffix = "-" + generation if re.fullmatch(r"[a-f0-9]{8}", generation) else ""
+        title = "paranam-" + identifier[:16] + suffix
+        kernel = "paranam-train-" + identifier[:24] + suffix
+        state.update(interactive=True, title=title, reference=f"{user}/{title}",
+                     kernel_title=kernel, kernel_reference=f"{user}/{kernel}")
+        remote._write(metadata, state)
+    if state.get("checkpoint_downloaded") and not state.get("released"):
+        _release(job, state, identifier)
+        if state.get("final_result_downloaded"):
+            remote.import_result(job, result)
+        else:
+            remote._progress(job, status=state.get("boundary_status","paused"),
+                             message="Kaggle checkpoint saved locally; GPU released", resume_available=True)
+        return
+    if state.get("released"):
+        for key in ("operation","session_id","session_requested","control_kernel","contents_prefix",
+                    "launched","checkpoint_downloaded","final_result_downloaded","boundary_status"):
+            state.pop(key, None)
+        state["released"] = False
+        remote._write(metadata, state)
+    connection = None
+    try:
+        if not _ensure_notebook(job, state):
+            remote._progress(job, status="stopped" if _action(job) == "stop" else "paused",
+                             message="Kaggle paused before session allocation")
+            return
+        remote._progress(job, status="running", message="Allocating interactive Kaggle GPU")
+        _create_session(job, state, identifier)
+        if _action(job) in ("pause","stop","switch_device") and not state.get("launched"):
+            _release(job, state, identifier)
+            remote._progress(job, status="stopped" if _action(job) == "stop" else "paused",
+                             message="Kaggle paused before training; GPU released")
+            return
+        connection = _connect(job, state, identifier)
+        directory = "/kaggle/working/paranam-" + identifier
+        prefix = state.get("contents_prefix")
+        if not prefix:
+            connection.execute(f"from pathlib import Path; p=Path({directory!r}); p.mkdir(parents=True,exist_ok=True); (p/'location.json').write_text('{{}}')")
+            for possible in ("paranam-"+identifier, "working/paranam-"+identifier, "kaggle/working/paranam-"+identifier):
+                if connection.json(possible + "/location.json") is not None:
+                    prefix = possible
+                    break
+            if not prefix:
+                raise KaggleSessionError("The Kaggle Jupyter file API cannot locate its working directory")
+            state["contents_prefix"] = prefix
+            remote._write(metadata, state)
+        if not connection.json(prefix + "/launched.json"):
+            if state.get("launched"):
+                raise KaggleSessionError("The running Kaggle session lost its launch marker; refusing to restart training.")
+            source = checkpoint if checkpoint.is_file() else local / "colab-checkpoint.zip"
+            if source.is_file():
+                with zipfile.ZipFile(source) as archive:
+                    _checkpoint_entries(archive, identifier)
+                    if archive.testzip() is not None:
+                        raise KaggleSessionError("Saved checkpoint is corrupt")
+                if not _upload(connection, prefix, directory, source, job):
+                    _release(job, state, identifier)
+                    remote._progress(job, status="stopped" if _action(job) == "stop" else "paused",
+                                     message="Kaggle paused before launch; GPU released")
+                    return
+            spec = remote._read(job / "spec.json")
+            connection.execute(_launch(directory, identifier, int(spec["preferences"]["epochs"])))
+        state["launched"] = True
+        remote._write(metadata, state)
+        sent = None
+        log_at = 0.
+        while True:
+            progress = connection.json(prefix + "/work/progress.json")
+            if progress:
+                remote.report_remote_metrics(job, progress, "Kaggle")
+            if time.monotonic() >= log_at:
+                try:
+                    data = connection.get(prefix + "/training.log", content=0)
+                    if data and (data.get("size") or 0) <= 4*1024**2:
+                        log = connection.get(prefix + "/training.log", content=1, format="base64")
+                        remote.sync_remote_log(job, base64.b64decode(log["content"]).decode("utf-8", errors="replace"))
+                except Exception:
+                    pass
+                log_at = time.monotonic() + 12
+            ended = connection.json(prefix + "/exit.json")
+            if ended is not None:
+                if ended.get("code") != 0 or not progress or progress.get("status") not in ("paused","completed"):
+                    _release(job, state, identifier)
+                    raise KaggleSessionError("Kaggle training failed; inspect the worker log")
+                remote._progress(job, status="running", message="Downloading complete Kaggle checkpoint")
+                connection.execute(_checkpoint_code(directory))
+                temporary = checkpoint.with_suffix(".verified.tmp")
+                try:
+                    _download(connection, prefix, directory, "colab-checkpoint.zip", temporary)
+                    with zipfile.ZipFile(temporary) as archive:
+                        _checkpoint_entries(archive, identifier)
+                        if archive.testzip() is not None:
+                            raise KaggleSessionError("Kaggle checkpoint ZIP checksum failed")
+                    temporary.replace(checkpoint)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                completed = progress["status"] == "completed"
+                if completed:
+                    _download(connection, prefix, directory, "work/" + remote.RESULT, result)
+                    state["final_result_downloaded"] = True
+                state.update(checkpoint_downloaded=True, completed_checkpoint_downloaded=completed,
+                             boundary_status="stopped" if sent == "stop" and not completed else "paused")
+                remote._write(metadata, state)
+                _release(job, state, identifier)
+                if completed:
+                    remote.import_result(job, result)
+                else:
+                    remote._progress(job, status=state["boundary_status"],
+                                     message="Kaggle checkpoint saved locally; GPU released", resume_available=True)
+                return
+            action = _action(job)
+            if action in ("pause","switch_device","stop") and action != sent:
+                connection.execute(_pause_command_code(directory, "switch_device" if action=="switch_device" else "pause"))
+                sent = action
+                remote._progress(job, status="running", message="Waiting for Kaggle checkpoint boundary")
+            time.sleep(3)
+    finally:
+        if connection is not None:
+            connection.close()
