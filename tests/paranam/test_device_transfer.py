@@ -191,3 +191,76 @@ def test_expand_static_batch_and_completion_columns(window, workspace):
     store.update(entry["id"], state="queued")
     window.refresh_queue()
     assert table.item(0, 8).text() == "-"
+
+
+@pytest.mark.parametrize("state", ["queued", "paused", "stopped", "failed", "interrupted"])
+def test_unstarted_switch_to_kaggle_and_back(workspace, tmp_path, state):
+    small_ready(workspace)
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    job = Path(entry["job"])
+    controller.store.update(entry["id"], state=state)
+    controller.store.switch_device(entry["id"], "kaggle", kaggle_username="test-user")
+    assert controller.store.get(entry["id"])["state"] == state
+    assert read_json(job / "spec.json")["preferences"]["device"] == "kaggle"
+    assert read_json(job / "instance.json")["kaggle_username"] == "test-user"
+    controller.store.switch_device(entry["id"], "cpu")
+    assert controller.store.get(entry["id"])["state"] == state
+    assert read_json(job / "spec.json")["preferences"]["device"] == "cpu"
+
+
+def test_completed_switch_keeps_state_and_timestamp(workspace, tmp_path):
+    small_ready(workspace)
+    store = QueueController(tmp_path / "queue").store
+    entry = store.add(workspace)
+    job = Path(entry["job"])
+    stamp = time.time() - 10
+    atomic_write_json(job / "progress.json", {"status": "completed", "epoch": 1,
+                                             "member": 0, "completed_epoch": 1, "completed_at": stamp})
+    store.update(entry["id"], state="completed")
+    store.switch_device(entry["id"], "auto")
+    assert store.get(entry["id"])["state"] == "completed"
+    assert store.get(entry["id"])["completed_at"] == stamp
+    assert training.job_progress(job)["completed_at"] == stamp
+
+
+def test_native_template_switch_before_training(workspace, tmp_path, monkeypatch):
+    from paranam import fast_cpu_prepare, fast_cpu_model
+    small_ready(workspace)
+    store = QueueController(tmp_path / "queue").store
+    entry = store.add(workspace)
+    job = Path(entry["job"])
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(fast_cpu_prepare, "build_template", lambda *a, **k: {
+        "model": {}, "shapes": [], "layout": []
+    })
+    # The preparation also applies control display indices; use a stub template
+    # here to test routing independently of the platform's native library.
+    monkeypatch.setattr("nam.capture.export.apply_model_display_indices", lambda *a, **k: None)
+    store.switch_device(entry["id"], "fast_cpu")
+    assert read_json(job / "fast-cpu-template.json")["native_recipe_version"] == 2
+    assert store.get(entry["id"])["state"] == "queued"
+    assert read_json(job / "spec.json")["preferences"]["device"] == "fast_cpu"
+    store.switch_device(entry["id"], "cpu")
+    assert read_json(job / "spec.json")["preferences"]["device"] == "cpu"
+
+
+def test_kaggle_bundle_contains_local_checkpoint(workspace, tmp_path):
+    from paranam.remote_training import prepare
+    small_ready(workspace)
+    store = QueueController(tmp_path / "queue").store
+    entry = store.add(workspace)
+    job = Path(entry["job"])
+    torch.save({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    atomic_write_json(job / "resume-0.json", {"completed_epoch": 1})
+    atomic_write_json(job / "progress.json", {"status": "paused", "epoch": 1,
+                                             "member": 0, "completed_epoch": 1})
+    store.update(entry["id"], state="paused")
+    store.switch_device(entry["id"], "kaggle", kaggle_username="test-user")
+    with zipfile.ZipFile(prepare(job, flat_source=True)) as bundle:
+        import json
+        assert "resume-0.ckpt" in bundle.namelist()
+        assert "transfer-paths.json" in bundle.namelist()
+        spec = json.loads(bundle.read("spec.json"))
+        assert not spec.get("transfer_local_state")
+        assert not spec.get("restore_colab_checkpoint")

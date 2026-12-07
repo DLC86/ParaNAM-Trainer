@@ -214,7 +214,7 @@ class QueueController(QObject):
     def _tick(self):
         # Recover an interrupted controller after a durable switch pause.
         for entry in self.store.entries():
-            if entry.get("switch_device") and entry["state"] == "paused" and not self.is_active(entry["id"]):
+            if entry.get("switch_device") and entry["state"] in FINISHED and not self.is_active(entry["id"]):
                 self._complete_device_switch(entry["id"])
         self._tick_remote()
         for slot, identifier in tuple(self.local_ids.items()):
@@ -492,20 +492,25 @@ class QueueController(QObject):
         self._complete_device_switch(current)
         self.changed.emit()
 
-    def switch_device(self, identifier, device, *, colab_accelerator=None):
+    def switch_device(self, identifier, device, *, colab_accelerator=None, kaggle_username=None):
         from .device_transfer import validate_switch
         entry = self.store.get(identifier)
         validate_switch(entry, device)
         if self.is_active(identifier):
-            if entry["state"] not in ("starting", "running", "scoring"):
-                raise ValueError("Wait for the current queue action to finish.")
+            already_exiting = entry["state"] in ("pausing", "stopping")
             self.store.update(identifier, switch_device=device,
-                              switch_colab_accelerator=colab_accelerator, state="pausing")
-            training.command(entry["job"], "switch_device")
+                              switch_colab_accelerator=colab_accelerator,
+                              switch_kaggle_username=kaggle_username,
+                              state=entry["state"] if already_exiting else "pausing")
+            # Do not undo a Stop or an already-issued Pause. The desired
+            # device is applied only once that worker has exited.
+            if not already_exiting:
+                training.command(entry["job"], "switch_device")
         elif entry["state"] in ACTIVE:
             raise ValueError("Wait for the current worker to exit.")
         else:
-            self.store.switch_device(identifier, device, colab_accelerator=colab_accelerator)
+            self.store.switch_device(identifier, device, colab_accelerator=colab_accelerator,
+                                     kaggle_username=kaggle_username)
         self.changed.emit()
         self.tick()
 
@@ -513,15 +518,13 @@ class QueueController(QObject):
         entry = self.store.get(identifier)
         if not entry or not entry.get("switch_device"):
             return
-        if entry["state"] != "paused":
-            # Never migrate a failed/incomplete transfer or a completed job.
-            if entry["state"] in FINISHED:
-                self.store.update(identifier, switch_device=None, switch_colab_accelerator=None)
+        if entry["state"] not in FINISHED:
             return
         try:
             self.store.switch_device(identifier, entry["switch_device"],
                                      resume=self.enabled,
-                                     colab_accelerator=entry.get("switch_colab_accelerator"))
+                                     colab_accelerator=entry.get("switch_colab_accelerator"),
+                                     kaggle_username=entry.get("switch_kaggle_username"))
         except Exception as error:
             self.store.update(identifier, switch_device=None, switch_colab_accelerator=None,
                               error=str(error))

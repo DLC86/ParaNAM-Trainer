@@ -344,6 +344,13 @@ def run_colab(job):
             write_local_checkpoint(job, spec, remote / CHECKPOINT)
             spec.pop("transfer_local_state", None)
             _write(job / "spec.json", spec)
+        if spec.get("restore_colab_checkpoint"):
+            # The existing portable archive is uploaded to this runtime.
+            # Do not ask the remote worker to restore from a local PC path.
+            if not (remote / CHECKPOINT).is_file():
+                raise ColabJobError("The saved training checkpoint is unavailable.")
+            spec.pop("restore_colab_checkpoint", None)
+            _write(job / "spec.json", spec)
         if result.is_file() and state.get("result_downloaded"):
             release()
             import_result(job, result)

@@ -386,7 +386,8 @@ class QueueActions:
         if not options:
             return
         labels = {"auto": "Automatic", "cpu": "CPU", "gpu": "GPU",
-                  "colab_auto": "Colab (Automatic)"}
+                  "colab_auto": "Colab (Automatic)", "fast_cpu": "Fast CPU",
+                  "kaggle": "Kaggle"}
         choices = [labels[device] for device in options]
         chosen, ok = QInputDialog.getItem(self, "Switch training device",
                                         "Select the device for this training instance:", choices, 0, False)
@@ -394,6 +395,7 @@ class QueueActions:
             return
         device = options[choices.index(chosen)]
         accelerator = None
+        username = None
         try:
             if device == "gpu" and not self.queue_controller._auto_has_gpu():
                 raise ValueError("No compatible local GPU is available.")
@@ -406,7 +408,12 @@ class QueueActions:
                     f"Transfer this training instance and its checkpoint to Colab ({accelerator})? "
                     "Captures will be uploaded and Google may charge compute units.") != QMessageBox.StandardButton.Yes:
                     return
-            self.queue_controller.switch_device(identifier, device, colab_accelerator=accelerator)
+            if device == "kaggle":
+                username = self.kaggle_account() or self.configure_kaggle_account()
+                if not username:
+                    return
+            self.queue_controller.switch_device(identifier, device, colab_accelerator=accelerator,
+                                                kaggle_username=username)
             self.refresh_training()
         except Exception as error:
             self.notify_error(error)

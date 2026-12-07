@@ -10,41 +10,78 @@ from nam.capture.project import atomic_write_json
 from .workspace import Workspace, read_json
 from . import training
 
-DEVICES = ("auto", "cpu", "gpu", "colab_auto")
+DEVICES = ("auto", "cpu", "gpu", "fast_cpu", "colab_auto", "kaggle")
+ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
+INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
+CLOUD = {"colab_auto", "kaggle", "colab"}
+
+
+def _has_training_state(job, spec):
+    progress = training.job_progress(job)
+    return bool(
+        progress.get("completed_epoch") or progress.get("completed_members")
+        or any(job.glob("resume-*.ckpt")) or any(job.glob("resume-*.ckpt.bak"))
+        or any(job.glob("member-*/*.ckpt"))
+        or spec.get("restore_colab_checkpoint")
+    )
 
 
 def switch_options(entry):
-    if not entry or entry.get("device", "auto") not in DEVICES:
+    if not entry or entry["state"] not in ACTIVE_STATES | INACTIVE_STATES:
         return []
-    if entry.get("switch_device") or entry["state"] not in (
-        "queued", "starting", "running", "scoring", "paused", "stopped", "failed", "interrupted"
-    ):
+    job = Path(entry["job"])
+    old = entry.get("device", "auto")
+    spec = read_json(job / "spec.json", {})
+    if not spec:
         return []
-    if entry.get("device") == "colab_auto" and entry["state"] in ("starting", "running", "scoring"):
-        state = read_json(Path(entry["job"]) / "colab.json", {})
-        if state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):
-            # A runtime launched by an older trainer cannot interpret the new
-            # epoch-boundary command. It must first be paused normally.
+    active = entry["state"] in ACTIVE_STATES
+    trained = _has_training_state(job, spec)
+    options = list(DEVICES)
+    if old == "colab_auto":
+        state = read_json(job / "colab.json", {})
+        if active and state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):
             return []
-    return [device for device in DEVICES if device != entry.get("device", "auto")]
+        if not active and state.get("endpoint") and not state.get("released"):
+            return []
+        # Completed/failed remote jobs can only migrate if a durable archive
+        # actually exists. Never treat a completed exported model as a checkpoint.
+        if trained and not spec.get("transfer_local_state") and not (job / "remote" / "colab-checkpoint.zip").is_file():
+            return []
+    elif old == "kaggle":
+        state = read_json(job / "remote.json", {})
+        # Kaggle's submitted script API provides no cooperative command
+        # channel. Do not cancel a running version or relabel its worker.
+        if state.get("kernel_requested") or state.get("submitted"):
+            return []
+    elif old == "colab":
+        # Manual notebooks run outside this app. An unlaunched local package
+        # is safe to change; an awaiting result may still be running.
+        if active or entry["state"] == "awaiting_colab" or trained:
+            return []
+    if old == "fast_cpu" and (trained or active):
+        return []
+    if trained or active:
+        options.remove("fast_cpu")
+    if spec["preferences"].get("mode") == "active_learning":
+        options = [d for d in options if d not in ("fast_cpu", "colab_auto", "kaggle")]
+    return [d for d in options if d != old]
 
 
 def validate_switch(entry, device):
     if device not in switch_options(entry):
-        raise ValueError("This job cannot switch to that device. Fast CPU and uncontrolled remote runs cannot migrate checkpoints.")
+        raise ValueError("This device switch cannot safely preserve the current training. "
+                         "Native checkpoint conversion and cooperative pause of submitted Kaggle/manual Colab runs are not supported yet.")
     spec = read_json(Path(entry["job"]) / "spec.json", {})
     from .evaluation import PROTOCOL
     if not spec.get("queue_snapshot") or spec.get("evaluation_protocol") != PROTOCOL:
-        raise ValueError("Only current frozen PyTorch training instances can change device.")
-    if spec["preferences"].get("mode") == "active_learning" and device == "colab_auto":
-        raise ValueError("Colab supports Normal capture planning only.")
+        raise ValueError("Only current frozen training instances can change device.")
 
 
-def change_device(store, identifier, device, *, resume=False, colab_accelerator=None):
+def change_device(store, identifier, device, *, resume=False, colab_accelerator=None,
+                  kaggle_username=None):
     entry = store.get(identifier)
-    # A pending switch is consumed only after the old worker has exited.
     validate_switch({**entry, "switch_device": None} if entry else None, device)
-    if entry["state"] in ("starting", "running", "scoring", "pausing", "stopping"):
+    if entry["state"] in ACTIVE_STATES:
         raise ValueError("The previous worker has not exited.")
     job = Path(entry["job"])
     from filelock import FileLock
@@ -55,48 +92,89 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
     with FileLock(str(Path(spec["project"]) / "training" / "worker.lock"), timeout=0):
         require_resolved(job / "spec.json")
         require_resolved(job / "progress.json")
-        progress = training.job_progress(job)
+        progress = training.job_progress(job, worker_lock_held=True)
         workspace = Workspace(Path(spec["project"]))
         if workspace.fingerprint() != spec["fingerprint"]:
             raise ValueError("The frozen training project does not match the saved job.")
+        if device == "fast_cpu":
+            from .fast_cpu_prepare import prepare_switch_template
+            prepare_switch_template(job, spec, workspace)
         if old == "colab_auto":
             state = read_json(job / "colab.json", {})
             if state.get("endpoint") and not state.get("released"):
                 raise ValueError("Release the previous Colab runtime before changing device.")
             checkpoint = job / "remote" / CHECKPOINT
             if spec.pop("transfer_local_state", False):
-                # The selected cloud device was never launched: the local
-                # checkpoint is still authoritative, not an earlier ZIP.
+                # The destination was selected but never launched.
                 pass
             elif checkpoint.is_file():
-                if entry["state"] != "paused" and not state.get("pause_downloaded") and state.get("endpoint"):
+                if entry["state"] not in ("paused", "completed") and not state.get("pause_downloaded") and state.get("endpoint"):
                     raise ValueError("Pause on Colab and download its current checkpoint before switching.")
                 spec["restore_colab_checkpoint"] = True
-            elif int(progress.get("completed_epoch") or 0) > 0 or progress.get("completed_members"):
-                raise ValueError("No downloaded Colab checkpoint is available. Resume on Colab or restore the checkpoint.")
-        elif device == "colab_auto":
-            if spec.get("restore_colab_checkpoint"):
-                # No local worker has consumed the downloaded checkpoint yet.
-                spec.pop("restore_colab_checkpoint", None)
-            else:
+            elif _has_training_state(job, spec):
+                raise ValueError("No downloaded Colab checkpoint is available.")
+        elif old == "kaggle":
+            # Safe only before the remote version has been submitted.
+            spec.pop("transfer_local_state", None)
+
+        if device in ("colab_auto", "kaggle"):
+            if not spec.get("restore_colab_checkpoint"):
                 spec["transfer_local_state"] = True
-            (job / "remote" / "paranam-input.zip").unlink(missing_ok=True)
+            # A new destination must not reuse a completed result or an old
+            # dataset whose embedded training settings differ.
+            remote = job / "remote"
+            remote.mkdir(exist_ok=True)
+            (remote / "paranam-input.zip").unlink(missing_ok=True)
+            if device == "colab_auto":
+                metadata = job / "colab.json"
+                previous = read_json(metadata, {})
+                if previous.get("endpoint") and not previous.get("released"):
+                    raise ValueError("Release the previous Colab runtime first.")
+                if metadata.is_file():
+                    atomic_write_json(job / "colab-previous.json", previous)
+                    atomic_write_json(metadata, {})
+                (remote / "paranam-result.zip").unlink(missing_ok=True)
+            else:
+                metadata = job / "remote.json"
+                previous = read_json(metadata, {})
+                if previous.get("submitted") or previous.get("kernel_requested"):
+                    raise ValueError("Previous Kaggle run still owns this instance.")
+                if previous:
+                    atomic_write_json(job / "remote-previous.json", previous)
+                    atomic_write_json(metadata, {})
         workspace.preferences["device"] = device
         if colab_accelerator is not None:
             workspace.preferences["colab_accelerator"] = colab_accelerator
             spec["preferences"]["colab_accelerator"] = colab_accelerator
+        if device == "kaggle" and kaggle_username:
+            import re
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", kaggle_username, re.I):
+                raise ValueError("Invalid Kaggle username")
+            instance = read_json(job / "instance.json")
+            instance["kaggle_username"] = kaggle_username
+            atomic_write_json(job / "instance.json", instance)
+            workspace.preferences["kaggle_username"] = kaggle_username
+            spec["preferences"]["kaggle_username"] = kaggle_username
         workspace.save()
         spec["preferences"]["device"] = device
-        spec["learning"]["trainer"]["accelerator"] = "gpu" if device == "colab_auto" else device
+        spec["learning"]["trainer"]["accelerator"] = "gpu" if device in ("colab_auto", "kaggle") else device
+        # Fast CPU ignores cuDNN; preserve the saved user option when leaving it.
+        options = spec["preferences"].get("advanced_training", {})
+        spec["learning"]["trainer"]["benchmark"] = (
+            device != "fast_cpu" and options.get("cudnn_benchmark", True)
+            and not options.get("deterministic_training", False))
         atomic_write_json(job / "spec.json", spec)
         atomic_write_json(job / "command.json", {})
-        state = "queued" if resume or entry["state"] == "queued" else "paused"
-        progress.update(status=state, message="Device changed; resume from the last complete epoch",
+        state = "queued" if resume and entry["state"] == "paused" else entry["state"]
+        progress.update(status=state, message="Training device changed",
                         device="", device_name="")
-        progress.pop("completed_at", None)
+        if state != "completed":
+            progress.pop("completed_at", None)
         atomic_write_json(job / "progress.json", progress)
         return store.update(identifier, device=device, state=state, pid=None, pid_started=None,
-                            local_slot=None, switch_device=None, switch_colab_accelerator=None, error=None)
+                            local_slot=None, switch_device=None, switch_colab_accelerator=None,
+                            switch_kaggle_username=None, error=None)
+
 
 
 def _paths(job, spec):

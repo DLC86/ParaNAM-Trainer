@@ -988,11 +988,12 @@ class TrainingQueue:
         except Timeout as error:
             raise ValueError("Wait for the training worker to stop.") from error
 
-    def switch_device(self, identifier, device, *, resume=False, colab_accelerator=None):
+    def switch_device(self, identifier, device, *, resume=False, colab_accelerator=None,
+                      kaggle_username=None):
         """Change only the device of a stopped/queued frozen PyTorch instance."""
         from .device_transfer import change_device
         return change_device(self, identifier, device, resume=resume,
-                             colab_accelerator=colab_accelerator)
+                             colab_accelerator=colab_accelerator, kaggle_username=kaggle_username)
 
     def prepare_resume(self, identifier, batch_size=None, device=None):
         entry = self.get(identifier)
@@ -1003,6 +1004,8 @@ class TrainingQueue:
         job = Path(entry["job"])
         spec_pending = read_json(job / "spec.json", {})
         if spec_pending.get("restore_colab_checkpoint"):
+            if entry["state"] == "completed" and int(spec_pending["preferences"]["epochs"]) <= int(training.job_progress(job).get("completed_epoch") or 0):
+                raise ValueError("Increase total epochs before resuming a completed run.")
             # The cloud checkpoint is imported by the isolated training worker.
             # Do not accidentally resume an older local copy of this instance.
             atomic_write_json(job / "command.json", {})

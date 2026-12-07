@@ -453,3 +453,5 @@ For parametric capture, Fixed anchor + rotating chunks preserves the first 10 se
 ### Training queue device switching
 
 Right-click a single PyTorch job and choose **Switch training device** to select Automatic, CPU, GPU or automatic Colab. A running job finishes its current epoch and writes a durable checkpoint before switching. A paused job stays paused until resumed. Fast CPU uses a different checkpoint format; running Kaggle and manual Colab jobs cannot be migrated. Static batches can be expanded to inspect individual trainings; Created and Completed are the final queue columns.
+
+Device switching also supports Fast CPU before the first training step and Kaggle before submission (including sending an existing PyTorch checkpoint to Kaggle). Compatible completed jobs retain their completion status and timestamp. Native-to-PyTorch checkpoint conversion and cooperative pause of an already submitted Kaggle version are not supported; no training state is discarded to force a switch.

@@ -153,6 +153,11 @@ def prepare(job, *, flat_source=False):
     spec = _read(job / "spec.json")
     if spec["preferences"].get("mode") == "active_learning":
         raise ValueError("Remote training supports Normal capture planning")
+    # The source package always refers to its own portable workspace.
+    # A validated checkpoint is overlaid separately, never used to overwrite
+    # the frozen spec or captured audio.
+    transfer = bool(spec.pop("transfer_local_state", False))
+    restore = bool(spec.pop("restore_colab_checkpoint", False))
     project = Path(spec["project"]).resolve()
     instance = _read(job / "instance.json")
     remote = job / "remote"
@@ -205,6 +210,17 @@ def prepare(job, *, flat_source=False):
                             shutil.copyfileobj(reader, writer, length=1024**2)
             else:
                 archive.write(source, "source.zip")
+        if flat_source and (transfer or restore):
+            from .colab_backend import CHECKPOINT, _resume_bundle
+            from .device_transfer import write_local_checkpoint
+            checkpoint = remote / CHECKPOINT
+            if transfer:
+                write_local_checkpoint(job, _read(job / "spec.json"), checkpoint)
+            if checkpoint.is_file():
+                merged = _resume_bundle(folder / INPUT, checkpoint, folder / "resume-input.zip", instance["id"])
+                os.replace(merged, folder / INPUT)
+            elif restore:
+                raise ValueError("No validated checkpoint is available for Kaggle.")
         os.replace(folder / INPUT, destination)
     return destination
 
@@ -640,11 +656,13 @@ def _kaggle_stop_before_submit(job, state):
     if state.get("submitted") or state.get("kernel_requested"):
         return False
     try:
-        requested = _read(job / "command.json").get("action") == "stop"
+        action = _read(job / "command.json").get("action")
+        requested = action in ("stop", "switch_device")
     except (OSError, ValueError):
         requested = False
     if requested:
-        _progress(job, status="stopped", message="Kaggle cancelled before notebook submission; private captures retained")
+        _progress(job, status="paused" if action == "switch_device" else "stopped",
+                  message="Kaggle stopped before notebook submission; private captures retained")
     return requested
 
 

@@ -68,3 +68,5 @@ This release is prepared as a draft for review.
 - Static batches expand into individual model rows with epoch, ESR, status and completion information. Created and Completed are the last two columns; incomplete jobs show a dash.
 
 - Enable cuDNN Benchmark by default for static and parametric Default presets and every Submodel architecture recipe (HyperA2, FiLMA2 Linear and FiLMA2 Neural). Deterministic training still forces Benchmark off; existing saved settings are preserved.
+
+Device switching also supports Fast CPU before the first training step and Kaggle before submission (including sending an existing PyTorch checkpoint to Kaggle). Compatible completed jobs retain their completion status and timestamp. Native-to-PyTorch checkpoint conversion and cooperative pause of an already submitted Kaggle version are not supported; no training state is discarded to force a switch.

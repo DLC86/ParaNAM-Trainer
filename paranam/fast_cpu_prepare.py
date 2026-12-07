@@ -45,3 +45,37 @@ def build_template(model, metadata, sample_rate, seed=938):
                 for size in net.sizes:
                     shapes.append([list(v.shape) for v in net.branch(size)._hypernet.parameters()])
         return dict(model=payload, shapes=shapes, layout=layout)
+
+
+def prepare_switch_template(job, spec, workspace):
+    """Prepare native state for a job which has not performed any optimizer step."""
+    from .fast_cpu_model import available
+    from nam.capture.project import atomic_write_json
+    from nam.capture.export import apply_model_display_indices
+    if not available():
+        raise ValueError("The Fast CPU native engine is unavailable on this computer")
+    options = spec["preferences"]["advanced_training"]
+    if spec["model"]["loss"].get("mrstft_weight") and options["ny"] <= 1024:
+        raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
+    if spec["preferences"].get("mode") == "active_learning":
+        raise ValueError("Fast CPU requires Normal capture planning")
+    metadata = dict(workspace.project.user_metadata)
+    for key in ("input_level_dbu", "output_level_dbu"):
+        value = getattr(workspace.project, key, None)
+        if value is not None:
+            metadata.setdefault(key, value)
+    template = build_template(spec["model"], metadata, workspace.project.sample_rate,
+                              seed=spec["learning"].get("seed", 938))
+    template["native_recipe_version"] = 2
+    if spec.get("static_captures") is not None:
+        template["capture_paths"] = {
+            c["id"]: [e.y_path for e in workspace.project.entries if e.capture_id == c["id"]]
+            for c in workspace.static_model_captures()
+        }
+        spec["learning"]["snr_weighted_loss_normalization"] = False
+        spec["learning"]["rms_loss_normalization"] = False
+    else:
+        template["parametric_recipe_version"] = 1
+        apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
+                                    output_gain=spec["model"].get("output_gain"))
+    atomic_write_json(job / "fast-cpu-template.json", template)
