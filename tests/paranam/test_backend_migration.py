@@ -21,16 +21,20 @@ from tests.paranam.test_queue import small_ready
     ("HyperA2", "tolerance"),
     ("FiLMA2 Linear", "validation"),
     ("FiLMA2 Neural", "validation"),
+    ("Static", "validation"),
 ])
 def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, method):
     from nam.train.parametric import _ParametricLightningModule
+    from nam.train.lightning_module import PackedLightningModule
     from paranam import fast_cpu_model
     from paranam.native_transfer import _history
 
-    small_ready(workspace)
+    static = recipe == "Static"
+    small_ready(workspace, "static" if static else "parametric")
     workspace.preferences["epochs"] = 3
-    workspace.preferences["advanced_parametric"].update(
-        hypernetwork_recipe=recipe, checkpoint_method=method)
+    if not static:
+        workspace.preferences["advanced_parametric"].update(
+            hypernetwork_recipe=recipe, checkpoint_method=method)
     workspace.save()
     controller = QueueController(tmp_path / "queue")
     entry = controller.store.add(workspace)
@@ -42,13 +46,15 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
     for split in ("train", "train_evaluation", "validation"):
         for item in spec["data"][split]:
             item.update(start_seconds=0, stop_seconds=None,
-                        x_path=frozen.project.train_input,
-                        y_path=frozen.project.entries[0].y_path)
+                        x_path=frozen.project.train_input)
+            if not static:
+                item["y_path"] = frozen.project.entries[0].y_path
     config = spec["model"]["net"]["config"]
     if "hypernet" in config:
         config["hypernet"]["hidden_sizes"] = [4]
     atomic_write_json(job / "spec.json", spec)
-    original = _ParametricLightningModule.training_step
+    module_cls = PackedLightningModule if static else _ParametricLightningModule
+    original = module_cls.training_step
     requested = []
 
     def step(module, batch, batch_idx):
@@ -58,7 +64,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
             training.command(job, "switch_device")
         return output
 
-    monkeypatch.setattr(_ParametricLightningModule, "training_step", step)
+    monkeypatch.setattr(module_cls, "training_step", step)
     monkeypatch.chdir(frozen.directory)
     training.run_job(job)
     assert training.job_progress(job)["status"] == "paused"
@@ -74,7 +80,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
         assert int(native["schedule_step"]) == before["global_step"]
         assert json.loads(str(native["history"])) == _history(before)
         assert json.loads(str(native["frontier"]))["full"]
-    assert (job / "member-0" / "model_parametric.pnam").is_file()
+    assert (job / "member-0" / ("model.nam" if static else "model_parametric.pnam")).is_file()
     controller.store.switch_device(entry["id"], "cpu")
     after = torch.load(checkpoint, weights_only=True, map_location="cpu")
     assert after["global_step"] == before["global_step"]
@@ -88,6 +94,16 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
     for key, moments in old_adam.items():
         for name in ("step", "exp_avg", "exp_avg_sq"):
             assert torch.equal(torch.as_tensor(moments[name]), torch.as_tensor(new_adam[key][name]))
+    # Installer CI builds the native library. In that environment exercise
+    # a real native epoch and then another real Lightning epoch as well.
+    if fast_cpu_model.library_path().is_file() and recipe == "HyperA2" and method == "validation":
+        from paranam.fast_cpu_training import run
+        controller.store.switch_device(entry["id"], "fast_cpu")
+        training.command(job, "switch_device")
+        run(job)
+        assert training.job_progress(job)["status"] == "paused"
+        assert read_json(job / "resume-0.json")["completed_epoch"] == 2
+        controller.store.switch_device(entry["id"], "cpu")
     training.run_job(job)
     assert training.job_progress(job)["status"] == "completed"
     assert read_json(job / "resume-0.json")["completed_epoch"] == 3
