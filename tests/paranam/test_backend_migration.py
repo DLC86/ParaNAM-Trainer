@@ -1,0 +1,181 @@
+"""Exercise the actual epoch migration, not merely tensor layout conversion."""
+from pathlib import Path
+import json
+import zipfile
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from nam.capture.project import atomic_write_json
+from paranam import training, kaggle_interactive as kaggle
+from paranam.colab_backend import _checkpoint_code, _checkpoint_entries
+from paranam.queue_controller import QueueController
+from paranam.workspace import Workspace, read_json
+from tests.paranam.test_queue import small_ready
+
+
+@pytest.mark.parametrize("recipe,method", [
+    ("HyperA2", "validation"),
+    ("HyperA2", "tolerance"),
+    ("FiLMA2 Linear", "validation"),
+    ("FiLMA2 Neural", "validation"),
+])
+def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, method):
+    from nam.train.parametric import _ParametricLightningModule
+    from paranam import fast_cpu_model
+    from paranam.native_transfer import _history
+
+    small_ready(workspace)
+    workspace.preferences["epochs"] = 3
+    workspace.preferences["advanced_parametric"].update(
+        hypernetwork_recipe=recipe, checkpoint_method=method)
+    workspace.save()
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    job = Path(entry["job"])
+    spec = read_json(job / "spec.json")
+    spec["learning"]["trainer"].update(limit_train_batches=2, limit_val_batches=1)
+    spec["data"]["common"]["require_input_pre_silence"] = None
+    frozen = Workspace(Path(spec["project"]))
+    for split in ("train", "train_evaluation", "validation"):
+        for item in spec["data"][split]:
+            item.update(start_seconds=0, stop_seconds=None,
+                        x_path=frozen.project.train_input,
+                        y_path=frozen.project.entries[0].y_path)
+    config = spec["model"]["net"]["config"]
+    if "hypernet" in config:
+        config["hypernet"]["hidden_sizes"] = [4]
+    atomic_write_json(job / "spec.json", spec)
+    original = _ParametricLightningModule.training_step
+    requested = []
+
+    def step(module, batch, batch_idx):
+        output = original(module, batch, batch_idx)
+        if not requested:
+            requested.append(True)
+            training.command(job, "switch_device")
+        return output
+
+    monkeypatch.setattr(_ParametricLightningModule, "training_step", step)
+    monkeypatch.chdir(frozen.directory)
+    training.run_job(job)
+    assert training.job_progress(job)["status"] == "paused"
+    assert read_json(job / "resume-0.json")["completed_epoch"] == 1
+    checkpoint = job / "resume-0.ckpt"
+    before = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    # Conversion itself is platform-independent; do not require a compiled engine.
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    controller.store.update(entry["id"], state="paused")
+    controller.store.switch_device(entry["id"], "fast_cpu")
+    with np.load(checkpoint, allow_pickle=False) as native:
+        assert int(native["epoch"]) == 1
+        assert int(native["schedule_step"]) == before["global_step"]
+        assert json.loads(str(native["history"])) == _history(before)
+        assert json.loads(str(native["frontier"]))["full"]
+    assert (job / "member-0" / "model_parametric.pnam").is_file()
+    controller.store.switch_device(entry["id"], "cpu")
+    after = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    assert after["global_step"] == before["global_step"]
+    assert _history(after) == _history(before)
+    assert after["state_dict"].keys() == before["state_dict"].keys()
+    for key in before["state_dict"]:
+        assert torch.equal(before["state_dict"][key], after["state_dict"][key]), key
+    old_adam = before["optimizer_states"][0]["state"]
+    new_adam = after["optimizer_states"][0]["state"]
+    assert old_adam.keys() == new_adam.keys()
+    for key, moments in old_adam.items():
+        for name in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(torch.as_tensor(moments[name]), torch.as_tensor(new_adam[key][name]))
+    training.run_job(job)
+    assert training.job_progress(job)["status"] == "completed"
+    assert read_json(job / "resume-0.json")["completed_epoch"] == 3
+
+
+def test_checkpoint_code_preserves_kaggle_root(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    identifier = "a" * 32
+    (work / "instance-id.txt").write_text(identifier)
+    (work / "resume-0.ckpt").write_bytes(b"checkpoint")
+    atomic_write_json(work / "progress.json", {"status": "paused", "completed_epoch": 2})
+    exec(_checkpoint_code(str(tmp_path)), {})
+    with zipfile.ZipFile(tmp_path / "colab-checkpoint.zip") as archive:
+        assert "transfer-paths.json" in _checkpoint_entries(archive, identifier)
+        assert json.loads(archive.read("transfer-paths.json")) == {
+            "job": str(work), "models": str(work / "models")}
+
+
+def test_session_response_does_not_accept_foreign_proxy():
+    operation = SimpleNamespace(response={
+        "kernelSessionId": 123,
+        "jupyterUrl": "https://abc.jupyter-proxy.kaggle.net/session",
+        "tokenizedJupyterUrl": "https://evil.invalid/?token=do-not-use",
+    }, metadata={})
+    assert kaggle._operation_details(operation) == (
+        123, [("https://abc.jupyter-proxy.kaggle.net/session", "")])
+
+
+def test_reconnected_kaggle_switch_downloads_before_release(tmp_path, monkeypatch):
+    identifier = "a" * 32
+    job = tmp_path / "job"
+    local = job / "remote"
+    local.mkdir(parents=True)
+    atomic_write_json(job / "instance.json", {"id": identifier})
+    atomic_write_json(job / "command.json", {"action": "switch_device"})
+    state = {"interactive": True, "notebook_saved": True,
+             "session_requested": True, "session_id": 123,
+             "contents_prefix": "test", "launched": True}
+    events = []
+
+    class Connection:
+        def json(self, name):
+            if name.endswith("launched.json"):
+                return {"pid": 42}
+            if name.endswith("progress.json"):
+                return {"status": "paused" if "switch" in events else "running",
+                        "completed_epoch": 2}
+            if name.endswith("exit.json"):
+                return {"code": 0} if "switch" in events else None
+        def get(self, *args, **kwargs):
+            return None
+        def execute(self, code):
+            compile(code, "<remote>", "exec")
+            events.append("switch" if "switch_device" in code else "package")
+        def close(self):
+            events.append("close")
+
+    def download(connection, prefix, directory, source, target):
+        events.append("download")
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.writestr("instance-id.txt", identifier)
+            archive.writestr("progress.json", json.dumps({"status": "paused", "completed_epoch": 2}))
+            archive.writestr("resume-0.ckpt", b"checkpoint")
+
+    def release(job, state, identifier):
+        assert (local / "paranam-checkpoint.zip").is_file()
+        assert state["checkpoint_downloaded"]
+        events.append("release")
+        state["released"] = True
+
+    monkeypatch.setattr(kaggle, "_create_session", lambda *args: None)
+    monkeypatch.setattr(kaggle, "_connect", lambda *args: Connection())
+    monkeypatch.setattr(kaggle, "_download", download)
+    monkeypatch.setattr(kaggle, "_release", release)
+    monkeypatch.setattr(kaggle.time, "sleep", lambda _: None)
+    monkeypatch.setattr(kaggle.remote, "report_remote_metrics", lambda *args: None)
+    monkeypatch.setattr(kaggle.remote, "_progress", lambda *args, **kwargs: None)
+    kaggle.run(job, state)
+    assert events == ["switch", "package", "download", "release", "close"]
+    assert state["boundary_status"] == "paused"
+
+
+def test_interactive_runner_source_compiles():
+    import ast
+    code = kaggle._launch("/kaggle/working/job", "a" * 32, 3)
+    compile(code, "<launch>", "exec")
+    runner = next(node.value for node in ast.walk(ast.parse(code))
+                  if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                  and "run_paranam(bundles[0]" in node.value)
+    compile(runner, "<runner>", "exec")
