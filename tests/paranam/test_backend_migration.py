@@ -195,3 +195,45 @@ def test_interactive_runner_source_compiles():
                   if isinstance(node, ast.Constant) and isinstance(node.value, str)
                   and "run_paranam(bundles[0]" in node.value)
     compile(runner, "<runner>", "exec")
+
+
+def test_kaggle_kernel_client_matches_pinned_dependency(monkeypatch):
+    # Exercise the actual pinned API contract, including the public .id
+    # property, rather than a mock exposing the newer 1.x class name.
+    import jupyter_kernel_client
+    from paranam.cloud_accounts import verify_cloud_clients
+    verify_cloud_clients()
+    monkeypatch.delenv("PARANAM_KAGGLE_CLI", raising=False)
+    monkeypatch.delenv("PARANAM_KAGGLE_BATCH", raising=False)
+    assert kaggle.supported()
+    events = []
+
+    class FakeKernel:
+        def __init__(self, *, server_url, token, kernel_id, log):
+            assert server_url == "https://abc.jupyter-proxy.kaggle.net/session"
+            assert token == "test-token"
+            assert kernel_id == "old-id"
+            self.id = "old-id"
+            self._own_kernel = True
+
+        def start(self, *, timeout):
+            events.append("start")
+
+        def execute(self, code, *, timeout, stop_on_error):
+            assert code == "x = 1"
+            events.append("execute")
+            return {"status": "ok"}
+
+        def stop(self, *, shutdown_kernel):
+            assert shutdown_kernel is False
+            events.append("detach")
+
+    monkeypatch.setattr(jupyter_kernel_client, "KernelClient", FakeKernel)
+    connection = kaggle.Jupyter("https://abc.jupyter-proxy.kaggle.net/session", "test-token")
+    try:
+        assert connection.start("old-id") == "old-id"
+        assert not connection.kernel._own_kernel
+        connection.execute("x = 1")
+    finally:
+        connection.close()
+    assert events == ["start", "execute", "detach"]

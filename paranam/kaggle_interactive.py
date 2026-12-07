@@ -28,8 +28,8 @@ def supported():
         return False
     try:
         from kagglesdk.kernels.types.kernels_api_service import ApiCreateKernelSessionRequest
-        from jupyter_kernel_client import JupyterKernelClient
-        return ApiCreateKernelSessionRequest is not None and JupyterKernelClient is not None
+        from jupyter_kernel_client import KernelClient
+        return ApiCreateKernelSessionRequest is not None and KernelClient is not None
     except ImportError:
         return False
 
@@ -258,14 +258,17 @@ class Jupyter:
             raise KaggleSessionError("Kaggle Jupyter upload failed")
 
     def start(self, kernel_id=None):
-        from jupyter_kernel_client import JupyterKernelClient
+        from jupyter_kernel_client import KernelClient
         logger = logging.Logger("paranam.kaggle.jupyter", level=logging.CRITICAL + 1)
         try:
-            self.kernel = JupyterKernelClient(server_url=self.base, token=self.token,
+            self.kernel = KernelClient(server_url=self.base, token=self.token,
                                               kernel_id=kernel_id, log=logger)
             self.kernel.start(timeout=90)
             self.kernel._own_kernel = False
-            return self.kernel.kernel_id
+            identifier = self.kernel.id
+            if not isinstance(identifier, str) or not identifier:
+                raise KaggleSessionError("Kaggle Jupyter returned no kernel ID")
+            return identifier
         except Exception:
             raise KaggleSessionError("Kaggle Jupyter kernel could not be connected") from None
 
