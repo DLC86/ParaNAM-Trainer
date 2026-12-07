@@ -206,6 +206,7 @@ jobs:
           tests/paranam/test_fast_cpu.py tests/paranam/test_fast_cpu_build.py tests/paranam/test_deterministic_training.py
           tests/paranam/test_training_controls.py::test_fast_cpu_advanced_options_visibility_persistence_and_reset
           tests/paranam/test_remote_training.py tests/paranam/test_colab_backend.py
+          tests/paranam/test_backend_migration.py tests/paranam/test_native_scheduler.py tests/paranam/test_native_checkpoint_layout.py
           tests/paranam/test_rate_controls.py::test_decay_speed_changes_effective_gamma_but_keeps_both_clocks
       - name: Upload installer
         uses: actions/upload-artifact@v4
