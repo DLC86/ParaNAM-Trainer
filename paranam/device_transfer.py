@@ -45,14 +45,16 @@ def switch_options(entry):
             return []
         # Completed/failed remote jobs can only migrate if a durable archive
         # actually exists. Never treat a completed exported model as a checkpoint.
-        if trained and not spec.get("transfer_local_state") and not (job / "remote" / "colab-checkpoint.zip").is_file():
+        if not active and trained and not spec.get("transfer_local_state") and not (job / "remote" / "colab-checkpoint.zip").is_file():
             return []
     elif old == "kaggle":
         state = read_json(job / "remote.json", {})
         # Kaggle's submitted script API provides no cooperative command
         # channel. Do not cancel a running version or relabel its worker.
         if state.get("kernel_requested") or state.get("submitted"):
-            return []
+            if active or not state.get("completed_checkpoint_downloaded") or not (job / "remote" / "paranam-checkpoint.zip").is_file():
+                return []
+            trained = True
     elif old == "colab":
         # Manual notebooks run outside this app. An unlaunched local package
         # is safe to change; an awaiting result may still be running.
@@ -114,7 +116,25 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             elif _has_training_state(job, spec):
                 raise ValueError("No downloaded Colab checkpoint is available.")
         elif old == "kaggle":
-            # Safe only before the remote version has been submitted.
+            state = read_json(job / "remote.json", {})
+            if state.get("submitted") or state.get("kernel_requested"):
+                # Only a checkpoint downloaded from the confirmed completed
+                # notebook version is eligible for reuse.
+                from .remote_training import KAGGLE_CHECKPOINT
+                from .colab_backend import _checkpoint_entries
+                source = job / "remote" / KAGGLE_CHECKPOINT
+                if not state.get("completed_checkpoint_downloaded") or not source.is_file():
+                    raise ValueError("The submitted Kaggle job has no portable checkpoint.")
+                with zipfile.ZipFile(source) as archive:
+                    _checkpoint_entries(archive, read_json(job / "instance.json")["id"])
+                target = job / "remote" / CHECKPOINT
+                temporary = target.with_suffix(".kaggle-transfer.tmp")
+                try:
+                    shutil.copyfile(source, temporary)
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                spec["restore_colab_checkpoint"] = True
             spec.pop("transfer_local_state", None)
 
         if device in ("colab_auto", "kaggle"):
@@ -137,11 +157,15 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             else:
                 metadata = job / "remote.json"
                 previous = read_json(metadata, {})
-                if previous.get("submitted") or previous.get("kernel_requested"):
+                if (previous.get("submitted") or previous.get("kernel_requested")) and not previous.get("completed_checkpoint_downloaded"):
                     raise ValueError("Previous Kaggle run still owns this instance.")
                 if previous:
                     atomic_write_json(job / "remote-previous.json", previous)
                     atomic_write_json(metadata, {})
+                # Never attach a different checkpoint/spec to an old dataset
+                # or silently reconnect to its previous completed version.
+                import uuid
+                spec["kaggle_transfer_generation"] = uuid.uuid4().hex[:8]
         workspace.preferences["device"] = device
         if colab_accelerator is not None:
             workspace.preferences["colab_accelerator"] = colab_accelerator
@@ -251,8 +275,12 @@ def write_local_checkpoint(job, spec, target):
     temp = target.with_suffix(".local-transfer.tmp")
     try:
         with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("instance-id.txt", read_json(job / "instance.json")["id"])
-            archive.writestr("progress.json", json.dumps({**progress, "status": "paused"}))
+            instance = job / "instance.json"
+            identifier = (read_json(instance)["id"] if instance.is_file() else
+                          (job / "instance-id.txt").read_text(encoding="utf-8").strip())
+            archive.writestr("instance-id.txt", identifier)
+            archive.writestr("progress.json", json.dumps({**progress, "status": "paused",
+                                                           "source_status": progress.get("status")}))
             archive.writestr("transfer-paths.json", json.dumps(_paths(job, spec)))
             for path in checkpoints + sorted(job.glob("resume-*.json")):
                 archive.write(path, path.name)

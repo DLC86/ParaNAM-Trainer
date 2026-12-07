@@ -248,12 +248,16 @@ import json, zipfile
 root = Path({directory!r})
 work = root / "work"
 progress = json.loads((work / "progress.json").read_text())
-assert progress["status"] == "paused"
+assert progress["status"] in ("paused", "completed")
 assert list(work.glob("resume-*.ckpt")), "No durable checkpoint was saved"
+source_status = progress["status"]
+progress["status"] = "paused"
+progress["source_status"] = source_status
 target = root / {CHECKPOINT!r}
 temporary = target.with_suffix(".tmp")
 with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as z:
-    paths = [work / "instance-id.txt", work / "progress.json"]
+    z.writestr("progress.json", json.dumps(progress))
+    paths = [work / "instance-id.txt"]
     paths += list(work.glob("resume-*.ckpt")) + list(work.glob("resume-*.json"))
     for folder in list(work.glob("member-*")) + [work / "models"]:
         if folder.is_dir():
@@ -499,6 +503,23 @@ def run_colab(job):
                 partial = result.with_suffix(".partial")
                 contents.download(prefix + "/work/" + RESULT, str(partial))
                 partial.replace(result)
+                if state.get("supports_device_switch") and progress and progress.get("status") == "completed":
+                    _progress(job, status="running", message="Downloading final Colab checkpoint")
+                    runtime = ColabRuntime(connection.url, connection.token)
+                    try:
+                        _download_checkpoint(runtime, contents, prefix, directory, remote, identifier)
+                        state["completed_checkpoint_downloaded"] = True
+                    except Exception:
+                        # Keep the exported models usable, but never let a
+                        # stale earlier pause archive represent the final run.
+                        (remote / CHECKPOINT).unlink(missing_ok=True)
+                        state["completed_checkpoint_downloaded"] = False
+                        if _pause_requested(job):
+                            raise
+                        _progress(job, status="running", message="Final Colab checkpoint unavailable; downloading models only")
+                    finally:
+                        runtime.stop(shutdown_kernel=False)
+                        runtime = None
                 state["result_downloaded"] = True
                 _write(metadata, state)
                 release()

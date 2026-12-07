@@ -1,5 +1,6 @@
 """Entrypoint for the private Kaggle notebook and the interactive Colab notebook."""
 import json
+import os
 from pathlib import Path
 import sys
 from threading import Event, Thread
@@ -58,6 +59,10 @@ def main(job):
         return
     if progress["status"] != "completed":
         raise RuntimeError(progress.get("message", "The remote training did not complete"))
+    if os.environ.get("PARANAM_KAGGLE_PORTABLE_CHECKPOINT") == "1":
+        from .device_transfer import write_local_checkpoint
+        from .remote_training import KAGGLE_CHECKPOINT
+        write_local_checkpoint(job, spec, job / KAGGLE_CHECKPOINT)
     files = progress.get("exports") or [progress["export"]]
     with zipfile.ZipFile(job / RESULT, "w", zipfile.ZIP_DEFLATED) as archive:
         names = []

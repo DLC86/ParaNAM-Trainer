@@ -1015,7 +1015,10 @@ class TrainingQueue:
             return self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
         if entry.get("device") in ("kaggle", "colab", "colab_auto"):
             if entry["state"] == "completed":
-                raise ValueError("Use Retrain to start another remote run.")
+                if not spec_pending.get("transfer_local_state"):
+                    raise ValueError("Switch to a different device with a portable checkpoint, or use Retrain.")
+                if int(spec_pending["preferences"]["epochs"]) <= int(training.job_progress(job).get("completed_epoch") or 0):
+                    raise ValueError("Increase total epochs before resuming a completed run.")
             from .recovery import require_resolved
 
             for path in (job / "spec.json", job / "progress.json"):

@@ -42,7 +42,9 @@ class QueueActions:
 
         state = entry["state"]
         if entry.get("device") in REMOTE_DEVICES and state == "completed":
-            return False
+            pending = self._cached_job_json(entry["job"], "spec.json")
+            if not (pending.get("transfer_local_state") or pending.get("restore_colab_checkpoint")):
+                return False
         if (
             state not in FINISHED - {"needs_captures"}
             or (multiple and state == "completed")
@@ -329,7 +331,10 @@ class QueueActions:
         # The live worker adopts new epoch targets at batch boundaries.
         # Keep the action available for running and starting jobs too.
         provider = entry.get("device")
-        change.setEnabled(provider not in REMOTE_DEVICES or entry["state"] == "queued")
+        spec = self._cached_job_json(entry["job"], "spec.json")
+        change.setEnabled(provider not in REMOTE_DEVICES or entry["state"] == "queued" or
+                          (entry["state"] == "completed" and
+                           (spec.get("transfer_local_state") or spec.get("restore_colab_checkpoint"))))
         switch = menu.addAction("Switch training device") if len(selected_ids) <= 1 else None
         if switch is not None:
             from .device_transfer import switch_options

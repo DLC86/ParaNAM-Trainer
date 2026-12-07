@@ -264,3 +264,29 @@ def test_kaggle_bundle_contains_local_checkpoint(workspace, tmp_path):
         spec = json.loads(bundle.read("spec.json"))
         assert not spec.get("transfer_local_state")
         assert not spec.get("restore_colab_checkpoint")
+
+
+def test_kaggle_completed_checkpoint_switches_back_to_cpu(workspace, tmp_path):
+    from paranam.remote_training import KAGGLE_CHECKPOINT
+    from paranam.device_transfer import switch_options
+    small_ready(workspace)
+    store = QueueController(tmp_path / "queue").store
+    entry = store.add(workspace)
+    job = Path(entry["job"])
+    store.switch_device(entry["id"], "kaggle", kaggle_username="test-user")
+    spec = read_json(job / "spec.json")
+    stamp = time.time() - 10
+    atomic_write_json(job / "progress.json", {"status": "completed", "member": 0,
+                      "epoch": 1, "completed_epoch": 1, "completed_at": stamp})
+    torch.save({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    atomic_write_json(job / "resume-0.json", {"completed_epoch": 1})
+    write_local_checkpoint(job, spec, job / "remote" / KAGGLE_CHECKPOINT)
+    atomic_write_json(job / "remote.json", {"submitted": True, "kernel_requested": True,
+                                           "completed_checkpoint_downloaded": True})
+    store.update(entry["id"], state="completed")
+    assert "cpu" in switch_options(store.get(entry["id"]))
+    store.switch_device(entry["id"], "cpu")
+    assert store.get(entry["id"])["state"] == "completed"
+    assert store.get(entry["id"])["completed_at"] == stamp
+    assert read_json(job / "spec.json")["restore_colab_checkpoint"]
+    assert (job / "remote" / "colab-checkpoint.zip").is_file()

@@ -16,6 +16,7 @@ import zipfile
 REMOTE_DEVICES = {"kaggle": "Kaggle", "colab": "Colab", "colab_auto": "Colab"}
 INPUT = "paranam-input.zip"
 RESULT = "paranam-result.zip"
+KAGGLE_CHECKPOINT = "paranam-checkpoint.zip"
 REMOTE_METADATA = "remote.json"
 COLAB_URL = "https://colab.research.google.com/#create=true"
 PROGRESS_LINE = "PARANAM_PROGRESS "
@@ -677,11 +678,13 @@ def run_kaggle(job):
         user = instance.get("kaggle_username") or kaggle_username()
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", user, re.I):
             raise ValueError("Enter your Kaggle username before adding the job")
-        title = "paranam-" + instance["id"][:16]
+        generation = _read(job / "spec.json").get("kaggle_transfer_generation", "")
+        suffix = "-" + generation if re.fullmatch(r"[a-f0-9]{8}", generation) else ""
+        title = "paranam-" + instance["id"][:16] + suffix
         reference = f"{user}/{title}"
+        kernel_title = "paranam-train-" + instance["id"][:24] + suffix
         state = dict(reference=reference, title=title,
-                     kernel_reference=f"{user}/paranam-train-{instance['id'][:24]}",
-                     kernel_title=f"paranam-train-{instance['id'][:24]}")
+                     kernel_reference=f"{user}/{kernel_title}", kernel_title=kernel_title)
         _write(state_path, state)
     dataset_reference = state["reference"]
     dataset_title = state["title"]
@@ -757,8 +760,11 @@ if not bundles:
 if len(bundles) != 1:
     raise RuntimeError("The private ParaNAM training package is missing")
 work = Path("/tmp/paranam-job")
+os.environ["PARANAM_KAGGLE_PORTABLE_CHECKPOINT"] = "1"
 run_paranam(bundles[0], work)
 shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
+if (work / {KAGGLE_CHECKPOINT!r}).is_file():
+    shutil.copyfile(work / {KAGGLE_CHECKPOINT!r}, Path("/kaggle/working") / {KAGGLE_CHECKPOINT!r})
 '''
                 (folder / "train.py").write_text(code, encoding="utf-8")
                 metadata = {
@@ -898,8 +904,23 @@ def monitor_kaggle(job, reference, remote_dir):
                     _progress(job, status="running", message="Downloading Kaggle models")
                     with TemporaryDirectory(dir=remote_dir) as folder:
                         _cli("kernels", "output", reference, "-p", folder,
-                             "--file-pattern", r"paranam-result\.zip$", timeout=1800)
+                             "--file-pattern", r"paranam-(?:result|checkpoint)\.zip$", timeout=1800)
                         import_result(job, Path(folder) / RESULT)
+                        checkpoint = Path(folder) / KAGGLE_CHECKPOINT
+                        if checkpoint.is_file():
+                            from .colab_backend import _checkpoint_entries
+                            try:
+                                with zipfile.ZipFile(checkpoint) as saved:
+                                    _checkpoint_entries(saved, _read(job / "instance.json")["id"])
+                                    if saved.testzip() is not None:
+                                        raise ValueError("Checkpoint ZIP checksum failed")
+                                os.replace(checkpoint, Path(remote_dir) / KAGGLE_CHECKPOINT)
+                                state_path = job / REMOTE_METADATA
+                                state = _read(state_path) if state_path.is_file() else {}
+                                state["completed_checkpoint_downloaded"] = True
+                                _write(state_path, state)
+                            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+                                _append_log(job, "\nPortable checkpoint unavailable: " + type(error).__name__ + "\n")
                     return
                 if status in ("error", "failed", "cancelled", "canceled", "cancel_acknowledged"):
                     if stream is not None:
