@@ -257,6 +257,7 @@ target = root / {CHECKPOINT!r}
 temporary = target.with_suffix(".tmp")
 with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("progress.json", json.dumps(progress))
+    z.writestr("transfer-paths.json", json.dumps({{"job": str(work), "models": str(work / "models")}}))
     paths = [work / "instance-id.txt"]
     paths += list(work.glob("resume-*.ckpt")) + list(work.glob("resume-*.json"))
     for folder in list(work.glob("member-*")) + [work / "models"]:

@@ -208,7 +208,7 @@ def _torch_candidates(job, spec, member, checkpoint, history, film):
 
 
 def _to_native(job, stage, spec, member, path, template):
-    from .fast_cpu_training import Model, save
+    from .fast_cpu_training import Model, save, _selected_payload
     checkpoint = _load(path)
     module = _from_torch(spec, checkpoint)
     optimizer, schedulers = _optimizers(module)
@@ -246,6 +246,11 @@ def _to_native(job, stage, spec, member, path, template):
         historical = _from_torch(spec, _load(candidate))
         save(candidate_dir / f"epoch-{number:06d}.json",
              _candidate_payload(spec, member, member_template, historical.net, _row(history, number), scale))
+    if frontier["full"]:
+        method, alpha = _method(spec)
+        best_name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
+        save(candidate_dir.parent / best_name,
+             _selected_payload(candidate_dir, frontier, method, alpha, native.film))
     # Preserve the fixed template per member. The raw weights are redundant,
     # but guarantee exact anchors, head scales and layout after a switch.
     save(stage / f"member-{member}" / "native-template.json", member_template)
@@ -428,7 +433,10 @@ def convert_job(job, spec, *, native):
     """
     job = Path(job)
     paths = sorted(job.glob("resume-*.ckpt"))
-    pending = [p for p in paths if _native_file(p) != native]
+    try:
+        pending = [p for p in paths if _native_file(p) != native]
+    except (OSError, zipfile.BadZipFile) as error:
+        raise ValueError("Cannot migrate a corrupt checkpoint") from error
     if not pending:
         return
     if spec["preferences"]["advanced_training"].get("a2_flavor", "packed") != "packed":

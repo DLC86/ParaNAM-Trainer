@@ -306,6 +306,8 @@ def _connect(job, state, identifier):
 
 
 def _ensure_notebook(job, state):
+    if state.get("notebook_saved"):
+        return True
     metadata = job / remote.REMOTE_METADATA
     if not state.get("dataset_requested"):
         remote._progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
@@ -320,8 +322,6 @@ def _ensure_notebook(job, state):
         if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
             raise KaggleSessionError("The private Kaggle dataset did not become ready.")
         time.sleep(8)
-    if state.get("notebook_saved"):
-        return True
     with tempfile.TemporaryDirectory(dir=job / "remote") as directory:
         folder = Path(directory)
         notebook = dict(nbformat=4, nbformat_minor=5, metadata={
@@ -495,7 +495,7 @@ def run(job, state):
         return
     if state.get("released"):
         for key in ("operation","session_id","session_requested","control_kernel","contents_prefix",
-                    "launched","checkpoint_downloaded","final_result_downloaded","boundary_status"):
+                    "launched","launch_requested","checkpoint_downloaded","completed_checkpoint_downloaded","final_result_downloaded","boundary_status"):
             state.pop(key, None)
         state["released"] = False
         remote._write(metadata, state)
@@ -505,13 +505,12 @@ def run(job, state):
             remote._progress(job, status="stopped" if _action(job) == "stop" else "paused",
                              message="Kaggle paused before session allocation")
             return
+        if not state.get("session_requested") and _action(job) in ("pause", "stop", "switch_device"):
+            remote._progress(job, status="stopped" if _action(job) == "stop" else "paused",
+                             message="Kaggle paused before session allocation")
+            return
         remote._progress(job, status="running", message="Allocating interactive Kaggle GPU")
         _create_session(job, state, identifier)
-        if _action(job) in ("pause","stop","switch_device") and not state.get("launched"):
-            _release(job, state, identifier)
-            remote._progress(job, status="stopped" if _action(job) == "stop" else "paused",
-                             message="Kaggle paused before training; GPU released")
-            return
         connection = _connect(job, state, identifier)
         directory = "/kaggle/working/paranam-" + identifier
         prefix = state.get("contents_prefix")
@@ -526,8 +525,13 @@ def run(job, state):
             state["contents_prefix"] = prefix
             remote._write(metadata, state)
         if not connection.json(prefix + "/launched.json"):
-            if state.get("launched"):
+            if state.get("launched") or state.get("launch_requested"):
                 raise KaggleSessionError("The running Kaggle session lost its launch marker; refusing to restart training.")
+            if _action(job) in ("pause", "stop", "switch_device"):
+                _release(job, state, identifier)
+                remote._progress(job, status="stopped" if _action(job) == "stop" else "paused",
+                                 message="Kaggle paused before training; GPU released")
+                return
             source = checkpoint if checkpoint.is_file() else local / "colab-checkpoint.zip"
             if source.is_file():
                 with zipfile.ZipFile(source) as archive:
@@ -540,6 +544,8 @@ def run(job, state):
                                      message="Kaggle paused before launch; GPU released")
                     return
             spec = remote._read(job / "spec.json")
+            state["launch_requested"] = True
+            remote._write(metadata, state)
             connection.execute(_launch(directory, identifier, int(spec["preferences"]["epochs"])))
         state["launched"] = True
         remote._write(metadata, state)
@@ -561,8 +567,7 @@ def run(job, state):
             ended = connection.json(prefix + "/exit.json")
             if ended is not None:
                 if ended.get("code") != 0 or not progress or progress.get("status") not in ("paused","completed"):
-                    _release(job, state, identifier)
-                    raise KaggleSessionError("Kaggle training failed; inspect the worker log")
+                    raise KaggleSessionError("Kaggle training failed; the session was retained to protect its checkpoint. Inspect the worker log and Kaggle notebook.")
                 remote._progress(job, status="running", message="Downloading complete Kaggle checkpoint")
                 connection.execute(_checkpoint_code(directory))
                 temporary = checkpoint.with_suffix(".verified.tmp")
@@ -580,7 +585,7 @@ def run(job, state):
                     _download(connection, prefix, directory, "work/" + remote.RESULT, result)
                     state["final_result_downloaded"] = True
                 state.update(checkpoint_downloaded=True, completed_checkpoint_downloaded=completed,
-                             boundary_status="stopped" if sent == "stop" and not completed else "paused")
+                             boundary_status="stopped" if (sent == "stop" or _action(job) == "stop") and not completed else "paused")
                 remote._write(metadata, state)
                 _release(job, state, identifier)
                 if completed:

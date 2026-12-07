@@ -22,7 +22,9 @@ def verify_cloud_clients():
     from colab_cli.contents import ContentsClient
     from colab_cli.runtime import ColabRuntime
     from colab_cli.state import SessionState
-    from jupyter_kernel_client import JupyterSubprotocol
+    from jupyter_kernel_client import JupyterSubprotocol, JupyterKernelClient
+    from kagglesdk.kernels.types.kernels_api_service import ApiCreateKernelSessionRequest, ApiCancelKernelSessionRequest
+    from kagglesdk.common.types.operations_service import GetOperationRequest
     from kaggle.api.kaggle_api_extended import KaggleApi
     import keyring
     import six
@@ -35,6 +37,9 @@ def verify_cloud_clients():
     assert version("google-colab-cli") == "0.8.0"
     assert version("kaggle") == "2.2.5"
     assert hasattr(JupyterSubprotocol, "DEFAULT")
+    assert callable(JupyterKernelClient)
+    assert callable(ApiCreateKernelSessionRequest) and callable(ApiCancelKernelSessionRequest)
+    assert callable(GetOperationRequest)
     assert hasattr(KaggleApi, "auth_login_cli")
     assert hasattr(KaggleApi, "kernels_logs_stream")
 
