@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "562e61e1bd4997d5114464164975747a5a2e4d4d"
@@ -89,6 +90,24 @@ def windows_toolchain():
     return ["-DCMAKE_BUILD_TYPE=Release"], env, "fast-cpu"
 
 
+def fetch_with_retry(run, source, *args, shallow_fallback=False):
+    """Retry network-dependent Git steps without changing pinned revisions."""
+    for attempt in range(1, 4):
+        command = list(args)
+        if shallow_fallback and attempt == 3:
+            command = [arg for i, arg in enumerate(command)
+                       if arg != "--depth" and not (i and command[i-1] == "--depth")]
+        try:
+            run("git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
+                "-C", source, *command)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == 3:
+                raise
+            print(f"Fast CPU dependency fetch failed (attempt {attempt}/3); retrying", flush=True)
+            time.sleep(5 * attempt)
+
+
 def build():
     source = ROOT / "build" / "nam-cpu-trainer"
 
@@ -103,12 +122,13 @@ def build():
         run("git", "init", source)
         run("git", "-C", source, "remote", "add", "origin", URL)
     if not (source / "NAM.h").exists():
-        run("git", "-C", source, "fetch", "--depth", "1", "origin", PIN)
+        fetch_with_retry(run, source, "fetch", "--depth", "1", "origin", PIN)
         run("git", "-C", source, "checkout", "--detach", PIN)
     head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if head != PIN:
         raise RuntimeError(f"Fast CPU source must be {PIN}")
-    run("git", "-C", source, "submodule", "update", "--init", "--recursive")
+    fetch_with_retry(run, source, "submodule", "update", "--init", "--recursive",
+                     "--depth", "1", "--jobs", "2", shallow_fallback=True)
     env, folder = None, "fast-cpu"
     if sys.platform == "win32":
         options, env, folder = windows_toolchain()

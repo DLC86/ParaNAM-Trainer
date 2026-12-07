@@ -49,3 +49,32 @@ def test_explicit_choices(script, monkeypatch):
     monkeypatch.setenv(script.CLANG_CL_ENV, "gcc")
     with pytest.raises(ValueError):
         script.windows_toolchain()
+
+
+@pytest.mark.parametrize("failures", [1, 2, 3])
+def test_dependency_fetch_retry(script, monkeypatch, tmp_path, failures):
+    import subprocess
+    calls, delays = [], []
+
+    def run(*cmd):
+        calls.append(cmd)
+        if len(calls) <= failures:
+            raise subprocess.CalledProcessError(128, cmd)
+
+    monkeypatch.setattr(script.time, "sleep", delays.append)
+    def fetch():
+        script.fetch_with_retry(run, tmp_path, "submodule", "update", "--init",
+                                "--recursive", "--depth", "1", "--jobs", "2",
+                                shallow_fallback=True)
+    if failures == 3:
+        with pytest.raises(subprocess.CalledProcessError):
+            fetch()
+    else:
+        fetch()
+    assert len(calls) == min(failures + 1, 3)
+    assert delays == ([5] if failures == 1 else [5, 10])
+    assert calls[0] == calls[1]
+    assert "http.lowSpeedTime=60" in calls[0]
+    assert "--depth" in calls[0]
+    if len(calls) == 3:
+        assert calls[2][-6:] == ("submodule", "update", "--init", "--recursive", "--jobs", "2")
