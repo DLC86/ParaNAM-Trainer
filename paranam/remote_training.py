@@ -673,6 +673,8 @@ def run_kaggle(job):
     remote_dir.mkdir(exist_ok=True)
     state_path = job / REMOTE_METADATA
     state = _read(state_path) if state_path.exists() else {}
+    if _kaggle_stop_before_submit(job, state):
+        return
     if not state:
         instance = _read(job / "instance.json")
         user = instance.get("kaggle_username") or kaggle_username()

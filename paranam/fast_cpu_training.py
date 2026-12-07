@@ -747,6 +747,13 @@ def _run(job, spec, project, reporter):
                                         timing.iterations_per_second)
                       + f" | Full={full:.6g} | Lite={lite:.6g} | Train ESR Full={tf:.6g} | Lite={tl:.6g}"
                       + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
+                if read(job / "command.json", {}).get("action") == "switch_device":
+                    if epoch < epoch_limit():
+                        # Unlike a normal Pause, device migration waits for the
+                        # complete epoch, including validation and atomic saves.
+                        progress_write(status="paused", eta=None, batch_fraction=1,
+                                       message="Device switch: complete native epoch checkpoint saved")
+                        return
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)
@@ -767,4 +774,8 @@ def _run(job, spec, project, reporter):
         results[str(member)] = dict(completed_at=time.time(), completed_epoch=progress.get("completed_epoch"),
                                     best_esr=progress.get("best_esr"), best_train_esr=progress.get("best_train_esr"))
         progress_write(completed_members=completed, member_results=results, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])
+        if member + 1 < len(members) and read(job / "command.json", {}).get("action") == "switch_device":
+            progress_write(status="paused", member=member + 1, eta=None,
+                           message="Device switch: native batch member completed")
+            return
     progress_write(status="completed", completed_at=time.time(), eta=0, message="Fast CPU training completed")
