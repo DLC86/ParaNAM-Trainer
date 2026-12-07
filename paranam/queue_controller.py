@@ -124,7 +124,7 @@ class QueueController(QObject):
             return "cpu"
         if device in ("gpu", "cuda", "mps"):
             return "gpu"
-        return "gpu" if self._auto_has_gpu() else "cpu"
+        return "gpu" if not entry.get("automatic_gpu_unavailable") and self._auto_has_gpu() else "cpu"
 
     def reconcile_interrupted(self):
         from .recovery import RecoveryRequired
@@ -245,6 +245,15 @@ class QueueController(QObject):
         except Timeout:
             return
         identifier = entry["id"]
+        if slot == "cpu" and entry.get("device") == "auto":
+            try:
+                from .device_transfer import automatic_cpu_fallback
+                entry = automatic_cpu_fallback(self.store, entry)
+            except Exception as error:
+                guard.release()
+                self.store.update(identifier, state="failed", error=str(error))
+                self.changed.emit()
+                return
         self.local_ids[slot] = identifier
         try:
             self.store.update(identifier, state="starting", local_slot=slot)
@@ -468,7 +477,17 @@ class QueueController(QObject):
         if entry:
             progress = training.job_progress(entry["job"])
             state = progress.get("status")
-            if state not in FINISHED:
+            if (slot == "gpu" and code == 75 and entry.get("device") == "auto"
+                    and entry["state"] not in ("pausing", "stopping")
+                    and not entry.get("switch_device")):
+                # The worker exits before entering the training loop when its
+                # startup GPU probe fails. Release the GPU slot before scheduling
+                # its CPU fallback. Never occupy both slots with one instance.
+                state = "queued" if self.enabled else "paused"
+                progress.update(status=state, message="GPU unavailable; using CPU fallback")
+                atomic_write_json(Path(entry["job"]) / "progress.json", progress)
+                self.store.update(current, automatic_gpu_unavailable=True)
+            elif state not in FINISHED:
                 state = "failed" if code else "interrupted"
                 progress.update(
                     status=state,

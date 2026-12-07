@@ -1120,7 +1120,7 @@ class TrainingQueue:
         # A rejected Resume must not persist edits to the frozen capture plan.
         workspace.save()
         self.update(identifier, state="queued", pid=None, pid_started=None, error=None,
-                    device=workspace.preferences["device"])
+                    device=workspace.preferences["device"], automatic_gpu_unavailable=False)
         progress = training.job_progress(job)
         progress.pop("completed_at", None)
         progress.update(

@@ -290,3 +290,54 @@ def test_kaggle_completed_checkpoint_switches_back_to_cpu(workspace, tmp_path):
     assert store.get(entry["id"])["completed_at"] == stamp
     assert read_json(job / "spec.json")["restore_colab_checkpoint"]
     assert (job / "remote" / "colab-checkpoint.zip").is_file()
+
+
+def test_automatic_selects_native_for_fresh_job(workspace, tmp_path, monkeypatch):
+    from paranam import fast_cpu_prepare, fast_cpu_model
+    from paranam.device_transfer import automatic_cpu_fallback
+    small_ready(workspace)
+    workspace.preferences["device"] = "auto"
+    workspace.save()
+    store = QueueController(tmp_path / "queue").store
+    entry = store.add(workspace)
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
+    selected = automatic_cpu_fallback(store, entry)
+    assert selected["device"] == "fast_cpu"
+    assert selected["state"] == "queued"
+    assert selected["id"] == entry["id"]
+    assert workspace.preferences["device"] == "auto"
+
+
+def test_automatic_preserves_existing_torch_checkpoint(workspace, tmp_path, monkeypatch):
+    from paranam import fast_cpu_model
+    from paranam.device_transfer import automatic_cpu_fallback
+    small_ready(workspace)
+    workspace.preferences["device"] = "auto"
+    workspace.save()
+    store = QueueController(tmp_path / "queue").store
+    entry = store.add(workspace)
+    job = Path(entry["job"])
+    torch.save({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    before = (job / "resume-0.ckpt").read_bytes()
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    assert automatic_cpu_fallback(store, entry)["device"] == "auto"
+    assert (job / "resume-0.ckpt").read_bytes() == before
+
+
+def test_gpu_startup_failure_requeues_automatic_on_cpu(workspace, tmp_path, monkeypatch):
+    small_ready(workspace)
+    workspace.preferences["device"] = "auto"
+    workspace.save()
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    controller.store.update(entry["id"], state="starting")
+    controller.local_ids["gpu"] = entry["id"]
+    controller.enabled = True
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    controller._finish_local("gpu", 75, entry["id"])
+    updated = controller.store.get(entry["id"])
+    assert updated["state"] == "queued"
+    assert updated["automatic_gpu_unavailable"]
+    assert controller.local_ids["gpu"] is None
+    assert controller._local_slot(updated) == "cpu"

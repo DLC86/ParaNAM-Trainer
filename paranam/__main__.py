@@ -123,11 +123,17 @@ def main():
                         gpu_runtime.activate()
                         if not gpu_runtime.can_compute()[0]:
                             if "--require-gpu" in args:
+                                if preferences.get("device") == "auto":
+                                    print("Automatic: GPU startup probe failed; returning to queue.", flush=True)
+                                    return 75
                                 raise RuntimeError("GPU unavailable. Retry with CPU or restore the GPU runtime.")
                             os.environ["PARANAM_FORCE_CPU"] = "1"
                     if "--require-gpu" in args:
                         import torch
                         if not (torch.cuda.is_available() or torch.backends.mps.is_available()):
+                            if preferences.get("device") == "auto":
+                                print("Automatic: GPU is unavailable; returning to queue.", flush=True)
+                                return 75
                             raise RuntimeError("GPU unavailable. Retry with CPU or restore the GPU runtime.")
                     from .training import run_job
 

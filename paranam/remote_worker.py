@@ -62,7 +62,10 @@ def main(job):
     if os.environ.get("PARANAM_KAGGLE_PORTABLE_CHECKPOINT") == "1":
         from .device_transfer import write_local_checkpoint
         from .remote_training import KAGGLE_CHECKPOINT
-        write_local_checkpoint(job, spec, job / KAGGLE_CHECKPOINT)
+        try:
+            write_local_checkpoint(job, spec, job / KAGGLE_CHECKPOINT)
+        except (OSError, ValueError, RuntimeError) as error:
+            print("Portable checkpoint unavailable: " + type(error).__name__, flush=True)
     files = progress.get("exports") or [progress["export"]]
     with zipfile.ZipFile(job / RESULT, "w", zipfile.ZIP_DEFLATED) as archive:
         names = []

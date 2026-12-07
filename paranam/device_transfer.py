@@ -19,7 +19,7 @@ CLOUD = {"colab_auto", "kaggle", "colab"}
 def _has_training_state(job, spec):
     progress = training.job_progress(job)
     return bool(
-        progress.get("completed_epoch") or progress.get("completed_members")
+        progress.get("status") == "completed" or progress.get("completed_epoch") or progress.get("completed_members")
         or any(job.glob("resume-*.ckpt")) or any(job.glob("resume-*.ckpt.bak"))
         or any(job.glob("member-*/*.ckpt"))
         or spec.get("restore_colab_checkpoint")
@@ -45,8 +45,11 @@ def switch_options(entry):
             return []
         # Completed/failed remote jobs can only migrate if a durable archive
         # actually exists. Never treat a completed exported model as a checkpoint.
-        if not active and trained and not spec.get("transfer_local_state") and not (job / "remote" / "colab-checkpoint.zip").is_file():
-            return []
+        if not active and trained and not (spec.get("transfer_local_state") or spec.get("restore_colab_checkpoint")):
+            if not (job / "remote" / "colab-checkpoint.zip").is_file():
+                return []
+            if entry["state"] == "completed" and not state.get("completed_checkpoint_downloaded"):
+                return []
     elif old == "kaggle":
         state = read_json(job / "remote.json", {})
         # Kaggle's submitted script API provides no cooperative command
@@ -197,8 +200,37 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         atomic_write_json(job / "progress.json", progress)
         return store.update(identifier, device=device, state=state, pid=None, pid_started=None,
                             local_slot=None, switch_device=None, switch_colab_accelerator=None,
-                            switch_kaggle_username=None, error=None)
+                            switch_kaggle_username=None, automatic_gpu_unavailable=False, error=None)
 
+
+
+
+def automatic_cpu_fallback(store, entry):
+    """Resolve Automatic to a native CPU job before its first optimizer step.
+
+    Pin the effective native backend in the frozen instance. Native and torch
+    checkpoints cannot currently be interchanged, so a PyTorch resume must
+    remain PyTorch even when its original GPU is no longer available.
+    """
+    if entry.get("device") != "auto" or entry.get("state") != "queued":
+        return entry
+    job = Path(entry["job"])
+    spec = read_json(job / "spec.json", {})
+    if not spec or "fast_cpu" not in switch_options(entry):
+        return entry
+    from .fast_cpu_model import available
+    if not available():
+        return entry
+    try:
+        updated = store.switch_device(entry["id"], "fast_cpu")
+    except (ValueError, NotImplementedError) as error:
+        # Unsupported native recipes are still valid PyTorch CPU jobs.
+        with (job / "worker.log").open("a", encoding="utf-8") as log:
+            log.write("Automatic: Fast CPU unavailable for this recipe: " + str(error) + "\n")
+        return store.get(entry["id"])
+    with (job / "worker.log").open("a", encoding="utf-8") as log:
+        log.write("Automatic: no usable GPU; selected Fast CPU.\n")
+    return updated
 
 
 def _paths(job, spec):
