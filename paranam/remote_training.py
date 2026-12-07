@@ -31,7 +31,7 @@ def device_label(device, progress):
         return REMOTE_DEVICES[device]
     if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
         return "Fast CPU"
-    actual = progress.get("device", "").split(":")[0]
+    actual = (progress.get("device") or "").split(":")[0]
     if actual == "cpu" or device == "cpu":
         return "CPU"
     if actual in ("cuda", "mps", "xpu") or device in ("gpu", "cuda", "mps", "xpu"):

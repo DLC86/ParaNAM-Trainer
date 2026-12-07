@@ -1833,13 +1833,6 @@ def run_job(job):
     spec = read_json(job / "spec.json")
     apply_backend_flags(spec)
     workspace = Workspace(Path(spec["project"]))
-    if spec.get("restore_colab_checkpoint"):
-        from .device_transfer import restore_colab_checkpoint
-        restore_colab_checkpoint(job, spec)
-        spec = read_json(job / "spec.json")
-    shared = job_progress(job)
-    elapsed_base = float(shared.get("elapsed", 0))
-    clock_start = time.monotonic()
     with FileLock(str(workspace.directory / "training" / "worker.lock"), timeout=0):
         # A queue epoch edit can arrive during the worker's startup window,
         # between the first spec read and acquiring worker.lock. Re-read the
@@ -1847,6 +1840,13 @@ def run_job(job):
         # an incompatible project mutation.
         spec = read_json(job / "spec.json")
         workspace = Workspace(Path(spec["project"]))
+        if spec.get("restore_colab_checkpoint"):
+            from .device_transfer import restore_colab_checkpoint
+            restore_colab_checkpoint(job, spec)
+            spec = read_json(job / "spec.json")
+        shared = job_progress(job)
+        elapsed_base = float(shared.get("elapsed", 0))
+        clock_start = time.monotonic()
         requested_total_epochs(job, spec)
         if (
             workspace.fingerprint() != spec["fingerprint"]

@@ -20,6 +20,12 @@ def switch_options(entry):
         "queued", "starting", "running", "scoring", "paused", "stopped", "failed", "interrupted"
     ):
         return []
+    if entry.get("device") == "colab_auto" and entry["state"] in ("starting", "running", "scoring"):
+        state = read_json(Path(entry["job"]) / "colab.json", {})
+        if state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):
+            # A runtime launched by an older trainer cannot interpret the new
+            # epoch-boundary command. It must first be paused normally.
+            return []
     return [device for device in DEVICES if device != entry.get("device", "auto")]
 
 
@@ -58,11 +64,16 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             if state.get("endpoint") and not state.get("released"):
                 raise ValueError("Release the previous Colab runtime before changing device.")
             checkpoint = job / "remote" / CHECKPOINT
-            if checkpoint.is_file():
+            if spec.pop("transfer_local_state", False):
+                # The selected cloud device was never launched: the local
+                # checkpoint is still authoritative, not an earlier ZIP.
+                pass
+            elif checkpoint.is_file():
+                if entry["state"] != "paused" and not state.get("pause_downloaded") and state.get("endpoint"):
+                    raise ValueError("Pause on Colab and download its current checkpoint before switching.")
                 spec["restore_colab_checkpoint"] = True
             elif int(progress.get("completed_epoch") or 0) > 0 or progress.get("completed_members"):
                 raise ValueError("No downloaded Colab checkpoint is available. Resume on Colab or restore the checkpoint.")
-            spec.pop("transfer_local_state", None)
         elif device == "colab_auto":
             if spec.get("restore_colab_checkpoint"):
                 # No local worker has consumed the downloaded checkpoint yet.
@@ -81,7 +92,7 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         atomic_write_json(job / "command.json", {})
         state = "queued" if resume or entry["state"] == "queued" else "paused"
         progress.update(status=state, message="Device changed; resume from the last complete epoch",
-                        device=None, device_name=None)
+                        device="", device_name="")
         progress.pop("completed_at", None)
         atomic_write_json(job / "progress.json", progress)
         return store.update(identifier, device=device, state=state, pid=None, pid_started=None,
@@ -107,7 +118,12 @@ def _rebase(value, old, new):
                 return str(Path(new[key]).joinpath(*parts))
         return value
     if isinstance(value, dict):
-        return {_rebase(k, old, new): _rebase(v, old, new) for k, v in value.items()}
+        from collections import OrderedDict
+        result = OrderedDict() if isinstance(value, OrderedDict) else {}
+        result.update((_rebase(k, old, new), _rebase(v, old, new)) for k, v in value.items())
+        if hasattr(value, "_metadata") and isinstance(result, OrderedDict):
+            result._metadata = _rebase(value._metadata, old, new)
+        return result
     if isinstance(value, list):
         return [_rebase(item, old, new) for item in value]
     if isinstance(value, tuple):
@@ -128,6 +144,8 @@ def _rebase_files(root, old, new):
             # Only tensor/primitive checkpoint payloads may cross the cloud boundary.
             # Never fall back to unrestricted pickle deserialization here.
             try:
+                if not zipfile.is_zipfile(path):
+                    raise ValueError("Only modern PyTorch ZIP checkpoints are supported")
                 state = torch.load(path, map_location="cpu", weights_only=True)
             except Exception as error:
                 raise ValueError(f"Checkpoint cannot be migrated safely: {path.name}. Resume on the original device.") from error

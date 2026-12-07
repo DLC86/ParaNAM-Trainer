@@ -530,6 +530,11 @@ class QueueActions:
             if finished and not epoch:
                 epoch = spec.get("preferences", {}).get("epochs", 0)
             completed_at = result.get("completed_at")
+            if finished and not completed_at:
+                try:
+                    completed_at = (Path(entry["job"]) / f"resume-{index}.json").stat().st_mtime
+                except OSError:
+                    pass
             values = (
                 "    ↳ " + capture.get("name", f"Training {index+1}"), "", "A2 static", state,
                 f"{epoch} / {spec.get('preferences', {}).get('epochs', '—')}",

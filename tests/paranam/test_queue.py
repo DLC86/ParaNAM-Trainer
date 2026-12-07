@@ -375,7 +375,7 @@ def test_queue_columns_show_model_type_and_full_validation_train_esr(
         for column in range(table.columnCount())
     ] == [
         "Name", "Project", "Type", "Status", "Epoch",
-        "ESR (Validation/Train)", "Created", "Device",
+        "ESR (Validation/Train)", "Device", "Created", "Completed",
     ]
 
     progress_path = Path(entry["job"]) / "progress.json"
