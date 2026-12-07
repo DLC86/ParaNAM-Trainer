@@ -66,3 +66,5 @@ This release is prepared as a draft for review.
 
 - Switch training device from a single job's context menu: Automatic, CPU, GPU or automatic Colab. Running PyTorch jobs finish the current epoch and save its durable checkpoint before migrating; paused jobs retain their paused state. The same instance, frozen dataset, optimizer, schedulers and best checkpoints are retained. Fast CPU and already launched Kaggle/manual Colab jobs cannot migrate because their checkpoint/control protocols differ.
 - Static batches expand into individual model rows with epoch, ESR, status and completion information. Created and Completed are the last two columns; incomplete jobs show a dash.
+
+- Enable cuDNN Benchmark by default for static and parametric Default presets and every Submodel architecture recipe (HyperA2, FiLMA2 Linear and FiLMA2 Neural). Deterministic training still forces Benchmark off; existing saved settings are preserved.

@@ -16,6 +16,7 @@ def requested_settings():
     )
     return {
         **saved,
+        "cudnn_benchmark": True,
         "fast_cpu_mrstft": "native-audiofft",
         "fast_cpu_threads": 0,
         "fast_cpu_profile": False,
@@ -132,6 +133,6 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
         },
     }
     assert spec["learning"]["trainer"]["gradient_clip_val"] == 1.0
-    assert spec["learning"]["trainer"]["benchmark"] is False
+    assert spec["learning"]["trainer"]["benchmark"] is True
     assert spec["learning"]["trainer"]["deterministic"] is False
     assert spec["model"]["check_nonfinite_gradients"] is False

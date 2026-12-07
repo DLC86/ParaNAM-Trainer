@@ -252,3 +252,46 @@ def test_real_training_repeats_and_resumes_identically(
     assert resumed["global_step"] == first["global_step"]
     assert resumed["lr_schedulers"] == first["lr_schedulers"]
     assert training.job_progress(job)["esr_history"] == history
+
+
+@pytest.mark.parametrize("kind", ["static", "parametric"])
+def test_default_training_preset_enables_benchmark_and_preserves_saved_opt_out(
+    window, workspace, kind
+):
+    from paranam.workspace import new_project_training_defaults
+
+    assert new_project_training_defaults(kind)[1]["cudnn_benchmark"] is True
+    workspace.preferences["capture_type"] = kind
+    workspace.preferences["advanced_" + kind] = {
+        "cudnn_benchmark": False, "deterministic_training": False
+    }
+    workspace.generate_plan()
+    workspace.save()
+    assert Workspace(workspace.directory).training_options(kind)["cudnn_benchmark"] is False
+    window._attach(workspace)
+    assert not window.advanced_fields["cudnn_benchmark"].isChecked()
+    window.saved_training_preset.setCurrentIndex(
+        window.saved_training_preset.findText("Default")
+    )
+    window.load_saved_training_preset()
+    assert window.advanced_fields["cudnn_benchmark"].isChecked()
+    assert Workspace(workspace.directory).training_options(kind)["cudnn_benchmark"] is True
+    window.advanced_fields["deterministic_training"].setChecked(True)
+    assert not window.advanced_fields["cudnn_benchmark"].isChecked()
+    assert not window.advanced_fields["cudnn_benchmark"].isEnabled()
+
+
+@pytest.mark.parametrize("architecture", ["HyperA2", "FiLMA2 Linear", "FiLMA2 Neural"])
+def test_every_submodel_architecture_preset_enables_benchmark(window, workspace, architecture):
+    from paranam.recipes import training_preset
+
+    assert training_preset(architecture)["cudnn_benchmark"] is True
+    workspace.preferences["advanced_parametric"] = {"cudnn_benchmark": False}
+    workspace.save()
+    window._attach(workspace)
+    field = window.advanced_fields["hypernetwork_recipe"]
+    field.setCurrentIndex(field.findData(architecture))
+    window.apply_training_preset()
+    assert window.advanced_fields["cudnn_benchmark"].isChecked()
+    assert workspace.training_options()["cudnn_benchmark"] is True
+    assert Workspace(workspace.directory).training_options()["cudnn_benchmark"] is True

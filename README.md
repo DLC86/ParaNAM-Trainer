@@ -220,7 +220,9 @@ FiLMA2 jointly trains nested Full (8-channel) and Lite (3-channel) networks, wit
 
 New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and no weight decay. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, no weight decay and traditional RMS/SNR weighting off.
 
-Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0, cuDNN benchmarking off and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
+Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0 and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
+
+cuDNN Benchmark is enabled by default for static and parametric training and all three Submodel architecture recipes. Deterministic training forces it off. Existing projects and saved presets retain their explicit settings.
 
 **Default** in the Training preset selector restores the capture type's default advanced settings and batch size. Personal presets save only the Advanced training settings; epochs and training device are independent. Unsaved advanced settings are labelled **(not saved)**. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
