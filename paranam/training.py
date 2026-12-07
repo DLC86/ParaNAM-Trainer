@@ -53,8 +53,12 @@ def current_job(directory):
     return Path(pointer["directory"]) if pointer.get("directory") else None
 
 
-def job_progress(job):
-    return read_json(Path(job) / "progress.json", {}) if job else {}
+def job_progress(job, *, worker_lock_held=False):
+    if not job:
+        return {}
+    if worker_lock_held:
+        return read_json(Path(job) / "progress.json", {}, worker_lock_held=True)
+    return read_json(Path(job) / "progress.json", {})
 
 
 def command(job, action):
@@ -1844,7 +1848,11 @@ def run_job(job):
             from .device_transfer import restore_colab_checkpoint
             restore_colab_checkpoint(job, spec)
             spec = read_json(job / "spec.json")
-        shared = job_progress(job)
+        shared = job_progress(job, worker_lock_held=True)
+        from .recovery import RecoveryRequired, require_resolved
+        if shared.get("recovery_required"):
+            raise RecoveryRequired("Resolve the damaged training progress before resuming.")
+        require_resolved(job / "progress.json")
         elapsed_base = float(shared.get("elapsed", 0))
         clock_start = time.monotonic()
         requested_total_epochs(job, spec)

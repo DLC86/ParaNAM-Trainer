@@ -74,7 +74,7 @@ def new_project_training_defaults(kind):
     return preset_batch_size("HyperA2"), training_preset("HyperA2")
 
 
-def read_json(path: Path, default=None, *, tolerate_corrupt=False):
+def read_json(path: Path, default=None, *, tolerate_corrupt=False, worker_lock_held=False):
     path = Path(path)
     for attempt in range(10):
         try:
@@ -93,13 +93,15 @@ def read_json(path: Path, default=None, *, tolerate_corrupt=False):
                 from .recovery import recover_json
 
                 return recover_json(
-                    path, error, default, tolerate_corrupt=tolerate_corrupt
+                    path, error, default, tolerate_corrupt=tolerate_corrupt,
+                    worker_lock_held=worker_lock_held,
                 )
             return default
         except (ValueError, UnicodeError) as error:
             from .recovery import recover_json
 
-            return recover_json(path, error, default, tolerate_corrupt=tolerate_corrupt)
+            return recover_json(path, error, default, tolerate_corrupt=tolerate_corrupt,
+                                worker_lock_held=worker_lock_held)
         except PermissionError:
             if attempt == 9:
                 raise

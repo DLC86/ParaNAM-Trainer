@@ -351,3 +351,40 @@ def test_project_can_be_opened_to_rebuild_a_damaged_queue(window, workspace):
     assert str(workspace.directory) in window.settings.value("recent")
     assert recovery.is_blocked(store.path)
     assert not window.train_button.isEnabled()
+
+
+def test_worker_recovers_damaged_progress_while_holding_its_own_lock(workspace):
+    from filelock import FileLock
+
+    workspace.preferences["epochs"] = 8
+    ready(workspace)
+    job = training.make_job(workspace)
+    target = job / "resume-0.ckpt"
+    saved_checkpoint(target)
+    raw = b"\0" * 15098
+    (job / "progress.json").write_bytes(raw)
+    checkpoint_before = target.read_bytes()
+    with FileLock(str(workspace.directory / "training" / "worker.lock")):
+        # External readers are blocked; the owner can recover the same file.
+        assert training.job_progress(job)["recovery_required"]
+        progress = training.job_progress(job, worker_lock_held=True)
+        assert not progress["recovery_required"]
+        assert progress["completed_epoch"] == 4
+        assert progress["restart_epoch"] == 5
+        assert next(job.glob("progress.json.corrupt-*")).read_bytes() == raw
+        assert target.read_bytes() == checkpoint_before
+        assert not recovery.is_blocked(job / "progress.json")
+
+
+def test_worker_entrypoint_does_not_overwrite_unrecoverable_progress(workspace, monkeypatch):
+    from paranam import __main__
+
+    ready(workspace)
+    job = training.make_job(workspace)
+    raw = b"unrecoverable progress"
+    (job / "progress.json").write_bytes(raw)
+    (job / "progress.json.bak").unlink(missing_ok=True)
+    monkeypatch.setattr("sys.argv", ["paranam", "--train-worker", str(job)])
+    assert __main__.main() == 1
+    assert (job / "progress.json").read_bytes() == raw
+    assert not (job / "resume-0.ckpt").exists()

@@ -352,7 +352,7 @@ def _checkpoint_progress_locked(job, spec, base):
     return progress
 
 
-def recover_json(path, error, default=None, *, tolerate_corrupt=False):
+def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lock_held=False):
     path = Path(path)
     key = str(path.resolve())
     stamp = _stamp(path)
@@ -383,6 +383,7 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False):
         if (
             cached
             and cached[0] == stamp
+            and not worker_lock_held
             and (len(cached) < 4 or time.monotonic() < cached[3])
         ):
             if cached[2] and not tolerate_corrupt:
@@ -428,7 +429,12 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False):
                 detail += f"; boundary recovery: {checkpoint_error}"
         if path.name == "progress.json":
             try:
-                value = checkpoint_progress(path.parent, backup)
+                # The worker may already own the instance lock (including
+                # during a device transfer). Reacquiring a separate FileLock
+                # for the same path would mistake our own worker for a rival.
+                # External readers must still acquire the lock normally.
+                value = (checkpoint_progress(path.parent, backup, lock_held=True)
+                         if worker_lock_held else checkpoint_progress(path.parent, backup))
                 return commit(value, "Recovered checkpoint", value["message"])
             except WorkerActive as checkpoint_error:
                 value = dict(
@@ -519,7 +525,7 @@ def ensure_resume_checkpoint(job, *, lock_held=False):
     from .workspace import read_json
 
     job = Path(job)
-    progress = read_json(job / "progress.json", {})
+    progress = read_json(job / "progress.json", {}, worker_lock_held=lock_held)
     if progress.get("recovery_required"):
         raise RecoveryRequired(
             "Resolve this instance's damaged state using Review recovery before resuming."
