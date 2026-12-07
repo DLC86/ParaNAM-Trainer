@@ -48,8 +48,11 @@ def unchanged_metadata(release, before):
 
 
 def digest(path):
+    h = hashlib.sha256()
     with path.open("rb") as stream:
-        return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
 
 
 def rename(asset_id, name):
