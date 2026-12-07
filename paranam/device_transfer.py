@@ -1,4 +1,4 @@
-"""Migrate a frozen PyTorch instance without altering the capture dataset."""
+"""Migrate a frozen training instance without altering the capture dataset."""
 from pathlib import Path
 import json
 import os
@@ -63,9 +63,11 @@ def switch_options(entry):
         # is safe to change; an awaiting result may still be running.
         if active or entry["state"] == "awaiting_colab" or trained:
             return []
-    if old == "fast_cpu" and (trained or active):
-        return []
-    if trained or active:
+    # Native migration supports the packed training architecture. Keep
+    # single-width jobs on their original backend after training has begun.
+    if (trained or active) and spec["preferences"].get("advanced_training", {}).get("a2_flavor", "packed") != "packed":
+        if old == "fast_cpu":
+            return []
         options.remove("fast_cpu")
     if spec["preferences"].get("mode") == "active_learning":
         options = [d for d in options if d not in ("fast_cpu", "colab_auto", "kaggle")]
@@ -75,7 +77,7 @@ def switch_options(entry):
 def validate_switch(entry, device):
     if device not in switch_options(entry):
         raise ValueError("This device switch cannot safely preserve the current training. "
-                         "Native checkpoint conversion and cooperative pause of submitted Kaggle/manual Colab runs are not supported yet.")
+                         "The previous backend must provide a compatible durable checkpoint.")
     spec = read_json(Path(entry["job"]) / "spec.json", {})
     from .evaluation import PROTOCOL
     if not spec.get("queue_snapshot") or spec.get("evaluation_protocol") != PROTOCOL:
@@ -101,9 +103,6 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         workspace = Workspace(Path(spec["project"]))
         if workspace.fingerprint() != spec["fingerprint"]:
             raise ValueError("The frozen training project does not match the saved job.")
-        if device == "fast_cpu":
-            from .fast_cpu_prepare import prepare_switch_template
-            prepare_switch_template(job, spec, workspace)
         if old == "colab_auto":
             state = read_json(job / "colab.json", {})
             if state.get("endpoint") and not state.get("released"):
@@ -182,6 +181,17 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             atomic_write_json(job / "instance.json", instance)
             workspace.preferences["kaggle_username"] = kaggle_username
             spec["preferences"]["kaggle_username"] = kaggle_username
+        if device == "fast_cpu":
+            from .fast_cpu_prepare import prepare_switch_template
+            from .native_transfer import convert_job
+            prepare_switch_template(job, spec, workspace)
+            if spec.get("restore_colab_checkpoint"):
+                restore_colab_checkpoint(job, spec)
+                progress = training.job_progress(job, worker_lock_held=True)
+            convert_job(job, spec, native=True)
+        elif old == "fast_cpu":
+            from .native_transfer import convert_job
+            convert_job(job, spec, native=False)
         workspace.save()
         spec["preferences"]["device"] = device
         spec["learning"]["trainer"]["accelerator"] = "gpu" if device in ("colab_auto", "kaggle") else device
@@ -206,11 +216,10 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
 
 
 def automatic_cpu_fallback(store, entry):
-    """Resolve Automatic to a native CPU job before its first optimizer step.
+    """Select Fast CPU for compatible fresh or resumable Automatic jobs.
 
-    Pin the effective native backend in the frozen instance. Native and torch
-    checkpoints cannot currently be interchanged, so a PyTorch resume must
-    remain PyTorch even when its original GPU is no longer available.
+    Unsupported/corrupt checkpoints remain on PyTorch; never discard an
+    existing optimizer state merely to use the native engine.
     """
     if entry.get("device") != "auto" or entry.get("state") != "queued":
         return entry

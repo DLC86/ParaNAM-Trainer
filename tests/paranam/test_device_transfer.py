@@ -310,7 +310,7 @@ def test_automatic_selects_native_for_fresh_job(workspace, tmp_path, monkeypatch
 
 
 def test_automatic_preserves_existing_torch_checkpoint(workspace, tmp_path, monkeypatch):
-    from paranam import fast_cpu_model
+    from paranam import fast_cpu_model, fast_cpu_prepare
     from paranam.device_transfer import automatic_cpu_fallback
     small_ready(workspace)
     workspace.preferences["device"] = "auto"
@@ -321,6 +321,7 @@ def test_automatic_preserves_existing_torch_checkpoint(workspace, tmp_path, monk
     torch.save({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
     before = (job / "resume-0.ckpt").read_bytes()
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
     assert automatic_cpu_fallback(store, entry)["device"] == "auto"
     assert (job / "resume-0.ckpt").read_bytes() == before
 

@@ -441,7 +441,8 @@ def _run(job, spec, project, reporter):
         label = f"A2 Full + Lite: {capture['name']}" if capture else template["model"]["architecture"]
         progress_write(member=member, message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
-        model = Model(template)
+        member_template = read(job / f"member-{member}" / "native-template.json", template)
+        model = Model(member_template)
         audio = Audio(model, frames)
         if flavor != "packed":
             audio.active_sides = (0 if flavor == "lite" else 1,)
@@ -471,6 +472,7 @@ def _run(job, spec, project, reporter):
                     progress_write(message=message)
                     print("\r" + message, end="\n" if index == len(rows) else "", flush=True)
                     last_report = now
+        checkpoint = job / f"resume-{member}.ckpt"
         normalization = 1.0
         if capture:
             target = splits["train"][0][1]
@@ -478,6 +480,13 @@ def _run(job, spec, project, reporter):
             if rms == 0:
                 raise ValueError("The static training capture is silent")
             normalization = 10**(-18/20) / rms
+            if checkpoint.exists():
+                with np.load(checkpoint, allow_pickle=False) as saved_state:
+                    if "normalization" in saved_state:
+                        saved_scale = float(saved_state["normalization"])
+                        if not np.isclose(normalization, saved_scale, rtol=2e-6, atol=0.):
+                            raise ValueError("Saved static output normalization differs from capture")
+                        normalization = saved_scale
             for split, rows in splits.items():
                 splits[split] = [(x, y*normalization, p) for x, y, p in rows]
         train = splits["train"]
@@ -504,11 +513,11 @@ def _run(job, spec, project, reporter):
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
-        checkpoint = job / f"resume-{member}.ckpt"
         epoch = step = schedule_step = 0
         best = float("inf")
         lite_best = float("inf")
         frontier = {"full": [], "lite": []}
+        history = list(progress.get("esr_history", [])) if progress.get("esr_history_member") == member else []
         if checkpoint.exists():
             with np.load(checkpoint, allow_pickle=False) as state:
                 epoch, step, best = int(state["epoch"]), int(state["step"]), float(state["best"])
@@ -518,6 +527,8 @@ def _run(job, spec, project, reporter):
                     if "frontier" not in state:
                         raise ValueError("Missing native checkpoint selection state")
                     frontier = json.loads(str(state["frontier"]))
+                if "history" in state:
+                    history = json.loads(str(state["history"]))
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
@@ -727,7 +738,9 @@ def _run(job, spec, project, reporter):
                         save(candidates / f"epoch-{epoch:06d}.json", payload)
                     else:
                         save(best_path, payload)
-                state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best)
+                history = [r for r in history if r["epoch"] < epoch] + [record]
+                state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best,
+                             history=json.dumps(history), normalization=normalization)
                 if modern:
                     state["frontier"] = json.dumps(frontier)
                     state["schedule_step"] = schedule_step
@@ -744,8 +757,6 @@ def _run(job, spec, project, reporter):
                     global_step=schedule_step, adam_step=step, best_esr=best))
                 timer.add("checkpoint", time.perf_counter()-checkpoint_started)
                 timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
-                history = progress.get("esr_history", []) if progress.get("esr_history_member") == member else []
-                history = [r for r in history if r["epoch"] < epoch] + [record]
                 progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
                                best_esr=best, best_train_esr=min(r["train_full"] for r in history),
                                esr_history=history, esr_history_member=member, resume_available=True,

@@ -414,6 +414,9 @@ def _to_torch(job, stage, spec, member, path, template):
                       optimizer_states=[optimizer.state_dict()],
                       lr_schedulers=[s.state_dict() for s in schedulers])
     torch.save(checkpoint, stage / path.name)
+    save(stage / f"resume-{member}.json", {**info, "completed_epoch": epoch,
+        "restart_epoch": epoch+1, "global_step": global_step, "adam_step": step,
+        "best_esr": best_full["full"] if best_full else None})
 
 
 def convert_job(job, spec, *, native):
@@ -439,7 +442,10 @@ def convert_job(job, spec, *, native):
         with torch.random.fork_rng(devices=[]):
             for path in pending:
                 member = int(path.stem.split("-")[1])
-                (_to_native if native else _to_torch)(job, stage, spec, member, path, template)
+                try:
+                    (_to_native if native else _to_torch)(job, stage, spec, member, path, template)
+                except (KeyError, TypeError, IndexError, OSError, RuntimeError) as error:
+                    raise ValueError(f"Cannot convert complete checkpoint for member {member+1}: {error}") from error
         backup = job / "backend-transfer-backup"
         backup.mkdir(exist_ok=True)
         generation = Path(tempfile.mkdtemp(prefix="switch-", dir=backup))
