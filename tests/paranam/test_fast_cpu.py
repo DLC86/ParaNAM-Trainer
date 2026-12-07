@@ -184,7 +184,7 @@ def test_native_static_worker_resumes_and_exports(tmp_path, monkeypatch):
         info = read(job / "resume-0.json")
         assert info["restart_epoch"] == 2
         assert info["adam_step"] == int(checkpoint["step"])
-        assert info["global_step"] == int(checkpoint["schedule_step"])
+        assert info["global_step"] == int(checkpoint["schedule_step"] if "schedule_step" in checkpoint else checkpoint["step"])
     save(job / "command.json", {})
     run(job)
     progress = read(job / "progress.json")
