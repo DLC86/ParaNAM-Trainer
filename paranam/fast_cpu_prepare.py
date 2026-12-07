@@ -44,7 +44,13 @@ def build_template(model, metadata, sample_rate, seed=938):
             else:
                 for size in net.sizes:
                     shapes.append([list(v.shape) for v in net.branch(size)._hypernet.parameters()])
-        return dict(model=payload, shapes=shapes, layout=layout)
+        template = dict(model=payload, shapes=shapes, layout=layout)
+        if cls is PackedWaveNet:
+            from .native_checkpoint_layout import NativeLayout
+            native_layout = NativeLayout(net)
+            template["inactive_adam_spans"] = native_layout.inactive_spans()
+            template["inactive_adam_count"] = len(native_layout.inactive_parameters)
+        return template
 
 
 def prepare_switch_template(job, spec, workspace):

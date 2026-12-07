@@ -96,7 +96,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
             assert torch.equal(torch.as_tensor(moments[name]), torch.as_tensor(new_adam[key][name]))
     # Installer CI builds the native library. In that environment exercise
     # a real native epoch and then another real Lightning epoch as well.
-    if fast_cpu_model.library_path().is_file() and recipe == "HyperA2" and method == "validation":
+    if fast_cpu_model.library_path().is_file() and recipe in ("HyperA2", "Static") and method == "validation":
         from paranam.fast_cpu_training import run
         controller.store.switch_device(entry["id"], "fast_cpu")
         training.command(job, "switch_device")

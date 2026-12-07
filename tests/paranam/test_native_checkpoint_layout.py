@@ -89,3 +89,66 @@ def test_native_layout_refuses_incompatible_optimizer_and_corrupt_state():
         decode_adam(net, optimizer, payload)
     assert not optimizer.state
     assert all(torch.equal(p, old) for p, old in zip(net.parameters(), before))
+
+
+@pytest.mark.parametrize("optimizer_name", ["Adam", "AdamW"])
+def test_static_actual_autograd_preserves_disconnected_adam(optimizer_name):
+    from paranam.fast_cpu_training import active_adam_views, optimize
+    net, native, cls, config = make_models("static")
+    layout = NativeLayout(net)
+    assert layout.inactive_parameters
+    optimizer = getattr(torch.optim, optimizer_name)(net.parameters(), lr=.001, weight_decay=.003)
+    x = torch.linspace(-.1, .1, net.receptive_field + 15).reshape(1, -1)
+    net(x, pad_start=False).square().mean().backward()
+    assert {p for p in net.parameters() if p.grad is None} == layout.inactive
+    optimizer.step()
+    encoded = encode_adam(net, optimizer)
+    assert encoded["step"] == 1
+    assert np.all(encoded["inactive_adam_steps"] == -1)
+    moments = []
+    for i, p in enumerate(native.params):
+        p[:] = encoded[f"w{i}"]
+        moments.append((encoded[f"m{i}"].copy(), encoded[f"v{i}"].copy()))
+    gradients = layout.pack({p: torch.zeros_like(p) if p.grad is None else p.grad
+                             for p in layout.parameters})
+    spans = layout.inactive_spans()
+    active = active_adam_views(native.params, spans)
+    optimize(native.params, gradients, moments, 2, [.001]*len(native.params),
+             {"class": optimizer_name, "weight_decay": .003}, None, active_views=active)
+    optimizer.step()  # Identical second gradient, including None for the dead residual.
+    expected = encode_adam(net, optimizer)
+    for i, p in enumerate(native.params):
+        np.testing.assert_allclose(p, expected[f"w{i}"], rtol=2e-6, atol=1e-7)
+        np.testing.assert_allclose(moments[i][0], expected[f"m{i}"], rtol=2e-6, atol=1e-7)
+        np.testing.assert_allclose(moments[i][1], expected[f"v{i}"], rtol=2e-6, atol=1e-7)
+        for start, end in spans[i]:
+            np.testing.assert_array_equal(p[start:end], encoded[f"w{i}"][start:end])
+    restored = cls.init_from_config(config["net"]["config"])
+    other = getattr(torch.optim, optimizer_name)(restored.parameters(), lr=.001, weight_decay=.003)
+    decode_adam(restored, other, expected)
+    restored_layout = NativeLayout(restored)
+    assert all(p not in other.state for p in restored_layout.inactive_parameters)
+    assert len(other.state) == len(optimizer.state)
+
+
+def test_static_legacy_inactive_moments_survive_roundtrip():
+    net, _, cls, config = make_models("static")
+    layout = NativeLayout(net)
+    optimizer = torch.optim.Adam(net.parameters(), lr=.001)
+    for p in net.parameters():
+        p.grad = torch.ones_like(p) * layout.coverage[p]
+    optimizer.step()
+    # Simulate a native-origin checkpoint with an older history for the
+    # disconnected residual projection, including its nonzero moments.
+    for p in layout.inactive_parameters:
+        p.grad = None
+    optimizer.step()
+    payload = encode_adam(net, optimizer)
+    assert payload["step"] == 2
+    assert np.all(payload["inactive_adam_steps"] == 1)
+    restored = cls.init_from_config(config["net"]["config"])
+    other = torch.optim.Adam(restored.parameters(), lr=.001)
+    decode_adam(restored, other, payload)
+    again = encode_adam(restored, other)
+    for key in payload:
+        np.testing.assert_array_equal(payload[key], again[key])

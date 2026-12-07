@@ -76,6 +76,15 @@ class NativeLayout:
         self.groups = groups
         self.arrays = [pieces for group in groups for pieces in group]
         self.parameters = list(net.parameters())
+        # Only the final residual projection has no path to the audio output.
+        # Its weight/bias are still exported, but autograd never visits them.
+        # Do not generalize this exception to arbitrary missing Adam state.
+        self.inactive = set()
+        if isinstance(net, PackedWaveNet):
+            last = net._net._layer_arrays[-1]._layers[-1].layer1x1
+            if last is not None:
+                self.inactive.update(last.parameters())
+        self.inactive_parameters = [p for p in self.parameters if p in self.inactive]
         self.coverage = {p: torch.zeros_like(p, dtype=torch.bool) for p in self.parameters}
         self.shapes = []
         for group in groups:
@@ -107,6 +116,20 @@ class NativeLayout:
                     raise ValueError("Native layout does not cover the packed trainable blocks")
         elif any(not covered.all() for covered in self.coverage.values()):
             raise ValueError("Native layout does not cover every trainable tensor")
+
+    def inactive_spans(self):
+        """Native flat-vector ranges for the disconnected residual projection."""
+        ranges = []
+        for pieces in self.arrays:
+            offset = 0
+            spans = []
+            for piece in pieces:
+                end = offset + piece.view(piece.parameter).numel()
+                if piece.parameter in self.inactive:
+                    spans.append([offset, end])
+                offset = end
+            ranges.append(spans)
+        return ranges
 
     def pack(self, tensors):
         """Map a dictionary keyed by Parameter to native arrays, without casts."""
@@ -164,10 +187,14 @@ def encode_adam(net, optimizer):
     _check_optimizer(layout, optimizer)
     weights = {p: p.detach() for p in layout.parameters}
     moments, variances, steps = {}, {}, set()
+    inactive_steps = []
     for p in layout.parameters:
         state = optimizer.state.get(p, {})
         if not state:
-            steps.add(0)
+            if p in layout.inactive:
+                inactive_steps.append(-1)  # Adam has never initialized this parameter.
+            else:
+                steps.add(0)
             moments[p] = torch.zeros_like(p)
             variances[p] = torch.zeros_like(p)
         else:
@@ -176,12 +203,19 @@ def encode_adam(net, optimizer):
             step = float(state["step"])
             if not math.isfinite(step) or step < 0 or int(step) != step:
                 raise ValueError("Invalid Adam step")
-            steps.add(int(step))
+            if p in layout.inactive:
+                inactive_steps.append(int(step))
+            else:
+                steps.add(int(step))
             moments[p] = state["exp_avg"]
             variances[p] = state["exp_avg_sq"]
     if len(steps) != 1:
         raise ValueError("Native Adam uses one step counter; parameters have different histories")
     payload = {"step": steps.pop()}
+    if inactive_steps:
+        if any(value > payload["step"] for value in inactive_steps):
+            raise ValueError("Inactive Adam clock exceeds the active clock")
+        payload["inactive_adam_steps"] = np.asarray(inactive_steps, dtype=np.int64)
     for prefix, tensors in (("w", weights), ("m", moments), ("v", variances)):
         payload.update({f"{prefix}{i}": value for i, value in enumerate(layout.pack(tensors))})
     return payload
@@ -206,12 +240,23 @@ def decode_adam(net, optimizer, payload):
         for prefix in ("w", "m", "v")]
     if any((value < 0).any() for value in variances.values()):
         raise ValueError("Invalid negative Adam second moment")
-    if step == 0 and any(torch.count_nonzero(v) for v in [*moments.values(), *variances.values()]):
-        raise ValueError("Uninitialized Adam has nonzero moments")
+    # Older native checkpoints updated even disconnected weights, so their
+    # historical moments/step are retained rather than silently discarded.
+    inactive_steps = np.asarray(payload.get(
+        "inactive_adam_steps", [int(step) if step else -1] * len(layout.inactive_parameters)))
+    if (inactive_steps.shape != (len(layout.inactive_parameters),)
+            or (inactive_steps.size and not np.issubdtype(inactive_steps.dtype, np.integer))
+            or np.any(inactive_steps < -1) or np.any(inactive_steps > step)):
+        raise ValueError("Invalid inactive Adam clocks")
+    clocks = {p: int(step) if step else -1 for p in layout.parameters}
+    clocks.update(zip(layout.inactive_parameters, inactive_steps.tolist()))
+    for p, clock in clocks.items():
+        if clock <= 0 and (torch.count_nonzero(moments[p]) or torch.count_nonzero(variances[p])):
+            raise ValueError("Uninitialized Adam has nonzero moments")
     for p in layout.parameters:
         p.copy_(weights[p])
     optimizer.state.clear()
-    if step:
-        for p in layout.parameters:
-            optimizer.state[p] = {"step": torch.tensor(step, dtype=torch.float32),
+    for p, clock in clocks.items():
+        if clock >= 0:
+            optimizer.state[p] = {"step": torch.tensor(float(clock), dtype=torch.float32),
                                   "exp_avg": moments[p], "exp_avg_sq": variances[p]}

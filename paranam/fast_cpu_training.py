@@ -232,7 +232,36 @@ class Audio:
         return result
 
 
-def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True):
+def active_adam_views(params, inactive_spans):
+    """Exclude structurally disconnected static weights from Adam and decay."""
+    if len(inactive_spans) != len(params):
+        raise ValueError("Invalid inactive Adam layout")
+    views = []
+    for i, (p, spans) in enumerate(zip(params, inactive_spans)):
+        if p.ndim != 1:
+            raise ValueError("Inactive Adam layout requires flat static vectors")
+        offset = 0
+        for start, end in spans:
+            if not offset <= start < end <= p.size:
+                raise ValueError("Invalid inactive Adam span")
+            if offset < start:
+                views.append((i, slice(offset, start)))
+            offset = end
+        if offset < p.size:
+            views.append((i, slice(offset, p.size)))
+    return views
+
+
+def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None):
+    if active_views is not None:
+        # Basic slices are views, so optimizer writes update the checkpoint
+        # vectors directly. Excluded parameters receive neither Adam nor decay.
+        params, gradients, moments, rates = (
+            [params[i][s] for i, s in active_views],
+            [gradients[i][s] for i, s in active_views],
+            [(moments[i][0][s], moments[i][1][s]) for i, s in active_views],
+            [rates[i] for i, _ in active_views],
+        )
     if validate and not all(np.isfinite(g).all() for g in gradients):
         raise ValueError("Nonfinite native training gradient")
     if clip is not None:
@@ -513,6 +542,12 @@ def _run(job, spec, project, reporter):
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+        inactive_count = member_template.get("inactive_adam_count", 0)
+        active_views = None
+        inactive_steps = None
+        if inactive_count:
+            active_views = active_adam_views(model.params, member_template["inactive_adam_spans"])
+            inactive_steps = np.full(inactive_count, -1, dtype=np.int64)
         epoch = step = schedule_step = 0
         best = float("inf")
         lite_best = float("inf")
@@ -529,6 +564,18 @@ def _run(job, spec, project, reporter):
                     frontier = json.loads(str(state["frontier"]))
                 if "history" in state:
                     history = json.loads(str(state["history"]))
+                if inactive_steps is not None:
+                    # Legacy native jobs already updated the residual projection.
+                    # Keep those moments and their historical clocks as-is.
+                    saved_steps = np.asarray(state.get(
+                        "inactive_adam_steps", np.full(inactive_count, step if step else -1, dtype=np.int64)))
+                    if (saved_steps.shape != (inactive_count,)
+                            or not np.issubdtype(saved_steps.dtype, np.integer)
+                            or np.any(saved_steps < -1) or np.any(saved_steps > step)):
+                        raise ValueError("Invalid inactive Adam clocks")
+                    inactive_steps = saved_steps.copy()
+                elif "inactive_adam_steps" in state:
+                    raise ValueError("Checkpoint is missing its inactive Adam layout")
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
@@ -628,7 +675,8 @@ def _run(job, spec, project, reporter):
                     step += 1
                     schedule_step += 1
                     with timer("adam"):
-                        optimize(model.params, gradients, moments, step, rates, optimizer, clip, validate=not modern)
+                        optimize(model.params, gradients, moments, step, rates, optimizer, clip,
+                                 validate=not modern, active_views=active_views)
                     report_batch(done, batch_started)
                 metrics = {}
                 validation_started = time.monotonic()
@@ -744,6 +792,8 @@ def _run(job, spec, project, reporter):
                 if modern:
                     state["frontier"] = json.dumps(frontier)
                     state["schedule_step"] = schedule_step
+                if inactive_steps is not None:
+                    state["inactive_adam_steps"] = inactive_steps
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
                 atomic(checkpoint, lambda stream: np.savez(stream, **state))
