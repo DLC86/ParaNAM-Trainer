@@ -1015,7 +1015,9 @@ class TrainingQueue:
             return self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
         if entry.get("device") in ("kaggle", "colab", "colab_auto"):
             if entry["state"] == "completed":
-                if not spec_pending.get("transfer_local_state"):
+                remote_state = read_json(job / "remote.json", {})
+                interactive = entry.get("device") == "kaggle" and remote_state.get("interactive") and remote_state.get("completed_checkpoint_downloaded")
+                if not spec_pending.get("transfer_local_state") and not interactive:
                     raise ValueError("Switch to a different device with a portable checkpoint, or use Retrain.")
                 if int(spec_pending["preferences"]["epochs"]) <= int(training.job_progress(job).get("completed_epoch") or 0):
                     raise ValueError("Increase total epochs before resuming a completed run.")

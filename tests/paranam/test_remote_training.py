@@ -113,6 +113,7 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
 
 
 def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
     entry = TrainingQueue(tmp_path / "queue").add(workspace)
@@ -319,6 +320,7 @@ def test_queue_runs_one_colab_and_one_kaggle_independently(window, workspace, mo
 
 
 def test_kaggle_name_conflict_recovers_using_same_dataset(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
     entry = TrainingQueue(tmp_path / "queue").add(workspace)
@@ -521,6 +523,7 @@ def test_remote_bootstrap_stages_real_package_layouts(workspace, tmp_path, layou
 
 
 def test_kaggle_failed_legacy_run_retry_updates_dataset_and_notebook(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
     entry = TrainingQueue(tmp_path / "queue").add(workspace)

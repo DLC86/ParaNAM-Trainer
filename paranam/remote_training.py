@@ -316,8 +316,27 @@ print("CUDA forward/backward probe passed", flush=True)
     subprocess.run([sys.executable, "-c", probe], cwd=str(source), env=environment, check=True)
 
 
-def run_paranam(bundle, work):
+def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=None):
     source = stage_paranam(bundle, work)
+    if expected_id is not None and (work / "instance-id.txt").read_text().strip() != expected_id:
+        raise RuntimeError("Training package belongs to a different instance")
+    if checkpoint is not None:
+        import re
+        with zipfile.ZipFile(checkpoint) as saved:
+            if saved.read("instance-id.txt").decode().strip() != expected_id:
+                raise RuntimeError("Checkpoint belongs to a different instance")
+            for name in saved.namelist():
+                if name == "instance-id.txt":
+                    continue
+                parts = name.split("/")
+                if any(part in ("", ".", "..") or chr(92) in part or ":" in part for part in parts):
+                    raise RuntimeError("Invalid checkpoint path")
+                if not (name in ("progress.json", "transfer-paths.json") or re.fullmatch(r"resume-\\d+\\.(?:ckpt|json)", name) or (len(parts)>1 and (re.fullmatch(r"member-\\d+", parts[0]) or parts[0]=="models"))):
+                    raise RuntimeError("Unexpected checkpoint file")
+                saved.extract(name, work)
+    if epoch_target is not None:
+        import json
+        (work / "epoch-target.json").write_text(json.dumps({"epochs": int(epoch_target)}))
     # Training consumes existing WAVs, not audio devices. The capture backend
     # imports sounddevice lazily; never install desktop audio drivers in the cloud.
     dependencies = {
@@ -673,9 +692,15 @@ def run_kaggle(job):
     remote_dir.mkdir(exist_ok=True)
     state_path = job / REMOTE_METADATA
     state = _read(state_path) if state_path.exists() else {}
+    if state.get("interactive"):
+        from .kaggle_interactive import run
+        return run(job, state)
     if _kaggle_stop_before_submit(job, state):
         return
     if not state:
+        from .kaggle_interactive import supported, run
+        if supported():
+            return run(job, state)
         instance = _read(job / "instance.json")
         user = instance.get("kaggle_username") or kaggle_username()
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", user, re.I):

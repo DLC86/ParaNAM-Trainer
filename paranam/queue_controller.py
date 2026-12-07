@@ -554,7 +554,8 @@ class QueueController(QObject):
         if not entry:
             return
         if entry.get("device") in REMOTE_DEVICES and entry["state"] != "queued":
-            if entry.get("device") != "colab_auto" or entry["state"] not in ACTIVE - {"pausing", "stopping"}:
+            cooperative = entry.get("device") == "colab_auto" or (entry.get("device") == "kaggle" and read_json(Path(entry["job"]) / "remote.json", {}).get("interactive"))
+            if not cooperative or entry["state"] not in ACTIVE - {"pausing", "stopping"}:
                 return
         if entry.get("switch_device"):
             self.store.update(identifier, switch_device=None, switch_colab_accelerator=None)
@@ -573,7 +574,7 @@ class QueueController(QObject):
             self.store.update(identifier, switch_device=None, switch_colab_accelerator=None)
         if entry.get("device") == "kaggle" and entry["state"] in ACTIVE:
             state = read_json(Path(entry["job"]) / "remote.json", {})
-            if state.get("kernel_requested") or state.get("submitted"):
+            if not state.get("interactive") and (state.get("kernel_requested") or state.get("submitted")):
                 raise ValueError("Cancel this version in Kaggle; ParaNAM will detect the cancellation.")
             training.command(entry["job"], "stop")
             self.store.update(identifier, state="stopping")

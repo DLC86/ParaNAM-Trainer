@@ -52,9 +52,15 @@ def switch_options(entry):
                 return []
     elif old == "kaggle":
         state = read_json(job / "remote.json", {})
-        # Kaggle's submitted script API provides no cooperative command
-        # channel. Do not cancel a running version or relabel its worker.
-        if state.get("kernel_requested") or state.get("submitted"):
+        if state.get("interactive"):
+            if not active and state.get("session_requested") and not state.get("released"):
+                return []
+            if not active and state.get("launched"):
+                if not state.get("checkpoint_downloaded") or not (job / "remote" / "paranam-checkpoint.zip").is_file():
+                    return []
+                trained = True
+        elif state.get("kernel_requested") or state.get("submitted"):
+            # Old batch versions do not have a cooperative command channel.
             if active or not state.get("completed_checkpoint_downloaded") or not (job / "remote" / "paranam-checkpoint.zip").is_file():
                 return []
             trained = True
@@ -119,13 +125,15 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
                 raise ValueError("No downloaded Colab checkpoint is available.")
         elif old == "kaggle":
             state = read_json(job / "remote.json", {})
-            if state.get("submitted") or state.get("kernel_requested"):
-                # Only a checkpoint downloaded from the confirmed completed
-                # notebook version is eligible for reuse.
+            interactive = state.get("interactive")
+            if interactive and state.get("session_requested") and not state.get("released"):
+                raise ValueError("Release the previous Kaggle session before changing device.")
+            if (interactive and (state.get("launched") or (job / "remote" / "paranam-checkpoint.zip").is_file())) or state.get("submitted") or state.get("kernel_requested"):
+                # Use only the portable checkpoint from the confirmed boundary.
                 from .remote_training import KAGGLE_CHECKPOINT
                 from .colab_backend import _checkpoint_entries
                 source = job / "remote" / KAGGLE_CHECKPOINT
-                if not state.get("completed_checkpoint_downloaded") or not source.is_file():
+                if not (state.get("checkpoint_downloaded") or state.get("completed_checkpoint_downloaded") or (interactive and state.get("released") and source.is_file() and not state.get("launched"))) or not source.is_file():
                     raise ValueError("The submitted Kaggle job has no portable checkpoint.")
                 with zipfile.ZipFile(source) as archive:
                     _checkpoint_entries(archive, read_json(job / "instance.json")["id"])
@@ -159,7 +167,7 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             else:
                 metadata = job / "remote.json"
                 previous = read_json(metadata, {})
-                if (previous.get("submitted") or previous.get("kernel_requested")) and not previous.get("completed_checkpoint_downloaded"):
+                if ((previous.get("submitted") or previous.get("kernel_requested")) and not previous.get("completed_checkpoint_downloaded")) or (previous.get("interactive") and previous.get("session_requested") and not previous.get("released")):
                     raise ValueError("Previous Kaggle run still owns this instance.")
                 if previous:
                     atomic_write_json(job / "remote-previous.json", previous)
@@ -168,6 +176,7 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
                 # or silently reconnect to its previous completed version.
                 import uuid
                 spec["kaggle_transfer_generation"] = uuid.uuid4().hex[:8]
+                (remote / "paranam-checkpoint.zip").unlink(missing_ok=True)
         workspace.preferences["device"] = device
         if colab_accelerator is not None:
             workspace.preferences["colab_accelerator"] = colab_accelerator

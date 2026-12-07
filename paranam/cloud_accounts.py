@@ -142,7 +142,10 @@ def _kaggle_command(api, args):
                 raise ValueError("Kaggle notebook owner differs from authenticated account")
             if slugify(metadata["title"]) != slug:
                 raise ValueError("Kaggle notebook title does not match slug")
-        result = api.kernels_push(args[3], acc=args[args.index("--accelerator")+1])
+        kwargs = {"acc": args[args.index("--accelerator")+1]}
+        if "--no-run" in args:
+            kwargs["no_run"] = True
+        result = api.kernels_push(args[3], **kwargs)
         if result is None or result.error:
             # The SDK may return a failed save in a successful HTTP response.
             # Do not print arbitrary service data containing account details.

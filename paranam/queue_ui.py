@@ -33,7 +33,7 @@ class QueueActions:
     def _can_pause_queue_entry(self, entry):
         return entry["state"] == "queued" or (
             (self.queue_controller.is_local_active(entry["id"]) or
-             (entry.get("device") == "colab_auto" and self.queue_controller.is_active(entry["id"])))
+             ((entry.get("device") == "colab_auto" or (entry.get("device") == "kaggle" and self._cached_job_json(entry["job"], "remote.json").get("interactive"))) and self.queue_controller.is_active(entry["id"])))
             and entry["state"] not in ("pausing", "stopping")
         )
 
@@ -43,7 +43,8 @@ class QueueActions:
         state = entry["state"]
         if entry.get("device") in REMOTE_DEVICES and state == "completed":
             pending = self._cached_job_json(entry["job"], "spec.json")
-            if not (pending.get("transfer_local_state") or pending.get("restore_colab_checkpoint")):
+            interactive = entry.get("device") == "kaggle" and self._cached_job_json(entry["job"], "remote.json").get("completed_checkpoint_downloaded") and self._cached_job_json(entry["job"], "remote.json").get("interactive")
+            if not (pending.get("transfer_local_state") or pending.get("restore_colab_checkpoint") or interactive):
                 return False
         if (
             state not in FINISHED - {"needs_captures"}
