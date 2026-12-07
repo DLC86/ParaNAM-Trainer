@@ -1881,7 +1881,7 @@ class WizardWindow(
         )
         self.queue_run_row = QHBoxLayout()
         layout.addLayout(self.queue_run_row)
-        self.queue_table = QTableWidget(0, 8)
+        self.queue_table = QTableWidget(0, 9)
         corner = self.queue_table.findChild(QAbstractButton)
         if corner:
             corner.setText("#")
@@ -1893,8 +1893,9 @@ class WizardWindow(
                 "Status",
                 "Epoch",
                 "ESR (Validation/Train)",
-                "Created",
                 "Device",
+                "Created",
+                "Completed",
             ]
         )
         self.queue_table.setSelectionBehavior(
@@ -1914,8 +1915,10 @@ class WizardWindow(
         self.queue_table.horizontalHeader().setStretchLastSection(False)
         self.queue_table.setMinimumHeight(100)
         self.queue_table.setMaximumHeight(16777215)
-        for column, width in enumerate((140, 120, 85, 105, 75, 170, 105, 85)):
+        for column, width in enumerate((160, 120, 85, 105, 75, 170, 85, 140, 140)):
             self.queue_table.setColumnWidth(column, width)
+        self._expanded_static_jobs = set()
+        self.queue_table.itemClicked.connect(self.toggle_static_queue_batch)
         self.queue_table.itemSelectionChanged.connect(self.select_queue_job)
         self.queue_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.queue_table.customContextMenuRequested.connect(self.show_queue_context_menu)

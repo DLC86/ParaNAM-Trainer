@@ -153,6 +153,11 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
         if member in completed:
             completed.remove(member)
             shared["completed_members"] = list(completed)
+        if member > 0 and read_json(job / "command.json", {}).get("action") == "switch_device":
+            from .training import TrainingPaused
+            shared.update(status="paused", member=member, message="Device switch at member boundary")
+            atomic_write_json(job / "progress.json", shared)
+            raise TrainingPaused()
         capture = spec["static_captures"][member]
         seed = spec["learning"].get("seed", 938 + member)
         pl.seed_everything(seed, workers=True)
@@ -247,6 +252,10 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             exports.append(str(target))
         if member not in completed:
             completed.append(member)
+        shared.setdefault("member_results", {})[str(member)] = dict(
+            completed_at=time.time(), completed_epoch=int(saved.get("completed_epoch") or 0),
+            best_validation=callback.best_metrics, best_esr=callback.best,
+            best_train_esr=callback.best_train)
         shared.update(
             completed_members=list(completed),
             exports=list(exports),
@@ -268,6 +277,7 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
                 member = pending[0]
     shared.update(
         status="completed",
+        completed_at=time.time(),
         member=max(0, spec["members"] - 1),
         epoch=requested_total_epochs(job, spec),
         eta=0,

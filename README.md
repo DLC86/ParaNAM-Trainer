@@ -447,3 +447,7 @@ Headless Linux installer builds also require `xvfb` and `xauth` for the frozen a
 Local queue scheduling supports one CPU (including Fast CPU) and one GPU training instance concurrently, alongside independent remote providers. Automatic uses the CPU slot if no GPU is available. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.
 
 For parametric capture, Fixed anchor + rotating chunks preserves the first 10 seconds and final 9-second ESR reference of each bundled input, rotating only slices of the middle. Custom inputs expose Fixed anchor duration to select the initial section; chunks use only the remaining audio, with standard timing and ESR references added. Every physical capture retains its exact dry input and source sample range. Chunk duration is bounded by the remaining source.
+
+### Training queue device switching
+
+Right-click a single PyTorch job and choose **Switch training device** to select Automatic, CPU, GPU or automatic Colab. A running job finishes its current epoch and writes a durable checkpoint before switching. A paused job stays paused until resumed. Fast CPU uses a different checkpoint format; running Kaggle and manual Colab jobs cannot be migrated. Static batches can be expanded to inspect individual trainings; Created and Completed are the final queue columns.

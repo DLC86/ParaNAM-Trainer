@@ -413,7 +413,7 @@ def import_result(job, result):
             target.parent.mkdir(parents=True, exist_ok=True)
             _write(target, model)
         progress = public_progress(manifest.get("progress", {}))
-    progress.update(status="completed", eta=0, message="Remote training completed",
+    progress.update(status="completed", completed_at=progress.get("completed_at") or time.time(), eta=0, message="Remote training completed",
                     exports=[str(path) for path, _ in models], export=str(models[-1][0]))
     _progress(job, **progress)
 
@@ -423,7 +423,8 @@ def public_progress(progress):
     keys = ("epoch", "epochs", "member", "members", "elapsed", "eta", "best_esr",
             "best_train_esr", "best_validation", "esr_history", "esr_history_member",
             "batch_fraction", "batches_completed", "iterations_per_second", "batch_size",
-            "train_batches", "completed_epoch", "device_name")
+            "train_batches", "completed_epoch", "device_name", "completed_at",
+            "completed_members", "member_results")
     return {key: progress[key] for key in keys if key in progress}
 
 

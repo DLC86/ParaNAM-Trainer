@@ -212,13 +212,15 @@ class QueueController(QObject):
             self._ticking = False
 
     def _tick(self):
+        # Recover an interrupted controller after a durable switch pause.
+        for entry in self.store.entries():
+            if entry.get("switch_device") and entry["state"] == "paused" and not self.is_active(entry["id"]):
+                self._complete_device_switch(entry["id"])
         self._tick_remote()
         for slot, identifier in tuple(self.local_ids.items()):
             if identifier and self.local_processes[slot] is None:
                 entry = self.store.get(identifier)
                 if not entry or not process_alive(entry):
-                    self._finish_local(slot, 0, identifier)
-                elif training.job_progress(entry["job"]).get("status") in FINISHED:
                     self._finish_local(slot, 0, identifier)
         if not self.enabled:
             return
@@ -300,7 +302,7 @@ class QueueController(QObject):
 
         if slot == "gpu":
             args.append("--require-gpu")
-            if spec["preferences"]["device"] == "auto" and gpu_runtime.ready():
+            if spec["preferences"]["device"] in ("auto", "gpu") and gpu_runtime.ready():
                 args.append("--gpu-runtime")
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam"] + args
@@ -322,6 +324,7 @@ class QueueController(QObject):
         entry = next((e for e in self.store.entries()
                       if e["state"] == "queued" and e.get("device") in REMOTE_DEVICES
                       and self._provider(e["device"]) == provider
+                      and not self.is_active(e["id"])
                       and (self.enabled or e.get("reconnect"))), None)
         if entry is None:
             return
@@ -393,6 +396,7 @@ class QueueController(QObject):
         guard = self.remote_guards[provider]
         if guard.is_locked:
             guard.release()
+        self._complete_device_switch(current)
         self.changed.emit()
 
     def detach_remote(self):
@@ -485,7 +489,43 @@ class QueueController(QObject):
         guard = self.local_guards[slot]
         if guard.is_locked:
             guard.release()
+        self._complete_device_switch(current)
         self.changed.emit()
+
+    def switch_device(self, identifier, device, *, colab_accelerator=None):
+        from .device_transfer import validate_switch
+        entry = self.store.get(identifier)
+        validate_switch(entry, device)
+        if self.is_active(identifier):
+            if entry["state"] not in ("starting", "running", "scoring"):
+                raise ValueError("Wait for the current queue action to finish.")
+            self.store.update(identifier, switch_device=device,
+                              switch_colab_accelerator=colab_accelerator, state="pausing")
+            training.command(entry["job"], "switch_device")
+        elif entry["state"] in ACTIVE:
+            raise ValueError("Wait for the current worker to exit.")
+        else:
+            self.store.switch_device(identifier, device, colab_accelerator=colab_accelerator)
+        self.changed.emit()
+        self.tick()
+
+    def _complete_device_switch(self, identifier):
+        entry = self.store.get(identifier)
+        if not entry or not entry.get("switch_device"):
+            return
+        if entry["state"] != "paused":
+            # Never migrate a failed/incomplete transfer or a completed job.
+            if entry["state"] in FINISHED:
+                self.store.update(identifier, switch_device=None, switch_colab_accelerator=None)
+            return
+        try:
+            self.store.switch_device(identifier, entry["switch_device"],
+                                     resume=self.enabled,
+                                     colab_accelerator=entry.get("switch_colab_accelerator"))
+        except Exception as error:
+            self.store.update(identifier, switch_device=None, switch_colab_accelerator=None,
+                              error=str(error))
+            self.failed.emit(str(error))
 
     def pause(self, identifier):
         entry = self.store.get(identifier)
@@ -494,6 +534,8 @@ class QueueController(QObject):
         if entry.get("device") in REMOTE_DEVICES and entry["state"] != "queued":
             if entry.get("device") != "colab_auto" or entry["state"] not in ACTIVE - {"pausing", "stopping"}:
                 return
+        if entry.get("switch_device"):
+            self.store.update(identifier, switch_device=None, switch_colab_accelerator=None)
         training.command(entry["job"], "pause")
         if self.is_local_active(identifier) or entry["state"] in ACTIVE:
             self.store.update(identifier, state="pausing")
@@ -505,6 +547,8 @@ class QueueController(QObject):
         entry = self.store.get(identifier)
         if not entry:
             return
+        if entry.get("switch_device"):
+            self.store.update(identifier, switch_device=None, switch_colab_accelerator=None)
         if entry.get("device") == "kaggle" and entry["state"] in ACTIVE:
             state = read_json(Path(entry["job"]) / "remote.json", {})
             if state.get("kernel_requested") or state.get("submitted"):

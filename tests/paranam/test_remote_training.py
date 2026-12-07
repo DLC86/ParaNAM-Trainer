@@ -187,8 +187,8 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
     assert any("--remote-training" in command for command in started)
     window.refresh_queue()
     table = window.queue_table
-    assert table.horizontalHeaderItem(7).text() == "Device"
-    assert [table.item(row, 7).text() for row in range(2)] == ["CPU", "Kaggle"]
+    assert table.horizontalHeaderItem(6).text() == "Device"
+    assert [table.item(row, 6).text() for row in range(2)] == ["CPU", "Kaggle"]
     controller._finish_local("cpu", 1, local["id"])
     assert not controller.is_local_active(local["id"])
     assert controller.remote_ids["kaggle"] == cloud["id"]

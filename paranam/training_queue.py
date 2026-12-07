@@ -650,6 +650,12 @@ class TrainingQueue:
     def update(self, identifier, **values):
         def edit(entries):
             entry = next(e for e in entries if e["id"] == identifier)
+            if "state" in values:
+                if values["state"] == "completed" and not entry.get("completed_at"):
+                    progress = training.job_progress(entry["job"])
+                    entry["completed_at"] = progress.get("completed_at") or time.time()
+                elif values["state"] != "completed":
+                    entry.pop("completed_at", None)
             entry.update(values)
             return dict(entry)
 
@@ -960,6 +966,8 @@ class TrainingQueue:
                     # Every member needs the extra epochs, including members
                     # already marked complete in multi-model jobs.
                     progress["completed_members"] = []
+                    progress.pop("member_results", None)
+                    progress.pop("completed_at", None)
                     progress["member"] = 0
                     # The next run starts from member 0 and its checkpoint.
                     # Display its actual completed epoch instead of 0 / total.
@@ -980,6 +988,12 @@ class TrainingQueue:
         except Timeout as error:
             raise ValueError("Wait for the training worker to stop.") from error
 
+    def switch_device(self, identifier, device, *, resume=False, colab_accelerator=None):
+        """Change only the device of a stopped/queued frozen PyTorch instance."""
+        from .device_transfer import change_device
+        return change_device(self, identifier, device, resume=resume,
+                             colab_accelerator=colab_accelerator)
+
     def prepare_resume(self, identifier, batch_size=None, device=None):
         entry = self.get(identifier)
         if not entry or entry["state"] not in FINISHED - {"needs_captures"}:
@@ -987,6 +1001,15 @@ class TrainingQueue:
                 "Select a paused, stopped, interrupted or extendable completed instance."
             )
         job = Path(entry["job"])
+        spec_pending = read_json(job / "spec.json", {})
+        if spec_pending.get("restore_colab_checkpoint"):
+            # The cloud checkpoint is imported by the isolated training worker.
+            # Do not accidentally resume an older local copy of this instance.
+            atomic_write_json(job / "command.json", {})
+            progress = training.job_progress(job)
+            progress.update(status="queued", message="Waiting to restore the saved Colab checkpoint")
+            atomic_write_json(job / "progress.json", progress)
+            return self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
         if entry.get("device") in ("kaggle", "colab", "colab_auto"):
             if entry["state"] == "completed":
                 raise ValueError("Use Retrain to start another remote run.")
@@ -1090,8 +1113,10 @@ class TrainingQueue:
             atomic_write_json(job / "spec.json", spec)
         # A rejected Resume must not persist edits to the frozen capture plan.
         workspace.save()
-        self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
+        self.update(identifier, state="queued", pid=None, pid_started=None, error=None,
+                    device=workspace.preferences["device"])
         progress = training.job_progress(job)
+        progress.pop("completed_at", None)
         progress.update(
             status="queued", message="Queued to resume from the last complete epoch"
         )

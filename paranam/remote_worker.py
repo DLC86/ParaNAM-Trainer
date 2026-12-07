@@ -25,6 +25,8 @@ def main(job):
     spec["learning"]["trainer"]["accelerator"] = "gpu"
     spec["fingerprint"] = Workspace(project).fingerprint()
     _write(spec_path, spec)
+    from .device_transfer import rebase_incoming_state
+    rebase_incoming_state(job, spec)
     progress_path = job / "progress.json"
     stop = Event()
 

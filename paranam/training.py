@@ -58,7 +58,7 @@ def job_progress(job):
 
 
 def command(job, action):
-    if action not in ("pause", "stop"):
+    if action not in ("pause", "stop", "switch_device"):
         raise ValueError("Unknown training command")
     atomic_write_json(Path(job) / "command.json", {"action": action})
 
@@ -1313,17 +1313,19 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                     )
             return target
 
-        def check_action(self):
+        def check_action(self, *, epoch_boundary=False):
             self.sync_total_epochs()
             action = self.action()
-            if action == "pause":
+            if action == "pause" or (action == "switch_device" and epoch_boundary):
                 print(flush=True)
                 info = read_json(job / f"resume-{member}.json", {})
                 info["best_esr"] = self.best
                 self.write(
                     status="paused",
                     batch_fraction=0,
-                    message=f"Paused. Resume restarts epoch {info.get('restart_epoch', 1)} from the last complete checkpoint.",
+                    message=("Device switch: complete epoch checkpoint saved."
+                             if action == "switch_device" else
+                             f"Paused. Resume restarts epoch {info.get('restart_epoch', 1)} from the last complete checkpoint."),
                     **info,
                 )
                 raise TrainingPaused()
@@ -1698,7 +1700,10 @@ def epoch_checkpoint(progress, job):
         """Run after module epoch-end hooks, like Lightning's native checkpoints."""
 
         def on_train_epoch_end(self, trainer, module):
-            progress.save_boundary(trainer, trainer.current_epoch + 1)
+            completed = trainer.current_epoch + 1
+            progress.save_boundary(trainer, completed)
+            if completed < trainer.fit_loop.max_epochs and progress.action() == "switch_device":
+                progress.check_action(epoch_boundary=True)
 
     return EpochCheckpoint(
         dirpath=job, save_top_k=0, save_last=False, save_on_train_epoch_end=True
@@ -1828,6 +1833,10 @@ def run_job(job):
     spec = read_json(job / "spec.json")
     apply_backend_flags(spec)
     workspace = Workspace(Path(spec["project"]))
+    if spec.get("restore_colab_checkpoint"):
+        from .device_transfer import restore_colab_checkpoint
+        restore_colab_checkpoint(job, spec)
+        spec = read_json(job / "spec.json")
     shared = job_progress(job)
     elapsed_base = float(shared.get("elapsed", 0))
     clock_start = time.monotonic()
@@ -1889,6 +1898,10 @@ def run_job(job):
                 if member in completed:
                     completed.remove(member)
                     shared["completed_members"] = list(completed)
+                if read_json(job / "command.json", {}).get("action") == "switch_device" and member > 0:
+                    shared.update(status="paused", member=member, message="Device switch at member boundary")
+                    atomic_write_json(job / "progress.json", shared)
+                    raise TrainingPaused()
                 pl.seed_everything(938 + spec["round"] * 101 + member, workers=True)
                 output = job / f"member-{member}"
                 output.mkdir(exist_ok=True)
@@ -2122,6 +2135,7 @@ def run_job(job):
                 additions = _propose_captures(workspace, job, spec, shared)
             shared.update(
                 status="needs_captures" if additions else "completed",
+                completed_at=None if additions else time.time(),
                 epoch=requested_total_epochs(job, spec),
                 eta=0,
                 message=(

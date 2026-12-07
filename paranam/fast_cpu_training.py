@@ -763,5 +763,8 @@ def _run(job, spec, project, reporter):
         save(target, finalize_native_export(model_file, read(job / "spec.json", spec), member))
         if member not in completed:
             completed.append(member)
-        progress_write(completed_members=completed, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])
-    progress_write(status="completed", eta=0, message="Fast CPU training completed")
+        results = dict(progress.get("member_results", {}))
+        results[str(member)] = dict(completed_at=time.time(), completed_epoch=progress.get("completed_epoch"),
+                                    best_esr=progress.get("best_esr"), best_train_esr=progress.get("best_train_esr"))
+        progress_write(completed_members=completed, member_results=results, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])
+    progress_write(status="completed", completed_at=time.time(), eta=0, message="Fast CPU training completed")

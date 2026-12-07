@@ -41,7 +41,7 @@ def _stop_requested(job):
 
 def _pause_requested(job):
     try:
-        return _read(job / "command.json").get("action") == "pause"
+        return _read(job / "command.json").get("action") in ("pause", "switch_device")
     except (OSError, ValueError):
         return False
 
@@ -186,7 +186,7 @@ def _checkpoint_member(name):
     parts = name.split("/")
     if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
         return False
-    return (name == "progress.json" or
+    return (name in ("progress.json", "transfer-paths.json") or
             re.fullmatch(r"resume-\d+\.(?:ckpt|json)", name) is not None or
             (len(parts) > 1 and (re.fullmatch(r"member-\d+", parts[0]) is not None
                                  or parts[0] == "models")))
@@ -228,12 +228,14 @@ def _resume_bundle(bundle, checkpoint, target, identifier):
     return target
 
 
-def _pause_command_code(directory):
+def _pause_command_code(directory, action="pause"):
+    if action not in ("pause", "switch_device"):
+        raise ValueError("Invalid pause command")
     return f"""from pathlib import Path
 p = Path({directory!r}) / "work" / "command.json"
 p.parent.mkdir(parents=True, exist_ok=True)
 tmp = p.with_suffix(".pause.tmp")
-tmp.write_text('{{"action":"pause"}}')
+tmp.write_text({json.dumps({"action": action}, separators=(",", ":"))!r})
 tmp.replace(p)
 """
 
@@ -337,6 +339,11 @@ def run_colab(job):
             _write(metadata, state)
 
     try:
+        if spec.get("transfer_local_state"):
+            from .device_transfer import write_local_checkpoint
+            write_local_checkpoint(job, spec, remote / CHECKPOINT)
+            spec.pop("transfer_local_state", None)
+            _write(job / "spec.json", spec)
         if result.is_file() and state.get("result_downloaded"):
             release()
             import_result(job, result)
@@ -475,9 +482,11 @@ def run_colab(job):
                 import_result(job, result)
                 return
             if _pause_requested(job) and not pause_sent:
-                _progress(job, status="running", message="Pausing Colab at the last durable epoch boundary")
+                action = _read(job / "command.json").get("action", "pause")
+                _progress(job, status="running", message=("Waiting for Colab to finish the current epoch" if action == "switch_device" else "Pausing Colab at the last durable epoch boundary"))
                 runtime = ColabRuntime(connection.url, connection.token)
-                _execute(runtime, _pause_command_code(directory))
+                code = _pause_command_code(directory, action) if action == "switch_device" else _pause_command_code(directory)
+                _execute(runtime, code)
                 runtime.stop(shutdown_kernel=False)
                 runtime = None
                 pause_sent = True
