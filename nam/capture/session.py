@@ -907,6 +907,8 @@ class CaptureSession:
         cancel: _Optional[_Callable[[], bool]],
         loopback_playback: _Optional[_np.ndarray] = None,
         meter=None,
+        *,
+        timing_entry=None,
     ) -> tuple[_np.ndarray, _Optional[_np.ndarray]]:
         audio = self.project.audio
         channel = getattr(self, "_capture_input_channel", None) or audio.input_channel
@@ -918,8 +920,36 @@ class CaptureSession:
             return main[:, batch["channels"].index(channel)], loopback
         use_loopback = audio.loopback_enabled and loopback_playback is not None
         from .mono_audio import MonoGuard, mono_blocks
-        from .audio import CaptureCancelled, AudioDeviceError
+        from .audio import CaptureCancelled, AudioDeviceError, SounddeviceRecorder
 
+        self._timing_warnings = []
+        timing_archive = None
+
+        def archive_timing(main, recorded, jumps):
+            nonlocal timing_archive
+            # Quarantine unvalidated samples outside captures_raw, its manifest,
+            # and the training paths. Float WAV preserves the ADC data exactly.
+            import soundfile as sf
+            history = self.project_dir / "history"
+            history.mkdir(parents=True, exist_ok=True)
+            timing_archive = _Path(_tempfile.mkdtemp(prefix="timing-review-", dir=history))
+            sf.write(timing_archive / "return.wav", main, sample_rate, subtype="FLOAT")
+            sf.write(timing_archive / "send.wav", playback, sample_rate, subtype="FLOAT")
+            if recorded is not None:
+                sf.write(timing_archive / "loopback.wav", recorded, sample_rate, subtype="FLOAT")
+                sf.write(timing_archive / "loopback-send.wav", loopback_playback, sample_rate, subtype="FLOAT")
+            _atomic_write_json(timing_archive / "timing.json", {
+                "status": "unvalidated", "capture": timing_entry.y_path,
+                "sample_rate": sample_rate, "host_api": audio.host_api,
+                "buffer_size": audio.blocksize,
+                "jumps": [{"frame": j.frame, "seconds": j.seconds,
+                           "blocksize": j.blocksize, "detail": j.detail} for j in jumps],
+            })
+
+        review_options = ({"on_timing_recording": archive_timing,
+                           "timing_warnings": self._timing_warnings}
+                          if timing_entry is not None and isinstance(self._recorder, SounddeviceRecorder)
+                          else {})
         mono_guard = MonoGuard(audio.host_api)
         def require_stereo():
             try:
@@ -956,9 +986,14 @@ class CaptureSession:
                 cancel=guarded_cancel if mono_blocks(audio.host_api) else cancel,
                 **({"meter": meter} if meter is not None else {}),
                 **self._resolve_devices(),
+                **review_options,
             )
         except CaptureCancelled:
             require_stereo()
+            raise
+        except AudioDeviceError as exc:
+            if timing_archive is not None:
+                raise AudioDeviceError(f"{exc} Unvalidated raw WAVs retained in {timing_archive}.") from exc
             raise
         require_stereo()
         main = _validate_recording(
@@ -973,6 +1008,11 @@ class CaptureSession:
                 playback.shape,
                 label="loopback recording",
             )
+        if timing_archive is not None:
+            # Normal capture publication writes the same take to captures_raw.
+            # Only rejected/interrupted reviews retain a quarantine copy.
+            import shutil
+            shutil.rmtree(timing_archive)
         if batch is not None:
             batch["playback"] = playback
             batch["recorded"] = main, loopback
@@ -1371,6 +1411,7 @@ class CaptureSession:
             progress,
             cancel,
             loopback_playback,
+            timing_entry=entry,
         )
 
         if loopback is not None and _np.max(_np.abs(loopback)) >= CLIPPING_THRESHOLD:
@@ -1419,6 +1460,7 @@ class CaptureSession:
             end_latency=end_latency,
             drift_limit=drift_limit,
         )
+        qa.messages.extend(getattr(self, "_timing_warnings", []))
 
         # Test-signal absence is determined from the amp return's timing blips,
         # not from the recording's absolute RMS/peak (which include interface noise).
@@ -1439,7 +1481,7 @@ class CaptureSession:
             qa.blip_delays = []
             qa.end_delay = None
             delay = None
-            qa.messages = []
+            qa.messages = list(getattr(self, "_timing_warnings", []))
         if not silent_volume and (
             not latency.ok
             or not end_latency.ok

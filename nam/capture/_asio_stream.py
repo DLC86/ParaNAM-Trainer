@@ -30,7 +30,7 @@ def _timestamp_failure(exc, phase):
     )
 
 
-def _verify_timestamp_jumps(playback, recorded, rate, jumps, cancel):
+def _verify_impulse_timestamp_jumps(playback, recorded, rate, jumps, cancel):
     """Check the waveform at each timestamp jump using the actual loopback response."""
     from scipy.signal import fftconvolve
 
@@ -100,6 +100,215 @@ def _verify_timestamp_jumps(playback, recorded, rate, jumps, cancel):
                 or 2 * aligned >= min(early, late)
             ):
                 raise _timestamp_failure(jump, "the recording")
+
+
+def _verify_program_timestamp_jumps(playback, recorded, rate, jumps, cancel):
+    """Use a separately fitted clean-path FIR if noisy blips are inconclusive.
+
+    Fit ONLY before the earliest suspect block, then validate on a disjoint
+    holdout and at the original (never re-aligned) suspect sample positions.
+    A blip-derived delay/phase anchor prevents fitting a shifted timeline.
+    """
+    from scipy.signal import csd, welch, fftconvolve
+    from .latency import BlipPreamble
+
+    preamble = BlipPreamble(rate)
+    error = _timestamp_failure(jumps[0], "the recording")
+    first, second = preamble.blip_locations
+    search = rate // 2
+    if len(recorded) < second + search or not playback[first] or not playback[second]:
+        raise error
+    markers = [recorded[m:m + search].astype(np.float64) / playback[m] for m in (first, second)]
+    delay = int(np.argmax(np.abs(markers[0])))
+    if delay != int(np.argmax(np.abs(markers[1]))):
+        raise error
+    nfft = 2048
+    half = 256
+    end = min(j.frame - 3 * j.blocksize for j in jumps) - delay
+    start = max(preamble.n_samples + half, end - 3 * rate)
+    holdout = max(nfft * 2, rate // 5)
+    split = end - holdout
+    if split - start < max(nfft * 8, rate // 3) or delay + half >= search:
+        raise error
+    if cancel is not None and cancel():
+        raise CaptureCancelled()
+    x = playback[start:split].astype(np.float64)
+    y = recorded[start + delay:split + delay].astype(np.float64)
+    if np.std(x) < 1e-5 or np.std(y) < 1e-5:
+        raise error
+    _, power = welch(x, fs=rate, nperseg=nfft)
+    _, cross = csd(x, y, fs=rate, nperseg=nfft)
+    response = cross / np.maximum(power, max(power) * 1e-7)
+    centered = np.fft.fftshift(np.fft.irfft(response, n=nfft))
+    impulse = centered[nfft // 2 - half:nfft // 2 + half + 1].copy()
+    taper = np.linspace(0, 1, 32)
+    impulse[:32] *= taper
+    impulse[-32:] *= taper[::-1]
+    if not np.isfinite(impulse).all() or np.linalg.norm(impulse) < 1e-5:
+        raise error
+
+    # Compare phase around the main impulse, not the noisy long tail.
+    radius = min(64, delay, search - delay - 2)
+    if radius < 0:
+        raise error
+    # Zero delay is valid; pad the unavailable negative-time samples with zero.
+    anchor = np.zeros(2 * half + 1)
+    lo, hi = max(0, delay - half), min(search, delay + half + 1)
+    anchor[half + lo - delay:half + hi - delay] = (markers[0][lo:hi] + markers[1][lo:hi]) / 2
+    region = slice(half - 48, half + 49)
+    observed = anchor[region]
+    norm = np.linalg.norm(observed)
+    scores = []
+    for shift in (-1, 0, 1):
+        candidate = impulse[half - 48 + shift:half + 49 + shift]
+        scores.append(float(np.dot(observed, candidate) / max(norm * np.linalg.norm(candidate), 1e-20)))
+    left, middle, right = scores
+    curvature = 2 * middle - left - right
+    if middle < 0.8 or curvature <= 0 or abs((right - left) / (2 * curvature)) > 0.25:
+        raise error
+
+    def residuals(lo, hi):
+        source_start, source_end = lo - delay - half - 1, hi - delay + half + 1
+        if source_start < 0 or source_end > len(playback) or hi > len(recorded):
+            raise error
+        predicted = fftconvolve(playback[source_start:source_end].astype(np.float64),
+                                impulse, mode="valid")
+        actual = recorded[lo:hi].astype(np.float64)
+        actual -= actual.mean()
+        norm = np.linalg.norm(actual)
+        if norm < 1e-5 * np.sqrt(len(actual)):
+            raise error
+        values = []
+        for offset in range(3):
+            candidate = predicted[offset:offset + len(actual)].copy()
+            candidate -= candidate.mean()
+            energy = np.dot(candidate, candidate)
+            if energy < 1e-10 * len(actual):
+                raise error
+            gain = np.dot(actual, candidate) / energy
+            if gain <= 0:
+                values.append(2.)
+            else:
+                values.append(float(np.linalg.norm(actual - gain * candidate) / norm))
+        return values
+
+    def verify(lo, hi, limit):
+        left, middle, right = residuals(lo, hi)
+        curvature = left**2 + right**2 - 2 * middle**2
+        if (not np.isfinite([left, middle, right]).all() or middle > limit
+                or middle >= min(left, right) or curvature <= 0
+                or abs((left**2 - right**2) / (2 * curvature)) > 0.25):
+            raise error
+        return middle
+
+    # A model that does not generalize to clean held-out audio cannot certify
+    # a suspect block. Keep a hard error ceiling; never fit away discontinuities.
+    baseline = []
+    for lo in range(split + delay + half, end + delay - half - 512, 512):
+        if cancel is not None and cancel():
+            raise CaptureCancelled()
+        baseline.append(verify(lo, lo + 512, 0.12))
+    if not baseline:
+        raise error
+    limit = min(0.18, max(0.12, 3 * float(np.quantile(baseline, 0.95))))
+    for jump in jumps:
+        block = jump.blocksize
+        lo = jump.frame - block
+        hi = jump.frames_played + delay + 2 * block
+        width = min(256, max(64, block // 2))
+        if hi > len(recorded) or hi - lo < width:
+            raise _timestamp_failure(jump, "the recording")
+        starts = list(range(lo, hi - width + 1, width // 2))
+        if starts[-1] != hi - width:
+            starts.append(hi - width)
+        for pos in starts:
+            if cancel is not None and cancel():
+                raise CaptureCancelled()
+            verify(pos, pos + width, limit)
+
+
+def _verify_timestamp_jumps(playback, recorded, rate, jumps, cancel):
+    try:
+        _verify_impulse_timestamp_jumps(playback, recorded, rate, jumps, cancel)
+    except AudioDeviceError:
+        # Only a separate, anchored signal model may overturn the first test.
+        _verify_program_timestamp_jumps(playback, recorded, rate, jumps, cancel)
+
+
+def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, cancel):
+    """Find strong digital artefacts without claiming an unverified take is clean.
+
+    Real hardware/gates may legitimately produce silence or repetitive audio.
+    Exact nonconstant, nonperiodic repeated blocks with dissimilar active input
+    are strong evidence of duplicated data; zero blocks alone remain warnings.
+    """
+    samples = np.asarray(recorded)
+    if samples.ndim == 1:
+        samples = samples[:, None]
+    candidates = set()
+    if blocksize and blocksize >= 64:
+        candidates.update((i, blocksize) for i in range(blocksize, len(samples) - blocksize, blocksize))
+    for jump in jumps:
+        b = jump.blocksize
+        if b >= 64:
+            candidates.update((p, b) for p in (jump.frame - b, jump.frame, jump.frames_played,
+                                                jump.frames_played + b))
+    warnings = []
+    for index, (pos, b) in enumerate(sorted(candidates)):
+        if index % 256 == 0 and cancel is not None and cancel():
+            raise CaptureCancelled()
+        if pos < b or pos + b > len(samples):
+            continue
+        before, current = samples[pos - b:pos], samples[pos:pos + b]
+        x0, x1 = playback[pos - b:pos], playback[pos:pos + b]
+        # Do not mistake genuinely repeated or silent source audio for a dropout.
+        if np.max(np.abs(x0)) < 1e-4 or np.max(np.abs(x1)) < 1e-4:
+            continue
+        for channel in range(samples.shape[1]):
+            v, w = before[:, channel], current[:, channel]
+            if np.array_equal(v, w) and np.unique(v).size >= 32 and np.std(v) >= 1e-5:
+                # Reject only exact repetitions with substantial nonperiodic
+                # content and different stimulus blocks.
+                periodic = any(np.array_equal(v[:-period], v[period:])
+                               for period in (1, 2, 4, 8, 16, 32, b // 2)
+                               if 0 < period < b)
+                if not periodic and not np.array_equal(x0, x1):
+                    raise AudioDeviceError(
+                        f"Identical nonconstant audio blocks near {pos / rate:.3f} seconds "
+                        f"(Return {channel + 1}). Possible duplicated samples. Capture rejected."
+                    )
+            if (not np.any(w) and pos + 2 * b <= len(samples)
+                    and np.max(np.abs(v)) > 1e-4
+                    and np.max(np.abs(samples[pos + b:pos + 2 * b, channel])) > 1e-4):
+                if not warnings:
+                    warnings.append(
+                        f"Possible digital silence near {pos / rate:.3f} seconds. "
+                        "Without a clean loopback this may be intentional gating."
+                    )
+    if jumps:
+        warnings.insert(0, f"{len(jumps)} audio timestamp discontinuity/discontinuities; "
+                           "no clean loopback was available to verify sample continuity. "
+                           "The capture was accepted if other integrity checks passed.")
+    return warnings
+
+
+def review_recording(playback, main, loop, recorded, rate, jumps, cancel, *,
+                     blocksize=0, archive=None, warnings=None):
+    """Run after the complete recording, never inside a real-time callback."""
+    if jumps and archive is not None:
+        archive(main, recorded, jumps)
+    try:
+        if loop is not None:
+            if jumps:
+                _verify_timestamp_jumps(loop, recorded, rate, jumps, cancel)
+        else:
+            notes = _unreferenced_timing_checks(playback, main, rate, jumps, blocksize, cancel)
+            if warnings is not None:
+                warnings.extend(notes)
+    except AudioDeviceError:
+        if not jumps and archive is not None:
+            archive(main, recorded, jumps)
+        raise
 
 
 def transfer(x, y, rate):
@@ -233,7 +442,6 @@ class _BlockJob:
     cancelled: bool = False
     timing_guard: object = None
     timestamp_jumps: list | None = None
-    first_signal: int = 0
 
 
 class AsioRecorder:
@@ -522,7 +730,7 @@ class AsioRecorder:
                 try:
                     job.timing_guard.check(frames, timing)
                 except _CallbackTimestampJump as exc:
-                    if job.timestamp_jumps is None or job.position <= job.first_signal:
+                    if job.timestamp_jumps is None:
                         raise
                     job.timestamp_jumps.append(exc)
             if incoming.shape[0] < frames or outgoing.shape[0] < frames:
@@ -589,14 +797,6 @@ class AsioRecorder:
             return self._exchange_native(main, loop, cancel, progress, meter, timestamp_jumps)
         settings = getattr(self, "settings", None) or {}
         sample_rate = settings.get("sample_rate")
-        first_signal = 0
-        if timestamp_jumps is not None:
-            first_signal = len(main)
-            for signal in (main, loop):
-                active = signal != 0
-                index = int(np.argmax(active))
-                if active[index]:
-                    first_signal = min(first_signal, index)
         job = _BlockJob(
             main,
             loop,
@@ -607,7 +807,6 @@ class AsioRecorder:
                 _CallbackTimingGuard(sample_rate) if sample_rate else None
             ),
             timestamp_jumps=timestamp_jumps,
-            first_signal=first_signal,
         )
         self.job = job
         metered = 0
@@ -844,30 +1043,11 @@ class AsioRecorder:
             settings.get("meter"),
         )
         timestamp_jumps = []
-        exchange_options = (
-            {"timestamp_jumps": timestamp_jumps} if loop is not None else {}
-        )
-        try:
-            main, recorded = self._exchange(*exchange_args, **exchange_options)
-        except _CallbackTimestampJump as exc:
-            # Restart the silent lead-in once on the same stream. Once a marker
-            # or other signal has been sent, a retry would replay it into the DUT.
-            played = exc.frames_played
-            if np.any(main[:played]) or (loop is not None and np.any(loop[:played])):
-                raise _timestamp_failure(exc, "the recording") from exc
-            if verify_timing:
-                self.reference = None
-                self._stabilize(cancel)
-            if settings["progress"] is not None:
-                settings["progress"](0.0)
-            try:
-                main, recorded = self._exchange(*exchange_args, **exchange_options)
-            except _CallbackTimestampJump as retry_exc:
-                raise _timestamp_failure(retry_exc, "the recording after retry") from retry_exc
-        if timestamp_jumps:
-            _verify_timestamp_jumps(
-                loop, recorded, settings["sample_rate"], timestamp_jumps, cancel
-            )
+        main, recorded = self._exchange(*exchange_args, timestamp_jumps=timestamp_jumps)
+        review_recording(settings["playback"], main, loop, recorded, settings["sample_rate"],
+                         timestamp_jumps, cancel, blocksize=settings.get("blocksize") or 0,
+                         archive=settings.get("on_timing_recording"),
+                         warnings=settings.get("timing_warnings"))
         if verify_timing:
             lag, reference = self.reference
             try:

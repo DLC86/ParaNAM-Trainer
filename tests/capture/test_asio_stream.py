@@ -303,7 +303,7 @@ def test_loopback_callback_defers_timestamp_jump_but_rejects_overflow(overflow):
 
 
 @pytest.mark.parametrize("verify_timing", [False, True])
-@pytest.mark.parametrize("gap", [0.123020, 0.128971])
+@pytest.mark.parametrize("gap", [0.123020, 0.128971, -0.000151])
 @pytest.mark.parametrize("fault", ["none", "shift", "short shift", "silence"])
 def test_timestamp_jump_requires_local_sample_continuity(
     monkeypatch, signal, verify_timing, gap, fault
@@ -479,7 +479,7 @@ def test_silent_reservation_and_recording_use_the_same_stream(monkeypatch, host_
         def close(self):
             pass
 
-    def exchange(self, main, loop, cancel, progress, meter):
+    def exchange(self, main, loop, cancel, progress, meter, *, timestamp_jumps):
         job = _BlockJob(main, loop, np.zeros_like(main), None)
         self.job = job
         incoming = np.ones((8, 2), dtype=np.float32) * 0.25
@@ -678,3 +678,68 @@ def test_callback_forwards_an_error_before_copying_samples():
     assert job.done.is_set()
     assert isinstance(job.error, AudioDropoutError)
     assert "RuntimeError): broken status" in str(job.error)
+
+
+def test_no_loopback_timestamp_jumps_are_deferred_and_warned(monkeypatch, signal):
+    obj = engine()
+    obj.settings = settings()
+    monkeypatch.setattr(obj, "_open", lambda options: None)
+    warnings = []
+    def exchange(main, loop, cancel, progress, meter, *, timestamp_jumps):
+        timestamp_jumps.append(_CallbackTimestampJump("ADC", 3072, 2048, 1024, 48000))
+        return signal.copy(), None
+    monkeypatch.setattr(obj, "_exchange", exchange)
+    main, loop = obj._capture(**dict(settings(), playback=signal, loopback_playback=None,
+                                    cancel=None, progress=None, timing_warnings=warnings))
+    np.testing.assert_array_equal(main, signal)
+    assert loop is None and "no clean loopback" in warnings[0]
+
+
+def test_no_loopback_checks_detect_duplicates_and_warn_about_silence(signal):
+    from nam.capture._asio_stream import review_recording
+    jump = _CallbackTimestampJump("ADC", 3072, 2048, 1024, 48000)
+    duplicated = signal.copy()
+    duplicated[2048:3072] = duplicated[1024:2048]
+    archived = []
+    with pytest.raises(AudioDeviceError, match="Identical nonconstant"):
+        review_recording(signal, duplicated, None, None, 48000, [jump], None,
+                         blocksize=1024, archive=lambda *args: archived.append(args))
+    assert len(archived) == 1
+    np.testing.assert_array_equal(archived[0][0], duplicated)
+    zeroed = signal.copy()
+    zeroed[2048:3072] = 0
+    warnings = []
+    review_recording(signal, zeroed, None, None, 48000, [jump], None,
+                     blocksize=1024, warnings=warnings)
+    assert any("Possible digital silence" in w for w in warnings)
+
+
+@pytest.mark.parametrize("fault", ["none", "shift", "duplicate", "silence"])
+def test_noisy_marker_fallback_uses_held_out_noise_reference(signal, fault):
+    from scipy.signal import fftconvolve
+    from nam.capture._asio_stream import _verify_program_timestamp_jumps, _verify_timestamp_jumps
+    rate, b = 48000, 1024
+    preamble = BlipPreamble(rate).render()
+    playback = np.concatenate((preamble, signal))
+    impulse = np.r_[np.zeros(369), .1, .5, .3, -.1]
+    recorded = fftconvolve(playback, impulse)[:len(playback)].astype(np.float32)
+    rng = np.random.default_rng(42)
+    # Force the old long-impulse estimate to fail while keeping the main
+    # marker shape and program path stable.
+    for marker in BlipPreamble(rate).blip_locations:
+        recorded[marker + 500:marker + 1200] += rng.normal(0, .003, 700)
+    recorded += rng.normal(0, .0001, len(recorded))
+    pos = ((len(preamble) + 2 * rate) // b) * b
+    jump = _CallbackTimestampJump("ADC", pos + b, pos, b, rate)
+    if fault == "shift":
+        recorded[pos:pos + b] = recorded[pos + 1:pos + b + 1]
+    if fault == "duplicate":
+        recorded[pos:pos + b] = recorded[pos - b:pos]
+    if fault == "silence":
+        recorded[pos:pos + b] = 0
+    for verifier in (_verify_program_timestamp_jumps, _verify_timestamp_jumps):
+        if fault == "none":
+            verifier(playback, recorded, rate, [jump], None)
+        else:
+            with pytest.raises(AudioDeviceError):
+                verifier(playback, recorded, rate, [jump], None)
