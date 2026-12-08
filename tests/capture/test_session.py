@@ -1858,7 +1858,6 @@ def test_timestamp_review_archives_are_quarantined_until_capture_committed(tmp_p
     project = _load_project(project_dir)
     project.audio.loopback_output_channel = None
     project.audio.loopback_input_channel = None
-    project.audio.loopback_enabled = False
     project.audio.blocksize = 1024
     entry = project.pending_entries()[0]
 

@@ -558,6 +558,8 @@ class PlaybackRecorder(_Protocol):
         progress: _Optional[_Callable[[float], None]] = None,
         cancel: _Optional[_Callable[[], bool]] = None,
         meter: _Optional[_Callable[[float, float, float, float], None]] = None,
+        on_timing_recording=None,
+        timing_warnings=None,
     ) -> _Tuple[_np.ndarray, _Optional[_np.ndarray]]:
         """
         Play ``playback`` (mono, float32 in [-1, 1]) on ``output_channel`` (1-based)

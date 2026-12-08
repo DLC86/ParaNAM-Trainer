@@ -148,9 +148,6 @@ def _verify_program_timestamp_jumps(playback, recorded, rate, jumps, cancel):
         raise error
 
     # Compare phase around the main impulse, not the noisy long tail.
-    radius = min(64, delay, search - delay - 2)
-    if radius < 0:
-        raise error
     # Zero delay is valid; pad the unavailable negative-time samples with zero.
     anchor = np.zeros(2 * half + 1)
     lo, hi = max(0, delay - half), min(search, delay + half + 1)
@@ -248,10 +245,6 @@ def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, canc
     candidates = set()
     if blocks:
         # Use actual callback boundaries even with Auto or variable host buffers.
-        candidates.update((pos, count) for (previous, previous_count), (pos, count)
-                          in zip(blocks, blocks[1:])
-                          if count >= 64 and previous_count == count and previous + count == pos)
-        # Also inspect every individual sufficiently long block for digital silence.
         candidates.update((pos, count) for pos, count in blocks if count >= 64)
     elif blocksize and blocksize >= 64:
         candidates.update((i, blocksize) for i in range(blocksize, len(samples) - blocksize + 1, blocksize))
