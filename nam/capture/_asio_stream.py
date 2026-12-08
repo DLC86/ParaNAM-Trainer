@@ -235,19 +235,26 @@ def _verify_timestamp_jumps(playback, recorded, rate, jumps, cancel):
         _verify_program_timestamp_jumps(playback, recorded, rate, jumps, cancel)
 
 
-def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, cancel):
+def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, cancel, blocks=()):
     """Find strong digital artefacts without claiming an unverified take is clean.
 
-    Real hardware/gates may legitimately produce silence or repetitive audio.
-    Exact nonconstant, nonperiodic repeated blocks with dissimilar active input
-    are strong evidence of duplicated data; zero blocks alone remain warnings.
+    Reject isolated all-zero digital blocks surrounded by active audio and
+    exact nonconstant, nonperiodic repeated blocks with dissimilar active input.
+    Unmeasurable continuity on nonlinear returns alone is not a failure.
     """
     samples = np.asarray(recorded)
     if samples.ndim == 1:
         samples = samples[:, None]
     candidates = set()
-    if blocksize and blocksize >= 64:
-        candidates.update((i, blocksize) for i in range(blocksize, len(samples) - blocksize, blocksize))
+    if blocks:
+        # Use actual callback boundaries even with Auto or variable host buffers.
+        candidates.update((pos, count) for (previous, previous_count), (pos, count)
+                          in zip(blocks, blocks[1:])
+                          if count >= 64 and previous_count == count and previous + count == pos)
+        # Also inspect every individual sufficiently long block for digital silence.
+        candidates.update((pos, count) for pos, count in blocks if count >= 64)
+    elif blocksize and blocksize >= 64:
+        candidates.update((i, blocksize) for i in range(blocksize, len(samples) - blocksize + 1, blocksize))
     for jump in jumps:
         b = jump.blocksize
         if b >= 64:
@@ -280,11 +287,10 @@ def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, canc
             if (not np.any(w) and pos + 2 * b <= len(samples)
                     and np.max(np.abs(v)) > 1e-4
                     and np.max(np.abs(samples[pos + b:pos + 2 * b, channel])) > 1e-4):
-                if not warnings:
-                    warnings.append(
-                        f"Possible digital silence near {pos / rate:.3f} seconds. "
-                        "Without a clean loopback this may be intentional gating."
-                    )
+                raise AudioDeviceError(
+                    f"Unexpected digital silence near {pos / rate:.3f} seconds "
+                    f"(Return {channel + 1}). Capture rejected."
+                )
     if jumps:
         warnings.insert(0, f"{len(jumps)} audio timestamp discontinuity/discontinuities; "
                            "no clean loopback was available to verify sample continuity. "
@@ -293,7 +299,7 @@ def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, canc
 
 
 def review_recording(playback, main, loop, recorded, rate, jumps, cancel, *,
-                     blocksize=0, archive=None, warnings=None):
+                     blocksize=0, blocks=(), archive=None, warnings=None):
     """Run after the complete recording, never inside a real-time callback."""
     if jumps and archive is not None:
         archive(main, recorded, jumps)
@@ -302,7 +308,7 @@ def review_recording(playback, main, loop, recorded, rate, jumps, cancel, *,
             if jumps:
                 _verify_timestamp_jumps(loop, recorded, rate, jumps, cancel)
         else:
-            notes = _unreferenced_timing_checks(playback, main, rate, jumps, blocksize, cancel)
+            notes = _unreferenced_timing_checks(playback, main, rate, jumps, blocksize, cancel, blocks)
             if warnings is not None:
                 warnings.extend(notes)
     except AudioDeviceError:
@@ -442,6 +448,7 @@ class _BlockJob:
     cancelled: bool = False
     timing_guard: object = None
     timestamp_jumps: list | None = None
+    review_blocks: list | None = None
 
 
 class AsioRecorder:
@@ -744,6 +751,8 @@ class AsioRecorder:
             start = job.position
             n = min(frames, len(job.main) - start)
             stop = start + n
+            if job.review_blocks is not None:
+                job.review_blocks.append((start, n))
             outgoing[:n, self.settings["output_channel"] - 1] = job.main[start:stop]
             for channel, gain in self.settings.get("send_gains", ()):
                 outgoing[:n, channel - 1] = job.main[start:stop] * gain
@@ -793,6 +802,7 @@ class AsioRecorder:
         send_output_gains(settings.get("send_outputs"), main_channel=settings.get("output_channel"),
                           loopback_channel=settings.get("loopback_output_channel"),
                           peak=float(np.max(np.abs(main))) if len(main) else 0.0)
+        self._review_blocks = []
         if getattr(self, "native", None) is not None:
             return self._exchange_native(main, loop, cancel, progress, meter, timestamp_jumps)
         settings = getattr(self, "settings", None) or {}
@@ -807,6 +817,7 @@ class AsioRecorder:
                 _CallbackTimingGuard(sample_rate) if sample_rate else None
             ),
             timestamp_jumps=timestamp_jumps,
+            review_blocks=self._review_blocks if timestamp_jumps is not None and loop is None else None,
         )
         self.job = job
         metered = 0
@@ -910,6 +921,8 @@ class AsioRecorder:
 
         guard = _CallbackTimingGuard(settings["sample_rate"])
         for block in native.finish(expected):
+            if timestamp_jumps is not None and loop is None and guard.position < len(main):
+                self._review_blocks.append((guard.position, min(block.frames, len(main) - guard.position)))
             try:
                 guard.check(block.frames, block)
             except _CallbackTimestampJump as exc:
@@ -1043,10 +1056,11 @@ class AsioRecorder:
             settings.get("meter"),
         )
         timestamp_jumps = []
+        self._review_blocks = []
         main, recorded = self._exchange(*exchange_args, timestamp_jumps=timestamp_jumps)
         review_recording(settings["playback"], main, loop, recorded, settings["sample_rate"],
                          timestamp_jumps, cancel, blocksize=settings.get("blocksize") or 0,
-                         archive=settings.get("on_timing_recording"),
+                         blocks=self._review_blocks, archive=settings.get("on_timing_recording"),
                          warnings=settings.get("timing_warnings"))
         if verify_timing:
             lag, reference = self.reference

@@ -695,7 +695,7 @@ def test_no_loopback_timestamp_jumps_are_deferred_and_warned(monkeypatch, signal
     assert loop is None and "no clean loopback" in warnings[0]
 
 
-def test_no_loopback_checks_detect_duplicates_and_warn_about_silence(signal):
+def test_no_loopback_checks_detect_duplicates_and_digital_silence(signal):
     from nam.capture._asio_stream import review_recording
     jump = _CallbackTimestampJump("ADC", 3072, 2048, 1024, 48000)
     duplicated = signal.copy()
@@ -708,10 +708,18 @@ def test_no_loopback_checks_detect_duplicates_and_warn_about_silence(signal):
     np.testing.assert_array_equal(archived[0][0], duplicated)
     zeroed = signal.copy()
     zeroed[2048:3072] = 0
-    warnings = []
-    review_recording(signal, zeroed, None, None, 48000, [jump], None,
-                     blocksize=1024, warnings=warnings)
-    assert any("Possible digital silence" in w for w in warnings)
+    with pytest.raises(AudioDeviceError, match="Unexpected digital silence"):
+        review_recording(signal, zeroed, None, None, 48000, [jump], None,
+                         blocksize=1024)
+    # Auto/variable buffers use the actual callback boundaries even without
+    # a timestamp discontinuity. A planned silence must not be rejected.
+    with pytest.raises(AudioDeviceError, match="Unexpected digital silence"):
+        review_recording(signal, zeroed, None, None, 48000, [], None,
+                         blocks=[(0, 2048), (2048, 1024), (3072, 1024)])
+    silent_source = signal.copy()
+    silent_source[2048:3072] = 0
+    review_recording(silent_source, zeroed, None, None, 48000, [], None,
+                     blocks=[(0, 2048), (2048, 1024), (3072, 1024)])
 
 
 @pytest.mark.parametrize("fault", ["none", "shift", "duplicate", "silence"])

@@ -924,6 +924,7 @@ class CaptureSession:
 
         self._timing_warnings = []
         timing_archive = None
+        self._timing_archive = None
 
         def archive_timing(main, recorded, jumps):
             nonlocal timing_archive
@@ -933,6 +934,7 @@ class CaptureSession:
             history = self.project_dir / "history"
             history.mkdir(parents=True, exist_ok=True)
             timing_archive = _Path(_tempfile.mkdtemp(prefix="timing-review-", dir=history))
+            self._timing_archive = timing_archive
             sf.write(timing_archive / "return.wav", main, sample_rate, subtype="FLOAT")
             sf.write(timing_archive / "send.wav", playback, sample_rate, subtype="FLOAT")
             if recorded is not None:
@@ -993,6 +995,10 @@ class CaptureSession:
             raise
         except AudioDeviceError as exc:
             if timing_archive is not None:
+                details_path = timing_archive / "timing.json"
+                details = _json.loads(details_path.read_text(encoding="utf-8"))
+                details.update(status="rejected", reason=str(exc))
+                _atomic_write_json(details_path, details)
                 raise AudioDeviceError(f"{exc} Unvalidated raw WAVs retained in {timing_archive}.") from exc
             raise
         require_stereo()
@@ -1008,11 +1014,6 @@ class CaptureSession:
                 playback.shape,
                 label="loopback recording",
             )
-        if timing_archive is not None:
-            # Normal capture publication writes the same take to captures_raw.
-            # Only rejected/interrupted reviews retain a quarantine copy.
-            import shutil
-            shutil.rmtree(timing_archive)
         if batch is not None:
             batch["playback"] = playback
             batch["recorded"] = main, loopback
@@ -1556,7 +1557,7 @@ class CaptureSession:
                 main=main, loopback=loopback, sample_rate=sample_rate, preamble=preamble,
                 input_samples=len(played_input), main_playback=main_playback,
                 loopback_playback=loopback_playback, latency=latency, delay=delay,
-                shift=shift, qa=qa,
+                shift=shift, qa=qa, timing_archive=getattr(self, "_timing_archive", None),
             )
         self._use_local_capture_path(entry)
         self._write_raw_recordings(
@@ -1605,7 +1606,17 @@ class CaptureSession:
         self.project.clear_capture_classification(entry)
         _save_project(self.project, self.project_dir)
         _update_data_json(self.project, self.project_dir)
+        self._discard_timing_archives([getattr(self, "_timing_archive", None)])
         return qa
+
+    @staticmethod
+    def _discard_timing_archives(paths):
+        # The validated raw recordings are durable now. Quarantine copies are
+        # only needed when the capture was not published. Cleanup failure
+        # must not turn a successfully saved capture into a failed one.
+        import shutil
+        for path in set(paths) - {None}:
+            shutil.rmtree(path, ignore_errors=True)
 
     def _capture_multiple(self, entries, passes, progress, cancel, *, channels=None):
         """Run complete timing/QA for every playback before publishing one mean WAV.
@@ -1718,6 +1729,7 @@ class CaptureSession:
                     results.append(qa)
                 _save_project(self.project, self.project_dir)
                 _update_data_json(self.project, self.project_dir)
+                self._discard_timing_archives([take.get("timing_archive") for takes in staged for take in takes])
                 if progress is not None:
                     progress(1.0)
                 return results

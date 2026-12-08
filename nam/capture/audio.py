@@ -845,6 +845,7 @@ class SounddeviceRecorder:
         dropout = None
         timing_guard = _CallbackTimingGuard(sample_rate)
         timestamp_jumps = []
+        review_blocks = []
 
         def callback(incoming, outgoing, frames, timing, status):
             nonlocal position, dropout
@@ -863,6 +864,8 @@ class SounddeviceRecorder:
                     )
                 count = min(frames, len(playback) - position)
                 end = position + count
+                if not use_loopback:
+                    review_blocks.append((position, count))
                 outgoing[:count] = playback_frame[position:end]
                 monitoring = (
                     monitor_return_enabled() if callable(monitor_return_enabled)
@@ -948,7 +951,7 @@ class SounddeviceRecorder:
         from ._asio_stream import review_recording
         review_recording(playback, main, loopback_playback if use_loopback else None,
                          loopback, sample_rate, timestamp_jumps, cancel, blocksize=blocksize,
-                         archive=on_timing_recording, warnings=timing_warnings)
+                         blocks=review_blocks, archive=on_timing_recording, warnings=timing_warnings)
         if meter is not None:
             meter(
                 float(_np.max(_np.abs(playback))),
