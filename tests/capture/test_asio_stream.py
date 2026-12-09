@@ -751,3 +751,51 @@ def test_noisy_marker_fallback_uses_held_out_noise_reference(signal, fault):
         else:
             with pytest.raises(AudioDeviceError):
                 verifier(playback, recorded, rate, [jump], None)
+
+
+
+@pytest.mark.parametrize("fault", ["none", "shift1", "shift144", "duplicate", "zero",
+                                  "persistent", "marker", "return_duplicate", "return_zero"])
+def test_framed_loopback_with_early_timestamp_jump(signal, fault):
+    """Regression: real ASIO report at 1.408s, before the broadband reference."""
+    from scipy.signal import fftconvolve
+    from nam.capture._asio_stream import review_recording
+
+    rate, b, delay = 48000, 1024, 4344
+    preamble = BlipPreamble(rate).render()
+    playback = np.concatenate((preamble, signal, preamble, np.zeros(rate // 2, np.float32)))
+    impulse = np.r_[np.zeros(delay - 1), .10, .50, .30, -.10]
+    recorded = fftconvolve(playback, impulse)[:len(playback)].astype(np.float32)
+    rng = np.random.default_rng(42)
+    recorded += rng.normal(0, .0001, len(recorded)).astype(np.float32)
+    # A noisy tail of the marker response is not evidence of a dropout.
+    for marker in BlipPreamble(rate).blip_locations:
+        recorded[marker + delay + 500:marker + delay + 1200] += rng.normal(0, .003, 700)
+    main = playback.copy()
+    pos = 236544
+    jumps = [_CallbackTimestampJump("ADC", frame + b, frame, b, rate)
+             for frame in (67584, pos)]
+    if fault == "shift1":
+        recorded[pos:pos + b] = recorded[pos + 1:pos + b + 1]
+    elif fault == "shift144":
+        recorded[pos:pos + b] = recorded[pos + 144:pos + b + 144]
+    elif fault == "duplicate":
+        recorded[pos:pos + b] = recorded[pos - b:pos]
+    elif fault == "zero":
+        recorded[pos:pos + b] = 0
+    elif fault == "persistent":
+        recorded[pos:-1] = recorded[pos + 1:]
+    elif fault == "marker":
+        recorded[67584:108000] = recorded[67585:108001]
+    elif fault == "return_duplicate":
+        main[pos:pos + b] = main[pos - b:pos]
+    elif fault == "return_zero":
+        main[pos:pos + b] = 0
+    warnings = []
+    if fault == "none":
+        review_recording(playback, main, playback, recorded, rate, jumps, None,
+                         blocksize=b, warnings=warnings)
+        assert any("loopback timing checks passed" in warning for warning in warnings)
+    else:
+        with pytest.raises(AudioDeviceError):
+            review_recording(playback, main, playback, recorded, rate, jumps, None, blocksize=b)

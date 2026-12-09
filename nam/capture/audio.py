@@ -866,8 +866,7 @@ class SounddeviceRecorder:
                     )
                 count = min(frames, len(playback) - position)
                 end = position + count
-                if not use_loopback:
-                    review_blocks.append((position, count))
+                review_blocks.append((position, count))
                 outgoing[:count] = playback_frame[position:end]
                 monitoring = (
                     monitor_return_enabled() if callable(monitor_return_enabled)

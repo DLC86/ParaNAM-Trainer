@@ -352,6 +352,6 @@ def test_gpu_startup_failure_requeues_automatic_on_cpu(workspace, tmp_path, monk
 
 def test_queue_state_colors_match_batch_and_parent(window):
     expected = {"running": "#00ff00", "queued": "#f0f0f0", "paused": "#92979d",
-                "failed": "#ff0000", "stopped": "#ff0000", "completed": "#00ffff"}
+                "failed": "#ff0000", "stopped": "#ffa500", "completed": "#00ffff"}
     for state, color in expected.items():
         assert window._queue_state_color(state).name() == color

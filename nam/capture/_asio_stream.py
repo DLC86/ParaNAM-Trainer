@@ -224,7 +224,145 @@ def _verify_program_timestamp_jumps(playback, recorded, rate, jumps, cancel):
             verify(pos, pos + width, limit)
 
 
+def _verify_framed_loopback(playback, recorded, rate, jumps, cancel):
+    """Verify the generated four-marker/white-noise capture at fixed sample positions.
+
+    Intentional framing silence cannot identify individual samples. The marker
+    anchors bracket it, while the broadband program is checked throughout.
+    Never fit on a suspect callback or independently realign a test window.
+    Return False only for a signal without the generated four-marker layout.
+    """
+    from scipy.signal import csd, welch, fftconvolve
+    from .latency import BlipPreamble
+
+    preamble = BlipPreamble(rate)
+    first, second = preamble.blip_locations
+    start = preamble.n_samples
+    if len(playback) < 2 * start or len(recorded) != len(playback):
+        return False
+    last = np.flatnonzero(playback[-2 * start:])
+    if len(last) < 2:
+        return False
+    end = len(playback) - 2 * start + int(last[-1]) - second
+    if end <= start or end + start > len(playback):
+        return False
+    if (list(np.flatnonzero(playback[:start])) != [first, second]
+            or list(np.flatnonzero(playback[end:])) != [first, second]):
+        return False
+    markers = (first, second, end + first, end + second)
+    error = _timestamp_failure(jumps[0], "the recording")
+    search = rate // 2
+    responses = [recorded[m:m + search].astype(np.float64) / playback[m] for m in markers]
+    if any(len(response) != search for response in responses):
+        raise error
+    delays = [int(np.argmax(np.abs(response))) for response in responses]
+    delay = delays[0]
+    if any(d != delay for d in delays) or delay + 256 >= search:
+        raise AudioDeviceError(
+            "Loopback timing changed between synchronization markers. The capture was not saved."
+        )
+    # Estimate a single short centered response using clean broadband samples.
+    # Exclude both the input callback and the delayed effect of an output fault.
+    half, nfft = 256, 2048
+    lo = start + half + 1
+    hi = min(end - half - 1, len(recorded) - delay - half - 1)
+    excluded = sorted((max(lo, j.frame - j.blocksize - delay - half),
+                       min(hi, j.frames_played + 2 * j.blocksize + half)) for j in jumps)
+    intervals = []
+    for a, b in excluded:
+        if b <= lo or a >= hi:
+            continue
+        if a > lo:
+            intervals.append((lo, a))
+        lo = max(lo, b)
+    if lo < hi:
+        intervals.append((lo, hi))
+    if not intervals:
+        raise error
+    fit_start, fit_end = max(intervals, key=lambda span: span[1] - span[0])
+    fit_end = min(fit_end, fit_start + rate)
+    if fit_end - fit_start < 8 * nfft or end - start - (fit_end - fit_start) < 4 * nfft:
+        raise error
+    if cancel is not None and cancel():
+        raise CaptureCancelled()
+    x = playback[fit_start:fit_end].astype(np.float64)
+    y = recorded[fit_start + delay:fit_end + delay].astype(np.float64)
+    if np.std(x) < 1e-5 or np.std(y) < 1e-5:
+        raise error
+    _, power = welch(x, fs=rate, nperseg=nfft)
+    _, cross = csd(x, y, fs=rate, nperseg=nfft)
+    centered = np.fft.fftshift(np.fft.irfft(cross / np.maximum(power, max(power) * 1e-7), n=nfft))
+    impulse = centered[nfft // 2 - half:nfft // 2 + half + 1].copy()
+    impulse[:32] *= np.linspace(0, 1, 32)
+    impulse[-32:] *= np.linspace(1, 0, 32)
+    if not np.isfinite(impulse).all() or np.linalg.norm(impulse) < 1e-5:
+        raise error
+    # Verify the model against all four independent impulse anchors, including
+    # fractional timing. A model fitted after a jump cannot hide an offset.
+    region = slice(half - 48, half + 49)
+    for response in responses:
+        anchor = np.zeros(2 * half + 1)
+        a, b = max(0, delay - half), min(search, delay + half + 1)
+        anchor[half + a - delay:half + b - delay] = response[a:b]
+        observed = anchor[region]
+        norm = np.linalg.norm(observed)
+        scores = []
+        for shift in (-1, 0, 1):
+            candidate = impulse[half - 48 + shift:half + 49 + shift]
+            scores.append(float(np.dot(observed, candidate) / max(norm * np.linalg.norm(candidate), 1e-20)))
+        left, middle, right = scores
+        curvature = 2 * middle - left - right
+        if middle < 0.8 or curvature <= 0 or abs((right - left) / (2 * curvature)) > 0.25:
+            raise error
+    # Validate the entire program, including a disjoint holdout and every
+    # suspect region, in small overlapping windows. No adaptive time shift.
+    predicted = fftconvolve(playback.astype(np.float64), impulse, mode="same")
+    width = 128
+    positions = np.arange(start, end - width + 1, width // 2)
+    if not len(positions) or end + delay > len(recorded):
+        raise error
+    if positions[-1] != end - width:
+        positions = np.r_[positions, end - width]
+    windows = np.lib.stride_tricks.sliding_window_view
+    actual_windows = windows(recorded, width)
+    predicted_windows = windows(predicted, width)
+    for offset in range(0, len(positions), 256):
+        if cancel is not None and cancel():
+            raise CaptureCancelled()
+        pos = positions[offset:offset + 256]
+        actual = actual_windows[pos + delay].astype(np.float64)
+        actual -= actual.mean(axis=1, keepdims=True)
+        norm = np.linalg.norm(actual, axis=1)
+        residuals = []
+        measurable = norm >= 1e-5 * np.sqrt(width)
+        for shift in (-1, 0, 1):
+            candidate = predicted_windows[pos + shift].copy()
+            candidate -= candidate.mean(axis=1, keepdims=True)
+            energy = np.sum(candidate * candidate, axis=1)
+            gain = np.sum(actual * candidate, axis=1) / np.maximum(energy, 1e-20)
+            measurable &= energy >= 1e-10 * width
+            if shift == 0:
+                measurable &= gain > 0
+            # Negative adjacent gains must not turn a polarity inversion into a match.
+            residual = np.linalg.norm(actual - np.maximum(gain, 0)[:, None] * candidate, axis=1) / np.maximum(norm, 1e-20)
+            residuals.append(residual)
+        left, middle, right = residuals
+        curvature = left**2 + right**2 - 2 * middle**2
+        fractional = np.abs((left**2 - right**2) / np.maximum(2 * curvature, 1e-20))
+        good = (measurable & np.isfinite(middle) & (middle <= 0.12)
+                & (middle < np.minimum(left, right)) & (curvature > 0) & (fractional <= 0.25))
+        if not np.all(good):
+            bad = int(pos[np.flatnonzero(~good)[0]]) + delay
+            raise AudioDeviceError(
+                f"Loopback continuity could not be verified near {bad / rate:.3f} seconds "
+                "of the recording (broadband sample check). The capture was not saved."
+            )
+    return True
+
+
 def _verify_timestamp_jumps(playback, recorded, rate, jumps, cancel):
+    if _verify_framed_loopback(playback, recorded, rate, jumps, cancel):
+        return
     try:
         _verify_impulse_timestamp_jumps(playback, recorded, rate, jumps, cancel)
     except AudioDeviceError:
@@ -300,6 +438,14 @@ def review_recording(playback, main, loop, recorded, rate, jumps, cancel, *,
         if loop is not None:
             if jumps:
                 _verify_timestamp_jumps(loop, recorded, rate, jumps, cancel)
+            # A continuous loopback cannot rule out a defect isolated to a
+            # separate return channel. Check actual callback blocks there too.
+            _unreferenced_timing_checks(playback, main, rate, (), blocksize, cancel, blocks)
+            if jumps and warnings is not None:
+                warnings.append(
+                    f"{len(jumps)} audio timestamp discontinuity/discontinuities; "
+                    "loopback timing checks passed. Driver timestamps may be unreliable."
+                )
         else:
             notes = _unreferenced_timing_checks(playback, main, rate, jumps, blocksize, cancel, blocks)
             if warnings is not None:
@@ -810,7 +956,7 @@ class AsioRecorder:
                 _CallbackTimingGuard(sample_rate) if sample_rate else None
             ),
             timestamp_jumps=timestamp_jumps,
-            review_blocks=self._review_blocks if timestamp_jumps is not None and loop is None else None,
+            review_blocks=self._review_blocks if timestamp_jumps is not None else None,
         )
         self.job = job
         metered = 0
@@ -914,7 +1060,7 @@ class AsioRecorder:
 
         guard = _CallbackTimingGuard(settings["sample_rate"])
         for block in native.finish(expected):
-            if timestamp_jumps is not None and loop is None and guard.position < len(main):
+            if timestamp_jumps is not None and guard.position < len(main):
                 self._review_blocks.append((guard.position, min(block.frames, len(main) - guard.position)))
             try:
                 guard.check(block.frames, block)

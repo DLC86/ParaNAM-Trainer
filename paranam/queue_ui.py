@@ -20,7 +20,7 @@ class QueueActions:
             "running": "#00ff00",
             "completed": "#00ffff",
             "paused": "#92979d",
-            "stopped": "#ff0000",
+            "stopped": "#ffa500",
             "failed": "#ff0000",
             "queued": "#f0f0f0",
             "pending": "#f0f0f0",
