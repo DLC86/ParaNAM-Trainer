@@ -83,7 +83,9 @@ jobs:
           tests/paranam/test_playback.py::test_native_full_lite_multiple_switch_combinations_and_calibration
           tests/paranam/test_playback.py::test_compare_uses_plugin_weight_update_cadence_while_controls_move
           tests/parametric/test_film_a2.py::test_native_playback_matches_scaled_python_bake
-      - run: python -m pytest tests/paranam tests/capture tests/test_nam/test_data.py tests/parametric/test_dataset.py tests/parametric/test_a2_recipe.py tests/parametric/test_hyper_a2.py tests/parametric/test_hyper_a2_packed.py tests/parametric/test_film_a2.py -v -o addopts= --basetemp .test-temp
+      - name: Run full ParaNAM regression suite
+        timeout-minutes: 30
+        run: python -m pytest tests/paranam tests/capture tests/test_nam/test_data.py tests/parametric/test_dataset.py tests/parametric/test_a2_recipe.py tests/parametric/test_hyper_a2.py tests/parametric/test_hyper_a2_packed.py tests/parametric/test_film_a2.py -v -o addopts= -o faulthandler_timeout=120 --basetemp .test-temp
 
 
   checkpoint-migration:

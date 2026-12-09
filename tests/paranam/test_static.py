@@ -44,6 +44,7 @@ def test_load_multiple_static_wavs_names_and_preserves_existing(window, workspac
     x = np.zeros(20 * 48000, dtype=np.float32)
     y = np.full_like(x, 0.125)
     monkeypatch.setattr(CaptureSession, "_input_for_split", lambda *_: (x, 48000))
+    monkeypatch.setattr(window, "notify_error", lambda error: pytest.fail(str(error)))
     window._attach(workspace)
     window.navigate(2)
     first_id = workspace.static_groups()[0][0].capture_id
@@ -77,6 +78,8 @@ def test_load_multiple_static_wavs_names_and_preserves_existing(window, workspac
 def test_load_wav_into_empty_static_plan(window, workspace, tmp_path, monkeypatch):
     from nam.capture.session import CaptureSession
 
+    # An unexpected error must fail the test, not open a modal dialog in CI.
+    monkeypatch.setattr(window, "notify_error", lambda error: pytest.fail(str(error)))
     workspace.preferences["capture_type"] = "static"
     workspace.generate_plan()
     workspace.remove_static_capture(workspace.static_groups()[0][0].capture_id)

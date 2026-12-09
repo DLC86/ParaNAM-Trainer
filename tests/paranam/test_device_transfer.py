@@ -173,10 +173,11 @@ def test_expand_static_batch_and_completion_columns(window, workspace):
     assert table.rowCount() == 1
     assert table.horizontalHeaderItem(7).text() == "Created"
     assert table.horizontalHeaderItem(8).text() == "Completed"
-    assert table.item(0, 8).text() == "-"
+    assert table.item(0, 8).text() == "1/2"
+    assert table.item(0, 5).text() == table.item(0, 6).text() == ""
     window.toggle_static_queue_batch(table.item(0, 0))
     assert table.rowCount() == 3
-    assert table.item(1, 3).text() == "Completed"
+    assert table.item(1, 4).text() == "Completed"
     assert table.item(1, 8).text() == window._queue_date(stamp)
     assert "Lead" in table.item(2, 0).text()
     assert table.item(2, 8).text() == "-"
@@ -188,9 +189,13 @@ def test_expand_static_batch_and_completion_columns(window, workspace):
     window.refresh_queue()
     assert table.item(0, 8).text() == window._queue_date(stamp)
     assert store.get(entry["id"])["completed_at"] == stamp
+    # Extending the batch clears its previous completion records.
+    progress.update(status="queued", completed_members=[], member_results={},
+                    completed_at=None, member=0, epoch=0)
+    atomic_write_json(job / "progress.json", progress)
     store.update(entry["id"], state="queued")
     window.refresh_queue()
-    assert table.item(0, 8).text() == "-"
+    assert table.item(0, 8).text() == "0/2"
 
 
 @pytest.mark.parametrize("state", ["queued", "paused", "stopped", "failed", "interrupted"])
