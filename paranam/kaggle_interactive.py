@@ -53,6 +53,11 @@ def _plain(value):
         return [_plain(v) for v in value]
     if hasattr(value, "to_dict"):
         return _plain(value.to_dict())
+    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+        try:
+            return _plain(json.loads(value))
+        except (ValueError, RecursionError):
+            pass
     return value
 
 
@@ -71,26 +76,55 @@ def _endpoint(url):
         raise ValueError("Invalid Kaggle Jupyter endpoint")
     parts = urlsplit(url)
     host = parts.hostname or ""
-    if (parts.scheme != "https" or not host.endswith(".jupyter-proxy.kaggle.net")
-            or parts.username or parts.password or parts.port not in (None, 443) or parts.fragment):
+    if (parts.scheme != "https" or not (host == "jupyter-proxy.kaggle.net"
+            or host.endswith(".jupyter-proxy.kaggle.net"))
+            or parts.username or parts.password or parts.port not in (None, 443)):
         raise ValueError("Invalid Kaggle Jupyter endpoint")
-    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", "")), parse_qs(parts.query).get("token", [""])[0]
+    # Editor/VS Code links can point at JupyterLab rather than its API root.
+    path = re.sub(r"(/proxy)/(?:lab|tree)(?:/.*)?$", r"\1", parts.path.rstrip("/"))
+    return urlunsplit((parts.scheme, parts.netloc, path, "", "")), parse_qs(parts.query).get("token", [""])[0]
 
 
 def _operation_details(operation):
-    items = list(_walk({"response": _plain(operation.response), "metadata": _plain(operation.metadata)}))
-    session_id = next((int(v) for k, v in items if k in ("kernelsessionid", "sessionid")
-                       and str(v).isdigit() and int(v) > 0), None)
+    payload = _plain({"response": getattr(operation, "response", None),
+                      "metadata": getattr(operation, "metadata", None)})
+    items = list(_walk(payload))
+    def positive_id(value):
+        return int(value) if str(value).isdigit() and 0 < int(value) <= 2147483647 else None
+    session_id = next((positive_id(v) for k, v in items
+                       if k in ("kernelsessionid", "sessionid") and positive_id(v)), None)
+    # Some responses wrap a session object with a plain "id" field.
+    # Do not mistake unrelated notebook IDs for an allocated session ID.
+    url_keys = ("jupyterurl", "tokenizedjupyterurl", "jupyterserverurl", "jupyterproxyurl")
+    for key, value in [("response", payload.get("response")), *items]:
+        if not session_id and isinstance(value, dict):
+            fields = {k.replace("_", "").lower(): v for k, v in value.items()}
+            if key in ("kernelsession", "session") or any(k in fields for k in url_keys):
+                session_id = positive_id(fields.get("id"))
     urls = []
     for key, value in items:
-        if key in ("jupyterurl", "tokenizedjupyterurl"):
+        if key in url_keys:
             try:
                 urls.append(_endpoint(value))
             except (TypeError, ValueError):
                 continue
     token = next((token for _, token in urls if token), "")
+    if not token:
+        token = next((v for k, v in items if k in ("jupytertoken", "jupyteraccesstoken")
+                      and isinstance(v, str) and v), "")
+    # Prefer the endpoint's own token, then try the unmodified proxy URL.
     candidates = list(dict.fromkeys([(url, own or token) for url, own in urls] + urls))
     return session_id, candidates
+
+
+def _session_http_status(error):
+    # SDK HTTP exceptions can include signed proxy URLs and access tokens in
+    # their text. Only expose the numeric status and known exception class.
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(error, "status_code", None)
+    return status if isinstance(status, int) and 100 <= status <= 599 else None
 
 
 def _credential_path(identifier):
@@ -172,14 +206,14 @@ def _create_session(job, state, identifier):
             if not state.get("operation"):
                 if state.get("session_requested"):
                     raise KaggleSessionError("Previous session creation is unconfirmed; check Kaggle active sessions.")
-                state["session_requested"] = True
-                remote._write(metadata, state)
                 request = ApiCreateKernelSessionRequest()
                 request.slug = state["kernel_reference"]
                 request.language = "python"
                 request.kernel_type = "notebook"
                 request.machine_shape = "NvidiaTeslaT4"
                 request.enable_internet = True
+                state["session_requested"] = True
+                remote._write(metadata, state)
                 operation = client.kernels.kernels_api_client.create_kernel_session(request)
                 state["operation"] = operation.name
                 remote._write(metadata, state)
@@ -195,10 +229,14 @@ def _create_session(job, state, identifier):
                 request = GetOperationRequest()
                 request.name = operation.name
                 operation = client.common.operations_client.get_operation(request)
-            if getattr(operation.error, "message", ""):
+            error = getattr(operation, "error", None)
+            code = getattr(error, "code", 0)
+            if code or getattr(error, "message", ""):
                 state.update(session_requested=False, released=True)
                 remote._write(metadata, state)
-                raise KaggleSessionError("Kaggle rejected interactive session allocation; check GPU quota and account.")
+                suffix = f" (operation code {code})" if isinstance(code, int) and code else ""
+                raise KaggleSessionError("Kaggle rejected interactive session allocation" + suffix
+                                         + "; check GPU quota and account.")
             session_id, candidates = _operation_details(operation)
             if session_id:
                 state["session_id"] = session_id
@@ -206,12 +244,29 @@ def _create_session(job, state, identifier):
             if not session_id or not candidates:
                 if session_id:
                     _release(job, state, identifier)
-                raise KaggleSessionError("Kaggle did not return a usable interactive Jupyter session.")
+                detail = ("session ID present" if session_id else "session ID missing")
+                detail += ", valid Jupyter URL present" if candidates else ", valid Jupyter URL missing"
+                raise KaggleSessionError(f"Kaggle did not return a usable interactive Jupyter session ({detail}). "
+                    + ("The allocated session was released; Retry is safe." if session_id else
+                       "Check active sessions in Kaggle before retrying."))
             _save_secret(identifier, candidates)
     except KaggleSessionError:
         raise
-    except Exception:
-        raise KaggleSessionError("Kaggle interactive session request failed; check the account and active sessions.") from None
+    except Exception as error:
+        status = _session_http_status(error)
+        # A definite rejection of the create call (not a failed poll) can be
+        # retried. Ambiguous network/409 failures must retain submission intent.
+        if (state.get("session_requested") and not state.get("operation")
+                and not state.get("session_id") and status in (400, 401, 403, 404, 422, 429)):
+            state.update(session_requested=False, released=True)
+            remote._write(metadata, state)
+        detail = f"HTTP {status}" if status is not None else type(error).__name__
+        hints = {400: "Check notebook and accelerator settings.", 401: "Sign in to Kaggle again.",
+                 403: "Check account permissions, GPU quota and active sessions.",
+                 404: "Check the private notebook exists.", 409: "Check active sessions before retrying.",
+                 422: "Check notebook and accelerator settings.", 429: "Check quota and rate limits."}
+        raise KaggleSessionError(f"Kaggle interactive session request failed ({detail}). "
+                                 + hints.get(status, "Check the account and active sessions.")) from None
 
 
 class Jupyter:

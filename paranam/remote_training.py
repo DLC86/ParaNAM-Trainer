@@ -88,6 +88,8 @@ def remote_progress(job):
         with ProgressReporter(job, _read, _write, lambda msg: _append_log(job, msg+"\n")) as reporter:
             _active_reporter = reporter
             try:
+                from .training_log import member_marker
+                _append_log(job, member_marker(-1))
                 _progress(job, status="running", message="Preparing remote training")
                 yield reporter
             finally:

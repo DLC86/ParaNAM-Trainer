@@ -614,3 +614,39 @@ def test_kaggle_cancel_acknowledgement_is_terminal(tmp_path, monkeypatch):
     progress = remote._read(tmp_path / "progress.json")
     assert progress["status"] == "stopped"
     assert progress["resume_available"] is False
+
+
+
+def test_interactive_operation_parses_wrapped_session_and_redacts_endpoint():
+    import json
+    from types import SimpleNamespace
+    from paranam.kaggle_interactive import _operation_details
+
+    url = "https://kkb-production.jupyter-proxy.kaggle.net/k/example/credential/proxy"
+    operation = SimpleNamespace(response=json.dumps({"kernelSession": {
+        "id": 123, "tokenizedJupyterUrl": url + "/lab?token=secret"
+    }}), metadata=None)
+    session_id, candidates = _operation_details(operation)
+    assert session_id == 123
+    assert (url, "secret") in candidates
+    operation = SimpleNamespace(response={"kernelSessionId": 456,
+        "jupyterUrl": "https://jupyter-proxy.kaggle.net.evil.example/proxy"}, metadata=None)
+    assert _operation_details(operation) == (456, [])
+
+
+def test_batch_training_log_is_scoped_and_survives_resume(tmp_path):
+    from paranam.training_log import TrainingLog, member_marker, epoch_line
+
+    path = tmp_path / "worker.log"
+    first = epoch_line(1, 2, "A2 Full + Lite: Clean", .5, "Training")
+    second = epoch_line(1, 2, "A2 Full + Lite: Lead", 1, "Validation ESR")
+    path.write_text("Preparing\n" + member_marker(0) + first + "\n"
+                    + member_marker(1) + second + "\n", encoding="utf-8")
+    clean, lead = TrainingLog(path, member=0), TrainingLog(path, member=1)
+    assert first in clean.read() and second not in clean.read()
+    assert second in lead.read() and first not in lead.read()
+    assert "PARANAM_MEMBER" not in TrainingLog(path).read()
+    with path.open("a", encoding="utf-8") as log:
+        log.write(member_marker(-1) + "Preparing resume\n" + member_marker(0) + "Resumed Clean\n")
+    assert "Resumed Clean" in clean.read()
+    assert "Preparing resume" not in clean.read() and "Resumed Clean" not in lead.read()

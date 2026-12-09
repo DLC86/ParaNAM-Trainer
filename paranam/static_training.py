@@ -136,6 +136,9 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
         requested_total_epochs,
     )
 
+    from .training_log import member_marker
+
+    print(member_marker(-1), end="", flush=True)
     completed = list(shared.get("completed_members", []))
     exports = list(shared.get("exports", []))
     metadata = dict(workspace.project.user_metadata)
@@ -159,6 +162,7 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             atomic_write_json(job / "progress.json", shared)
             raise TrainingPaused()
         capture = spec["static_captures"][member]
+        print(member_marker(member), end="", flush=True)
         seed = spec["learning"].get("seed", 938 + member)
         pl.seed_everything(seed, workers=True)
         paths = {

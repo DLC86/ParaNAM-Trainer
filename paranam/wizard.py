@@ -5237,9 +5237,12 @@ class WizardWindow(
             if (
                 getattr(self, "_log_reader", None) is None
                 or self._log_reader.path != logfile
+                or self._log_reader.member != member
             ):
-                self._log_reader = TrainingLog(logfile)
+                self._log_reader = TrainingLog(logfile, member=member)
             content = self._log_reader.read()
+            if member is not None and not content.strip():
+                content = "No individual log recorded for this training yet."
             if content != self._log_content:
                 scrollbar = self.details.verticalScrollBar()
                 position = scrollbar.value()

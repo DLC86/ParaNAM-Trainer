@@ -343,6 +343,8 @@ def run(job):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
+        from .training_log import member_marker
+        print(member_marker(-1), end="", flush=True)
         print("Fast CPU (Mike Oliphant): preparing training data", flush=True)
         with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
             reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
@@ -467,6 +469,9 @@ def _run(job, spec, project, reporter):
         if member in completed:
             completed.remove(member)
             progress_write(completed_members=list(completed))
+        if capture:
+            from .training_log import member_marker
+            print(member_marker(member), end="", flush=True)
         label = f"A2 Full + Lite: {capture['name']}" if capture else template["model"]["architecture"]
         progress_write(member=member, message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)

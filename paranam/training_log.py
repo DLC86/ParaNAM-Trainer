@@ -5,6 +5,15 @@ import re
 from pathlib import Path
 
 
+MEMBER_PREFIX = "PARANAM_MEMBER "
+
+
+def member_marker(member):
+    # The same stdout stream is persisted locally and transported by both
+    # remote backends. Stable indices also survive renames and device switches.
+    return "\n" + MEMBER_PREFIX + str(member) + "\n"
+
+
 def epoch_line(epoch, total, label, fraction, phase, iterations_per_second=None):
     fraction = max(0.0, min(float(fraction), 1.0))
     filled = int(24 * fraction)
@@ -18,8 +27,10 @@ def epoch_line(epoch, total, label, fraction, phase, iterations_per_second=None)
 
 
 class TrainingLog:
-    def __init__(self, path):
+    def __init__(self, path, member=None):
         self.path = Path(path)
+        self.member = member
+        self.active_member = None
         self.offset = 0
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.lines = []
@@ -36,6 +47,14 @@ class TrainingLog:
         return (match[1], match[2]) if match else None
 
     def _commit_line(self):
+        marker = re.fullmatch(r"PARANAM_MEMBER (-?\d+)", self.current)
+        if marker:
+            self.active_member = int(marker[1])
+            self.epoch_key = self.epoch_index = None
+            self.epoch_final = False
+            return
+        if self.member is not None and self.active_member != self.member:
+            return
         key = self._epoch_key(self.current)
         if key is not None:
             final = " | Validation ESR | " in self.current
@@ -78,13 +97,16 @@ class TrainingLog:
         if not self.path.exists():
             return ""
         if self.path.stat().st_size < self.offset:
-            self.__init__(self.path)
+            self.__init__(self.path, self.member)
         with self.path.open("rb") as stream:
             stream.seek(self.offset)
             data = stream.read()
             self.offset = stream.tell()
         self.feed(self.decoder.decode(data))
         lines = list(self.lines)
+        if (self.member is not None and self.active_member != self.member
+                or self.current.startswith(MEMBER_PREFIX)):
+            return "\n".join(lines)
         key = self._epoch_key(self.current)
         if key is not None and key == self.epoch_key and self.epoch_index is not None:
             if not self.epoch_final or " | Validation ESR | " in self.current:
