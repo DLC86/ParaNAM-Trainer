@@ -374,8 +374,8 @@ def test_queue_columns_show_model_type_and_full_validation_train_esr(
         table.horizontalHeaderItem(column).text()
         for column in range(table.columnCount())
     ] == [
-        "Name", "Project", "Type", "Status", "Epoch",
-        "ESR (Validation/Train)", "Device", "Created", "Completed",
+        "Name", "Project", "Type", "Status", "Device", "Epoch",
+        "ESR (Validation/Train)", "Created", "Completed",
     ]
 
     progress_path = Path(entry["job"]) / "progress.json"
@@ -391,8 +391,8 @@ def test_queue_columns_show_model_type_and_full_validation_train_esr(
     window._queue_json_cache.clear()
     window.refresh_queue()
     assert table.item(0, 2).text() == "Parametric"
-    assert table.item(0, 4).text() == "3 / 8"
-    assert table.item(0, 5).text() == "0.12346 / 0.23457"
+    assert table.item(0, 5).text() == "3 / 8"
+    assert table.item(0, 6).text() == "0.12346 / 0.23457"
 
     static_workspace = Workspace.create(tmp_path / "static", "Static project")
     small_ready(static_workspace, kind="static")
@@ -631,6 +631,9 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     assert widths == [
         table.columnWidth(column) + padding for column in range(table.columnCount())
     ]
+    assert header.sectionsMovable()
+    header.moveSection(header.visualIndex(4), 1)
+    assert header.logicalIndex(1) == 4
     table.setColumnWidth(0, 237)
     for _ in range(5):
         window.refresh_training()
@@ -647,6 +650,7 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     window.navigate(0)
     window.navigate(4)
     assert table.columnWidth(1) == 181
+    assert header.logicalIndex(1) == 4
 
 
 def _queue_entries(window, tmp_path, states):
@@ -656,6 +660,87 @@ def _queue_entries(window, tmp_path, states):
     ) for index, state in enumerate(states)]
     window.queue_controller.store._edit(lambda saved: saved.extend(entries))
     return entries
+
+
+def test_static_batch_folder_selection_and_member_charts(window, tmp_path, monkeypatch, qapp):
+    from PySide6.QtCore import Qt, QItemSelectionModel
+    from PySide6.QtTest import QTest
+
+    batch, other = _queue_entries(window, tmp_path, ("queued", "queued"))
+    store = window.queue_controller.store
+    store.update(batch["id"], kind="static")
+    job = Path(batch["job"])
+    atomic_write_json(job / "spec.json", {
+        "members": 3, "preferences": {"epochs": 4},
+        "static_captures": [{"name": f"Capture {i}"} for i in range(3)],
+    })
+    first_history = [{"epoch": 1, "full": .3}, {"epoch": 4, "full": .1}]
+    next_history = [{"epoch": 1, "full": .6}]
+    progress = {"member": 0, "members": 3, "epoch": 0, "epochs": 4}
+    atomic_write_json(job / "progress.json", progress)
+    monkeypatch.setattr(window.queue_controller, "tick", lambda: None)
+    window.show()
+    window.navigate(4)
+    table = window.queue_table
+    window.selected_job_id = batch["id"]
+    window.refresh_training()
+
+    def click(row, double=False):
+        table.scrollToItem(table.item(row, 0))
+        action = QTest.mouseDClick if double else QTest.mouseClick
+        action(table.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+               table.visualItemRect(table.item(row, 0)).center())
+        qapp.processEvents()
+
+    assert table.item(0, 5).text() == table.item(0, 6).text() == ""
+    assert table.item(0, 8).text() == "0/3"
+    assert window.training_tabs.isHidden()
+    click(0)
+    assert table.rowCount() == 2
+    click(0, double=True)
+    assert table.rowCount() == 5
+    assert window.training_tabs.isHidden()
+
+    progress.update(member=1, epoch=1, completed_members=[0], esr_history_member=1,
+                    esr_history=next_history, best_esr=.6,
+                    member_results={"0": {"completed_epoch": 4, "best_esr": .1,
+                                          "esr_history": first_history}})
+    atomic_write_json(job / "progress.json", progress)
+    window.refresh_training()
+    assert table.item(0, 8).text() == "1/3"
+    click(1)
+    assert window.selected_job_id == batch["id"]
+    assert window._selected_static_member() == 0
+    assert not window.training_tabs.isHidden()
+    assert window.esr_chart.charts["full"].history == first_history
+    assert window.metrics["esr"].text() == "0.10000"
+    click(2)
+    assert window.esr_chart.charts["full"].history == next_history
+    click(3)
+    assert window.esr_chart.charts["full"].history == []
+    assert window._selected_queue_ids() == (batch["id"],)
+    # Actions continue to target the entire batch, not a member.
+    assert window.job_down.isEnabled()
+    window.job_down.click()
+    assert store.entries()[1]["id"] == batch["id"]
+    assert window._selected_static_member() == 2
+    assert window._selected_queue_ids() == (batch["id"],)
+    window.refresh_training()
+    assert window._selected_static_member() == 2
+    window.job_up.click()
+    # Selecting several rows from one batch must still act once.
+    table.selectionModel().select(table.model().index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    assert window._selected_queue_ids() == (batch["id"],)
+    assert window.training_tabs.isHidden()
+    click(0)
+    click(0, double=True)
+    assert table.rowCount() == 2
+    assert window.training_tabs.isHidden()
+    store.update(batch["id"], state="completed")
+    window.refresh_training()
+    assert table.item(0, 8).text() == window._queue_date(store.get(batch["id"])["completed_at"])
+    assert table.item(0, 5).text() == table.item(0, 6).text() == ""
 
 
 def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypatch, request, qapp):

@@ -803,8 +803,12 @@ def _run(job, spec, project, reporter):
                     for path in candidates.glob("epoch-*.json"):
                         if path.name not in retained:
                             path.unlink(missing_ok=True)
-                save(job / f"resume-{member}.json", dict(completed_epoch=epoch, restart_epoch=epoch+1,
-                    global_step=schedule_step, adam_step=step, best_esr=best))
+                resume_info = dict(completed_epoch=epoch, restart_epoch=epoch+1,
+                    global_step=schedule_step, adam_step=step, best_esr=best)
+                if spec.get("static_captures") is not None:
+                    resume_info.update(esr_history=list(history),
+                                       best_train_esr=min(r["train_full"] for r in history))
+                save(job / f"resume-{member}.json", resume_info)
                 timer.add("checkpoint", time.perf_counter()-checkpoint_started)
                 timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
                 progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
@@ -841,7 +845,8 @@ def _run(job, spec, project, reporter):
             completed.append(member)
         results = dict(progress.get("member_results", {}))
         results[str(member)] = dict(completed_at=time.time(), completed_epoch=progress.get("completed_epoch"),
-                                    best_esr=progress.get("best_esr"), best_train_esr=progress.get("best_train_esr"))
+                                    best_esr=progress.get("best_esr"), best_train_esr=progress.get("best_train_esr"),
+                                    esr_history=list(history))
         progress_write(completed_members=completed, member_results=results, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])
         if member + 1 < len(members) and read(job / "command.json", {}).get("action") == "switch_device":
             progress_write(status="paused", member=member + 1, eta=None,

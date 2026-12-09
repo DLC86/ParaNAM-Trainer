@@ -1277,6 +1277,12 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                 global_step=trainer.global_step,
                 best_esr=self.best,
             )
+            if spec.get("static_captures") is not None:
+                # The UI must be able to display earlier members without
+                # loading a heavyweight training checkpoint on the GUI thread.
+                info.update(esr_history=list(self.esr_history),
+                            best_train_esr=self.best_train,
+                            best_validation=self.best_metrics)
             atomic_write_json(job / f"resume-{member}.json", info)
             self.write(checkpoint=str(target), resume_available=True, **info)
 

@@ -248,6 +248,7 @@ class WizardWindow(
         self._capture_table_kind = None
         self._capture_row_keys = ()
         self._queue_row_ids = ()
+        self._queue_selected_row = None
         self._queue_json_cache = {}
         self._play_model_options_loaded = False
         self._queue_columns_autosized = False
@@ -1891,9 +1892,9 @@ class WizardWindow(
                 "Project",
                 "Type",
                 "Status",
+                "Device",
                 "Epoch",
                 "ESR (Validation/Train)",
-                "Device",
                 "Created",
                 "Completed",
             ]
@@ -1913,12 +1914,13 @@ class WizardWindow(
             QHeaderView.ResizeMode.Interactive
         )
         self.queue_table.horizontalHeader().setStretchLastSection(False)
+        self.queue_table.horizontalHeader().setSectionsMovable(True)
         self.queue_table.setMinimumHeight(100)
         self.queue_table.setMaximumHeight(16777215)
-        for column, width in enumerate((160, 120, 85, 105, 75, 170, 85, 140, 140)):
+        for column, width in enumerate((160, 120, 85, 105, 85, 75, 170, 140, 140)):
             self.queue_table.setColumnWidth(column, width)
         self._expanded_static_jobs = set()
-        self.queue_table.itemClicked.connect(self.toggle_static_queue_batch)
+        self.queue_table.itemDoubleClicked.connect(self.toggle_static_queue_batch)
         self.queue_table.itemSelectionChanged.connect(self.select_queue_job)
         self.queue_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.queue_table.customContextMenuRequested.connect(self.show_queue_context_menu)
@@ -5078,6 +5080,12 @@ class WizardWindow(
             else {}
         )
         total_epochs = spec.get("preferences", {}).get("epochs")
+        member = self._selected_static_member()
+        member_active = True
+        if member is not None:
+            entry = self.queue_controller.store.get(self.selected_job_id)
+            if entry and member < len(spec.get("static_captures") or []):
+                progress, _, member_active = self._static_member_progress(entry, spec, progress, member)
         if not progress:
             self._elapsed_clock.update(None, 0, False)
             self.queue_seconds_timer.stop()
@@ -5104,7 +5112,7 @@ class WizardWindow(
             if self.selected_job_id
             else None
         )
-        queue_state = selected["state"] if selected else status
+        queue_state = selected["state"] if selected and member is None else status
         if queue_state in (
             "queued",
             "paused",
@@ -5125,7 +5133,7 @@ class WizardWindow(
                 message = f"{queue_state.title()} at the next batch boundary. The last complete epoch is kept."
         if status == "failed" and progress.get("resume_available"):
             message += f"\nA checkpoint is available. Resume restarts epoch {progress.get('restart_epoch', 1)}."
-        active = self.queue_controller.is_active(self.selected_job_id)
+        active = member_active and self.queue_controller.is_active(self.selected_job_id)
         if not active and status in (
             "running",
             "scoring",
@@ -5151,15 +5159,22 @@ class WizardWindow(
         running = (
             active and status in ("starting", "running", "scoring", "pausing", "stopping")
         )
-        self._elapsed_clock.update(str(self.job), progress.get("elapsed", 0), running,
-                                   sample_time=progress.get("elapsed_sample_time"))
-        self._queue_eta = progress.get("eta")
-        self._queue_eta_started = time.monotonic()
-        self._tick_queue_seconds()
+        if member is None or member_active:
+            self._elapsed_clock.update(str(self.job), progress.get("elapsed", 0), running,
+                                       sample_time=progress.get("elapsed_sample_time"))
+            self._queue_eta = progress.get("eta")
+            self._queue_eta_started = time.monotonic()
+            self._tick_queue_seconds()
+        else:
+            self._elapsed_clock.update(None, 0, False)
+            self.queue_seconds_timer.stop()
+            self.metrics["elapsed"].setText("—")
+            self.metrics["eta"].setText("—")
+        epoch_fraction = (max(0, epoch - 1) + progress.get("batch_fraction", 0)) / max(epochs, 1)
         fraction = (
-            progress.get("member", 0)
-            + (max(0, epoch - 1) + progress.get("batch_fraction", 0)) / max(epochs, 1)
-        ) / max(1, progress.get("members", 1))
+            epoch_fraction if member is not None else
+            (progress.get("member", 0) + epoch_fraction) / max(1, progress.get("members", 1))
+        )
         self.train_progress.setValue(
             1000
             if status in ("completed", "needs_captures")

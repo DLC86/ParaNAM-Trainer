@@ -255,7 +255,7 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
         shared.setdefault("member_results", {})[str(member)] = dict(
             completed_at=time.time(), completed_epoch=int(saved.get("completed_epoch") or 0),
             best_validation=callback.best_metrics, best_esr=callback.best,
-            best_train_esr=callback.best_train)
+            best_train_esr=callback.best_train, esr_history=list(callback.esr_history))
         shared.update(
             completed_members=list(completed),
             exports=list(exports),

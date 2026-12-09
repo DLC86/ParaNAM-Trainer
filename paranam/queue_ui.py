@@ -14,13 +14,37 @@ from .workspace import Workspace, read_json
 
 
 class QueueActions:
-    def _selected_queue_ids(self):
+    @staticmethod
+    def _queue_item_key(item):
+        identifier = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if identifier is None:
+            return None
+        return identifier, item.data(Qt.ItemDataRole.UserRole + 1)
+
+    def _selected_queue_rows(self):
         table = self.queue_table
         return tuple(
-            table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
-            for index in sorted(table.selectionModel().selectedRows(), key=lambda index: index.row())
-            if table.item(index.row(), 0) is not None and table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            key for index in sorted(table.selectionModel().selectedRows(), key=lambda index: index.row())
+            if (key := self._queue_item_key(table.item(index.row(), 0))) is not None
         )
+
+    def _selected_queue_ids(self):
+        # A batch is one actionable queue entry even when several of its
+        # member rows are selected. Keep queue order and never act twice.
+        return tuple(dict.fromkeys(identifier for identifier, _ in self._selected_queue_rows()))
+
+    def _selected_static_member(self):
+        key = getattr(self, "_queue_selected_row", None)
+        return key[1] if key and key[0] == self.selected_job_id else None
+
+    def _queue_hide_details(self, spec=None):
+        if len(self._selected_queue_rows()) > 1:
+            return True
+        if self._selected_static_member() is not None or not self.job:
+            return False
+        if spec is None:
+            spec = self._cached_job_json(self.job, "spec.json")
+        return len(spec.get("static_captures") or []) > 1
 
     def _queue_action_entries(self, entries=None):
         selected = self._selected_queue_ids()
@@ -492,22 +516,22 @@ class QueueActions:
                 self.notify_error("\n".join(errors))
 
     def select_queue_job(self):
-        selected = self._selected_queue_ids()
+        selected = self._selected_queue_rows()
         item = self.queue_table.item(self.queue_table.currentRow(), 0)
-        identifier = item.data(Qt.ItemDataRole.UserRole) if item else None
+        key = self._queue_item_key(item)
         self._queue_selection_empty = not selected
-        self.selected_job_id = identifier if identifier in selected else (selected[0] if selected else None)
+        self._queue_selected_row = key if key in selected else (selected[0] if selected else None)
+        self.selected_job_id = self._queue_selected_row[0] if self._queue_selected_row else None
         self._log_content = ""
         self.details.clear()
         self._log_reader = None
         self.refresh_training()
 
     def toggle_static_queue_batch(self, item):
-        if item.column() != 0:
+        key = self._queue_item_key(item)
+        if not key or key[1] is not None:
             return
-        identifier = item.data(Qt.ItemDataRole.UserRole)
-        if not identifier:
-            return
+        identifier = key[0]
         entry = self.queue_controller.store.get(identifier)
         if not entry or entry["kind"] != "static":
             return
@@ -524,25 +548,52 @@ class QueueActions:
     def _queue_date(timestamp):
         return time.strftime("%d/%m/%Y %H:%M", time.localtime(timestamp)) if timestamp else "-"
 
+    @staticmethod
+    def _completed_static_members(entry, spec, progress):
+        total = len(spec.get("static_captures") or [])
+        if entry["state"] == "completed":
+            return set(range(total))
+        return set(progress.get("completed_members") or []).intersection(range(total))
+
+    def _static_member_progress(self, entry, spec, progress, index):
+        """Read only this member's metrics/history, never the previous member's live data."""
+        completed = self._completed_static_members(entry, spec, progress)
+        result = (progress.get("member_results") or {}).get(str(index), {})
+        saved = self._cached_job_json(entry["job"], f"resume-{index}.json")
+        finished = index in completed
+        active = not finished and index == int(progress.get("member") or 0)
+        state = "completed" if finished else entry["state"] if active else "queued"
+        metrics = dict(saved)
+        if finished:
+            metrics.update(result)
+        history_member = progress.get("esr_history_member", progress.get("member", 0))
+        if history_member == index:
+            if active:
+                metrics.update(progress)
+            if progress.get("esr_history"):
+                metrics["esr_history"] = progress["esr_history"]
+        epoch = metrics.get("epoch") if active and history_member == index else metrics.get("completed_epoch")
+        if epoch is None:
+            epoch = saved.get("completed_epoch", 0)
+        if finished and not epoch:
+            epoch = spec.get("preferences", {}).get("epochs", 0)
+        best = metrics.get("best_validation") or {}
+        metrics.update(
+            status=state, epoch=epoch, epochs=spec.get("preferences", {}).get("epochs", 1),
+            member=index, members=len(spec.get("static_captures") or []),
+            best_esr=best.get("full", metrics.get("best_esr")),
+            best_train_esr=best.get("train_full", metrics.get("best_train_esr")),
+            completed_at=result.get("completed_at") if finished else None,
+        )
+        return metrics, finished, active
+
     def _static_child_rows(self, row, entry, spec, progress):
         table = self.queue_table
-        completed = set(progress.get("completed_members", []))
-        results = progress.get("member_results") or {}
-        current = int(progress.get("member") or 0)
         for index, capture in enumerate(spec.get("static_captures") or []):
-            result = results.get(str(index), {})
-            saved = self._cached_job_json(entry["job"], f"resume-{index}.json")
-            finished = index in completed or entry["state"] == "completed"
-            active = not finished and index == current
-            state = "Completed" if finished else entry["state"].replace("_", " ").title() if active else "Queued"
-            metrics = result if finished else progress if active else saved
-            best = metrics.get("best_validation") or {}
-            epoch = result.get("completed_epoch") or saved.get("completed_epoch", 0)
-            if active:
-                epoch = progress.get("epoch", epoch)
-            if finished and not epoch:
-                epoch = spec.get("preferences", {}).get("epochs", 0)
-            completed_at = result.get("completed_at")
+            metrics, finished, active = self._static_member_progress(entry, spec, progress, index)
+            state = metrics["status"].replace("_", " ").title()
+            epoch = metrics["epoch"]
+            completed_at = metrics["completed_at"]
             if finished and not completed_at:
                 try:
                     completed_at = (Path(entry["job"]) / f"resume-{index}.json").stat().st_mtime
@@ -550,11 +601,10 @@ class QueueActions:
                     pass
             values = (
                 "    ↳ " + capture.get("name", f"Training {index+1}"), "", "A2 static", state,
+                device_label(preferred_device(entry, spec), progress),
                 f"{epoch} / {spec.get('preferences', {}).get('epochs', '—')}",
                 " / ".join("—" if value is None else f"{value:.5f}" for value in
-                           (best.get("full", metrics.get("best_esr")),
-                            best.get("train_full", metrics.get("best_train_esr")))),
-                device_label(preferred_device(entry, spec), progress),
+                           (metrics.get("best_esr"), metrics.get("best_train_esr"))),
                 self._queue_date(entry.get("created_at")), self._queue_date(completed_at) if finished else "-",
             )
             for column, value in enumerate(values):
@@ -562,8 +612,9 @@ class QueueActions:
                 if item is None:
                     item = QTableWidgetItem()
                     table.setItem(row + index, column, item)
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                item.setData(Qt.ItemDataRole.UserRole, None)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item.setData(Qt.ItemDataRole.UserRole, entry["id"])
+                item.setData(Qt.ItemDataRole.UserRole + 1, index)
                 item.setText(value)
                 item.setForeground(QColor("#00ffff" if finished else "#b8bec5"))
                 item.setToolTip("Static batch member; queue actions apply to the parent job.")
@@ -585,11 +636,12 @@ class QueueActions:
                 entries[-1]["id"] if entries else None
             )
         table = self.queue_table
-        previous_selection = self._selected_queue_ids()
-        selected_ids = set(previous_selection) if len(previous_selection) > 1 else set()
-        selected_ids.intersection_update(entry["id"] for entry in entries)
-        if self.selected_job_id not in selected_ids:
-            selected_ids.clear()
+        previous_selection = self._selected_queue_rows()
+        current_key = getattr(self, "_queue_selected_row", None)
+        if current_key is None or current_key[0] != self.selected_job_id:
+            current_key = (self.selected_job_id, None) if self.selected_job_id else None
+            previous_selection = ()
+        self._queue_selected_row = current_key
         table.blockSignals(True)
         self._expanded_static_jobs.intersection_update(entry["id"] for entry in entries)
         specs = {e["id"]: self._cached_job_json(e["job"], "spec.json") for e in entries}
@@ -597,6 +649,12 @@ class QueueActions:
                         [(e["id"], None)] + ([(e["id"], i) for i in range(len(specs[e["id"]].get("static_captures") or []))]
                         if e["id"] in self._expanded_static_jobs else []))
         row_positions = {key: i for i, key in enumerate(row_ids)}
+        if current_key not in row_positions:
+            current_key = (self.selected_job_id, None) if self.selected_job_id else None
+        self._queue_selected_row = current_key
+        selected_rows = {key for key in previous_selection if key in row_positions}
+        if current_key not in selected_rows:
+            selected_rows = {current_key} if current_key in row_positions else set()
         rebuild = row_ids != getattr(self, "_queue_row_ids", ())
         if rebuild:
             table.clearContents()
@@ -626,7 +684,8 @@ class QueueActions:
                 if captures
                 else spec.get("model", {}).get("metadata", {}).get("name", "")
             )
-            if len(captures) > 1:
+            batch = len(captures) > 1
+            if batch:
                 arrow = "▾" if entry["id"] in self._expanded_static_jobs else "▸"
                 model_name = f"{arrow} {model_name or entry['name']} ({len(captures)})"
             completed_at = entry.get("completed_at") or progress.get("completed_at")
@@ -640,14 +699,16 @@ class QueueActions:
                 entry["name"],
                 "A2 static" if entry["kind"] == "static" else "Parametric",
                 "Switching device…" if entry.get("switch_device") else state.replace("_", " ").title(),
-                f"{progress.get('epoch', 0)} / {progress.get('epochs', '—')}",
-                " / ".join(
+                device_label(preferred_device(entry, spec), progress),
+                "" if batch else f"{progress.get('epoch', 0)} / {progress.get('epochs', '—')}",
+                "" if batch else " / ".join(
                     "—" if metric is None else f"{metric:.5f}"
                     for metric in (validation_esr, train_esr)
                 ),
-                device_label(preferred_device(entry, spec), progress),
                 self._queue_date(entry.get("created_at")),
-                self._queue_date(completed_at) if state == "completed" else "-",
+                self._queue_date(completed_at) if state == "completed" else (
+                    f"{len(self._completed_static_members(entry, spec, progress))}/{len(captures)}" if batch else "-"
+                ),
             )
             for column, value in enumerate(values):
                 item = table.item(row, column)
@@ -657,6 +718,7 @@ class QueueActions:
                 if item.text() != value:
                     item.setText(value)
                 item.setData(Qt.ItemDataRole.UserRole, entry["id"])
+                item.setData(Qt.ItemDataRole.UserRole + 1, None)
                 tooltip = f"{entry['project']}\n{entry['job']}"
                 if item.toolTip() != tooltip:
                     item.setToolTip(tooltip)
@@ -673,19 +735,21 @@ class QueueActions:
                 self._static_child_rows(row + 1, entry, spec, progress)
             if entry["id"] == self.selected_job_id:
                 selected = entry
-                if selected_ids:
-                    if table.currentRow() != row:
-                        table.selectionModel().setCurrentIndex(
-                            table.model().index(row, 0), QItemSelectionModel.SelectionFlag.NoUpdate
-                        )
-                elif table.currentRow() != row or not table.item(row, 0).isSelected():
-                    table.setCurrentCell(row, 0, QItemSelectionModel.SelectionFlag.ClearAndSelect
-                                         | QItemSelectionModel.SelectionFlag.Rows)
-            if rebuild and entry["id"] in selected_ids:
-                table.selectionModel().select(
-                    table.model().index(row, 0), QItemSelectionModel.SelectionFlag.Select
-                    | QItemSelectionModel.SelectionFlag.Rows,
-                )
+        # Restore member selection by stable (batch id, member index), including
+        # after a batch is moved, expanded/collapsed, or the queue is refreshed.
+        if set(self._selected_queue_rows()) != selected_rows:
+            table.clearSelection()
+            for key in row_ids:
+                if key in selected_rows:
+                    table.selectionModel().select(
+                        table.model().index(row_positions[key], 0),
+                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+        if current_key in row_positions:
+            table.selectionModel().setCurrentIndex(
+                table.model().index(row_positions[current_key], 0),
+                QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
         table.blockSignals(False)
         # Do not auto-fit columns on polling or selection: even for idle queues
         # it forces synchronous O(rows * columns) measurements every 600 ms.
@@ -738,14 +802,14 @@ class QueueActions:
         self.queue_controller.tick()
         active_id = self.queue_controller.active_id
         previous_active = getattr(self, "_last_active_id", None)
-        if active_id and not getattr(self, "_queue_selection_empty", False) and len(self._selected_queue_ids()) <= 1 and (
+        if active_id and not getattr(self, "_queue_selection_empty", False) and len(self._selected_queue_rows()) <= 1 and self._selected_static_member() is None and (
             not self.selected_job_id or (self.selected_job_id == previous_active
                                         and not self.queue_controller.is_local_active(self.selected_job_id))
         ):
             self.selected_job_id = active_id
         self._last_active_id = active_id
         selected = self.refresh_queue()
-        if len(self._selected_queue_ids()) > 1:
+        if self._queue_hide_details():
             self._elapsed_clock.update(None, 0, False)
             self.queue_seconds_timer.stop()
         elif selected:
@@ -977,15 +1041,16 @@ class QueueActions:
             (self.export_status, bool(self.export_status.text())),
             (self.training_tabs, True),
         )
-        was_multiple = getattr(self, "_queue_details_hidden", False)
-        for widget, visible in details:
-            if multiple != was_multiple:
-                policy = widget.sizePolicy()
-                policy.setRetainSizeWhenHidden(multiple and not widget.isHidden())
-                widget.setSizePolicy(policy)
-            widget.setVisible(not multiple and visible)
-        self._queue_details_hidden = multiple
         spec = self._cached_job_json(self.job, "spec.json") if self.job else {}
+        hide_details = self._queue_hide_details(spec)
+        was_hidden = getattr(self, "_queue_details_hidden", False)
+        for widget, visible in details:
+            if hide_details != was_hidden:
+                policy = widget.sizePolicy()
+                policy.setRetainSizeWhenHidden(hide_details and not widget.isHidden())
+                widget.setSizePolicy(policy)
+            widget.setVisible(not hide_details and visible)
+        self._queue_details_hidden = hide_details
         extension = training.intermediate_export_extension(spec) if spec else ".nam"
         self.export_best_button.setText(
             "Export best PNAM" if extension == ".pnam" else "Export best NAM"
