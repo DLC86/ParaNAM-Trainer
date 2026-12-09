@@ -1292,7 +1292,8 @@ class WizardWindow(
         row.addWidget(self.record_button)
         self.load_capture_button = button("Load WAV", self.load_static_wav)
         self.load_capture_button.setToolTip(
-            "Import the aligned mono return for the input selected in Plan."
+            "Import one or more aligned mono returns for the input selected in Plan. "
+            "Each file becomes a named static capture."
         )
         self.load_capture_button.hide()
         row.addWidget(self.load_capture_button)
@@ -1891,8 +1892,8 @@ class WizardWindow(
                 "Name",
                 "Project",
                 "Type",
-                "Status",
                 "Device",
+                "Status",
                 "Epoch",
                 "ESR (Validation/Train)",
                 "Created",
@@ -1917,7 +1918,7 @@ class WizardWindow(
         self.queue_table.horizontalHeader().setSectionsMovable(True)
         self.queue_table.setMinimumHeight(100)
         self.queue_table.setMaximumHeight(16777215)
-        for column, width in enumerate((160, 120, 85, 105, 85, 75, 170, 140, 140)):
+        for column, width in enumerate((160, 120, 85, 85, 105, 75, 170, 140, 140)):
             self.queue_table.setColumnWidth(column, width)
         self._expanded_static_jobs = set()
         self.queue_table.itemDoubleClicked.connect(self.toggle_static_queue_batch)
@@ -4389,7 +4390,7 @@ class WizardWindow(
             self.record_button.setText("Record")
         if self.worker is None:
             self.capture_status.setText(
-                "Select a named capture below. Record it here or load the aligned return for the input selected in Plan."
+                "Select a named capture to record, or load one or more aligned WAV returns for the input selected in Plan."
                 if static
                 else "Select a capture below. Set the real controls to match the diagram."
             )
@@ -4733,26 +4734,75 @@ class WizardWindow(
     def load_static_wav(self):
         if self.busy() or not self.workspace or self.workspace.project.capture_type != "static":
             return
-        row = self.capture_table.currentRow()
-        if not 0 <= row < len(self._capture_entries):
-            return
-        entry = self._capture_entries[row]
-        path, _ = self.choose_open_file(
-            "Choose the aligned return for the input selected in Plan",
+        paths, _ = self.choose_open_files(
+            "Choose aligned returns for the input selected in Plan",
             "WAV audio (*.wav)",
         )
-        if not path:
+        if not paths:
             return
-        try:
-            session = self._get_session()
-            session.import_static_return(entry.capture_id, path)
-            self._recorded_capture_path = entry.y_path
-            self.workspace.project = session.project
-            self.refresh_captures()
-            self.capture_progress.setValue(100)
-            self.capture_status.setText("Imported WAV. The last nine seconds are reserved for validation.")
-        except Exception as error:
-            self.notify_error(error)
+        workspace = self.workspace
+        row = self.capture_table.currentRow()
+        selected = self._capture_entries[row] if 0 <= row < len(self._capture_entries) else None
+        # Reuse an empty selected mono capture (including the initial Capture 1),
+        # but never overwrite an existing take or rename a multi-input group.
+        reusable = None
+        if selected is not None and not selected.take_group:
+            group = [e for e in workspace.project.entries if e.capture_id == selected.capture_id]
+            if group and all(e.status == "pending" and not (workspace.directory / e.y_path).exists()
+                             for e in group):
+                reusable = selected.capture_id
+
+        imported = []
+        errors = []
+        self.capture_progress.setValue(0)
+        for index, path in enumerate(paths):
+            identifier = reusable
+            created = False
+            try:
+                # The workspace requires unique case-insensitive names. Preserve
+                # the exact filename stem except when a name is already in use.
+                used = {c["name"].casefold() for c in workspace.preferences["static_captures"]
+                        if c["id"] != identifier}
+                stem = Path(path).stem.strip() or "Capture"
+                name, suffix = stem, 2
+                while name.casefold() in used:
+                    name = f"{stem} ({suffix})"
+                    suffix += 1
+                if identifier is None:
+                    identifier = workspace.add_static_capture(name)["id"]
+                    created = True
+                session = self._get_session()
+                session.import_static_return(identifier, path)
+                workspace.project = session.project
+                if not created:
+                    workspace.rename_static_capture(identifier, name)
+                    reusable = None
+                imported.append(identifier)
+                self._recorded_capture_path = next(
+                    e.y_path for e in workspace.project.entries
+                    if e.capture_id == identifier and e.split == "train"
+                )
+            except Exception as error:
+                # A rejected WAV must not leave a new empty capture in the plan.
+                # Preserve other successfully imported takes and continue the batch.
+                errors.append(f"{Path(path).name}: {error}")
+                self.session = None
+                if created:
+                    try:
+                        workspace.remove_static_capture(identifier, delete_wavs=True)
+                    except Exception as cleanup_error:
+                        errors.append(f"{Path(path).name}: {cleanup_error}")
+            self.capture_progress.setValue(int(100 * (index + 1) / len(paths)))
+        self.refresh_captures()
+        if imported:
+            self.select_static_id(imported[-1])
+            self.capture_status.setText(
+                f"Imported {len(imported)} WAV(s). The last nine seconds of each are reserved for validation."
+            )
+        else:
+            self.capture_progress.setValue(0)
+        if errors:
+            self.notify_error("\n".join(errors))
 
     def record(self):
         if not self.workspace or self.busy() or not self.rig_ready.isChecked():

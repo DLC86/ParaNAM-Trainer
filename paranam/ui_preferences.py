@@ -60,6 +60,14 @@ class UIPreferences:
         self.remember_directory(path)
         return path, selected
 
+    def choose_open_files(self, title, file_filter):
+        paths, selected = QFileDialog.getOpenFileNames(
+            self, title, self.dialog_directory(), file_filter
+        )
+        if paths:
+            self.remember_directory(paths[0])
+        return paths, selected
+
     def choose_save_file(self, title, default, file_filter):
         default = Path(default)
         path, selected = QFileDialog.getSaveFileName(

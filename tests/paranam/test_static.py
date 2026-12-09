@@ -36,6 +36,63 @@ def test_static_names_metadata_and_reopen(workspace):
     assert not reopened.plan_changed()
 
 
+def test_load_multiple_static_wavs_names_and_preserves_existing(window, workspace, tmp_path, monkeypatch):
+    from nam.capture.session import CaptureSession
+
+    workspace.preferences["capture_type"] = "static"
+    workspace.generate_plan()
+    x = np.zeros(20 * 48000, dtype=np.float32)
+    y = np.full_like(x, 0.125)
+    monkeypatch.setattr(CaptureSession, "_input_for_split", lambda *_: (x, 48000))
+    window._attach(workspace)
+    window.navigate(2)
+    first_id = workspace.static_groups()[0][0].capture_id
+    paths = [tmp_path / "Clean.take.wav", tmp_path / "Invalid.wav", tmp_path / "Lead.wav"]
+    for path in (paths[0], paths[2]):
+        np_to_wav(y, path, rate=48000)
+    np_to_wav(y[:64], paths[1], rate=48000)
+    errors = []
+    monkeypatch.setattr(window, "notify_error", lambda error: errors.append(str(error)))
+    monkeypatch.setattr(window, "choose_open_files", lambda *_: ([str(p) for p in paths], ""))
+    window.load_static_wav()
+    groups = workspace.static_groups()
+    assert [g[0].capture_name for g in groups] == ["Clean.take", "Lead"]
+    assert groups[0][0].capture_id == first_id
+    assert all(g[0].status == "captured" and g[0].validation_from_tail for g in groups)
+    assert all((workspace.directory / g[0].y_path).is_file() for g in groups)
+    assert len(errors) == 1 and "Invalid.wav" in errors[0]
+    assert window.capture_table.rowCount() == 2
+
+    # Loading a further WAV cannot replace a recorded capture, even if selected.
+    original = (workspace.directory / groups[1][0].y_path).read_bytes()
+    monkeypatch.setattr(window, "choose_open_files", lambda *_: ([str(paths[2])], ""))
+    window.load_static_wav()
+    groups = workspace.static_groups()
+    assert [g[0].capture_name for g in groups] == ["Clean.take", "Lead", "Lead (2)"]
+    assert (workspace.directory / groups[1][0].y_path).read_bytes() == original
+    reopened = Workspace(workspace.directory)
+    assert [g[0].capture_name for g in reopened.static_groups()] == ["Clean.take", "Lead", "Lead (2)"]
+
+
+def test_load_wav_into_empty_static_plan(window, workspace, tmp_path, monkeypatch):
+    from nam.capture.session import CaptureSession
+
+    workspace.preferences["capture_type"] = "static"
+    workspace.generate_plan()
+    workspace.remove_static_capture(workspace.static_groups()[0][0].capture_id)
+    window._attach(workspace)
+    window.navigate(2)
+    assert window.capture_table.rowCount() == 0
+    assert window.load_capture_button.isEnabled()
+    x = np.zeros(20 * 48000, dtype=np.float32)
+    monkeypatch.setattr(CaptureSession, "_input_for_split", lambda *_: (x, 48000))
+    path = tmp_path / "Single.wav"
+    np_to_wav(np.full_like(x, 0.1), path, rate=48000)
+    monkeypatch.setattr(window, "choose_open_files", lambda *_: ([str(path)], ""))
+    window.load_static_wav()
+    assert [g[0].capture_name for g in workspace.static_groups()] == ["Single"]
+
+
 def test_static_table_and_peak_columns(window, workspace):
     from PySide6.QtWidgets import QHeaderView
 

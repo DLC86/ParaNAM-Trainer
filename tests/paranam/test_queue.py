@@ -374,7 +374,7 @@ def test_queue_columns_show_model_type_and_full_validation_train_esr(
         table.horizontalHeaderItem(column).text()
         for column in range(table.columnCount())
     ] == [
-        "Name", "Project", "Type", "Status", "Device", "Epoch",
+        "Name", "Project", "Type", "Device", "Status", "Epoch",
         "ESR (Validation/Train)", "Created", "Completed",
     ]
 
@@ -632,8 +632,8 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
         table.columnWidth(column) + padding for column in range(table.columnCount())
     ]
     assert header.sectionsMovable()
-    header.moveSection(header.visualIndex(4), 1)
-    assert header.logicalIndex(1) == 4
+    header.moveSection(header.visualIndex(3), 1)
+    assert header.logicalIndex(1) == 3
     table.setColumnWidth(0, 237)
     for _ in range(5):
         window.refresh_training()
@@ -650,7 +650,7 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     window.navigate(0)
     window.navigate(4)
     assert table.columnWidth(1) == 181
-    assert header.logicalIndex(1) == 4
+    assert header.logicalIndex(1) == 3
 
 
 def _queue_entries(window, tmp_path, states):

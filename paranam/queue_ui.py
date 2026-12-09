@@ -615,8 +615,8 @@ class QueueActions:
                 except OSError:
                     pass
             values = (
-                "    ↳ " + capture.get("name", f"Training {index+1}"), "", "A2 static", state,
-                device_label(preferred_device(entry, spec), progress),
+                "    ↳ " + capture.get("name", f"Training {index+1}"), "", "A2 static",
+                device_label(preferred_device(entry, spec), progress), state,
                 f"{epoch} / {spec.get('preferences', {}).get('epochs', '—')}",
                 " / ".join("—" if value is None else f"{value:.5f}" for value in
                            (metrics.get("best_esr"), metrics.get("best_train_esr"))),
@@ -725,8 +725,8 @@ class QueueActions:
                 model_name or "—",
                 entry["name"],
                 "A2 static" if entry["kind"] == "static" else "Parametric",
-                "Switching device…" if entry.get("switch_device") else state.replace("_", " ").title(),
                 device_label(preferred_device(entry, spec), progress),
+                "Switching device…" if entry.get("switch_device") else state.replace("_", " ").title(),
                 "" if batch else f"{progress.get('epoch', 0)} / {progress.get('epochs', '—')}",
                 "" if batch else " / ".join(
                     "—" if metric is None else f"{metric:.5f}"
@@ -946,7 +946,8 @@ class QueueActions:
             )
         )
         self.load_capture_button.setEnabled(
-            present and not active and not preparing_here and self.capture_table.currentRow() >= 0
+            present and not active and not preparing_here
+            and self.workspace.project.capture_type == "static"
         )
         self.delete_static_button.setEnabled(
             present
