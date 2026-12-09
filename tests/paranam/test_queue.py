@@ -718,6 +718,11 @@ def test_static_batch_folder_selection_and_member_charts(window, tmp_path, monke
     assert window.esr_chart.charts["full"].history == next_history
     click(3)
     assert window.esr_chart.charts["full"].history == []
+    # An inactive member may have a checkpoint from an earlier training run.
+    saved_history = [{"epoch": 1, "full": .9}]
+    atomic_write_json(job / "resume-2.json", {"completed_epoch": 1, "esr_history": saved_history})
+    window.refresh_training()
+    assert window.esr_chart.charts["full"].history == saved_history
     assert window._selected_queue_ids() == (batch["id"],)
     # Actions continue to target the entire batch, not a member.
     assert window.job_down.isEnabled()

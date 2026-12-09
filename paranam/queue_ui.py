@@ -567,9 +567,10 @@ class QueueActions:
                     completed.remove(index)
         return completed
 
-    def _static_member_progress(self, entry, spec, progress, index):
+    def _static_member_progress(self, entry, spec, progress, index, *, completed=None):
         """Read only this member's metrics/history, never the previous member's live data."""
-        completed = self._completed_static_members(entry, spec, progress)
+        if completed is None:
+            completed = self._completed_static_members(entry, spec, progress)
         result = (progress.get("member_results") or {}).get(str(index), {})
         saved = self._cached_job_json(entry["job"], f"resume-{index}.json")
         finished = index in completed
@@ -599,10 +600,12 @@ class QueueActions:
         )
         return metrics, finished, active
 
-    def _static_child_rows(self, row, entry, spec, progress):
+    def _static_child_rows(self, row, entry, spec, progress, completed):
         table = self.queue_table
         for index, capture in enumerate(spec.get("static_captures") or []):
-            metrics, finished, active = self._static_member_progress(entry, spec, progress, index)
+            metrics, finished, _ = self._static_member_progress(
+                entry, spec, progress, index, completed=completed
+            )
             state = metrics["status"].replace("_", " ").title()
             epoch = metrics["epoch"]
             completed_at = metrics["completed_at"]
@@ -700,9 +703,13 @@ class QueueActions:
             if batch:
                 arrow = "▾" if entry["id"] in self._expanded_static_jobs else "▸"
                 model_name = f"{arrow} {model_name or entry['name']} ({len(captures)})"
-            completed_count = len(self._completed_static_members(entry, spec, progress)) if batch else 0
+            completed = self._completed_static_members(entry, spec, progress) if batch else set()
+            completed_count = len(completed)
             all_completed = state == "completed" or (batch and completed_count == len(captures))
-            completed_at = entry.get("completed_at") or progress.get("completed_at") if state == "completed" else None
+            completed_at = (
+                entry.get("completed_at") or progress.get("completed_at")
+                if state == "completed" else None
+            )
             if all_completed and not completed_at and batch:
                 completed_at = max(
                     (result.get("completed_at") or 0
@@ -752,7 +759,7 @@ class QueueActions:
                 }
                 item.setForeground(QColor(colors.get(state, "#f0f0f0")))
             if entry["id"] in self._expanded_static_jobs:
-                self._static_child_rows(row + 1, entry, spec, progress)
+                self._static_child_rows(row + 1, entry, spec, progress, completed)
             if entry["id"] == self.selected_job_id:
                 selected = entry
         # Restore member selection by stable (batch id, member index), including
