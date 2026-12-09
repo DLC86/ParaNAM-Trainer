@@ -666,7 +666,7 @@ def test_static_batch_folder_selection_and_member_charts(window, tmp_path, monke
     from PySide6.QtCore import Qt, QItemSelectionModel
     from PySide6.QtTest import QTest
 
-    batch, other = _queue_entries(window, tmp_path, ("queued", "queued"))
+    batch, _ = _queue_entries(window, tmp_path, ("queued", "queued"))
     store = window.queue_controller.store
     store.update(batch["id"], kind="static")
     job = Path(batch["job"])
@@ -737,6 +737,13 @@ def test_static_batch_folder_selection_and_member_charts(window, tmp_path, monke
     click(0, double=True)
     assert table.rowCount() == 2
     assert window.training_tabs.isHidden()
+    finished_at = time.time() - 120
+    progress.update(completed_members=[0, 1, 2],
+                    member_results={str(i): {"completed_epoch": 4, "completed_at": finished_at - (2 - i) * 60}
+                                    for i in range(3)})
+    atomic_write_json(job / "progress.json", progress)
+    window.refresh_training()
+    assert table.item(0, 8).text() == window._queue_date(finished_at)
     store.update(batch["id"], state="completed")
     window.refresh_training()
     assert table.item(0, 8).text() == window._queue_date(store.get(batch["id"])["completed_at"])

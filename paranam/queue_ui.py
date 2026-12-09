@@ -548,12 +548,24 @@ class QueueActions:
     def _queue_date(timestamp):
         return time.strftime("%d/%m/%Y %H:%M", time.localtime(timestamp)) if timestamp else "-"
 
-    @staticmethod
-    def _completed_static_members(entry, spec, progress):
+    def _completed_static_members(self, entry, spec, progress):
         total = len(spec.get("static_captures") or [])
         if entry["state"] == "completed":
             return set(range(total))
-        return set(progress.get("completed_members") or []).intersection(range(total))
+        completed = set(progress.get("completed_members") or []).intersection(range(total))
+        # Live epoch-target changes can temporarily leave older completion
+        # records in the worker's progress. Do not count those members until
+        # they have reached the new target.
+        target = spec.get("preferences", {}).get("epochs")
+        results = progress.get("member_results") or {}
+        if target is not None:
+            for index in tuple(completed):
+                epoch = results.get(str(index), {}).get("completed_epoch")
+                if epoch is None:
+                    epoch = self._cached_job_json(entry["job"], f"resume-{index}.json").get("completed_epoch")
+                if epoch is not None and epoch < target:
+                    completed.remove(index)
+        return completed
 
     def _static_member_progress(self, entry, spec, progress, index):
         """Read only this member's metrics/history, never the previous member's live data."""
@@ -570,7 +582,7 @@ class QueueActions:
         if history_member == index:
             if active:
                 metrics.update(progress)
-            if progress.get("esr_history"):
+            if progress.get("esr_history") and (active or not metrics.get("esr_history")):
                 metrics["esr_history"] = progress["esr_history"]
         epoch = metrics.get("epoch") if active and history_member == index else metrics.get("completed_epoch")
         if epoch is None:
@@ -688,8 +700,16 @@ class QueueActions:
             if batch:
                 arrow = "▾" if entry["id"] in self._expanded_static_jobs else "▸"
                 model_name = f"{arrow} {model_name or entry['name']} ({len(captures)})"
-            completed_at = entry.get("completed_at") or progress.get("completed_at")
-            if state == "completed" and not completed_at:
+            completed_count = len(self._completed_static_members(entry, spec, progress)) if batch else 0
+            all_completed = state == "completed" or (batch and completed_count == len(captures))
+            completed_at = entry.get("completed_at") or progress.get("completed_at") if state == "completed" else None
+            if all_completed and not completed_at and batch:
+                completed_at = max(
+                    (result.get("completed_at") or 0
+                     for result in (progress.get("member_results") or {}).values()),
+                    default=0,
+                )
+            if all_completed and not completed_at:
                 try:
                     completed_at = (Path(entry["job"]) / "progress.json").stat().st_mtime
                 except OSError:
@@ -706,8 +726,8 @@ class QueueActions:
                     for metric in (validation_esr, train_esr)
                 ),
                 self._queue_date(entry.get("created_at")),
-                self._queue_date(completed_at) if state == "completed" else (
-                    f"{len(self._completed_static_members(entry, spec, progress))}/{len(captures)}" if batch else "-"
+                self._queue_date(completed_at) if all_completed else (
+                    f"{completed_count}/{len(captures)}" if batch else "-"
                 ),
             )
             for column, value in enumerate(values):

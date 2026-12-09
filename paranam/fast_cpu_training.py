@@ -578,6 +578,14 @@ def _run(job, spec, project, reporter):
                     raise ValueError("Checkpoint is missing its inactive Adam layout")
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
+        if spec.get("static_captures") is not None:
+            # Publish the restored member's history before its first epoch.
+            # Otherwise the queue can briefly show the preceding member's ESR.
+            train_scores = [r["train_full"] for r in history if r.get("train_full") is not None]
+            progress_write(member=member, epoch=epoch, completed_epoch=epoch,
+                           esr_history=history, esr_history_member=member,
+                           best_esr=best if math.isfinite(best) else None,
+                           best_train_esr=min(train_scores, default=None), best_validation=None)
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
         def epoch_limit():
             return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
