@@ -347,3 +347,11 @@ def test_gpu_startup_failure_requeues_automatic_on_cpu(workspace, tmp_path, monk
     assert updated["automatic_gpu_unavailable"]
     assert controller.local_ids["gpu"] is None
     assert controller._local_slot(updated) == "cpu"
+
+
+
+def test_queue_state_colors_match_batch_and_parent(window):
+    expected = {"running": "#00ff00", "queued": "#f0f0f0", "paused": "#92979d",
+                "failed": "#ff0000", "stopped": "#ff0000", "completed": "#00ffff"}
+    for state, color in expected.items():
+        assert window._queue_state_color(state).name() == color

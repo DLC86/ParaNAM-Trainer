@@ -15,6 +15,18 @@ from .workspace import Workspace, read_json
 
 class QueueActions:
     @staticmethod
+    def _queue_state_color(state):
+        return QColor({
+            "running": "#00ff00",
+            "completed": "#00ffff",
+            "paused": "#92979d",
+            "stopped": "#ff0000",
+            "failed": "#ff0000",
+            "queued": "#f0f0f0",
+            "pending": "#f0f0f0",
+        }.get(state, "#f0f0f0"))
+
+    @staticmethod
     def _queue_item_key(item):
         identifier = item.data(Qt.ItemDataRole.UserRole) if item else None
         if identifier is None:
@@ -364,7 +376,7 @@ class QueueActions:
         if switch is not None:
             from .device_transfer import switch_options
             switch.setEnabled(bool(switch_options(entry)))
-        notebook = import_colab = None
+        notebook = import_colab = reset_kaggle = None
         job = Path(entry["job"])
         if provider == "colab" and entry["state"] == "awaiting_colab":
             notebook = menu.addAction("Open Colab package…")
@@ -373,6 +385,10 @@ class QueueActions:
             notebook = menu.addAction("Open Colab / Manage sessions")
         elif provider == "kaggle" and (job / "remote.json").is_file():
             notebook = menu.addAction("Open Kaggle notebook")
+            from .kaggle_interactive import can_reset_unlaunched_session
+            if (not self.queue_controller.is_active(entry_id)
+                    and can_reset_unlaunched_session(read_json(job / "remote.json", {}))):
+                reset_kaggle = menu.addAction("Reset failed Kaggle allocation")
         selected = menu.exec(table.viewport().mapToGlobal(point))
         if rename is not None and selected == rename:
             self.rename_queue_job(entry_id)
@@ -380,6 +396,24 @@ class QueueActions:
             self.change_queue_total_epochs(entry_id, selected_ids=selected_ids)
         elif switch is not None and selected == switch:
             self.choose_training_device(entry_id)
+        elif reset_kaggle is not None and selected == reset_kaggle:
+            answer = QMessageBox.question(
+                self, "Reset Kaggle allocation",
+                "Stop any previous session for this notebook in Kaggle first. "
+                "Have you confirmed there is no active session? "
+                "The local checkpoint and private dataset will be kept.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                try:
+                    from .kaggle_interactive import reset_unlaunched_session
+                    if self.queue_controller.is_active(entry_id):
+                        raise RuntimeError("The training is already active.")
+                    reset_unlaunched_session(job)
+                    self.refresh_training()
+                except Exception as error:
+                    self.notify_error(error)
         elif notebook is not None and selected == notebook:
             if provider == "colab":
                 QMessageBox.information(
@@ -631,7 +665,7 @@ class QueueActions:
                 item.setData(Qt.ItemDataRole.UserRole, entry["id"])
                 item.setData(Qt.ItemDataRole.UserRole + 1, index)
                 item.setText(value)
-                item.setForeground(QColor("#00ffff" if finished else "#b8bec5"))
+                item.setForeground(self._queue_state_color(metrics["status"]))
                 item.setToolTip("Static batch member; queue actions apply to the parent job.")
 
     def refresh_queue(self):
@@ -749,15 +783,7 @@ class QueueActions:
                 tooltip = f"{entry['project']}\n{entry['job']}"
                 if item.toolTip() != tooltip:
                     item.setToolTip(tooltip)
-                colors = {
-                    "running": "#00ff00",
-                    "completed": "#00ffff",
-                    "paused": "#92979d",
-                    "stopped": "#ff0000",
-                    "queued": "#f0f0f0",
-                    "pending": "#f0f0f0",
-                }
-                item.setForeground(QColor(colors.get(state, "#f0f0f0")))
+                item.setForeground(self._queue_state_color(state))
             if entry["id"] in self._expanded_static_jobs:
                 self._static_child_rows(row + 1, entry, spec, progress, completed)
             if entry["id"] == self.selected_job_id:

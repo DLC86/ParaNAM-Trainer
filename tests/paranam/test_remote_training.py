@@ -650,3 +650,35 @@ def test_batch_training_log_is_scoped_and_survives_resume(tmp_path):
         log.write(member_marker(-1) + "Preparing resume\n" + member_marker(0) + "Resumed Clean\n")
     assert "Resumed Clean" in clean.read()
     assert "Preparing resume" not in clean.read() and "Resumed Clean" not in lead.read()
+
+
+
+def test_reset_unlaunched_kaggle_keeps_checkpoint(tmp_path, monkeypatch):
+    from paranam import kaggle_interactive as interactive
+
+    state = dict(interactive=True, session_requested=True, operation="operations/test",
+                 notebook_saved=True, reference="user/private-data")
+    remote._write(tmp_path / remote.REMOTE_METADATA, state)
+    remote._write(tmp_path / "instance.json", {"id": "a" * 32})
+    checkpoint = tmp_path / "resume-0.ckpt"
+    checkpoint.write_bytes(b"checkpoint")
+    monkeypatch.setattr(interactive, "_delete_secret", lambda _: None)
+    interactive.reset_unlaunched_session(tmp_path)
+    saved = remote._read(tmp_path / remote.REMOTE_METADATA)
+    assert saved["released"] is True and saved["notebook_saved"] is True
+    assert checkpoint.read_bytes() == b"checkpoint"
+    state["launch_requested"] = True
+    remote._write(tmp_path / remote.REMOTE_METADATA, state)
+    with pytest.raises(interactive.KaggleSessionError):
+        interactive.reset_unlaunched_session(tmp_path)
+
+
+def test_batch_legacy_log_recovers_only_matching_epoch(tmp_path):
+    from paranam.training_log import TrainingLog, epoch_line
+
+    path = tmp_path / "worker.log"
+    first = epoch_line(1, 2, "A2 Full + Lite: Clean", 1, "Validation ESR")
+    second = epoch_line(1, 2, "A2 Full + Lite: Lead", 1, "Validation ESR")
+    path.write_text(first + "\n" + second + "\n", encoding="utf-8")
+    rendered = TrainingLog(path, member=0, legacy_name="Clean").read()
+    assert first in rendered and second not in rendered

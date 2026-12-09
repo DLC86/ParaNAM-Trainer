@@ -5231,6 +5231,8 @@ class WizardWindow(
             else int(min(1, fraction) * 1000)
         )
         logfile = self.job / "worker.log"
+        captures = spec.get("static_captures") or []
+        legacy_name = captures[member].get("name") if member is not None and member < len(captures) else None
         if logfile.exists():
             from .training_log import TrainingLog
 
@@ -5238,8 +5240,9 @@ class WizardWindow(
                 getattr(self, "_log_reader", None) is None
                 or self._log_reader.path != logfile
                 or self._log_reader.member != member
+                or self._log_reader.legacy_name != legacy_name
             ):
-                self._log_reader = TrainingLog(logfile, member=member)
+                self._log_reader = TrainingLog(logfile, member=member, legacy_name=legacy_name)
             content = self._log_reader.read()
             if member is not None and not content.strip():
                 content = "No individual log recorded for this training yet."

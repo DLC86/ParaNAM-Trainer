@@ -27,9 +27,10 @@ def epoch_line(epoch, total, label, fraction, phase, iterations_per_second=None)
 
 
 class TrainingLog:
-    def __init__(self, path, member=None):
+    def __init__(self, path, member=None, legacy_name=None):
         self.path = Path(path)
         self.member = member
+        self.legacy_name = legacy_name
         self.active_member = None
         self.offset = 0
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -53,9 +54,13 @@ class TrainingLog:
             self.epoch_key = self.epoch_index = None
             self.epoch_final = False
             return
-        if self.member is not None and self.active_member != self.member:
-            return
         key = self._epoch_key(self.current)
+        if self.member is not None and self.active_member != self.member:
+            # Logs predating the markers can safely recover only labelled
+            # epoch lines, not unlabelled output from a different member.
+            if not (self.active_member is None and self.legacy_name and key
+                    and key[1].startswith("A2 ") and key[1].partition(": ")[2] == self.legacy_name):
+                return
         if key is not None:
             final = " | Validation ESR | " in self.current
             if key == self.epoch_key and self.epoch_index is not None:
@@ -97,7 +102,7 @@ class TrainingLog:
         if not self.path.exists():
             return ""
         if self.path.stat().st_size < self.offset:
-            self.__init__(self.path, self.member)
+            self.__init__(self.path, self.member, self.legacy_name)
         with self.path.open("rb") as stream:
             stream.seek(self.offset)
             data = stream.read()

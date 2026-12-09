@@ -90,7 +90,7 @@ def _operation_details(operation):
                       "metadata": getattr(operation, "metadata", None)})
     items = list(_walk(payload))
     def positive_id(value):
-        return int(value) if str(value).isdigit() and 0 < int(value) <= 2147483647 else None
+        return int(value) if str(value).isdigit() and int(value) > 0 else None
     session_id = next((positive_id(v) for k, v in items
                        if k in ("kernelsessionid", "sessionid") and positive_id(v)), None)
     # Some responses wrap a session object with a plain "id" field.
@@ -103,11 +103,14 @@ def _operation_details(operation):
                 session_id = positive_id(fields.get("id"))
     urls = []
     for key, value in items:
-        if key in url_keys:
+        # Undocumented responses can rename the URL field. Accept alternate
+        # fields only when the URL passes the same strict proxy host check.
+        if key in url_keys or isinstance(value, str) and value.startswith("https://"):
             try:
                 urls.append(_endpoint(value))
             except (TypeError, ValueError):
                 continue
+    urls.sort(key=lambda pair: not bool(urlsplit(pair[0]).path))
     token = next((token for _, token in urls if token), "")
     if not token:
         token = next((v for k, v in items if k in ("jupytertoken", "jupyteraccesstoken")
@@ -195,6 +198,28 @@ def _release(job, state, identifier):
     _delete_secret(identifier)
 
 
+def can_reset_unlaunched_session(state):
+    return bool(state.get("interactive") and state.get("session_requested")
+                and not state.get("released") and not state.get("launched")
+                and not state.get("launch_requested") and not state.get("checkpoint_downloaded"))
+
+
+def reset_unlaunched_session(job):
+    """Call only after confirming the old session has been stopped in Kaggle."""
+    job = Path(job)
+    metadata = job / remote.REMOTE_METADATA
+    state = remote._read(metadata)
+    if not can_reset_unlaunched_session(state):
+        raise KaggleSessionError("Only an unlaunched Kaggle session can be reset.")
+    identifier = remote._read(job / "instance.json")["id"]
+    if not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise KaggleSessionError("Invalid Kaggle training instance")
+    _delete_secret(identifier)
+    # Keep private data, notebook and all local/portable checkpoints.
+    state["released"] = True
+    remote._write(metadata, state)
+
+
 def _create_session(job, state, identifier):
     from kagglesdk.kernels.types.kernels_api_service import ApiCreateKernelSessionRequest
     from kagglesdk.common.types.operations_service import GetOperationRequest
@@ -205,7 +230,8 @@ def _create_session(job, state, identifier):
         with _sdk() as client:
             if not state.get("operation"):
                 if state.get("session_requested"):
-                    raise KaggleSessionError("Previous session creation is unconfirmed; check Kaggle active sessions.")
+                    raise KaggleSessionError("Previous session creation is unconfirmed. Stop it in Kaggle, then use "
+                                             "Reset failed Kaggle allocation in the queue before Retry.")
                 request = ApiCreateKernelSessionRequest()
                 request.slug = state["kernel_reference"]
                 request.language = "python"
@@ -221,6 +247,7 @@ def _create_session(job, state, identifier):
                 request = GetOperationRequest()
                 request.name = state["operation"]
                 operation = client.common.operations_client.get_operation(request)
+            session_id, candidates = _operation_details(operation)
             deadline = time.monotonic() + 600
             while not operation.done:
                 if not operation.name or time.monotonic() >= deadline:
@@ -229,6 +256,11 @@ def _create_session(job, state, identifier):
                 request = GetOperationRequest()
                 request.name = operation.name
                 operation = client.common.operations_client.get_operation(request)
+                updated_id, updated_candidates = _operation_details(operation)
+                if updated_id and session_id and updated_id != session_id:
+                    raise KaggleSessionError("Kaggle returned inconsistent session identifiers; check active sessions.")
+                session_id = updated_id or session_id
+                candidates = list(dict.fromkeys(updated_candidates + candidates))
             error = getattr(operation, "error", None)
             code = getattr(error, "code", 0)
             if code or getattr(error, "message", ""):
@@ -237,7 +269,6 @@ def _create_session(job, state, identifier):
                 suffix = f" (operation code {code})" if isinstance(code, int) and code else ""
                 raise KaggleSessionError("Kaggle rejected interactive session allocation" + suffix
                                          + "; check GPU quota and account.")
-            session_id, candidates = _operation_details(operation)
             if session_id:
                 state["session_id"] = session_id
                 remote._write(metadata, state)
@@ -248,7 +279,7 @@ def _create_session(job, state, identifier):
                 detail += ", valid Jupyter URL present" if candidates else ", valid Jupyter URL missing"
                 raise KaggleSessionError(f"Kaggle did not return a usable interactive Jupyter session ({detail}). "
                     + ("The allocated session was released; Retry is safe." if session_id else
-                       "Check active sessions in Kaggle before retrying."))
+                       "Stop any active session in Kaggle and use Reset failed Kaggle allocation before Retry."))
             _save_secret(identifier, candidates)
     except KaggleSessionError:
         raise
@@ -557,6 +588,7 @@ def run(job, state):
             state.pop(key, None)
         state["released"] = False
         remote._write(metadata, state)
+        (job / "remote-output.log").unlink(missing_ok=True)
     connection = None
     try:
         if not _ensure_notebook(job, state):

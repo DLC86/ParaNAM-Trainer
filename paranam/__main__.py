@@ -107,6 +107,8 @@ def main():
         job = Path(args[1]).resolve()
         with (job / "worker.log").open("a", encoding="utf-8", buffering=1) as log:
             with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                from .training_log import member_marker
+                print(member_marker(-1), end="", flush=True)
                 try:
                     import json
                     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
