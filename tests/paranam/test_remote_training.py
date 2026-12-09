@@ -682,3 +682,103 @@ def test_batch_legacy_log_recovers_only_matching_epoch(tmp_path):
     path.write_text(first + "\n" + second + "\n", encoding="utf-8")
     rendered = TrainingLog(path, member=0, legacy_name="Clean").read()
     assert first in rendered and second not in rendered
+
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_kaggle_download_accepts_jupyter_base64_and_checksums(tmp_path, wrapped):
+    import base64
+    from paranam.kaggle_interactive import _download
+
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    source = directory / "checkpoint.zip"
+    payload = bytes(range(256)) * 17000  # two chunks, exercising a partial final chunk
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("resume-0.ckpt", payload)
+    class Connection:
+        def execute(self, code):
+            exec(code, {})
+        def json(self, path):
+            return json.loads((directory / Path(path).name).read_text())
+        def get(self, path, **params):
+            data = (directory / Path(path).name).read_bytes()
+            encode = base64.encodebytes if wrapped else base64.b64encode
+            return {"format": "base64", "content": encode(data).decode("ascii")}
+
+    target = tmp_path / "saved.zip"
+    _download(Connection(), "prefix", str(directory), source.name, target)
+    assert source.read_bytes() == target.read_bytes()
+    with zipfile.ZipFile(target) as archive:
+        assert archive.read("resume-0.ckpt") == payload
+        assert archive.testzip() is None
+    assert not list(directory.glob("download-part-*"))
+
+
+@pytest.mark.parametrize("fault", ["alphabet", "checksum", "truncated", "missing", "format"])
+def test_kaggle_download_rejects_bad_parts_and_keeps_previous_checkpoint(tmp_path, monkeypatch, fault):
+    import base64
+    from paranam import kaggle_interactive as interactive
+
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    source = directory / "checkpoint.zip"
+    source.write_bytes(b"checkpoint bytes" * 100)
+    target = tmp_path / "saved.zip"
+    target.write_bytes(b"previous valid checkpoint")
+    calls = []
+    class Connection:
+        def execute(self, code):
+            exec(code, {})
+        def json(self, path):
+            return json.loads((directory / Path(path).name).read_text())
+        def get(self, path, **params):
+            calls.append(path)
+            data = (directory / Path(path).name).read_bytes()
+            if fault == "missing":
+                return None
+            if fault == "checksum":
+                data = b"x" + data[1:]
+            elif fault == "truncated":
+                data = data[:-1]
+            encoded = base64.encodebytes(data).decode("ascii")
+            if fault == "alphabet":
+                encoded = "!" + encoded
+            return {"format": "text" if fault == "format" else "base64", "content": encoded}
+
+    monkeypatch.setattr(interactive.time, "sleep", lambda _: None)
+    with pytest.raises(interactive.KaggleSessionError, match="remote session was retained"):
+        interactive._download(Connection(), "prefix", str(directory), source.name, target)
+    assert len(calls) == 3
+    assert target.read_bytes() == b"previous valid checkpoint"
+    assert not target.with_suffix(".partial").exists()
+    assert source.is_file()
+    assert list(directory.glob("download-part-*"))
+
+
+def test_kaggle_download_retries_transient_part_failure(tmp_path, monkeypatch):
+    import base64
+    from paranam import kaggle_interactive as interactive
+
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    source = directory / "checkpoint.zip"
+    source.write_bytes(b"checkpoint bytes" * 100)
+    calls = []
+    class Connection:
+        def execute(self, code):
+            exec(code, {})
+        def json(self, path):
+            return json.loads((directory / Path(path).name).read_text())
+        def get(self, path, **params):
+            calls.append(path)
+            if len(calls) == 1:
+                return None
+            data = (directory / Path(path).name).read_bytes()
+            return {"format": "base64", "content": base64.encodebytes(data).decode("ascii")}
+
+    monkeypatch.setattr(interactive.time, "sleep", lambda _: None)
+    target = tmp_path / "saved.zip"
+    interactive._download(Connection(), "prefix", str(directory), source.name, target)
+    assert len(calls) == 2
+    assert target.read_bytes() == source.read_bytes()

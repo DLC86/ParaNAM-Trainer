@@ -4,6 +4,7 @@ New sessions use the official SDK. Old submitted batch versions keep the
 legacy monitor. A separate worker process leaves Jupyter available for control.
 """
 import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -469,6 +470,22 @@ temporary.replace(root / 'incoming-checkpoint.zip')
     return True
 
 
+def _decode_file_content(model):
+    """Jupyter encodes files with encodebytes(), including MIME line breaks."""
+    if not isinstance(model, dict) or model.get("format") != "base64":
+        raise KaggleSessionError("Kaggle Jupyter returned an unexpected file format.")
+    content = model.get("content")
+    if not isinstance(content, str):
+        raise KaggleSessionError("Kaggle Jupyter returned no file content.")
+    try:
+        # Strip only ASCII whitespace, not arbitrary invalid characters.
+        # Keep strict alphabet/padding validation and archive checksums.
+        encoded = content.encode("ascii").translate(None, b" \t\r\n\v\f")
+        return base64.b64decode(encoded, validate=True)
+    except (UnicodeError, ValueError, binascii.Error):
+        raise KaggleSessionError("Kaggle Jupyter returned invalid Base64 file content.") from None
+
+
 def _download(connection, prefix, directory, filename, target):
     # Bound Jupyter JSON/base64 transfers. The remote idle kernel writes
     # chunks and a checksum manifest, without exposing proxy credentials.
@@ -483,28 +500,57 @@ with source.open('rb') as stream:
     while data := stream.read(4*1024**2):
         name = f'download-part-{{len(parts):08d}}'
         (root / name).write_bytes(data)
-        parts.append(name)
+        parts.append({{'name':name,'size':len(data),'sha256':hashlib.sha256(data).hexdigest()}})
         digest.update(data)
-(root / 'download-manifest.json').write_text(json.dumps({{'parts':parts,'sha256':digest.hexdigest()}}))
+(root / 'download-manifest.json').write_text(json.dumps({{'parts':parts,'sha256':digest.hexdigest(),'size':source.stat().st_size}}))
 """)
     manifest = connection.json(prefix + "/download-manifest.json")
+    if (not isinstance(manifest, dict) or not isinstance(manifest.get("parts"), list)
+            or not manifest["parts"] or not isinstance(manifest.get("size"), int)
+            or not re.fullmatch(r"[a-f0-9]{64}", str(manifest.get("sha256", "")))):
+        raise KaggleSessionError("Kaggle returned an invalid download manifest.")
     partial = target.with_suffix(".partial")
     try:
         digest = hashlib.sha256()
+        transferred = 0
         with partial.open("wb") as stream:
-            for index, name in enumerate(manifest["parts"]):
-                if name != f"download-part-{index:08d}":
-                    raise KaggleSessionError("Invalid download manifest")
-                data = connection.get(prefix + "/" + name, content=1, format="base64")
-                raw = base64.b64decode(data["content"], validate=True)
+            for index, part in enumerate(manifest["parts"]):
+                name = f"download-part-{index:08d}"
+                if (not isinstance(part, dict) or part.get("name") != name
+                        or not isinstance(part.get("size"), int)
+                        or not 0 < part["size"] <= 4*1024**2
+                        or not re.fullmatch(r"[a-f0-9]{64}", str(part.get("sha256", "")))):
+                    raise KaggleSessionError("Kaggle returned an invalid download part manifest.")
+                # A malformed or truncated response can be transient. Do not
+                # write the chunk until both its size and checksum are verified.
+                for attempt in range(3):
+                    try:
+                        data = connection.get(prefix + "/" + name, content=1, format="base64")
+                        raw = _decode_file_content(data)
+                        if len(raw) != part["size"] or hashlib.sha256(raw).hexdigest() != part["sha256"]:
+                            raise KaggleSessionError("Kaggle download part checksum mismatch.")
+                        break
+                    except KaggleSessionError as error:
+                        if attempt == 2:
+                            raise KaggleSessionError(
+                                f"Kaggle download failed for part {index+1}/{len(manifest['parts'])}: "
+                                f"{error} The remote session was retained; use Retry to recover the checkpoint."
+                            ) from None
+                        time.sleep(attempt + 1)
                 digest.update(raw)
                 stream.write(raw)
-        if digest.hexdigest() != manifest["sha256"]:
+                transferred += len(raw)
+        if transferred != manifest["size"] or digest.hexdigest() != manifest["sha256"]:
             raise KaggleSessionError("Kaggle checkpoint download checksum failed")
         partial.replace(target)
     finally:
         partial.unlink(missing_ok=True)
-    connection.execute(f"from pathlib import Path; root=Path({directory!r}); [p.unlink() for p in root.glob('download-part-*')]")
+    # The validated local file is already durable. A failed cleanup must not
+    # invalidate it; the original remote archive is kept until session release.
+    try:
+        connection.execute(f"from pathlib import Path; root=Path({directory!r}); [p.unlink() for p in root.glob('download-part-*')]")
+    except KaggleSessionError:
+        pass
 
 
 def _launch(directory, identifier, epochs):
@@ -584,7 +630,7 @@ def run(job, state):
         return
     if state.get("released"):
         for key in ("operation","session_id","session_requested","control_kernel","contents_prefix",
-                    "launched","launch_requested","checkpoint_downloaded","completed_checkpoint_downloaded","final_result_downloaded","boundary_status"):
+                    "launched","launch_requested","checkpoint_downloaded","completed_checkpoint_downloaded","final_result_downloaded","boundary_status","pending_boundary_action"):
             state.pop(key, None)
         state["released"] = False
         remote._write(metadata, state)
@@ -641,21 +687,30 @@ def run(job, state):
         remote._write(metadata, state)
         sent = None
         log_at = 0.
+        def fetch_log():
+            try:
+                data = connection.get(prefix + "/training.log", content=0)
+                if data and (data.get("size") or 0) <= 4*1024**2:
+                    log = connection.get(prefix + "/training.log", content=1, format="base64")
+                    remote.sync_remote_log(job, _decode_file_content(log).decode("utf-8", errors="replace"))
+            except Exception:
+                pass
+
         while True:
             progress = connection.json(prefix + "/work/progress.json")
             if progress:
                 remote.report_remote_metrics(job, progress, "Kaggle")
             if time.monotonic() >= log_at:
-                try:
-                    data = connection.get(prefix + "/training.log", content=0)
-                    if data and (data.get("size") or 0) <= 4*1024**2:
-                        log = connection.get(prefix + "/training.log", content=1, format="base64")
-                        remote.sync_remote_log(job, base64.b64decode(log["content"]).decode("utf-8", errors="replace"))
-                except Exception:
-                    pass
+                fetch_log()
                 log_at = time.monotonic() + 12
             ended = connection.json(prefix + "/exit.json")
             if ended is not None:
+                # The child may have finished between the progress and exit
+                # requests. Re-read its final state before classifying it.
+                progress = connection.json(prefix + "/work/progress.json")
+                if progress:
+                    remote.report_remote_metrics(job, progress, "Kaggle")
+                fetch_log()
                 if ended.get("code") != 0 or not progress or progress.get("status") not in ("paused","completed"):
                     raise KaggleSessionError("Kaggle training failed; the session was retained to protect its checkpoint. Inspect the worker log and Kaggle notebook.")
                 remote._progress(job, status="running", message="Downloading complete Kaggle checkpoint")
@@ -675,7 +730,7 @@ def run(job, state):
                     _download(connection, prefix, directory, "work/" + remote.RESULT, result)
                     state["final_result_downloaded"] = True
                 state.update(checkpoint_downloaded=True, completed_checkpoint_downloaded=completed,
-                             boundary_status="stopped" if (sent == "stop" or _action(job) == "stop") and not completed else "paused")
+                             boundary_status="stopped" if (state.get("pending_boundary_action") == "stop" or _action(job) == "stop") and not completed else "paused")
                 remote._write(metadata, state)
                 _release(job, state, identifier)
                 if completed:
@@ -686,7 +741,12 @@ def run(job, state):
                 return
             action = _action(job)
             if action in ("pause","switch_device","stop") and action != sent:
-                connection.execute(_pause_command_code(directory, "switch_device" if action=="switch_device" else "pause"))
+                # The local worker's pause command stops at a batch boundary.
+                # All Kaggle requests must wait for a complete epoch, including
+                # the first epoch, so a portable checkpoint always exists.
+                state["pending_boundary_action"] = action
+                remote._write(metadata, state)
+                connection.execute(_pause_command_code(directory, "switch_device"))
                 sent = action
                 remote._progress(job, status="running", message="Waiting for Kaggle checkpoint boundary")
             time.sleep(3)
