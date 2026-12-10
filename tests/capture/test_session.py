@@ -1895,7 +1895,7 @@ def test_timestamp_review_archives_are_quarantined_until_capture_committed(tmp_p
 
 
 
-@pytest.mark.parametrize("delay", [-3, 0, 4])
+@_pytest.mark.parametrize("delay", [-3, 0, 4])
 def test_replicate_esr_uses_identical_dry_sections_and_common_delay(delay):
     import numpy as np
     from nam.capture.session import replicate_esr
@@ -1909,7 +1909,7 @@ def test_replicate_esr_uses_identical_dry_sections_and_common_delay(delay):
         y = np.concatenate((y[-delay:], np.zeros(-delay)))
     elif delay > 0:
         y = np.concatenate((np.zeros(delay), y[:-delay]))
-    assert replicate_esr(x, y, rate, delay) == pytest.approx(.01)
+    assert replicate_esr(x, y, rate, delay) == _pytest.approx(.01)
     x[-1] += .01
     assert replicate_esr(x, y, rate, delay) is None
 
