@@ -245,7 +245,7 @@ def test_capture_table_scrolls_and_resizes_without_changing_locked_selection(
     table.selection_locked = False
 
 
-def test_static_progress_reaches_one_for_each_recording(window, workspace, monkeypatch):
+def test_static_progress_reaches_one_for_single_recording(window, workspace, monkeypatch):
     workspace.preferences["capture_type"] = "static"
     workspace.generate_plan()
     window._attach(workspace)
@@ -255,9 +255,11 @@ def test_static_progress_reaches_one_for_each_recording(window, workspace, monke
     monkeypatch.setattr(window, "save_audio", lambda: None)
     monkeypatch.setattr(wizard, "timebase_problem", lambda *args: None)
     progress = []
+    recorded_splits = []
 
     class Session:
         def capture_entry(self, entry, progress=None, **kwargs):
+            recorded_splits.append(entry.split)
             for value in (0, 0.5, 1):
                 progress(value)
             return SimpleNamespace(messages=[])
@@ -267,10 +269,9 @@ def test_static_progress_reaches_one_for_each_recording(window, workspace, monke
         window, "run_audio", lambda action, done: action(progress.append, None)
     )
     window.record()
-    assert (
-        progress.count(1) == 4
-    )  # Stream completion plus explicit completed signal, twice.
-    assert progress[-1] == 1
+    assert recorded_splits == ["train"]
+    # One physical take: stream completion plus explicit completed signal.
+    assert progress == [0.0, 0, 0.5, 1, 1.0]
 
 
 def test_live_play_changes_size_buffer_and_model_with_automatic_restart(

@@ -390,7 +390,9 @@ def test_capture_pass_preference_does_not_change_plan(window, workspace):
         assert workspace.preferences["capture_passes"] == count
         assert [e.model_dump() for e in workspace.project.entries] == before
         assert not workspace.plan_changed()
-    assert window.capture_table.horizontalHeaderItem(window.capture_table.columnCount() - 1).text() == "Passes"
+    headers = [window.capture_table.horizontalHeaderItem(i).text()
+               for i in range(window.capture_table.columnCount())]
+    assert headers[-2:] == ["Passes", "Replicate ESR"]
 
 
 def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeypatch):
