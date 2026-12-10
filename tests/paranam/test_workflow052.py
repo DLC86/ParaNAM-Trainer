@@ -245,7 +245,8 @@ def test_capture_table_scrolls_and_resizes_without_changing_locked_selection(
     table.selection_locked = False
 
 
-def test_static_progress_reaches_one_for_single_recording(window, workspace, monkeypatch):
+def test_static_progress_reaches_one_for_each_recording(window, workspace, monkeypatch):
+    # Keep the stable test ID used by installer CI; a static take now records only Train.
     workspace.preferences["capture_type"] = "static"
     workspace.generate_plan()
     window._attach(workspace)
