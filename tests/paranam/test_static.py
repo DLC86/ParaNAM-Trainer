@@ -173,7 +173,7 @@ def test_static_capture_removal_dialog(window, workspace, qapp, action):
     assert not reopened.plan_changed()
     data = read_json(ws.directory / "data.json")
     assert {row["y_path"] for split in ("train", "validation") for row in data[split]} == {
-        e.y_path for e in remaining
+        e.y_path for e in remaining if e.split == "train"
     }
     assert all((ws.directory / entry.y_path).exists() for entry in retained)
     assert all((ws.directory / entry.y_path).exists() == (action != "delete") for entry in removed)
@@ -381,3 +381,33 @@ def test_static_plan_keeps_validation_only_with_the_active_train_take(workspace)
     current_train, current_validation = ws.static_groups()[0]
     assert current_train.y_path == train.y_path and current_train.status == "captured"
     assert current_validation.status == "pending"
+
+
+
+def test_static_head_validation_needs_only_one_recording(workspace):
+    from nam.capture.export import build_data_config
+    from paranam.evaluation import reserve_validation_audio
+    from paranam.workspace import Workspace
+
+    ws = static_workspace(workspace)
+    for group in ws.static_groups():
+        train, validation = group
+        path = ws.directory / train.y_path
+        path.parent.mkdir(exist_ok=True)
+        np_to_wav(np.zeros(64, dtype=np.float32), path, rate=48000)
+        train.status, train.delay = "captured", 0
+        assert validation.status == "pending"
+    ws.save()
+    assert ws.training_ready()
+    reopened = Workspace(ws.directory)
+    assert reopened.training_ready()
+    assert all(e.split == "train" for e in reopened.training_capture_entries())
+    data = build_data_config(reopened.project)
+    reserve_validation_audio(data)
+    assert len(data["train"]) == len(data["validation"]) == len(data["train_evaluation"]) == 2
+    for train, val, test in zip(data["train"], data["validation"], data["train_evaluation"]):
+        assert train["y_path"] == val["y_path"] == test["y_path"]
+        assert train["x_path"] == val["x_path"] == test["x_path"]
+        assert (train["start_seconds"], train["stop_seconds"]) == (10.0, -9.0)
+        assert (val["start_seconds"], val["stop_seconds"]) == (0.0, 9.0)
+        assert (test["start_seconds"], test["stop_seconds"]) == (-9.0, None)

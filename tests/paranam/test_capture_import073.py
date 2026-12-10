@@ -105,7 +105,9 @@ def test_static_capture_loads_one_sweep_without_interface(
         val["x_path"], val["y_path"], val["delay"]
     )
     assert (train["start_seconds"], train["stop_seconds"]) == (10.0, -9.0)
-    assert (val["start_seconds"], val["stop_seconds"], val["ny"]) == (-9.0, None, None)
+    assert (val["start_seconds"], val["stop_seconds"], val["ny"]) == (0.0, 9.0, None)
+    held_out = spec["data"]["train_evaluation"][0]
+    assert (held_out["start_seconds"], held_out["stop_seconds"]) == (-9.0, None)
 
 
 def test_non_asio_dropout_aborts_and_rejects_partial_recording(monkeypatch):

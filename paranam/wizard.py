@@ -4413,7 +4413,7 @@ class WizardWindow(
                 next((e for e in group if e.status != "captured"), group[0])
                 for group in groups
             ]
-            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings", "Passes"]
+            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings", "Passes", "Replicate ESR"]
         else:
             planned_entries = tuple(project.entries)
             from nam.capture.input_routes import display_take_groups, input_selector
@@ -4432,6 +4432,7 @@ class WizardWindow(
                 "Peak (dBFS)",
                 "Tags/Warnings",
                 "Passes",
+                "Replicate ESR",
             ]
         self._capture_entries = entries
         # Legacy captures can store params with Linear Volume (or a fixed
@@ -4458,7 +4459,7 @@ class WizardWindow(
         )
         self.capture_table.setHorizontalHeaderLabels(headers)
         if changed_kind:
-            sizes = (160, 85, 260, 120, 290, 70) if static else (70, 220, 85, 200, 110, 230, 70)
+            sizes = (160, 85, 230, 115, 280, 70, 105) if static else (70, 220, 85, 200, 110, 230, 70, 105)
             for column, width in enumerate(sizes):
                 header.resizeSection(column, width)
             saved = self.settings.value("capture_columns/" + kind)
@@ -4546,6 +4547,17 @@ class WizardWindow(
                 if e.status == "captured" and not e.synthetic_mute and not e.validation_from_tail
             })
             columns.append(" / ".join(map(str, counts)) if counts else "—")
+            replicate_rows = [
+                e for e in pass_rows if e.status == "captured" and e.qa
+                and e.qa.replicate_esr is not None
+            ]
+            if len(pass_rows) > 1:
+                columns.append(" | ".join(
+                    f"{e.input_name or (str(e.params[selector.name]) if not static and selector else e.split.title())}: {e.qa.replicate_esr:.6g}"
+                    for e in replicate_rows
+                ) or "—")
+            else:
+                columns.append(f"{replicate_rows[0].qa.replicate_esr:.6g}" if replicate_rows else "—")
             for col, text in enumerate(columns):
                 item = self.capture_table.item(row, col)
                 if item is None:
@@ -4580,7 +4592,7 @@ class WizardWindow(
         counted = self.workspace.training_capture_entries()
         completed = sum(e.status == "captured" for e in counted)
         self.capture_summary.setText(
-            f"{len(entries)} static model(s) · {completed} of {len(counted)} required signals captured. Imported WAVs use their held-out tail for validation."
+            f"{len(entries)} static model(s) · {completed} of {len(counted)} required signals captured. Validation uses the first 9 seconds; Train ESR uses the final 9 seconds."
             if static
             else f"{completed} of {len(counted)} captured · {len(counted) - completed} remaining · "
             f"{sum(e.synthetic_mute for e in project.entries)} Mute captures / "
@@ -4876,6 +4888,10 @@ class WizardWindow(
                          or (not entry.take_group and e.capture_id == entry.capture_id)]
             else:
                 group = simultaneous_entries(self.workspace.project, entry)
+            if static and self.workspace.project.static_validation_from_head:
+                # The separate validation take is no longer needed. Preserve
+                # any old validation WAVs, but never play/recapture them.
+                group = [e for e in group if e.split == "train"]
             captures = sorted(group, key=lambda e: e.split != "train") if static else group
             if any(e.status == "captured" for e in captures):
                 backup = (
