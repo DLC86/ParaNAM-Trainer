@@ -98,6 +98,11 @@ def _snapshot_workspace(workspace, root, *, editable):
     from .chunk_signals import chunks_enabled, input_signature, source_for_chunks
     chunked = chunks_enabled(preferences)
     chunk_source = source_for_chunks(workspace.directory, preferences) if chunked else None
+    applied_signature = preferences.get("chunk_applied_settings") if chunked else None
+    current_chunk_plan = (
+        applied_signature is not None
+        and applied_signature == input_signature(workspace.directory, preferences)
+    )
     if preferences["input_mode"] == "chunks":
         preferences.update(input_mode="custom", parametric_input_mode="custom", signal_strategy="chunks")
     project.train_input = freeze(project.train_input, "signals/anchor-chunks.wav" if chunked else {
@@ -113,7 +118,7 @@ def _snapshot_workspace(workspace, root, *, editable):
             preferences["chunk_source_overrides"] = {mode: frozen_source}
         # Do not relabel an already captured legacy plan as the new strategy.
         # Frozen jobs retain their exact recorded dry WAVs even after migration.
-        if preferences.get("chunk_applied_settings", {}).get("strategy_version") == 4:
+        if current_chunk_plan:
             preferences["chunk_applied_settings"] = input_signature(destination, preferences)
         preferences.pop("chunk_anchor", None)
         preferences["chunk_applied_input"] = project.train_input
@@ -1145,3 +1150,4 @@ def process_alive(entry):
         )
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return False
+

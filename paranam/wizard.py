@@ -1100,7 +1100,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks uses the first 10 seconds of bundled inputs as the fixed lead, rotating chunks from the middle, and the original final ESR reference. For Custom input, choose the length of its initial anchor; chunks use only the remaining audio. Timing and ESR references are added automatically for Custom.",
+                "Custom WAVs must be mono at 48 kHz. With Anchor + chunks, the fixed anchor and rotating chunk both train the model. Bundled inputs keep their original first 10 seconds for timing and final 9 seconds for Train ESR; the adjustable anchor starts after the timing lead. Custom inputs start the anchor at the beginning of the file and receive separate timing and ESR references. Chunks always start after the anchor.",
                 "muted",
             )
         )
@@ -3055,16 +3055,15 @@ class WizardWindow(
         prefs = self.workspace.preferences
         if prefs["capture_type"] != "parametric" or prefs["signal_strategy"] != "chunks":
             return
-        from .chunk_signals import custom_anchor_limit, duration_limit
+        from .chunk_signals import anchor_duration_limit, duration_limit
         try:
-            if prefs["input_mode"] == "custom":
-                anchor_limit = custom_anchor_limit(self.workspace.directory, prefs)
-                maximum_anchor = math.floor(anchor_limit * 1e6 + 1e-8) / 1e6
-                with QSignalBlocker(self.anchor_seconds):
-                    self.anchor_seconds.setEnabled(True)
-                    self.anchor_seconds.setRange(1, maximum_anchor)
-                    self.anchor_seconds.setValue(min(prefs.get("anchor_seconds", 10), maximum_anchor))
-                prefs["anchor_seconds"] = self.anchor_seconds.value()
+            anchor_limit = anchor_duration_limit(self.workspace.directory, prefs)
+            maximum_anchor = math.floor(anchor_limit * 1e6 + 1e-8) / 1e6
+            with QSignalBlocker(self.anchor_seconds):
+                self.anchor_seconds.setEnabled(True)
+                self.anchor_seconds.setRange(1, maximum_anchor)
+                self.anchor_seconds.setValue(min(prefs.get("anchor_seconds", 10), maximum_anchor))
+            prefs["anchor_seconds"] = self.anchor_seconds.value()
             limit = duration_limit(self.workspace.directory, prefs)
         except (ValueError, OSError, RuntimeError):
             self.anchor_seconds.setEnabled(False)
@@ -4112,8 +4111,9 @@ class WizardWindow(
         self.signal_form.setRowVisible(self.custom_label, custom)
         self.signal_form.setRowVisible(self.custom_button, custom)
         self.signal_form.setRowVisible(self.signal_strategy, not static)
-        self.signal_form.setRowVisible(self.anchor_seconds, custom and not static and prefs["signal_strategy"] == "chunks")
-        self.signal_form.setRowVisible(self.chunk_seconds, not static and prefs["signal_strategy"] == "chunks")
+        chunked = not static and prefs["signal_strategy"] == "chunks"
+        self.signal_form.setRowVisible(self.anchor_seconds, chunked)
+        self.signal_form.setRowVisible(self.chunk_seconds, chunked)
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
     def apply_plan(self):
@@ -5267,3 +5267,4 @@ class WizardWindow(
                 else f"Export failed: {result.get('error', 'Unknown error')}"
             )
         self.update_enabled()
+

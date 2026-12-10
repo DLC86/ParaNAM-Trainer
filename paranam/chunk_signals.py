@@ -12,6 +12,8 @@ from nam.capture.project import atomic_write_json
 from .signals import asset_path, install_signals
 
 RATE = 48000
+TIMING_SAMPLES = 10 * RATE
+ESR_SAMPLES = 9 * RATE
 
 
 STOCK_INPUTS = {
@@ -56,7 +58,7 @@ def input_signature(directory, preferences):
     root = Path(directory)
     source, start, stop = source_region(root, preferences)
     stat = (root / source).stat()
-    return dict(strategy_version=4, custom_input=source,
+    return dict(strategy_version=_strategy_version(preferences), custom_input=source,
                 source_mode=preferences.get("input_mode", "custom"),
                 source_start=start, source_stop=stop,
                 chunk_samples=chunk_frames(preferences, stop - start),
@@ -77,34 +79,36 @@ def _samples(path, start, stop):
     return audio
 
 
-def custom_anchor_limit(directory, preferences):
-    """Leave at least one full second for the rotating chunk."""
+def _strategy_version(preferences):
+    # Only bundled dry signals change. Preserve paths and signatures for Custom.
+    return 5 if preferences.get("input_mode") in STOCK_INPUTS else 4
+
+
+def _training_region(directory, preferences):
     source = source_for_chunks(directory, preferences)
     frames = _info(Path(directory) / source).frames
-    if frames < 2 * RATE:
-        raise ValueError("Anchor + chunks requires a custom input at least two seconds long")
-    return (frames - RATE) / RATE
+    if preferences.get("input_mode") in STOCK_INPUTS:
+        start, stop = TIMING_SAMPLES, frames - ESR_SAMPLES
+    else:
+        start, stop = 0, frames
+    if stop - start < 2 * RATE:
+        raise ValueError("Anchor + chunks requires at least two seconds of training audio")
+    return source, start, stop
+
+
+def anchor_duration_limit(directory, preferences):
+    """Leave at least one second of training audio for the rotating chunk."""
+    _, start, stop = _training_region(directory, preferences)
+    return (stop - start - RATE) / RATE
 
 
 def source_region(directory, preferences):
-    root = Path(directory)
-    source = source_for_chunks(root, preferences)
-    info = _info(root / source)
-    stock = preferences.get("input_mode") in STOCK_INPUTS
-    if stock:
-        # Preserve the selected input's original 10 s lead and final 9 s ESR
-        # reference. The rotating chunk is exclusively from the middle.
-        start, stop = 10 * RATE, info.frames - 9 * RATE
-    else:
-        limit = custom_anchor_limit(root, preferences)
-        seconds = preferences.get("anchor_seconds", 10.0)
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 1:
-            raise ValueError("Fixed anchor duration must be at least one second")
-        start = min(round(seconds * RATE), round(limit * RATE))
-        stop = info.frames
-    if stop - start < RATE:
-        raise ValueError("The selected training WAV must have at least one second after the anchor")
-    return source, start, stop
+    source, anchor_start, stop = _training_region(directory, preferences)
+    seconds = preferences.get("anchor_seconds", 10.0)
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 1:
+        raise ValueError("Fixed anchor duration must be at least one second")
+    anchor_samples = min(round(seconds * RATE), stop - anchor_start - RATE)
+    return source, anchor_start + anchor_samples, stop
 
 
 def duration_limit(directory, preferences):
@@ -122,16 +126,17 @@ def chunk_frames(preferences, limit):
 def chunk_plan(directory, preferences):
     root = Path(directory)
     source, source_start, source_stop = source_region(root, preferences)
-    anchor_frames = source_start
+    stock = preferences.get("input_mode") in STOCK_INPUTS
+    anchor_start = TIMING_SAMPLES if stock else 0
+    anchor_frames = source_start - anchor_start
     remaining_frames = source_stop - source_start
     frames = chunk_frames(preferences, remaining_frames)
-    stock = preferences.get("input_mode") in STOCK_INPUTS
+    version = _strategy_version(preferences)
     stat = (root / source).stat()
-    config = dict(strategy_version=4, source=source,
+    config = dict(strategy_version=version, source=source,
                   source_stat=[stat.st_size, stat.st_mtime_ns],
                   source_start=source_start, source_stop=source_stop,
                   chunk_samples=frames, anchor_samples=anchor_frames, sample_rate=RATE)
-    anchor_start = 0
     digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
     folder = Path("signals") / ("chunks-" + digest)
     manifest_path = root / folder / "manifest.json"
@@ -146,8 +151,8 @@ def chunk_plan(directory, preferences):
             source_start + i * (remaining_frames - frames) // (count - 1)
             for i in range(count)
         ]
-        manifest = dict(version=4, **config, stock_input=stock,
-                        lead_samples=0 if stock else 10 * RATE, tail_samples=9 * RATE,
+        manifest = dict(version=version, **config, stock_input=stock,
+                        lead_samples=TIMING_SAMPLES, tail_samples=ESR_SAMPLES,
                         anchor_start=anchor_start, chunks=[
                             dict(start=start, stop=start + frames,
                                  input_path=(folder / f"chunk-{index:05d}.wav").as_posix())
@@ -165,16 +170,16 @@ def ensure_chunk(directory, preferences, manifest, index):
         anchor_path = root / manifest["source"]
         anchor_start = manifest["anchor_start"]
         if manifest["stock_input"]:
-            # The anchor IS the original lead: do not duplicate it.
-            lead = np.empty(0, dtype="float64")
-            tail = _samples(anchor_path, manifest["source_stop"], manifest["source_stop"] + 9 * RATE)
+            lead = _samples(anchor_path, 0, manifest["lead_samples"])
+            tail_start = manifest["source_stop"]
+            tail = _samples(anchor_path, tail_start, tail_start + ESR_SAMPLES)
         else:
             # Custom files need the normal timing pre-roll and fixed held-out
             # ESR reference, independent of the user-selected anchor length.
             with sf.SoundFile(asset_path("standard.wav")) as standard:
-                lead = standard.read(10 * RATE, dtype="float64")
-                standard.seek(len(standard) - 9 * RATE)
-                tail = standard.read(9 * RATE, dtype="float64")
+                lead = standard.read(TIMING_SAMPLES, dtype="float64")
+                standard.seek(len(standard) - ESR_SAMPLES)
+                tail = standard.read(ESR_SAMPLES, dtype="float64")
         audio = np.concatenate((
             lead,
             _samples(anchor_path, anchor_start, anchor_start + manifest["anchor_samples"]),
@@ -286,3 +291,4 @@ def assign_chunks(project, directory, preferences, existing=None):
                 "anchor_stop_sample": manifest["anchor_start"] + manifest["anchor_samples"],
                 "sample_rate": RATE,
             }
+
