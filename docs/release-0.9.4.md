@@ -8,3 +8,7 @@
 - Custom and Full length capture keep their existing signal layouts.
 
 Apply the plan again to use the new layout in an existing bundled Anchor + chunks project. Record the affected training takes against the new dry signals. Existing recordings remain on disk and frozen jobs retain their recorded audio.
+
+## Capture timestamp notices
+
+When clean loopback checks confirm audio integrity despite driver timestamp jumps, Capture keeps the notice in the capture list and displays the successful take in the usual cyan. Other quality warnings and recording failures still surface as before.

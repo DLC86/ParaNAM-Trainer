@@ -11,6 +11,7 @@ from .audio import (
     AudioDeviceError,
     AudioDropoutError,
     CaptureCancelled,
+    VERIFIED_TIMESTAMP_NOTICE,
     _CallbackTimestampJump,
     _CallbackTimingGuard,
     _device_channels,
@@ -444,7 +445,7 @@ def review_recording(playback, main, loop, recorded, rate, jumps, cancel, *,
             if jumps and warnings is not None:
                 warnings.append(
                     f"{len(jumps)} audio timestamp discontinuity/discontinuities; "
-                    "loopback timing checks passed. Driver timestamps may be unreliable."
+                    f"{VERIFIED_TIMESTAMP_NOTICE}"
                 )
         else:
             notes = _unreferenced_timing_checks(playback, main, rate, jumps, blocksize, cancel, blocks)
@@ -1222,3 +1223,4 @@ class AsioRecorder:
         if settings["progress"] is not None:
             settings["progress"](1.0)
         return main, recorded
+

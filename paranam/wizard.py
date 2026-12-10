@@ -64,7 +64,7 @@ from PySide6.QtWidgets import (
 
 from nam.capture.audio import (
     AudioDeviceError, CoreAudioDevicePair, SounddeviceRecorder,
-    device_indices, device_names, list_devices,
+    VERIFIED_TIMESTAMP_NOTICE, device_indices, device_names, list_devices,
 )
 from nam.capture.export import update_data_json
 from nam.capture.gui.workers import CancelToken, SessionWorker
@@ -4331,14 +4331,18 @@ class WizardWindow(
             )
 
     @staticmethod
-    def _capture_metrics(entry):
-        qa = entry.qa
-        warnings = [
+    def _capture_warnings(entry):
+        return [
             m
-            for m in (qa.messages if qa else [])
+            for m in (entry.qa.messages if entry.qa else [])
             if "loopback and amp-return" not in m.lower()
             and not (m.startswith("Delay ") and "project's typical" in m)
         ]
+
+    @classmethod
+    def _capture_metrics(cls, entry):
+        qa = entry.qa
+        warnings = cls._capture_warnings(entry)
         delay = (
             entry.delay
             if entry.delay is not None
@@ -4511,7 +4515,7 @@ class WizardWindow(
                     "Drift check" if entry.user_metadata.get("drift_reference") else "Volume" if entry.split == "gain" else entry.split.title(),
                     params,
                     entry.status.title(),
-                    *(metrics := self._capture_metrics(entry)),
+                    *self._capture_metrics(entry),
                 ]
                 from nam.capture.input_routes import simultaneous_entries, entry_channel
                 take = take_groups[row]
@@ -4521,8 +4525,10 @@ class WizardWindow(
                     )
                     columns[2] = "Captured" if all(e.status == "captured" for e in take) else "Pending"
                     combined = [self._capture_metrics(e) for e in take]
-                    metrics = tuple(" | ".join(f"{e.params[selector.name]}: {values[i]}" for e, values in zip(take, combined) if values[i] not in ("—", "")) or "—" for i in range(3))
-                    columns[3:] = metrics
+                    columns[3:] = [
+                        " | ".join(f"{e.params[selector.name]}: {values[i]}" for e, values in zip(take, combined) if values[i] not in ("—", "")) or "—"
+                        for i in range(3)
+                    ]
                 mark = project.classification_for_entry(entry)
                 if mark is not None:
                     warning = "Mute" if mark == "mute" else "Unstable"
@@ -4530,13 +4536,11 @@ class WizardWindow(
                         warning if columns[-1] == "—"
                         else f"{warning} / {columns[-1]}"
                     )
-                    metrics = (*metrics[:2], columns[-1])
-            has_warning = (
-                any(values[2] not in ("—", "") for _, values in metrics)
-                if static
-                else metrics[2] not in ("—", "")
-            )
             pass_rows = group if static else take
+            has_warning = any(
+                not message.endswith(VERIFIED_TIMESTAMP_NOTICE)
+                for captured in pass_rows for message in self._capture_warnings(captured)
+            )
             counts = sorted({
                 e.capture_passes or 1 for e in pass_rows
                 if e.status == "captured" and not e.synthetic_mute and not e.validation_from_tail
@@ -4977,7 +4981,10 @@ class WizardWindow(
                 self, "_recorded_capture_path", following.y_path
             ):
                 self.capture_progress.setValue(0)
-        messages = [message for report in reports for message in report.messages]
+        messages = [
+            message for report in reports for message in report.messages
+            if not message.endswith(VERIFIED_TIMESTAMP_NOTICE)
+        ]
         if messages:
             QMessageBox.warning(self, "Capture quality check", "\n".join(messages))
 

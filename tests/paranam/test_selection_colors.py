@@ -185,3 +185,42 @@ def test_plan_lhs_selection_is_saved_and_detected_as_a_plan_change(window, works
     assert workspace.preferences["lhs_method"] == "maximin"
     assert workspace.plan_changed()
     assert Workspace(workspace.directory).preferences["lhs_method"] == "maximin"
+
+
+def test_verified_timestamp_notice_stays_in_capture_list(window, workspace, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from nam.capture.project import QAModel
+
+    window._attach(workspace)
+    window.navigate(2)
+    entry = window._capture_entries[0]
+    entry.status = "captured"
+    notice = (
+        "Pass 2: 21 audio timestamp discontinuity/discontinuities; "
+        "loopback timing checks passed. Driver timestamps may be unreliable."
+    )
+    entry.qa = QAModel(messages=[notice])
+    window._recorded_control_values = entry.params
+    window._recorded_capture_path = entry.y_path
+    popups = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _window, _title, message: popups.append(message))
+
+    def check_row(color):
+        row = next(i for i, candidate in enumerate(window._capture_entries)
+                   if candidate.y_path == entry.y_path)
+        items = [window.capture_table.item(row, col)
+                 for col in range(window.capture_table.columnCount())]
+        assert items[2].text() == "Captured"
+        assert notice in items[5].text()
+        assert all(item.foreground().color() == QColor(color) for item in items)
+
+    window._capture_done(entry.qa)
+    assert popups == []
+    check_row("#00ffff")
+
+    warning = "No clean loopback was available to verify sample continuity."
+    entry.qa.messages.append(warning)
+    window._capture_done(entry.qa)
+    assert popups == [warning]
+    check_row("#ffff00")
+
