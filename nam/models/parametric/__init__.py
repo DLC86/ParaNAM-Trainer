@@ -36,6 +36,7 @@ _factory.register("ConcatLSTM", ConcatLSTM.init_from_config)
 _factory.register("ConcatWaveNet", ConcatWaveNet.init_from_config)
 _factory.register("HyperWaveNet", HyperWaveNet.init_from_config)
 _factory.register("HyperA2", HyperA2.init_from_config)
+_factory.register("FiLMA2", FiLMA2.init_from_config)
 
 
 def _init_slimmable_container(config):

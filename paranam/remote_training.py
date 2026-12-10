@@ -16,6 +16,7 @@ import zipfile
 REMOTE_DEVICES = {"kaggle": "Kaggle", "colab": "Colab", "colab_auto": "Colab"}
 INPUT = "paranam-input.zip"
 RESULT = "paranam-result.zip"
+KAGGLE_CHECKPOINT = "paranam-checkpoint.zip"
 REMOTE_METADATA = "remote.json"
 COLAB_URL = "https://colab.research.google.com/#create=true"
 PROGRESS_LINE = "PARANAM_PROGRESS "
@@ -31,7 +32,7 @@ def device_label(device, progress):
         return REMOTE_DEVICES[device]
     if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
         return "Fast CPU"
-    actual = progress.get("device", "").split(":")[0]
+    actual = (progress.get("device") or "").split(":")[0]
     if actual == "cpu" or device == "cpu":
         return "CPU"
     if actual in ("cuda", "mps", "xpu") or device in ("gpu", "cuda", "mps", "xpu"):
@@ -87,6 +88,8 @@ def remote_progress(job):
         with ProgressReporter(job, _read, _write, lambda msg: _append_log(job, msg+"\n")) as reporter:
             _active_reporter = reporter
             try:
+                from .training_log import member_marker
+                _append_log(job, member_marker(-1))
                 _progress(job, status="running", message="Preparing remote training")
                 yield reporter
             finally:
@@ -153,6 +156,11 @@ def prepare(job, *, flat_source=False):
     spec = _read(job / "spec.json")
     if spec["preferences"].get("mode") == "active_learning":
         raise ValueError("Remote training supports Normal capture planning")
+    # The source package always refers to its own portable workspace.
+    # A validated checkpoint is overlaid separately, never used to overwrite
+    # the frozen spec or captured audio.
+    transfer = bool(spec.pop("transfer_local_state", False))
+    restore = bool(spec.pop("restore_colab_checkpoint", False))
     project = Path(spec["project"]).resolve()
     instance = _read(job / "instance.json")
     remote = job / "remote"
@@ -205,6 +213,17 @@ def prepare(job, *, flat_source=False):
                             shutil.copyfileobj(reader, writer, length=1024**2)
             else:
                 archive.write(source, "source.zip")
+        if flat_source and (transfer or restore):
+            from .colab_backend import CHECKPOINT, _resume_bundle
+            from .device_transfer import write_local_checkpoint
+            checkpoint = remote / CHECKPOINT
+            if transfer:
+                write_local_checkpoint(job, _read(job / "spec.json"), checkpoint)
+            if checkpoint.is_file():
+                merged = _resume_bundle(folder / INPUT, checkpoint, folder / "resume-input.zip", instance["id"])
+                os.replace(merged, folder / INPUT)
+            elif restore:
+                raise ValueError("No validated checkpoint is available for Kaggle.")
         os.replace(folder / INPUT, destination)
     return destination
 
@@ -299,8 +318,27 @@ print("CUDA forward/backward probe passed", flush=True)
     subprocess.run([sys.executable, "-c", probe], cwd=str(source), env=environment, check=True)
 
 
-def run_paranam(bundle, work):
+def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=None):
     source = stage_paranam(bundle, work)
+    if expected_id is not None and (work / "instance-id.txt").read_text().strip() != expected_id:
+        raise RuntimeError("Training package belongs to a different instance")
+    if checkpoint is not None:
+        import re
+        with zipfile.ZipFile(checkpoint) as saved:
+            if saved.read("instance-id.txt").decode().strip() != expected_id:
+                raise RuntimeError("Checkpoint belongs to a different instance")
+            for name in saved.namelist():
+                if name == "instance-id.txt":
+                    continue
+                parts = name.split("/")
+                if any(part in ("", ".", "..") or chr(92) in part or ":" in part for part in parts):
+                    raise RuntimeError("Invalid checkpoint path")
+                if not (name in ("progress.json", "transfer-paths.json") or re.fullmatch(r"resume-\\d+\\.(?:ckpt|json)", name) or (len(parts)>1 and (re.fullmatch(r"member-\\d+", parts[0]) or parts[0]=="models"))):
+                    raise RuntimeError("Unexpected checkpoint file")
+                saved.extract(name, work)
+    if epoch_target is not None:
+        import json
+        (work / "epoch-target.json").write_text(json.dumps({"epochs": int(epoch_target)}))
     # Training consumes existing WAVs, not audio devices. The capture backend
     # imports sounddevice lazily; never install desktop audio drivers in the cloud.
     dependencies = {
@@ -413,7 +451,7 @@ def import_result(job, result):
             target.parent.mkdir(parents=True, exist_ok=True)
             _write(target, model)
         progress = public_progress(manifest.get("progress", {}))
-    progress.update(status="completed", eta=0, message="Remote training completed",
+    progress.update(status="completed", completed_at=progress.get("completed_at") or time.time(), eta=0, message="Remote training completed",
                     exports=[str(path) for path, _ in models], export=str(models[-1][0]))
     _progress(job, **progress)
 
@@ -423,7 +461,8 @@ def public_progress(progress):
     keys = ("epoch", "epochs", "member", "members", "elapsed", "eta", "best_esr",
             "best_train_esr", "best_validation", "esr_history", "esr_history_member",
             "batch_fraction", "batches_completed", "iterations_per_second", "batch_size",
-            "train_batches", "completed_epoch", "device_name")
+            "train_batches", "completed_epoch", "device_name", "completed_at",
+            "completed_members", "member_results")
     return {key: progress[key] for key in keys if key in progress}
 
 
@@ -639,11 +678,13 @@ def _kaggle_stop_before_submit(job, state):
     if state.get("submitted") or state.get("kernel_requested"):
         return False
     try:
-        requested = _read(job / "command.json").get("action") == "stop"
+        action = _read(job / "command.json").get("action")
+        requested = action in ("stop", "switch_device")
     except (OSError, ValueError):
         requested = False
     if requested:
-        _progress(job, status="stopped", message="Kaggle cancelled before notebook submission; private captures retained")
+        _progress(job, status="paused" if action == "switch_device" else "stopped",
+                  message="Kaggle stopped before notebook submission; private captures retained")
     return requested
 
 
@@ -653,16 +694,26 @@ def run_kaggle(job):
     remote_dir.mkdir(exist_ok=True)
     state_path = job / REMOTE_METADATA
     state = _read(state_path) if state_path.exists() else {}
+    if state.get("interactive"):
+        from .kaggle_interactive import run
+        return run(job, state)
+    if _kaggle_stop_before_submit(job, state):
+        return
     if not state:
+        from .kaggle_interactive import supported, run
+        if supported():
+            return run(job, state)
         instance = _read(job / "instance.json")
         user = instance.get("kaggle_username") or kaggle_username()
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", user, re.I):
             raise ValueError("Enter your Kaggle username before adding the job")
-        title = "paranam-" + instance["id"][:16]
+        generation = _read(job / "spec.json").get("kaggle_transfer_generation", "")
+        suffix = "-" + generation if re.fullmatch(r"[a-f0-9]{8}", generation) else ""
+        title = "paranam-" + instance["id"][:16] + suffix
         reference = f"{user}/{title}"
+        kernel_title = "paranam-train-" + instance["id"][:24] + suffix
         state = dict(reference=reference, title=title,
-                     kernel_reference=f"{user}/paranam-train-{instance['id'][:24]}",
-                     kernel_title=f"paranam-train-{instance['id'][:24]}")
+                     kernel_reference=f"{user}/{kernel_title}", kernel_title=kernel_title)
         _write(state_path, state)
     dataset_reference = state["reference"]
     dataset_title = state["title"]
@@ -738,8 +789,11 @@ if not bundles:
 if len(bundles) != 1:
     raise RuntimeError("The private ParaNAM training package is missing")
 work = Path("/tmp/paranam-job")
+os.environ["PARANAM_KAGGLE_PORTABLE_CHECKPOINT"] = "1"
 run_paranam(bundles[0], work)
 shutil.copyfile(work / {RESULT!r}, Path("/kaggle/working") / {RESULT!r})
+if (work / {KAGGLE_CHECKPOINT!r}).is_file():
+    shutil.copyfile(work / {KAGGLE_CHECKPOINT!r}, Path("/kaggle/working") / {KAGGLE_CHECKPOINT!r})
 '''
                 (folder / "train.py").write_text(code, encoding="utf-8")
                 metadata = {
@@ -879,8 +933,23 @@ def monitor_kaggle(job, reference, remote_dir):
                     _progress(job, status="running", message="Downloading Kaggle models")
                     with TemporaryDirectory(dir=remote_dir) as folder:
                         _cli("kernels", "output", reference, "-p", folder,
-                             "--file-pattern", r"paranam-result\.zip$", timeout=1800)
+                             "--file-pattern", r"paranam-(?:result|checkpoint)\.zip$", timeout=1800)
                         import_result(job, Path(folder) / RESULT)
+                        checkpoint = Path(folder) / KAGGLE_CHECKPOINT
+                        if checkpoint.is_file():
+                            from .colab_backend import _checkpoint_entries
+                            try:
+                                with zipfile.ZipFile(checkpoint) as saved:
+                                    _checkpoint_entries(saved, _read(job / "instance.json")["id"])
+                                    if saved.testzip() is not None:
+                                        raise ValueError("Checkpoint ZIP checksum failed")
+                                os.replace(checkpoint, Path(remote_dir) / KAGGLE_CHECKPOINT)
+                                state_path = job / REMOTE_METADATA
+                                state = _read(state_path) if state_path.is_file() else {}
+                                state["completed_checkpoint_downloaded"] = True
+                                _write(state_path, state)
+                            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+                                _append_log(job, "\nPortable checkpoint unavailable: " + type(error).__name__ + "\n")
                     return
                 if status in ("error", "failed", "cancelled", "canceled", "cancel_acknowledged"):
                     if stream is not None:

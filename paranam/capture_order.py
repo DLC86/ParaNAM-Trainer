@@ -44,6 +44,25 @@ def _edge(a, b, knob_mask):
     return changes, knob_travel, switch_travel
 
 
+def _sweep(points, knobs):
+    """Nested sweeps: slow knobs first, switches cycle at each knob stop."""
+    dimensions = [i for i, knob in enumerate(knobs) if knob]
+    dimensions += [i for i, knob in enumerate(knobs) if not knob]
+
+    def visit(indices, depth):
+        if depth == len(dimensions):
+            return indices
+        dimension = dimensions[depth]
+        values = sorted({points[i][dimension] for i in indices})
+        result = []
+        for value in values:
+            group = [i for i in indices if points[i][dimension] == value]
+            result.extend(visit(group, depth + 1))
+        return result
+
+    return visit(list(range(len(points))), 0)
+
+
 def _route_cost(route, points, anchor, knob_mask):
     total = [0, 0, 0]
     previous = anchor
@@ -117,7 +136,7 @@ def order_captures(entries, controls, mode="controls"):
     Return the original entry objects in display order. Never mutate project data,
     filenames, dataset ordering, checkpoints, or the caller's list.
     """
-    if mode not in ("controls", "alternate"):
+    if mode not in ("controls", "alternate", "knobs", "monotonic"):
         raise ValueError("Unknown capture order")
     entries, controls = list(entries), tuple(controls)
     completed = sorted(
@@ -125,6 +144,9 @@ def order_captures(entries, controls, mode="controls"):
         key=lambda e: e.captured_at or "",
     )
     pending = [e for e in entries if e.status != "captured"]
+    references = [e for e in pending if e.user_metadata.get("drift_reference")]
+    if references:
+        return order_captures(completed + [e for e in pending if not e.user_metadata.get("drift_reference")], controls, mode) + references
     if not pending or not controls:
         return completed + pending
     gain = [e for e in pending if e.split == "gain"]
@@ -158,6 +180,22 @@ def order_captures(entries, controls, mode="controls"):
     for entry in pending:
         groups.setdefault(_point(entry.params, controls), []).append(entry)
     points = list(groups)
+    if mode == "monotonic":
+        route = _sweep(points, knob_mask)
+        return completed + [e for i in route for e in groups[points[i]]]
+    if mode == "knobs":
+        # Knob moves cost ten switch flips; normalized travel breaks ties.
+        remaining, route, previous = set(range(len(points))), [], anchor or min(points)
+        while remaining:
+            def cost(i):
+                point = points[i]
+                moves = sum((10 if knob else 1) for a, b, knob in zip(previous, point, knob_mask) if a != b)
+                return moves, _edge(previous, point, knob_mask)[1:], i
+            chosen = min(remaining, key=cost)
+            route.append(chosen)
+            remaining.remove(chosen)
+            previous = points[chosen]
+        return completed + [e for i in route for e in groups[points[i]]]
     level_controls = [c for c in controls if not isinstance(c, SwitchSpec) and (
         c.is_gain or getattr(c, "clean_volume", False)
         or any(word in c.name.casefold() for word in ("volume", "master", "gain", "drive"))

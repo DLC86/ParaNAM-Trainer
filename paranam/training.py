@@ -42,7 +42,10 @@ def _is_film(spec):
 
 
 def _parametric_name(spec):
-    return "FiLMA2 Full + Lite" if _is_film(spec) else "HyperA2 Full + Lite"
+    from .a2_flavors import flavor_for
+    flavor = flavor_for(spec)
+    widths = "Full + Lite" if flavor == "packed" else flavor.title()
+    return ("FiLMA2 " if _is_film(spec) else "HyperA2 ") + widths
 
 
 def current_job(directory):
@@ -50,12 +53,16 @@ def current_job(directory):
     return Path(pointer["directory"]) if pointer.get("directory") else None
 
 
-def job_progress(job):
-    return read_json(Path(job) / "progress.json", {}) if job else {}
+def job_progress(job, *, worker_lock_held=False):
+    if not job:
+        return {}
+    if worker_lock_held:
+        return read_json(Path(job) / "progress.json", {}, worker_lock_held=True)
+    return read_json(Path(job) / "progress.json", {})
 
 
 def command(job, action):
-    if action not in ("pause", "stop"):
+    if action not in ("pause", "stop", "switch_device"):
         raise ValueError("Unknown training command")
     atomic_write_json(Path(job) / "command.json", {"action": action})
 
@@ -421,6 +428,9 @@ def make_job(workspace, resume=False, job_directory=None):
                 raise ValueError("The training instance folder is not empty")
             job.mkdir(parents=True, exist_ok=True)
         options = workspace.training_options()
+        flavor = options.get("a2_flavor", "packed")
+        if flavor not in ("packed", "full", "lite"):
+            raise ValueError("Choose Packed, Only Full, or Only Lite")
         for key in ("cudnn_benchmark", "deterministic_training"):
             if not isinstance(options[key], bool):
                 raise ValueError(f"{key} must be true or false")
@@ -506,6 +516,9 @@ def make_job(workspace, resume=False, job_directory=None):
             from .static_training import model_config
 
             model = model_config(workspace.project)
+            if flavor != "packed":
+                children = model["net"]["config"]["submodels"]
+                model["net"]["config"]["submodels"] = [children[0 if flavor == "lite" else -1]]
             # The simplified NAM A2 trainer uses one gain derived from the
             # training target for both splits. Static members normalize separately.
             data["joint"] = [
@@ -587,6 +600,8 @@ def make_job(workspace, resume=False, job_directory=None):
             lr=options["learning_rate"],
             weight_decay=options["weight_decay"],
         )
+        if not is_static and flavor != "packed":
+            model["net"]["config"].update(sizes=[flavor], size=flavor)
         model["lr_scheduler"]["kwargs"]["gamma"] = audio_decay
         model["check_nonfinite_gradients"] = options["check_nonfinite_gradients"]
         model["loss"]["mrstft_weight"] = (
@@ -911,12 +926,14 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
             c for c in trainer.callbacks if isinstance(c, PackedBestCheckpoint)
         )
         entries = packed.best
+        from .a2_flavors import flavor_for
+        single = flavor_for(spec) != "packed"
         paths = {
-            size: entries[i]["checkpoint_path"]
+            size: entries[0 if single else i]["checkpoint_path"]
             for size, i in (("lite", 0), ("full", 1))
         }
         scores = {
-            size: entries[i]["best_metric"] for size, i in (("lite", 0), ("full", 1))
+            size: entries[0 if single else i]["best_metric"] for size, i in (("lite", 0), ("full", 1))
         }
     else:
         selector = next(
@@ -980,7 +997,7 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
 
                 net.export_model_dict_post_hooks.append(Dataset._ScaleOutputHook(1.0 / scale))
             export_net = net
-        elif film:
+        elif film or len(net.sizes) == 1:
             export_net = net
         else:
             net.branch("lite").load_state_dict(
@@ -1057,7 +1074,8 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
             else "paranam_training"
         )
         exported["metadata"].setdefault(training_key, {})["intermediate"] = True
-        atomic_write_json(Path(target), exported)
+        from .a2_flavors import flavor_for, select_export
+        atomic_write_json(Path(target), select_export(exported, flavor_for(spec)))
     return str(target)
 
 
@@ -1082,6 +1100,9 @@ def export_saved_best(job, target):
             job / f"member-{member}" / "size-checkpoints" / "packed_best.json", {}
         ).get("submodels", [])
         indexed = {entry["submodel_index"]: entry for entry in entries}
+        from .a2_flavors import flavor_for
+        if flavor_for(spec) != "packed" and 0 in indexed:
+            indexed[1] = indexed[0]
         paths = {
             size: indexed.get(i, {}).get("checkpoint_path")
             for size, i in (("full", 1), ("lite", 0))
@@ -1136,9 +1157,12 @@ def export_saved_best(job, target):
 
 def build_progress_callback(job, spec, member, shared, evaluation_data=None):
     from pytorch_lightning.callbacks import Callback
+    from .a2_flavors import flavor_for
+    flavor = flavor_for(spec)
+    widths = "Full + Lite" if flavor == "packed" else flavor.title()
 
     label = (
-        f"A2 Full + Lite: {spec['static_captures'][member]['name']}"
+        f"A2 {widths}: {spec['static_captures'][member]['name']}"
         if spec.get("static_captures")
         else _parametric_name(spec)
     )
@@ -1253,6 +1277,12 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                 global_step=trainer.global_step,
                 best_esr=self.best,
             )
+            if spec.get("static_captures") is not None:
+                # The UI must be able to display earlier members without
+                # loading a heavyweight training checkpoint on the GUI thread.
+                info.update(esr_history=list(self.esr_history),
+                            best_train_esr=self.best_train,
+                            best_validation=self.best_metrics)
             atomic_write_json(job / f"resume-{member}.json", info)
             self.write(checkpoint=str(target), resume_available=True, **info)
 
@@ -1293,17 +1323,19 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                     )
             return target
 
-        def check_action(self):
+        def check_action(self, *, epoch_boundary=False):
             self.sync_total_epochs()
             action = self.action()
-            if action == "pause":
+            if action == "pause" or (action == "switch_device" and epoch_boundary):
                 print(flush=True)
                 info = read_json(job / f"resume-{member}.json", {})
                 info["best_esr"] = self.best
                 self.write(
                     status="paused",
                     batch_fraction=0,
-                    message=f"Paused. Resume restarts epoch {info.get('restart_epoch', 1)} from the last complete checkpoint.",
+                    message=("Device switch: complete epoch checkpoint saved."
+                             if action == "switch_device" else
+                             f"Paused. Resume restarts epoch {info.get('restart_epoch', 1)} from the last complete checkpoint."),
                     **info,
                 )
                 raise TrainingPaused()
@@ -1406,6 +1438,7 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                 epoch_times=self.epoch_times,
                 esr_history=self.esr_history,
                 esr_history_member=member,
+                a2_flavor=flavor,
             )
             shared.update(updates)
             shared["updated_at"] = time.time()
@@ -1517,7 +1550,13 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
             esr = float(metric.detach().cpu()) if metric is not None else None
 
             def size_esr(size):
+                from .a2_flavors import flavor_for
+                flavor = flavor_for(spec)
+                if flavor != "packed":
+                    size = flavor
                 index = 0 if size == "lite" else 1
+                if spec.get("static_captures") and flavor != "packed":
+                    index = 0
                 key = (
                     f"ESR_packed_{index}"
                     if spec.get("static_captures")
@@ -1570,6 +1609,13 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
 
             from .training_log import epoch_line
 
+            details = (
+                f"Lite={display(lite)} | Full (checkpoint)={display(full)} | Mean={display(esr)}"
+                + (f" | ESR_worst | Lite={display(worst_lite)} | Full={display(worst_full)} | Combined={display(worst)}" if worst is not None else "")
+                + f" | Train ESR | Lite={display(train_lite)} | Full={display(train_full)}"
+                if flavor == "packed"
+                else f"{flavor.title()}={display(full)} | Train ESR={display(train_full)}"
+            )
             print(
                 "\r"
                 + epoch_line(
@@ -1581,13 +1627,7 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                     self.timing.iterations_per_second,
                 )
                 + " | "
-                f"Lite={display(lite)} | Full (checkpoint)={display(full)} | Mean={display(esr)}"
-                + (
-                    f" | ESR_worst | Lite={display(worst_lite)} | Full={display(worst_full)} | Combined={display(worst)}"
-                    if worst is not None
-                    else ""
-                )
-                + f" | Train ESR | Lite={display(train_lite)} | Full={display(train_full)}",
+                + details,
                 flush=True,
             )
             self.last_metrics = dict(epoch=epoch, full=full, lite=lite, mean=esr)
@@ -1670,7 +1710,10 @@ def epoch_checkpoint(progress, job):
         """Run after module epoch-end hooks, like Lightning's native checkpoints."""
 
         def on_train_epoch_end(self, trainer, module):
-            progress.save_boundary(trainer, trainer.current_epoch + 1)
+            completed = trainer.current_epoch + 1
+            progress.save_boundary(trainer, completed)
+            if completed < trainer.fit_loop.max_epochs and progress.action() == "switch_device":
+                progress.check_action(epoch_boundary=True)
 
     return EpochCheckpoint(
         dirpath=job, save_top_k=0, save_last=False, save_on_train_epoch_end=True
@@ -1800,9 +1843,6 @@ def run_job(job):
     spec = read_json(job / "spec.json")
     apply_backend_flags(spec)
     workspace = Workspace(Path(spec["project"]))
-    shared = job_progress(job)
-    elapsed_base = float(shared.get("elapsed", 0))
-    clock_start = time.monotonic()
     with FileLock(str(workspace.directory / "training" / "worker.lock"), timeout=0):
         # A queue epoch edit can arrive during the worker's startup window,
         # between the first spec read and acquiring worker.lock. Re-read the
@@ -1810,6 +1850,17 @@ def run_job(job):
         # an incompatible project mutation.
         spec = read_json(job / "spec.json")
         workspace = Workspace(Path(spec["project"]))
+        if spec.get("restore_colab_checkpoint"):
+            from .device_transfer import restore_colab_checkpoint
+            restore_colab_checkpoint(job, spec)
+            spec = read_json(job / "spec.json")
+        shared = job_progress(job, worker_lock_held=True)
+        from .recovery import RecoveryRequired, require_resolved
+        if shared.get("recovery_required"):
+            raise RecoveryRequired("Resolve the damaged training progress before resuming.")
+        require_resolved(job / "progress.json")
+        elapsed_base = float(shared.get("elapsed", 0))
+        clock_start = time.monotonic()
         requested_total_epochs(job, spec)
         if (
             workspace.fingerprint() != spec["fingerprint"]
@@ -1861,6 +1912,10 @@ def run_job(job):
                 if member in completed:
                     completed.remove(member)
                     shared["completed_members"] = list(completed)
+                if read_json(job / "command.json", {}).get("action") == "switch_device" and member > 0:
+                    shared.update(status="paused", member=member, message="Device switch at member boundary")
+                    atomic_write_json(job / "progress.json", shared)
+                    raise TrainingPaused()
                 pl.seed_everything(938 + spec["round"] * 101 + member, workers=True)
                 output = job / f"member-{member}"
                 output.mkdir(exist_ok=True)
@@ -1974,7 +2029,8 @@ def run_job(job):
                             ),
                             provenance=training_provenance(spec, shared.get("device")),
                         )
-                        atomic_write_json(exported, model_dict)
+                        from .a2_flavors import flavor_for, select_export
+                        atomic_write_json(exported, select_export(model_dict, flavor_for(spec)))
                 if member not in completed:
                     completed.append(member)
                 next_member = member + 1
@@ -2093,6 +2149,7 @@ def run_job(job):
                 additions = _propose_captures(workspace, job, spec, shared)
             shared.update(
                 status="needs_captures" if additions else "completed",
+                completed_at=None if additions else time.time(),
                 epoch=requested_total_epochs(job, spec),
                 eta=0,
                 message=(

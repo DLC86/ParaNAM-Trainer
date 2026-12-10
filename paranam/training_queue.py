@@ -95,20 +95,45 @@ def _snapshot_workspace(workspace, root, *, editable):
             shutil.copy2(original, target)
         return relative
 
-    project.train_input = freeze(project.train_input, {
+    from .chunk_signals import chunks_enabled, input_signature, source_for_chunks
+    chunked = chunks_enabled(preferences)
+    chunk_source = source_for_chunks(workspace.directory, preferences) if chunked else None
+    if preferences["input_mode"] == "chunks":
+        preferences.update(input_mode="custom", parametric_input_mode="custom", signal_strategy="chunks")
+    project.train_input = freeze(project.train_input, "signals/anchor-chunks.wav" if chunked else {
         "standard": "input_standard.wav", "tts": "input_tts_v11.wav",
         "trunc": "input_trunc.wav", "faverooo": "input_faverooo.wav",
     }.get(preferences["input_mode"], "input_custom.wav"))
-    if preferences["input_mode"] == "faverooo":
-        preferences["faverooo_input"] = project.train_input
-    preferences["custom_input"] = (
-        project.train_input
-        if preferences["input_mode"] != "standard"
-        else preferences.get("custom_input", "")
-    )
+    if chunked:
+        frozen_source = freeze(chunk_source, "signals/chunk-source.wav")
+        mode = preferences["input_mode"]
+        if mode == "custom":
+            preferences["custom_input"] = frozen_source
+        else:
+            preferences["chunk_source_overrides"] = {mode: frozen_source}
+        # Do not relabel an already captured legacy plan as the new strategy.
+        # Frozen jobs retain their exact recorded dry WAVs even after migration.
+        if preferences.get("chunk_applied_settings", {}).get("strategy_version") == 4:
+            preferences["chunk_applied_settings"] = input_signature(destination, preferences)
+        preferences.pop("chunk_anchor", None)
+        preferences["chunk_applied_input"] = project.train_input
+    else:
+        if preferences["input_mode"] == "faverooo":
+            preferences["faverooo_input"] = project.train_input
+        preferences["custom_input"] = (
+            project.train_input
+            if preferences["input_mode"] != "standard"
+            else preferences.get("custom_input", "")
+        )
     project.validation_input = freeze(project.validation_input, "input_validation.wav")
     synthetic_refs = {}
+    input_refs = {}
     for index, entry in enumerate(project.entries):
+        if entry.input_path:
+            source = entry.input_path
+            if source not in input_refs:
+                input_refs[source] = freeze(source, f"signals/chunk-{len(input_refs):05d}.wav")
+            entry.input_path = input_refs[source]
         if entry.y_path and entry.status == "captured":
             if entry.synthetic_mute:
                 source = entry.y_path
@@ -625,6 +650,12 @@ class TrainingQueue:
     def update(self, identifier, **values):
         def edit(entries):
             entry = next(e for e in entries if e["id"] == identifier)
+            if "state" in values:
+                if values["state"] == "completed" and not entry.get("completed_at"):
+                    progress = training.job_progress(entry["job"])
+                    entry["completed_at"] = progress.get("completed_at") or time.time()
+                elif values["state"] != "completed":
+                    entry.pop("completed_at", None)
             entry.update(values)
             return dict(entry)
 
@@ -935,6 +966,8 @@ class TrainingQueue:
                     # Every member needs the extra epochs, including members
                     # already marked complete in multi-model jobs.
                     progress["completed_members"] = []
+                    progress.pop("member_results", None)
+                    progress.pop("completed_at", None)
                     progress["member"] = 0
                     # The next run starts from member 0 and its checkpoint.
                     # Display its actual completed epoch instead of 0 / total.
@@ -955,6 +988,13 @@ class TrainingQueue:
         except Timeout as error:
             raise ValueError("Wait for the training worker to stop.") from error
 
+    def switch_device(self, identifier, device, *, resume=False, colab_accelerator=None,
+                      kaggle_username=None):
+        """Change only the device of a stopped/queued frozen PyTorch instance."""
+        from .device_transfer import change_device
+        return change_device(self, identifier, device, resume=resume,
+                             colab_accelerator=colab_accelerator, kaggle_username=kaggle_username)
+
     def prepare_resume(self, identifier, batch_size=None, device=None):
         entry = self.get(identifier)
         if not entry or entry["state"] not in FINISHED - {"needs_captures"}:
@@ -962,9 +1002,25 @@ class TrainingQueue:
                 "Select a paused, stopped, interrupted or extendable completed instance."
             )
         job = Path(entry["job"])
+        spec_pending = read_json(job / "spec.json", {})
+        if spec_pending.get("restore_colab_checkpoint"):
+            if entry["state"] == "completed" and int(spec_pending["preferences"]["epochs"]) <= int(training.job_progress(job).get("completed_epoch") or 0):
+                raise ValueError("Increase total epochs before resuming a completed run.")
+            # The cloud checkpoint is imported by the isolated training worker.
+            # Do not accidentally resume an older local copy of this instance.
+            atomic_write_json(job / "command.json", {})
+            progress = training.job_progress(job)
+            progress.update(status="queued", message="Waiting to restore the saved Colab checkpoint")
+            atomic_write_json(job / "progress.json", progress)
+            return self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
         if entry.get("device") in ("kaggle", "colab", "colab_auto"):
             if entry["state"] == "completed":
-                raise ValueError("Use Retrain to start another remote run.")
+                remote_state = read_json(job / "remote.json", {})
+                interactive = entry.get("device") == "kaggle" and remote_state.get("interactive") and remote_state.get("completed_checkpoint_downloaded")
+                if not spec_pending.get("transfer_local_state") and not interactive:
+                    raise ValueError("Switch to a different device with a portable checkpoint, or use Retrain.")
+                if int(spec_pending["preferences"]["epochs"]) <= int(training.job_progress(job).get("completed_epoch") or 0):
+                    raise ValueError("Increase total epochs before resuming a completed run.")
             from .recovery import require_resolved
 
             for path in (job / "spec.json", job / "progress.json"):
@@ -1065,8 +1121,10 @@ class TrainingQueue:
             atomic_write_json(job / "spec.json", spec)
         # A rejected Resume must not persist edits to the frozen capture plan.
         workspace.save()
-        self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
+        self.update(identifier, state="queued", pid=None, pid_started=None, error=None,
+                    device=workspace.preferences["device"], automatic_gpu_unavailable=False)
         progress = training.job_progress(job)
+        progress.pop("completed_at", None)
         progress.update(
             status="queued", message="Queued to resume from the last complete epoch"
         )

@@ -86,10 +86,11 @@ def train(data_config, model_config, learning, output, callback):
             for entry in saved_sizes.get("submodels", [])
             if Path(entry["checkpoint_path"]).is_file()
         }
+        reference_index = len(model.net.submodel_names) - 1
         best = pl.callbacks.ModelCheckpoint(
-            monitor="ESR_packed_1",
+            monitor=f"ESR_packed_{reference_index}",
             save_top_k=1,
-            filename="{epoch:04d}_{step}_ESR_full={ESR_packed_1:.3e}",
+            filename="{epoch:04d}_{step}",
         )
         trainer = pl.Trainer(
             callbacks=[
@@ -135,6 +136,9 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
         requested_total_epochs,
     )
 
+    from .training_log import member_marker
+
+    print(member_marker(-1), end="", flush=True)
     completed = list(shared.get("completed_members", []))
     exports = list(shared.get("exports", []))
     metadata = dict(workspace.project.user_metadata)
@@ -152,7 +156,13 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
         if member in completed:
             completed.remove(member)
             shared["completed_members"] = list(completed)
+        if member > 0 and read_json(job / "command.json", {}).get("action") == "switch_device":
+            from .training import TrainingPaused
+            shared.update(status="paused", member=member, message="Device switch at member boundary")
+            atomic_write_json(job / "progress.json", shared)
+            raise TrainingPaused()
         capture = spec["static_captures"][member]
+        print(member_marker(member), end="", flush=True)
         seed = spec["learning"].get("seed", 938 + member)
         pl.seed_everything(seed, workers=True)
         paths = {
@@ -238,13 +248,18 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             member >= len(exports) or exports[member] != str(target)
         ):
             target = export_root / capture["id"] / f"{safe_name}.nam"
-        atomic_write_json(target, model)
+        from .a2_flavors import flavor_for, select_export
+        atomic_write_json(target, select_export(model, flavor_for(spec)))
         if member < len(exports):
             exports[member] = str(target)
         else:
             exports.append(str(target))
         if member not in completed:
             completed.append(member)
+        shared.setdefault("member_results", {})[str(member)] = dict(
+            completed_at=time.time(), completed_epoch=int(saved.get("completed_epoch") or 0),
+            best_validation=callback.best_metrics, best_esr=callback.best,
+            best_train_esr=callback.best_train, esr_history=list(callback.esr_history))
         shared.update(
             completed_members=list(completed),
             exports=list(exports),
@@ -266,6 +281,7 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
                 member = pending[0]
     shared.update(
         status="completed",
+        completed_at=time.time(),
         member=max(0, spec["members"] - 1),
         epoch=requested_total_epochs(job, spec),
         eta=0,

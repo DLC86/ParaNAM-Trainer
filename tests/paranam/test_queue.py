@@ -374,8 +374,8 @@ def test_queue_columns_show_model_type_and_full_validation_train_esr(
         table.horizontalHeaderItem(column).text()
         for column in range(table.columnCount())
     ] == [
-        "Name", "Project", "Type", "Status", "Epoch",
-        "ESR (Validation/Train)", "Created", "Device",
+        "Name", "Project", "Type", "Device", "Status", "Epoch",
+        "ESR (Validation/Train)", "Created", "Completed",
     ]
 
     progress_path = Path(entry["job"]) / "progress.json"
@@ -391,8 +391,8 @@ def test_queue_columns_show_model_type_and_full_validation_train_esr(
     window._queue_json_cache.clear()
     window.refresh_queue()
     assert table.item(0, 2).text() == "Parametric"
-    assert table.item(0, 4).text() == "3 / 8"
-    assert table.item(0, 5).text() == "0.12346 / 0.23457"
+    assert table.item(0, 5).text() == "3 / 8"
+    assert table.item(0, 6).text() == "0.12346 / 0.23457"
 
     static_workspace = Workspace.create(tmp_path / "static", "Static project")
     small_ready(static_workspace, kind="static")
@@ -631,6 +631,9 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     assert widths == [
         table.columnWidth(column) + padding for column in range(table.columnCount())
     ]
+    assert header.sectionsMovable()
+    header.moveSection(header.visualIndex(3), 1)
+    assert header.logicalIndex(1) == 3
     table.setColumnWidth(0, 237)
     for _ in range(5):
         window.refresh_training()
@@ -647,6 +650,7 @@ def test_queue_idle_refresh_keeps_interactive_column_widths(window):
     window.navigate(0)
     window.navigate(4)
     assert table.columnWidth(1) == 181
+    assert header.logicalIndex(1) == 3
 
 
 def _queue_entries(window, tmp_path, states):
@@ -656,6 +660,99 @@ def _queue_entries(window, tmp_path, states):
     ) for index, state in enumerate(states)]
     window.queue_controller.store._edit(lambda saved: saved.extend(entries))
     return entries
+
+
+def test_static_batch_folder_selection_and_member_charts(window, tmp_path, monkeypatch, qapp):
+    from PySide6.QtCore import Qt, QItemSelectionModel
+    from PySide6.QtTest import QTest
+
+    batch, _ = _queue_entries(window, tmp_path, ("queued", "queued"))
+    store = window.queue_controller.store
+    store.update(batch["id"], kind="static")
+    job = Path(batch["job"])
+    atomic_write_json(job / "spec.json", {
+        "members": 3, "preferences": {"epochs": 4},
+        "static_captures": [{"name": f"Capture {i}"} for i in range(3)],
+    })
+    first_history = [{"epoch": 1, "full": .3}, {"epoch": 4, "full": .1}]
+    next_history = [{"epoch": 1, "full": .6}]
+    progress = {"member": 0, "members": 3, "epoch": 0, "epochs": 4}
+    atomic_write_json(job / "progress.json", progress)
+    monkeypatch.setattr(window.queue_controller, "tick", lambda: None)
+    window.show()
+    window.navigate(4)
+    table = window.queue_table
+    window.selected_job_id = batch["id"]
+    window.refresh_training()
+
+    def click(row, double=False):
+        table.scrollToItem(table.item(row, 0))
+        action = QTest.mouseDClick if double else QTest.mouseClick
+        action(table.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+               table.visualItemRect(table.item(row, 0)).center())
+        qapp.processEvents()
+
+    assert table.item(0, 5).text() == table.item(0, 6).text() == ""
+    assert table.item(0, 8).text() == "0/3"
+    assert window.training_tabs.isHidden()
+    click(0)
+    assert table.rowCount() == 2
+    click(0, double=True)
+    assert table.rowCount() == 5
+    assert window.training_tabs.isHidden()
+
+    progress.update(member=1, epoch=1, completed_members=[0], esr_history_member=1,
+                    esr_history=next_history, best_esr=.6,
+                    member_results={"0": {"completed_epoch": 4, "best_esr": .1,
+                                          "esr_history": first_history}})
+    atomic_write_json(job / "progress.json", progress)
+    window.refresh_training()
+    assert table.item(0, 8).text() == "1/3"
+    click(1)
+    assert window.selected_job_id == batch["id"]
+    assert window._selected_static_member() == 0
+    assert not window.training_tabs.isHidden()
+    assert window.esr_chart.charts["full"].history == first_history
+    assert window.metrics["esr"].text() == "0.10000"
+    click(2)
+    assert window.esr_chart.charts["full"].history == next_history
+    click(3)
+    assert window.esr_chart.charts["full"].history == []
+    # An inactive member may have a checkpoint from an earlier training run.
+    saved_history = [{"epoch": 1, "full": .9}]
+    atomic_write_json(job / "resume-2.json", {"completed_epoch": 1, "esr_history": saved_history})
+    window.refresh_training()
+    assert window.esr_chart.charts["full"].history == saved_history
+    assert window._selected_queue_ids() == (batch["id"],)
+    # Actions continue to target the entire batch, not a member.
+    assert window.job_down.isEnabled()
+    window.job_down.click()
+    assert store.entries()[1]["id"] == batch["id"]
+    assert window._selected_static_member() == 2
+    assert window._selected_queue_ids() == (batch["id"],)
+    window.refresh_training()
+    assert window._selected_static_member() == 2
+    window.job_up.click()
+    # Selecting several rows from one batch must still act once.
+    table.selectionModel().select(table.model().index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    assert window._selected_queue_ids() == (batch["id"],)
+    assert window.training_tabs.isHidden()
+    click(0)
+    click(0, double=True)
+    assert table.rowCount() == 2
+    assert window.training_tabs.isHidden()
+    finished_at = time.time() - 120
+    progress.update(completed_members=[0, 1, 2],
+                    member_results={str(i): {"completed_epoch": 4, "completed_at": finished_at - (2 - i) * 60}
+                                    for i in range(3)})
+    atomic_write_json(job / "progress.json", progress)
+    window.refresh_training()
+    assert table.item(0, 8).text() == window._queue_date(finished_at)
+    store.update(batch["id"], state="completed")
+    window.refresh_training()
+    assert table.item(0, 8).text() == window._queue_date(store.get(batch["id"])["completed_at"])
+    assert table.item(0, 5).text() == table.item(0, 6).text() == ""
 
 
 def test_queue_multiselection_actions_and_epoch_menu(window, tmp_path, monkeypatch, request, qapp):
@@ -979,7 +1076,7 @@ def test_queue_rename_context_targets_right_clicked_job(window, workspace, monke
 
         def exec(self, point):
             assert [action.label for action in self.actions] == [
-                "Rename…", "Change total epochs…"
+                "Rename…", "Change total epochs…", "Switch training device"
             ]
             return self.actions[0]
 
@@ -1107,3 +1204,95 @@ def test_resume_legacy_retrained_job(workspace, tmp_path, state):
         assert after["data"] == spec["data"]
         assert Workspace(project).fingerprint() == after["fingerprint"]
     assert (job / "resume-0.ckpt").read_bytes() == before
+
+
+def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
+    from paranam.queue_controller import QueueController
+    from paranam.workspace import read_json
+
+    controller = QueueController(tmp_path / "queue")
+    entries = [
+        dict(id="cpu1", device="fast_cpu", state="queued"),
+        dict(id="cpu2", device="cpu", state="queued"),
+        dict(id="gpu1", device="auto", state="queued"),
+        dict(id="gpu2", device="auto", state="queued"),
+    ]
+    monkeypatch.setattr(controller.store, "entries", lambda: entries)
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    started = []
+
+    def launch(slot, entry):
+        started.append((slot, entry["id"]))
+        entry["state"] = "running"
+        controller.local_ids[slot] = entry["id"]
+        controller.local_processes[slot] = object()
+
+    monkeypatch.setattr(controller, "_start_local", launch)
+    controller.enabled = True
+    controller.tick()
+    assert started == [("cpu", "cpu1"), ("gpu", "gpu1")]
+    assert controller.is_local_active("cpu1") and controller.is_local_active("gpu1")
+    assert controller.process_for("gpu1") is controller.local_processes["gpu"]
+    controller.local_ids["cpu"] = None
+    controller.local_processes["cpu"] = None
+    controller.tick()
+    assert started[-1] == ("cpu", "cpu2")
+    assert controller.local_ids["gpu"] == "gpu1"
+    paused = []
+    monkeypatch.setattr(controller, "pause", paused.append)
+    controller.pause_queue()
+    assert paused == ["cpu2", "gpu1"]
+    assert read_json(controller.control_path)["paused_jobs"] == paused
+    controller.tick()
+    assert not controller.enabled
+    assert started == [("cpu", "cpu1"), ("gpu", "gpu1"), ("cpu", "cpu2")]
+
+
+def test_automatic_without_gpu_uses_cpu_slot(tmp_path, monkeypatch):
+    from paranam.queue_controller import QueueController
+
+    controller = QueueController(tmp_path / "queue")
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    assert controller._local_slot({"device": "auto"}) == "cpu"
+    assert controller._local_slot({"device": "fast_cpu"}) == "cpu"
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    assert controller._local_slot({"device": "auto"}) == "gpu"
+
+
+def test_local_process_signals_are_routed_to_the_correct_slot(qapp, tmp_path, monkeypatch):
+    import sys
+    from PySide6.QtCore import QProcess, QCoreApplication, QEvent
+    from paranam.queue_controller import QueueController
+
+    controller = QueueController(tmp_path / "queue")
+    finished = []
+    started = []
+    monkeypatch.setattr(controller, "_started_local",
+                        lambda slot, identifier: started.append((slot, identifier)))
+
+    def finish(slot, code, identifier):
+        finished.append((slot, code, identifier))
+        process = controller.local_processes[slot]
+        controller.local_processes[slot] = None
+        controller.local_ids[slot] = None
+        process.blockSignals(True)
+        process.deleteLater()
+
+    monkeypatch.setattr(controller, "_finish_local", finish)
+    for slot in ("cpu", "gpu"):
+        process = QProcess(controller)
+        controller.local_ids[slot] = slot + "-job"
+        controller.local_processes[slot] = process
+        process.started.connect(controller._local_started_signal)
+        process.readyReadStandardOutput.connect(controller._local_output_signal)
+        process.finished.connect(controller._local_finished_signal)
+        process.errorOccurred.connect(controller._local_error_signal)
+        process.start(sys.executable, ["-c", "print('worker')"])
+    deadline = time.monotonic() + 15
+    while controller.active_id and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert sorted(started) == [("cpu", "cpu-job"), ("gpu", "gpu-job")]
+    assert sorted(finished) == [("cpu", 0, "cpu-job"), ("gpu", 0, "gpu-job")]
+    assert controller.active_id is None
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

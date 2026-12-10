@@ -212,7 +212,7 @@ topologies, validation and compilation settings are common to both recipes.
 | Hypernetwork LR schedule | Every 62 optimizer updates, decay 0.998496613 | Manual, per epoch |
 | cuDNN benchmark / deterministic algorithms | Disabled / disabled | Disabled / disabled |
 
-HyperA2 uses the explicit 0.6.2 defaults above. Old jobs retain their saved settings on resume.
+The table above describes historical 0.6.2 recipes. Starting with 0.9.3, cuDNN Benchmark defaults to enabled for both capture types and all current Submodel architecture recipes. Old jobs retain their saved settings on resume.
 
 The HyperWaveNet settings were verified against Phillip Self's
 [capture exporter](https://github.com/phillipmself/neural-amp-modeler-parametric/blob/a3684411076be69dab53505df14922487697f2cf/nam/capture/export.py)

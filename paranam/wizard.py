@@ -59,6 +59,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QToolButton,
     QTabWidget,
+    QSizePolicy,
 )
 
 from nam.capture.audio import (
@@ -171,7 +172,11 @@ class AudioInterfaceCombo(QComboBox):
         return raw if raw.index == output.index else CoreAudioDevicePair(raw, output)
 
 
+from .training_presets import TrainingPresets
+
+
 class WizardWindow(
+    TrainingPresets,
     UIPreferences,
     ReturnInputsActions,
     SendOutputsActions,
@@ -243,6 +248,7 @@ class WizardWindow(
         self._capture_table_kind = None
         self._capture_row_keys = ()
         self._queue_row_ids = ()
+        self._queue_selected_row = None
         self._queue_json_cache = {}
         self._play_model_options_loaded = False
         self._queue_columns_autosized = False
@@ -463,6 +469,7 @@ class WizardWindow(
         self.play_transport_bar.hide()
         footer.addStretch(1)
         footer.addWidget(self.next_button)
+        footer.addWidget(self.train_button, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.footer_bar.addLayout(footer)
         content.addLayout(self.footer_bar)
         root.addWidget(right, 1)
@@ -1054,6 +1061,10 @@ class WizardWindow(
             "Custom — choose a training WAV from this computer", "custom"
         )
         signal_form.addRow("Training input", self.signal_mode)
+        self.signal_strategy = QComboBox()
+        self.signal_strategy.addItem("Full length", "full")
+        self.signal_strategy.addItem("Fixed anchor + rotating chunks", "chunks")
+        signal_form.addRow("Capture signal strategy", self.signal_strategy)
         # A selectable single-line path avoids clipped word-wrapped labels
         # in macOS QFormLayout rows.
         self.custom_label = QLineEdit("No custom file selected")
@@ -1065,6 +1076,21 @@ class WizardWindow(
         signal_form.addRow("Custom file", self.custom_label)
         self.custom_button = button("Choose custom training WAV…", self.import_inputs)
         signal_form.addRow(self.custom_button)
+        self.chunk_seconds = QDoubleSpinBox()
+        self.chunk_seconds.setDecimals(6)
+        self.chunk_seconds.setRange(1, 1e9)
+        self.chunk_seconds.setValue(10)
+        self.chunk_seconds.setSuffix(" s")
+        self.chunk_seconds.valueChanged.connect(self.save_preferences)
+        self.anchor_seconds = QDoubleSpinBox()
+        self.anchor_seconds.setDecimals(6)
+        self.anchor_seconds.setRange(1, 1e9)
+        self.anchor_seconds.setValue(10)
+        self.anchor_seconds.setSuffix(" s")
+        self.anchor_seconds.valueChanged.connect(self.save_preferences)
+        signal_form.addRow("Fixed anchor duration", self.anchor_seconds)
+        signal_form.addRow("Chunk duration", self.chunk_seconds)
+        self.signal_form = signal_form
         validation_label = label("validation.wav · bundled fixed reference", "muted")
         validation_label.setWordWrap(False)
         validation_label.setToolTip(
@@ -1074,11 +1100,12 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom input must be mono at 48 kHz and retain the standard initial/final validation segments. The bundled Faverooo stimulus includes these validation segments automatically. Training excludes the first 10 and final 9 seconds.",
+                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks uses the first 10 seconds of bundled inputs as the fixed lead, rotating chunks from the middle, and the original final ESR reference. For Custom input, choose the length of its initial anchor; chunks use only the remaining audio. Timing and ESR references are added automatically for Custom.",
                 "muted",
             )
         )
         self.signal_mode.currentIndexChanged.connect(self.save_preferences)
+        self.signal_strategy.currentIndexChanged.connect(self.save_preferences)
         layout.addWidget(self.signal_card)
         self.metadata_card, metadata_box = card(
             "Model metadata / defaults for static captures"
@@ -1201,14 +1228,18 @@ class WizardWindow(
         self.mode.currentIndexChanged.connect(self.save_preferences)
 
     def _capture(self, layout):
+        # Leave vertical room for the recordings table as the window grows.
+        layout.setSpacing(16)
         options = QHBoxLayout()
         self.capture_order = QComboBox()
         self.capture_order.addItem("Fewer control changes", "controls")
+        self.capture_order.addItem("Fewer knob moves (knobs ×10)", "knobs")
+        self.capture_order.addItem("Knobs low → high (reset from below)", "monotonic")
         self.capture_order.addItem("Alternate high / low gain and volume", "alternate")
         self.capture_order.setFixedWidth(225)
         self.capture_order.setFixedHeight(26)
         self.capture_order.setStyleSheet("QComboBox { min-height: 0; padding: 0 4px; }")
-        self.capture_order.setToolTip("Alternate uses normalized Gain/Drive and Volume/Master settings. It estimates levels, not valve temperature or wear.")
+        self.capture_order.setToolTip("Knob moves cost 10 switch flips. Low → high sweeps require resetting inner knobs from below. Alternate estimates gain / volume levels.")
         self.capture_order.currentIndexChanged.connect(self._capture_order_changed)
         self.capture_order.setAccessibleName("Capture order")
         options.addStretch(1)
@@ -1261,7 +1292,8 @@ class WizardWindow(
         row.addWidget(self.record_button)
         self.load_capture_button = button("Load WAV", self.load_static_wav)
         self.load_capture_button.setToolTip(
-            "Import the aligned mono return for the input selected in Plan."
+            "Import one or more aligned mono returns for the input selected in Plan. "
+            "Each file becomes a named static capture."
         )
         self.load_capture_button.hide()
         row.addWidget(self.load_capture_button)
@@ -1283,6 +1315,19 @@ class WizardWindow(
         capture_heading.addWidget(self.capture_status, 1)
         capture_heading.addWidget(self.capture_order, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(capture_heading)
+        self.capture_passes = QComboBox()
+        for title, count in (("Single pass", 1), ("2 passes", 2), ("4 passes", 4)):
+            self.capture_passes.addItem(title, count)
+        self.capture_passes.setFixedHeight(26)
+        self.capture_passes.setAccessibleName("Capture passes")
+        self.capture_passes.setToolTip("Record the same setting repeatedly, check and align each recording, then average the samples. Volume calibration keeps its dedicated procedure.")
+        self.capture_passes.currentIndexChanged.connect(self._capture_passes_changed)
+        capture_heading.insertWidget(capture_heading.count() - 1, self.capture_passes)
+        self.capture_repeat = QCheckBox("Tube drift/wear check")
+        self.capture_repeat.setFixedHeight(26)
+        self.capture_repeat.setToolTip("Drift check: repeat the first training setting at the end with exactly the same input. Kept for comparison and excluded from training.")
+        self.capture_repeat.toggled.connect(self._capture_repeat_changed)
+        capture_heading.insertWidget(capture_heading.count() - 1, self.capture_repeat)
         self.mark_mute_button = button(
             "Mark as mute", lambda: self.classify_selected_capture("mute")
         )
@@ -1302,7 +1347,7 @@ class WizardWindow(
         self.mark_capture_actions = (
             self.mark_mute_button, self.mark_avoid_button,
         )
-        self.capture_table = CaptureTable(0, 6)
+        self.capture_table = CaptureTable(0, 7)
         corner = self.capture_table.findChild(QAbstractButton)
         if corner:
             corner.setText("#")
@@ -1314,13 +1359,14 @@ class WizardWindow(
                 "Latency",
                 "Peak (dBFS)",
                 "Warnings",
+                "Passes",
             ]
         )
         header = self.capture_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(55)
-        for column, width in enumerate((70, 220, 85, 200, 110, 230)):
+        for column, width in enumerate((70, 220, 85, 200, 110, 230, 70)):
             self.capture_table.setColumnWidth(column, width)
         saved = self.settings.value("capture_columns")
         if saved is not None:
@@ -1569,9 +1615,17 @@ class WizardWindow(
         preset.addItem("FiLMA2 Neural (experimental)", "FiLMA2 Neural")
         preset.addItem("FiLMA2 Linear (experimental)", "FiLMA2 Linear")
         preset.setToolTip(
-            "Selecting a submodel architecture resets its advanced values and batch size. You can customize them afterwards. All architectures train Full and Lite."
+            "Selecting a submodel architecture resets its advanced values and batch size. You can customize them afterwards."
         )
         self.advanced_fields["hypernetwork_recipe"] = preset
+        flavor = QComboBox()
+        flavor.addItem("Packed — Full + Lite", "packed")
+        flavor.addItem("Only Full", "full")
+        flavor.addItem("Only Lite", "lite")
+        flavor.setToolTip("Train and export only the selected A2 width. Changing flavor starts an independent training job.")
+        self.advanced_fields["a2_flavor"] = flavor
+        advanced_form.insertRow(0, "Model size", flavor)
+        flavor.currentIndexChanged.connect(self.save_preferences)
         advanced_form.insertRow(0, "Submodel architecture", preset)
         preset.activated.connect(self.apply_training_preset)
         rate_preset = QComboBox()
@@ -1768,8 +1822,7 @@ class WizardWindow(
             if isinstance(field, (QSpinBox, QDoubleSpinBox)):
                 field.valueChanged.connect(self.save_training_numeric_preferences)
         rank.valueChanged.connect(lambda *_: self.refresh_hypernetwork_controls())
-        self.reset_advanced_button = button("Reset to default", self.reset_advanced_options)
-        advanced_form.addRow(self.reset_advanced_button)
+        self.build_training_presets(advanced_form)
         box.addWidget(self.advanced_panel)
         self.advanced_panel.hide()
         self.native_advanced_panel = QWidget()
@@ -1812,8 +1865,9 @@ class WizardWindow(
             self.gpu_setup_button = button("Add NVIDIA GPU support", self.configure_gpu)
             box.addWidget(self.gpu_setup_button)
             self.refresh_gpu_button()
-        self.train_button = button("Train · add to queue", self.start_training, True)
-        layout.addWidget(self.train_button)
+        self.train_button = button("Add to queue", self.start_training, True)
+        self.train_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.train_button.hide()
         self.epochs.valueChanged.connect(self.save_training_numeric_preferences)
         self.batch_size.valueChanged.connect(self.save_training_numeric_preferences)
         self.accelerator.currentIndexChanged.connect(self.save_preferences)
@@ -1829,7 +1883,7 @@ class WizardWindow(
         )
         self.queue_run_row = QHBoxLayout()
         layout.addLayout(self.queue_run_row)
-        self.queue_table = QTableWidget(0, 8)
+        self.queue_table = QTableWidget(0, 9)
         corner = self.queue_table.findChild(QAbstractButton)
         if corner:
             corner.setText("#")
@@ -1838,11 +1892,12 @@ class WizardWindow(
                 "Name",
                 "Project",
                 "Type",
+                "Device",
                 "Status",
                 "Epoch",
                 "ESR (Validation/Train)",
                 "Created",
-                "Device",
+                "Completed",
             ]
         )
         self.queue_table.setSelectionBehavior(
@@ -1860,10 +1915,13 @@ class WizardWindow(
             QHeaderView.ResizeMode.Interactive
         )
         self.queue_table.horizontalHeader().setStretchLastSection(False)
+        self.queue_table.horizontalHeader().setSectionsMovable(True)
         self.queue_table.setMinimumHeight(100)
         self.queue_table.setMaximumHeight(16777215)
-        for column, width in enumerate((140, 120, 85, 105, 75, 170, 105, 85)):
+        for column, width in enumerate((160, 120, 85, 85, 105, 75, 170, 140, 140)):
             self.queue_table.setColumnWidth(column, width)
+        self._expanded_static_jobs = set()
+        self.queue_table.itemDoubleClicked.connect(self.toggle_static_queue_batch)
         self.queue_table.itemSelectionChanged.connect(self.select_queue_job)
         self.queue_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.queue_table.customContextMenuRequested.connect(self.show_queue_context_menu)
@@ -2044,6 +2102,7 @@ class WizardWindow(
         self.refresh_hypernetwork_controls(kind)
         self.refresh_checkpoint_controls()
         self.refresh_rate_preview(kind)
+        self.refresh_training_presets(kind=kind)
 
     def refresh_loss_normalization_controls(self, parametric=None):
         from nam.models.losses import DUAL_FILE_ESR_MODES, RMS_LEVEL_LOSS_MODE
@@ -2296,6 +2355,7 @@ class WizardWindow(
             self.batch_size.setValue(batch_size)
         self.load_advanced_options(kind)
         self.workspace.save()
+        self.refresh_training_presets()
 
     def busy(self):
         return self.worker is not None or getattr(
@@ -2357,6 +2417,7 @@ class WizardWindow(
             step.setChecked(i == index)
         self.back_button.setEnabled(index > 0)
         self.next_button.setVisible(index < 3)
+        self.train_button.setVisible(index == 3)
         self.next_button.setText("Train →" if index == 2 else "Next →")
         self.update_enabled()
 
@@ -2548,6 +2609,13 @@ class WizardWindow(
             self.custom_label.setText(
                 "Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected"
             )
+            self.signal_strategy.setCurrentIndex(
+                max(0, self.signal_strategy.findData(prefs.get("signal_strategy", "full")))
+            )
+            self.anchor_seconds.setRange(1, 1e9)
+            self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
+            self.chunk_seconds.setRange(1, 1e9)
+            self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
             self.accelerator.setCurrentIndex(
                 max(0, self.accelerator.findData(prefs["device"]))
             )
@@ -2983,6 +3051,35 @@ class WizardWindow(
             self._sync_capture_audio_hold()
             self._sync_settings_audio()
 
+    def _refresh_chunk_duration_limit(self):
+        prefs = self.workspace.preferences
+        if prefs["capture_type"] != "parametric" or prefs["signal_strategy"] != "chunks":
+            return
+        from .chunk_signals import custom_anchor_limit, duration_limit
+        try:
+            if prefs["input_mode"] == "custom":
+                anchor_limit = custom_anchor_limit(self.workspace.directory, prefs)
+                maximum_anchor = math.floor(anchor_limit * 1e6 + 1e-8) / 1e6
+                with QSignalBlocker(self.anchor_seconds):
+                    self.anchor_seconds.setEnabled(True)
+                    self.anchor_seconds.setRange(1, maximum_anchor)
+                    self.anchor_seconds.setValue(min(prefs.get("anchor_seconds", 10), maximum_anchor))
+                prefs["anchor_seconds"] = self.anchor_seconds.value()
+            limit = duration_limit(self.workspace.directory, prefs)
+        except (ValueError, OSError, RuntimeError):
+            self.anchor_seconds.setEnabled(False)
+            self.chunk_seconds.setEnabled(False)
+            return
+        maximum = math.floor(limit * 1e6 + 1e-8) / 1e6
+        if maximum < 1:
+            self.chunk_seconds.setEnabled(False)
+            return
+        with QSignalBlocker(self.chunk_seconds):
+            self.chunk_seconds.setEnabled(True)
+            self.chunk_seconds.setRange(1, maximum)
+            self.chunk_seconds.setValue(min(prefs.get("chunk_seconds", 10), maximum))
+        prefs["chunk_seconds"] = self.chunk_seconds.value()
+
     def import_inputs(self):
         if not self.workspace or self.busy():
             return
@@ -3011,6 +3108,7 @@ class WizardWindow(
             self.workspace.preferences["custom_input"] = relative
             self.custom_label.setText(Path(path).name)
             self.workspace.save()
+            self.save_preferences()
         except Exception as error:
             self.notify_error(error)
 
@@ -3116,6 +3214,7 @@ class WizardWindow(
         )
         self.worker.finished.connect(self._audio_finished)
         self.verify_asio_timing.setEnabled(False)
+        self.capture_passes.setEnabled(False)
         self.worker.start()
         self.update_enabled()
 
@@ -3126,6 +3225,7 @@ class WizardWindow(
         self.worker = None
         self.cancel_token = None
         self.verify_asio_timing.setEnabled(True)
+        self.capture_passes.setEnabled(True)
         if self._pending_capture_metadata is not None:
             metadata = self._pending_capture_metadata
             self._pending_capture_metadata = None
@@ -3942,7 +4042,11 @@ class WizardWindow(
             lhs_method=self.lhs_method.currentData(),
             validation_method=self.validation_method.currentData(),
             input_mode=self.signal_mode.currentData(),
+            signal_strategy=self.signal_strategy.currentData(),
+            chunk_seconds=self.chunk_seconds.value(),
+            anchor_seconds=self.anchor_seconds.value(),
         )
+        self._refresh_chunk_duration_limit()
         static = prefs["capture_type"] == "static"
         self._refresh_engine_settings()
         self._diagram()
@@ -3956,9 +4060,11 @@ class WizardWindow(
         self.plan_card.setVisible(not static)
         self.rules_card.setVisible(not static)
         self.model_format.setText(
-            "Model format: A2 Full + Lite nested · one standard .nam per named capture"
+            ("Model format: A2 Full + Lite nested · one standard .nam per named capture"
+             if self.advanced_fields["a2_flavor"].currentData() == "packed" else f"Model format: A2 {self.advanced_fields['a2_flavor'].currentText()} · one standard .nam per named capture")
             if static
-            else "Model format: ParametricSlimmableContainer · Full + Lite in one .pnam file"
+            else ("Model format: ParametricSlimmableContainer · Full + Lite in one .pnam file"
+                  if self.advanced_fields["a2_flavor"].currentData() == "packed" else f"Model format: {self.advanced_fields['a2_flavor'].currentText()} in one .pnam file")
         )
         self.mode.setEnabled(not static)
         for widget in (
@@ -4000,7 +4106,14 @@ class WizardWindow(
         if refresh_capture_recommendation:
             self.refresh_recommendation()
         self.refresh_rate_preview()
-        self.custom_button.setEnabled(prefs["input_mode"] == "custom")
+        self.refresh_training_presets(kind=next_type)
+        custom = prefs["input_mode"] == "custom"
+        self.custom_button.setEnabled(custom)
+        self.signal_form.setRowVisible(self.custom_label, custom)
+        self.signal_form.setRowVisible(self.custom_button, custom)
+        self.signal_form.setRowVisible(self.signal_strategy, not static)
+        self.signal_form.setRowVisible(self.anchor_seconds, custom and not static and prefs["signal_strategy"] == "chunks")
+        self.signal_form.setRowVisible(self.chunk_seconds, not static and prefs["signal_strategy"] == "chunks")
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
     def apply_plan(self):
@@ -4098,6 +4211,17 @@ class WizardWindow(
                 self.refresh_captures()
             except Exception as error:
                 self.notify_error(error)
+
+    def _capture_repeat_changed(self, checked):
+        if self.workspace and not self._loading:
+            self.workspace.preferences["repeat_capture_reference"] = checked
+            self.workspace.save()
+            self.apply_plan()
+
+    def _capture_passes_changed(self):
+        if self.workspace and not self._loading and not self.busy():
+            self.workspace.preferences["capture_passes"] = self.capture_passes.currentData()
+            self.workspace.save()
 
     def _capture_order_changed(self):
         if self.workspace and not self._loading and not self.busy():
@@ -4243,6 +4367,15 @@ class WizardWindow(
         blocker = QSignalBlocker(self.capture_order)
         self.capture_order.setCurrentIndex(max(0, self.capture_order.findData(self.workspace.preferences.get("capture_order", "controls"))))
         blocker.unblock()
+        with QSignalBlocker(self.capture_repeat):
+            self.capture_repeat.setChecked(self.workspace.preferences.get("repeat_capture_reference", False))
+        with QSignalBlocker(self.capture_passes):
+            self.capture_passes.setCurrentIndex(max(0, self.capture_passes.findData(
+                self.workspace.preferences.get("capture_passes", 1)
+            )))
+        self.capture_passes.setEnabled(not self.busy())
+        self.capture_repeat.setVisible(project.capture_type == "parametric")
+        self.capture_repeat.setEnabled(not self.busy())
         self.capture_order.setEnabled(self.worker is None and project.capture_type == "parametric")
         self.volume_check_button.setVisible(
             project.output_gain_state.get("screen_decision") == "warning"
@@ -4257,7 +4390,7 @@ class WizardWindow(
             self.record_button.setText("Record")
         if self.worker is None:
             self.capture_status.setText(
-                "Select a named capture below. Record it here or load the aligned return for the input selected in Plan."
+                "Select a named capture to record, or load one or more aligned WAV returns for the input selected in Plan."
                 if static
                 else "Select a capture below. Set the real controls to match the diagram."
             )
@@ -4276,7 +4409,7 @@ class WizardWindow(
                 next((e for e in group if e.status != "captured"), group[0])
                 for group in groups
             ]
-            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings"]
+            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings", "Passes"]
         else:
             planned_entries = tuple(project.entries)
             from nam.capture.input_routes import display_take_groups, input_selector
@@ -4294,6 +4427,7 @@ class WizardWindow(
                 "Latency",
                 "Peak (dBFS)",
                 "Tags/Warnings",
+                "Passes",
             ]
         self._capture_entries = entries
         # Legacy captures can store params with Linear Volume (or a fixed
@@ -4320,7 +4454,7 @@ class WizardWindow(
         )
         self.capture_table.setHorizontalHeaderLabels(headers)
         if changed_kind:
-            sizes = (160, 85, 260, 120, 290) if static else (70, 220, 85, 200, 110, 230)
+            sizes = (160, 85, 260, 120, 290, 70) if static else (70, 220, 85, 200, 110, 230, 70)
             for column, width in enumerate(sizes):
                 header.resizeSection(column, width)
             saved = self.settings.value("capture_columns/" + kind)
@@ -4374,7 +4508,7 @@ class WizardWindow(
                     )
                 )
                 columns = [
-                    "Volume" if entry.split == "gain" else entry.split.title(),
+                    "Drift check" if entry.user_metadata.get("drift_reference") else "Volume" if entry.split == "gain" else entry.split.title(),
                     params,
                     entry.status.title(),
                     *(metrics := self._capture_metrics(entry)),
@@ -4402,6 +4536,12 @@ class WizardWindow(
                 if static
                 else metrics[2] not in ("—", "")
             )
+            pass_rows = group if static else take
+            counts = sorted({
+                e.capture_passes or 1 for e in pass_rows
+                if e.status == "captured" and not e.synthetic_mute and not e.validation_from_tail
+            })
+            columns.append(" / ".join(map(str, counts)) if counts else "—")
             for col, text in enumerate(columns):
                 item = self.capture_table.item(row, col)
                 if item is None:
@@ -4442,7 +4582,7 @@ class WizardWindow(
             f"{sum(e.synthetic_mute for e in project.entries)} Mute captures / "
             f"{len(project.avoided_settings)} Unstable settings (still listed). "
             + ("Alternating high / low gain and volume." if self.capture_order.currentData() == "alternate"
-             else "Ordered to change fewer controls and turn knobs less.")
+             else self.capture_order.currentText() + ".")
         )
         if entries:
             row = next(
@@ -4594,26 +4734,75 @@ class WizardWindow(
     def load_static_wav(self):
         if self.busy() or not self.workspace or self.workspace.project.capture_type != "static":
             return
-        row = self.capture_table.currentRow()
-        if not 0 <= row < len(self._capture_entries):
-            return
-        entry = self._capture_entries[row]
-        path, _ = self.choose_open_file(
-            "Choose the aligned return for the input selected in Plan",
+        paths, _ = self.choose_open_files(
+            "Choose aligned returns for the input selected in Plan",
             "WAV audio (*.wav)",
         )
-        if not path:
+        if not paths:
             return
-        try:
-            session = self._get_session()
-            session.import_static_return(entry.capture_id, path)
-            self._recorded_capture_path = entry.y_path
-            self.workspace.project = session.project
-            self.refresh_captures()
-            self.capture_progress.setValue(100)
-            self.capture_status.setText("Imported WAV. The last nine seconds are reserved for validation.")
-        except Exception as error:
-            self.notify_error(error)
+        workspace = self.workspace
+        row = self.capture_table.currentRow()
+        selected = self._capture_entries[row] if 0 <= row < len(self._capture_entries) else None
+        # Reuse an empty selected mono capture (including the initial Capture 1),
+        # but never overwrite an existing take or rename a multi-input group.
+        reusable = None
+        if selected is not None and not selected.take_group:
+            group = [e for e in workspace.project.entries if e.capture_id == selected.capture_id]
+            if group and all(e.status == "pending" and not (workspace.directory / e.y_path).exists()
+                             for e in group):
+                reusable = selected.capture_id
+
+        imported = []
+        errors = []
+        self.capture_progress.setValue(0)
+        for index, path in enumerate(paths):
+            identifier = reusable
+            created = False
+            try:
+                # The workspace requires unique case-insensitive names. Preserve
+                # the exact filename stem except when a name is already in use.
+                used = {c["name"].casefold() for c in workspace.preferences["static_captures"]
+                        if c["id"] != identifier}
+                stem = Path(path).stem.strip() or "Capture"
+                name, suffix = stem, 2
+                while name.casefold() in used:
+                    name = f"{stem} ({suffix})"
+                    suffix += 1
+                if identifier is None:
+                    identifier = workspace.add_static_capture(name)["id"]
+                    created = True
+                session = self._get_session()
+                session.import_static_return(identifier, path)
+                workspace.project = session.project
+                if not created:
+                    workspace.rename_static_capture(identifier, name)
+                    reusable = None
+                imported.append(identifier)
+                self._recorded_capture_path = next(
+                    e.y_path for e in workspace.project.entries
+                    if e.capture_id == identifier and e.split == "train"
+                )
+            except Exception as error:
+                # A rejected WAV must not leave a new empty capture in the plan.
+                # Preserve other successfully imported takes and continue the batch.
+                errors.append(f"{Path(path).name}: {error}")
+                self.session = None
+                if created:
+                    try:
+                        workspace.remove_static_capture(identifier, delete_wavs=True)
+                    except Exception as cleanup_error:
+                        errors.append(f"{Path(path).name}: {cleanup_error}")
+            self.capture_progress.setValue(int(100 * (index + 1) / len(paths)))
+        self.refresh_captures()
+        if imported:
+            self.select_static_id(imported[-1])
+            self.capture_status.setText(
+                f"Imported {len(imported)} WAV(s). The last nine seconds of each are reserved for validation."
+            )
+        else:
+            self.capture_progress.setValue(0)
+        if errors:
+            self.notify_error("\n".join(errors))
 
     def record(self):
         if not self.workspace or self.busy() or not self.rig_ready.isChecked():
@@ -4704,6 +4893,7 @@ class WizardWindow(
             self.capture_progress.setValue(0)
             self._recorded_control_values = dict(entry.params)
             self._recorded_capture_path = entry.y_path
+            selected_passes = self.capture_passes.currentData()
 
             def capture_signals(progress, cancel):
                 if static:
@@ -4719,13 +4909,15 @@ class WizardWindow(
                 results = []
                 for split in dict.fromkeys(e.split for e in captures):
                     batch = [e for e in captures if e.split == split]
-                    self.capture_stage.emit(f"Recording {split} · {len(batch)} input(s) simultaneously")
+                    passes = 1 if split == "gain" else selected_passes
+                    self.capture_stage.emit(f"Recording {split} · {len(batch)} input(s) simultaneously · {passes} pass(es)")
                     if progress:
                         progress(0.0)
+                    options = {"passes": passes} if passes != 1 else {}
                     if len(batch) > 1:
-                        results.extend(session.capture_entries(batch, progress=progress, cancel=cancel))
+                        results.extend(session.capture_entries(batch, progress=progress, cancel=cancel, **options))
                     else:
-                        results.append(session.capture_entry(batch[0], progress=progress, cancel=cancel))
+                        results.append(session.capture_entry(batch[0], progress=progress, cancel=cancel, **options))
                     if progress:
                         progress(1.0)
                 return results if static or len(results) > 1 else results[0]
@@ -4892,7 +5084,7 @@ class WizardWindow(
             self.job / "export-request.json",
             {"id": str(time.time_ns()), "path": filename},
         )
-        if self.selected_job_id == self.queue_controller.active_id:
+        if self.queue_controller.is_local_active(self.selected_job_id):
             self.export_status.setText(
                 "Export requested; waiting for the next training batch boundary."
             )
@@ -4938,6 +5130,12 @@ class WizardWindow(
             else {}
         )
         total_epochs = spec.get("preferences", {}).get("epochs")
+        member = self._selected_static_member()
+        member_active = True
+        if member is not None:
+            entry = self.queue_controller.store.get(self.selected_job_id)
+            if entry and member < len(spec.get("static_captures") or []):
+                progress, _, member_active = self._static_member_progress(entry, spec, progress, member)
         if not progress:
             self._elapsed_clock.update(None, 0, False)
             self.queue_seconds_timer.stop()
@@ -4956,14 +5154,15 @@ class WizardWindow(
             self.train_progress.setValue(0)
             self.update_enabled()
             return
-        self.esr_chart.set_history(progress.get("esr_history", []), total_epochs)
+        from .a2_flavors import flavor_for
+        self.esr_chart.set_history(progress.get("esr_history", []), total_epochs, flavor_for(spec))
         status = progress.get("status", "starting")
         selected = (
             self.queue_controller.store.get(self.selected_job_id)
             if self.selected_job_id
             else None
         )
-        queue_state = selected["state"] if selected else status
+        queue_state = selected["state"] if selected and member is None else status
         if queue_state in (
             "queued",
             "paused",
@@ -4984,7 +5183,7 @@ class WizardWindow(
                 message = f"{queue_state.title()} at the next batch boundary. The last complete epoch is kept."
         if status == "failed" and progress.get("resume_available"):
             message += f"\nA checkpoint is available. Resume restarts epoch {progress.get('restart_epoch', 1)}."
-        active = self.queue_controller.is_active(self.selected_job_id)
+        active = member_active and self.queue_controller.is_active(self.selected_job_id)
         if not active and status in (
             "running",
             "scoring",
@@ -5010,30 +5209,43 @@ class WizardWindow(
         running = (
             active and status in ("starting", "running", "scoring", "pausing", "stopping")
         )
-        self._elapsed_clock.update(str(self.job), progress.get("elapsed", 0), running,
-                                   sample_time=progress.get("elapsed_sample_time"))
-        self._queue_eta = progress.get("eta")
-        self._queue_eta_started = time.monotonic()
-        self._tick_queue_seconds()
+        if member is None or member_active:
+            self._elapsed_clock.update(str(self.job), progress.get("elapsed", 0), running,
+                                       sample_time=progress.get("elapsed_sample_time"))
+            self._queue_eta = progress.get("eta")
+            self._queue_eta_started = time.monotonic()
+            self._tick_queue_seconds()
+        else:
+            self._elapsed_clock.update(None, 0, False)
+            self.queue_seconds_timer.stop()
+            self.metrics["elapsed"].setText("—")
+            self.metrics["eta"].setText("—")
+        epoch_fraction = (max(0, epoch - 1) + progress.get("batch_fraction", 0)) / max(epochs, 1)
         fraction = (
-            progress.get("member", 0)
-            + (max(0, epoch - 1) + progress.get("batch_fraction", 0)) / max(epochs, 1)
-        ) / max(1, progress.get("members", 1))
+            epoch_fraction if member is not None else
+            (progress.get("member", 0) + epoch_fraction) / max(1, progress.get("members", 1))
+        )
         self.train_progress.setValue(
             1000
             if status in ("completed", "needs_captures")
             else int(min(1, fraction) * 1000)
         )
         logfile = self.job / "worker.log"
+        captures = spec.get("static_captures") or []
+        legacy_name = captures[member].get("name") if member is not None and member < len(captures) else None
         if logfile.exists():
             from .training_log import TrainingLog
 
             if (
                 getattr(self, "_log_reader", None) is None
                 or self._log_reader.path != logfile
+                or self._log_reader.member != member
+                or self._log_reader.legacy_name != legacy_name
             ):
-                self._log_reader = TrainingLog(logfile)
+                self._log_reader = TrainingLog(logfile, member=member, legacy_name=legacy_name)
             content = self._log_reader.read()
+            if member is not None and not content.strip():
+                content = "No individual log recorded for this training yet."
             if content != self._log_content:
                 scrollbar = self.details.verticalScrollBar()
                 position = scrollbar.value()

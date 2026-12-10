@@ -22,12 +22,15 @@ class FiLMA2(SlimmableA2):
     pad_start_default = True
 
     def __init__(self, *, param_specs, conditioning="neural", head_scale=0.01,
-                 size="full", sample_rate=None):
+                 size="full", sample_rate=None, sizes=("lite", "full")):
+        self._available_sizes = tuple(sizes)
+        if self.sizes not in (("lite", "full"), ("lite",), ("full",)):
+            raise ValueError("Choose lite, full, or both A2 sizes")
         super().__init__(param_specs=param_specs, sample_rate=sample_rate)
         if conditioning not in ("neural", "linear"):
             raise ValueError(f"Unknown FiLMA2 conditioning: {conditioning!r}")
         self._conditioning = conditioning
-        self.set_size(size)
+        self.set_size(size if size in self.sizes else self.sizes[-1])
         self._template = self._make_core(8, head_scale)
         # The Lite template supplies structure only. Every parameter is replaced by
         # a differentiable view of Full for functional_call.
@@ -78,6 +81,19 @@ class FiLMA2(SlimmableA2):
 
     @classmethod
     def parse_config(cls, config):
+        if "film" in config:
+            config = deepcopy(config)
+            channels = config["layers"][0]["channels"]
+            if channels not in (3, 8):
+                raise ValueError("FiLMA2 requires 3 or 8 channels")
+            size = "lite" if channels == 3 else "full"
+            options = dict(param_specs=tuple(ParamSpec.from_dict(p) for p in config["params"]),
+                           conditioning=config["film"]["conditioning"], size=size, sizes=(size,),
+                           head_scale=config["head_scale"], sample_rate=config.get("sample_rate"))
+            expected = cls(**options)._branch_config(size)
+            if {k: v for k, v in expected.items() if k != "sample_rate"} != {k: v for k, v in config.items() if k != "sample_rate"}:
+                raise ValueError("Invalid standalone FiLMA2 topology")
+            return options
         config = super().parse_config(config)
         config["param_specs"] = tuple(ParamSpec.from_dict(p) for p in config.pop("params"))
         submodels = config.pop("submodels", None)
@@ -195,7 +211,7 @@ class FiLMA2(SlimmableA2):
         encoded = self._encode_params(params)
         if encoded.ndim == 2 and x.shape[0] != encoded.shape[0]:
             raise ValueError("FiLMA2 requires one setting per audio row")
-        if self._uniform_batch_params:
+        if self._uniform_batch_params and len(self.sizes) == 2:
             if encoded.ndim == 2:
                 self._check_uniform_batch_params(encoded)
                 encoded = encoded[0]
@@ -250,6 +266,7 @@ class FiLMA2(SlimmableA2):
 
     def _export_inner_config(self):
         return {
+            **({"sizes": list(self.sizes)} if len(self.sizes) == 1 else {}),
             "size": self.size,
             "head_scale": self._template._head_scale,
             "conditioning": self._conditioning,
@@ -274,6 +291,8 @@ class FiLMA2(SlimmableA2):
     def import_weights(self, weights, i=0):
         weights = torch.as_tensor(weights, device=self.nominal_params.device,
                                   dtype=self.nominal_params.dtype)
+        if len(self.sizes) == 1:
+            return self._import_single_size(weights, i)
         lite, full = self._export_submodels()
         count = lite["weight_count"] + full["weight_count"]
         if weights.ndim != 1 or i < 0 or len(weights) - i != count:
@@ -295,6 +314,39 @@ class FiLMA2(SlimmableA2):
         if not torch.equal(values[:start], expected) or torch.count_nonzero(values[end:]):
             raise ValueError("FiLMA2 serialized shared weights are inconsistent")
         return i + count
+
+    def _import_single_size(self, weights, offset):
+        size = self.sizes[0]
+        count = self._export_submodels()[0]["weight_count"]
+        if weights.ndim != 1 or offset < 0 or len(weights) - offset != count or not torch.isfinite(weights).all():
+            raise ValueError("Invalid single-size FiLMA2 weights")
+        values = weights[offset:]
+        cursor = 0
+        for value in self._full_parameters().values():
+            target = self._lite_prefix(value) if size == "lite" else value
+            length = target.numel()
+            value.zero_()
+            target.copy_(values[cursor:cursor + length].reshape(target.shape))
+            cursor += length
+        self._template._head_scale = float(values[cursor])
+        self._lite[0]._head_scale = self._template._head_scale
+        cursor += 1
+        for parameter in list(self._conditioner.parameters())[:-2]:
+            length = parameter.numel()
+            parameter.copy_(values[cursor:cursor + length].reshape(parameter.shape))
+            cursor += length
+        channels = _CHANNELS[size]
+        readout = self._conditioner[-1]
+        for parameter in (readout.weight, readout.bias):
+            view = parameter.reshape(len(_KERNELS), 8, 2, *parameter.shape[1:])
+            view.zero_()
+            target = view[:, :channels]
+            length = target.numel()
+            target.copy_(values[cursor:cursor + length].reshape(target.shape))
+            cursor += length
+        if torch.count_nonzero(values[cursor:]):
+            raise ValueError("FiLMA2 reserved anchor must be zero")
+        return offset + count
 
     @torch.no_grad()
     def bake_size(self, size, params, *, output_scale=None):

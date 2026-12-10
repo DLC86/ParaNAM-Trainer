@@ -167,6 +167,7 @@ class Audio:
         self.local = threading.local()
         self.batch = []
         self.spectral = []
+        self.active_sides = (0, 1)
 
     def batch_kernels(self, count):
         """One Lite/Full kernel pair per batch window, so a backward reuses
@@ -212,6 +213,9 @@ class Audio:
             cache[size] = [Kernel(c, size, scale) for c, scale in zip((3, 8), self.model.scales)]
         result = []
         for i, (k, w) in enumerate(zip(cache[size], weights)):
+            if i not in self.active_sides:
+                result.append(None)
+                continue
             prediction = k.forward(w, x)
             if train is None:
                 result.append(prediction)
@@ -221,10 +225,43 @@ class Audio:
                 continue
             diff = prediction - target
             result.append(k.backward(diff * (2*mse_multiplier/size)) if train else float(np.sum(diff**2, dtype=np.float64)))
+        if len(self.active_sides) == 1:
+            selected = self.active_sides[0]
+            other = 1 - selected
+            result[other] = (np.zeros_like(weights[other]) if train or output_gradient is not None else result[selected])
         return result
 
 
-def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True):
+def active_adam_views(params, inactive_spans):
+    """Exclude structurally disconnected static weights from Adam and decay."""
+    if len(inactive_spans) != len(params):
+        raise ValueError("Invalid inactive Adam layout")
+    views = []
+    for i, (p, spans) in enumerate(zip(params, inactive_spans)):
+        if p.ndim != 1:
+            raise ValueError("Inactive Adam layout requires flat static vectors")
+        offset = 0
+        for start, end in spans:
+            if not offset <= start < end <= p.size:
+                raise ValueError("Invalid inactive Adam span")
+            if offset < start:
+                views.append((i, slice(offset, start)))
+            offset = end
+        if offset < p.size:
+            views.append((i, slice(offset, p.size)))
+    return views
+
+
+def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None):
+    if active_views is not None:
+        # Basic slices are views, so optimizer writes update the checkpoint
+        # vectors directly. Excluded parameters receive neither Adam nor decay.
+        params, gradients, moments, rates = (
+            [params[i][s] for i, s in active_views],
+            [gradients[i][s] for i, s in active_views],
+            [(moments[i][0][s], moments[i][1][s]) for i, s in active_views],
+            [rates[i] for i, _ in active_views],
+        )
     if validate and not all(np.isfinite(g).all() for g in gradients):
         raise ValueError("Nonfinite native training gradient")
     if clip is not None:
@@ -251,7 +288,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
     # Lite and Full of each window are separate tasks, Full (about 4x the
     # work) first, so workers finish together when the batch is not a
     # multiple of the worker count.
-    tasks = [(i, side) for side in (1, 0) for i in range(count)]
+    tasks = [(i, side) for side in (1, 0) if side in audio.active_sides for i in range(count)]
 
     def predict(task):
         i, side = task
@@ -262,7 +299,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         for (i, side), output in zip(tasks, pool.map(predict, tasks)):
             predictions[i, side] = output
     gradients = np.empty_like(predictions)
-    for i in range(2):
+    for i in audio.active_sides:
         pred = predictions[:, i].copy()
         with timer("loss waveform"):
             gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
@@ -280,7 +317,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         for (i, side), result in zip(tasks, pool.map(backward, tasks)):
             by_side[side][i] = result
     # Summed in window order, as before, so the totals are unchanged.
-    return [np.sum(side, axis=0) for side in by_side]
+    return [np.sum(by_side[i], axis=0) if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
 
 
 def effective_native_options(options, batch, deterministic):
@@ -306,6 +343,8 @@ def run(job):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
+        from .training_log import member_marker
+        print(member_marker(-1), end="", flush=True)
         print("Fast CPU (Mike Oliphant): preparing training data", flush=True)
         with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
             reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
@@ -410,6 +449,9 @@ def _run(job, spec, project, reporter):
     synthetic_indices = set(learning.get("synthetic_mute_train_indices", []))
     excluded_validation = set(learning.get("synthetic_mute_validation_indices", []))
     reduction = .5 if loss_config.get("training_recipe") == "legacy" else 1.
+    flavor = options.get("a2_flavor", "packed")
+    if flavor != "packed":
+        reduction = 1.
     members = spec.get("static_captures") or [None]
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
@@ -420,11 +462,24 @@ def _run(job, spec, project, reporter):
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
                    train_batches=None, batch_fraction=0)
     for member, capture in enumerate(members):
+        saved = read(job / f"resume-{member}.json", {})
+        target_epochs = read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
+        if member in completed and int(saved.get("completed_epoch") or 0) >= target_epochs:
+            continue
+        if member in completed:
+            completed.remove(member)
+            progress_write(completed_members=list(completed))
+        if capture:
+            from .training_log import member_marker
+            print(member_marker(member), end="", flush=True)
         label = f"A2 Full + Lite: {capture['name']}" if capture else template["model"]["architecture"]
         progress_write(member=member, message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
-        model = Model(template)
+        member_template = read(job / f"member-{member}" / "native-template.json", template)
+        model = Model(member_template)
         audio = Audio(model, frames)
+        if flavor != "packed":
+            audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
         params = model.payload["config"].get("params", [])
         splits = {}
@@ -451,6 +506,7 @@ def _run(job, spec, project, reporter):
                     progress_write(message=message)
                     print("\r" + message, end="\n" if index == len(rows) else "", flush=True)
                     last_report = now
+        checkpoint = job / f"resume-{member}.ckpt"
         normalization = 1.0
         if capture:
             target = splits["train"][0][1]
@@ -458,6 +514,13 @@ def _run(job, spec, project, reporter):
             if rms == 0:
                 raise ValueError("The static training capture is silent")
             normalization = 10**(-18/20) / rms
+            if checkpoint.exists():
+                with np.load(checkpoint, allow_pickle=False) as saved_state:
+                    if "normalization" in saved_state:
+                        saved_scale = float(saved_state["normalization"])
+                        if not np.isclose(normalization, saved_scale, rtol=2e-6, atol=0.):
+                            raise ValueError("Saved static output normalization differs from capture")
+                        normalization = saved_scale
             for split, rows in splits.items():
                 splits[split] = [(x, y*normalization, p) for x, y, p in rows]
         train = splits["train"]
@@ -484,11 +547,17 @@ def _run(job, spec, project, reporter):
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
-        checkpoint = job / f"resume-{member}.ckpt"
+        inactive_count = member_template.get("inactive_adam_count", 0)
+        active_views = None
+        inactive_steps = None
+        if inactive_count:
+            active_views = active_adam_views(model.params, member_template["inactive_adam_spans"])
+            inactive_steps = np.full(inactive_count, -1, dtype=np.int64)
         epoch = step = schedule_step = 0
         best = float("inf")
         lite_best = float("inf")
         frontier = {"full": [], "lite": []}
+        history = list(progress.get("esr_history", [])) if progress.get("esr_history_member") == member else []
         if checkpoint.exists():
             with np.load(checkpoint, allow_pickle=False) as state:
                 epoch, step, best = int(state["epoch"]), int(state["step"]), float(state["best"])
@@ -498,8 +567,30 @@ def _run(job, spec, project, reporter):
                     if "frontier" not in state:
                         raise ValueError("Missing native checkpoint selection state")
                     frontier = json.loads(str(state["frontier"]))
+                if "history" in state:
+                    history = json.loads(str(state["history"]))
+                if inactive_steps is not None:
+                    # Legacy native jobs already updated the residual projection.
+                    # Keep those moments and their historical clocks as-is.
+                    saved_steps = np.asarray(state.get(
+                        "inactive_adam_steps", np.full(inactive_count, step if step else -1, dtype=np.int64)))
+                    if (saved_steps.shape != (inactive_count,)
+                            or not np.issubdtype(saved_steps.dtype, np.integer)
+                            or np.any(saved_steps < -1) or np.any(saved_steps > step)):
+                        raise ValueError("Invalid inactive Adam clocks")
+                    inactive_steps = saved_steps.copy()
+                elif "inactive_adam_steps" in state:
+                    raise ValueError("Checkpoint is missing its inactive Adam layout")
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
+        if spec.get("static_captures") is not None:
+            # Publish the restored member's history before its first epoch.
+            # Otherwise the queue can briefly show the preceding member's ESR.
+            train_scores = [r["train_full"] for r in history if r.get("train_full") is not None]
+            progress_write(member=member, epoch=epoch, completed_epoch=epoch,
+                           esr_history=history, esr_history_member=member,
+                           best_esr=best if np.isfinite(best) else None,
+                           best_train_esr=min(train_scores, default=None), best_validation=None)
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
         def epoch_limit():
             return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
@@ -597,7 +688,8 @@ def _run(job, spec, project, reporter):
                     step += 1
                     schedule_step += 1
                     with timer("adam"):
-                        optimize(model.params, gradients, moments, step, rates, optimizer, clip, validate=not modern)
+                        optimize(model.params, gradients, moments, step, rates, optimizer, clip,
+                                 validate=not modern, active_views=active_views)
                     report_batch(done, batch_started)
                 metrics = {}
                 validation_started = time.monotonic()
@@ -707,10 +799,14 @@ def _run(job, spec, project, reporter):
                         save(candidates / f"epoch-{epoch:06d}.json", payload)
                     else:
                         save(best_path, payload)
-                state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best)
+                history = [r for r in history if r["epoch"] < epoch] + [record]
+                state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best,
+                             history=json.dumps(history), normalization=normalization)
                 if modern:
                     state["frontier"] = json.dumps(frontier)
                     state["schedule_step"] = schedule_step
+                if inactive_steps is not None:
+                    state["inactive_adam_steps"] = inactive_steps
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
                 atomic(checkpoint, lambda stream: np.savez(stream, **state))
@@ -720,11 +816,14 @@ def _run(job, spec, project, reporter):
                     for path in candidates.glob("epoch-*.json"):
                         if path.name not in retained:
                             path.unlink(missing_ok=True)
-                save(job / f"resume-{member}.json", dict(completed_epoch=epoch, best_esr=best))
+                resume_info = dict(completed_epoch=epoch, restart_epoch=epoch+1,
+                    global_step=schedule_step, adam_step=step, best_esr=best)
+                if spec.get("static_captures") is not None:
+                    resume_info.update(esr_history=list(history),
+                                       best_train_esr=min(r["train_full"] for r in history))
+                save(job / f"resume-{member}.json", resume_info)
                 timer.add("checkpoint", time.perf_counter()-checkpoint_started)
                 timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
-                history = progress.get("esr_history", []) if progress.get("esr_history_member") == member else []
-                history = [r for r in history if r["epoch"] < epoch] + [record]
                 progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
                                best_esr=best, best_train_esr=min(r["train_full"] for r in history),
                                esr_history=history, esr_history_member=member, resume_available=True,
@@ -734,6 +833,13 @@ def _run(job, spec, project, reporter):
                                         timing.iterations_per_second)
                       + f" | Full={full:.6g} | Lite={lite:.6g} | Train ESR Full={tf:.6g} | Lite={tl:.6g}"
                       + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
+                if read(job / "command.json", {}).get("action") == "switch_device":
+                    if epoch < epoch_limit():
+                        # Unlike a normal Pause, device migration waits for the
+                        # complete epoch, including validation and atomic saves.
+                        progress_write(status="paused", eta=None, batch_fraction=1,
+                                       message="Device switch: complete native epoch checkpoint saved")
+                        return
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)
@@ -750,5 +856,13 @@ def _run(job, spec, project, reporter):
         save(target, finalize_native_export(model_file, read(job / "spec.json", spec), member))
         if member not in completed:
             completed.append(member)
-        progress_write(completed_members=completed, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])
-    progress_write(status="completed", eta=0, message="Fast CPU training completed")
+        results = dict(progress.get("member_results", {}))
+        results[str(member)] = dict(completed_at=time.time(), completed_epoch=progress.get("completed_epoch"),
+                                    best_esr=progress.get("best_esr"), best_train_esr=progress.get("best_train_esr"),
+                                    esr_history=list(history))
+        progress_write(completed_members=completed, member_results=results, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])
+        if member + 1 < len(members) and read(job / "command.json", {}).get("action") == "switch_device":
+            progress_write(status="paused", member=member + 1, eta=None,
+                           message="Device switch: native batch member completed")
+            return
+    progress_write(status="completed", completed_at=time.time(), eta=0, message="Fast CPU training completed")

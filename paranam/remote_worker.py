@@ -1,5 +1,6 @@
 """Entrypoint for the private Kaggle notebook and the interactive Colab notebook."""
 import json
+import os
 from pathlib import Path
 import sys
 from threading import Event, Thread
@@ -25,6 +26,8 @@ def main(job):
     spec["learning"]["trainer"]["accelerator"] = "gpu"
     spec["fingerprint"] = Workspace(project).fingerprint()
     _write(spec_path, spec)
+    from .device_transfer import rebase_incoming_state
+    rebase_incoming_state(job, spec)
     progress_path = job / "progress.json"
     stop = Event()
 
@@ -56,6 +59,13 @@ def main(job):
         return
     if progress["status"] != "completed":
         raise RuntimeError(progress.get("message", "The remote training did not complete"))
+    if os.environ.get("PARANAM_KAGGLE_PORTABLE_CHECKPOINT") == "1":
+        from .device_transfer import write_local_checkpoint
+        from .remote_training import KAGGLE_CHECKPOINT
+        try:
+            write_local_checkpoint(job, spec, job / KAGGLE_CHECKPOINT)
+        except (OSError, ValueError, RuntimeError) as error:
+            print("Portable checkpoint unavailable: " + type(error).__name__, flush=True)
     files = progress.get("exports") or [progress["export"]]
     with zipfile.ZipFile(job / RESULT, "w", zipfile.ZIP_DEFLATED) as archive:
         names = []

@@ -1,0 +1,336 @@
+name: ParaNAM 0.9.3 draft release
+on:
+  push:
+    branches: [feature/0.9.3-training-capture]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paranam-v093-draft-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  prepare-draft:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create or locate only the 0.9.3 draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/feature/0.9.3-training-capture ]]
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
+          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.3
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > releases.json
+          jq '[.[][] | select(.tag_name == "v0.9.3" or .name == "ParaNAM Trainer 0.9.3")]' releases.json > candidates.json
+          count=$(jq length candidates.json)
+          if [ "$count" = 0 ]; then
+            jq -n --arg sha "$GITHUB_SHA" --rawfile notes docs/release-0.9.3.md \
+              '{tag_name:"v0.9.3",name:"ParaNAM Trainer 0.9.3",target_commitish:$sha,draft:true,prerelease:false,body:$notes}' \
+              | gh api --method POST "repos/$GH_REPO/releases" --input - > draft.json
+          elif [ "$count" = 1 ]; then
+            jq '.[0]' candidates.json > draft.json
+          else
+            echo "Multiple 0.9.3 release candidates"; exit 1
+          fi
+          jq -e '.draft == true and .name == "ParaNAM Trainer 0.9.3" and (.tag_name == "v0.9.3" or (.tag_name | startswith("untagged-")))' draft.json
+          id=$(jq -er .id draft.json)
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          jq '{id,name,tag_name,draft,target_commitish,html_url}' draft.json
+  targets:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      reuse_previous: ${{ steps.select.outputs.reuse_previous }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check release version
+        run: |
+          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.3
+          grep -Fx 'version = "0.9.3"' pyproject.toml
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          targets = json.load(open('packaging/targets.json'))
+          reuse = False
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('matrix=' + json.dumps(targets) + '\n')
+              output.write('reuse_previous=' + str(reuse).lower() + '\n')
+          PY
+  build:
+    needs: targets
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    # windows-latest now selects VS 2026/MSVC 19.52, which crashed in code generation.
+    # Keep the existing dependency constraints key, but use the stable VS 2022 image.
+    runs-on: ${{ matrix.id == 'windows' && 'windows-2022' || matrix.os }}
+    timeout-minutes: 90
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MPLBACKEND: Agg
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.id == 'macos-intel' && '12.0' || '' }}
+      PARANAM_QT_VERSION: ${{ matrix.id == 'macos-intel' && '6.8.3' || '6.12.1' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Free space for Linux bundle
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h .
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libportaudio2 libasound2 libpulse0 libegl1 libopengl0 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 libxcb-shape0 libfontconfig1 libdbus-1-3 xvfb xauth
+      - name: Enable MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: choco install innosetup --no-progress -y
+      - name: Install PyTorch
+        run: python -m pip install --no-cache-dir "torch==${{ matrix.torch }}" --index-url "${{ matrix.index }}"
+      - name: Resolve Monterey-compatible Intel wheels
+        if: matrix.id == 'macos-intel'
+        run: python packaging/install_monterey.py
+      - name: Install application and build dependencies
+        if: matrix.id != 'macos-intel'
+        run: python -m pip install --no-cache-dir -c packaging/constraints-${{ matrix.os }}.txt "${{ matrix.numpy }}" "pytorch-lightning==2.6.1" "PySide6==6.12.1" "pyinstaller>=6.13,<7" pytest pytest-mock Pillow -e ".[cloud]"
+      - name: Verify platform-specific Qt runtime
+        run: python -c "import os, PySide6; from PySide6.QtCore import qVersion; print('PySide6', PySide6.__version__, 'Qt', qVersion()); assert PySide6.__version__ == qVersion() == os.environ['PARANAM_QT_VERSION']"
+      - name: Verify cloud client imports before native build
+        run: python -c "from paranam.cloud_accounts import verify_cloud_clients; verify_cloud_clients()"
+      - name: Use verified Eigen mirror
+        shell: bash
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen
+      - name: Build native playback engine
+        run: python packaging/native_engine.py
+      - name: Verify native A2 SIMD kernels
+        run: |
+          cmake --build build/playback --config Release --target compare_a2_simd_parity
+          ctest --test-dir build/playback -C Release --output-on-failure -R "^compare_a2_simd_parity$"
+      - name: Verify AMD-only training dispatch and native Compare
+        run: python -m pytest tests/test_nam/test_models/test_fast_conv1d.py tests/paranam/test_playback.py -q -o addopts= --basetemp .test-temp
+      - name: Verify custom-input validation behavior
+        if: runner.os != 'Windows'
+        run: python -m pytest tests/paranam/test_training.py -k custom_input -q -o addopts= --basetemp .test-temp
+      - name: Targeted capture and HyperA2 regression checks
+        if: runner.os != 'Windows'
+        run: python -m pytest tests/paranam/test_control_dialog_knob.py tests/paranam/test_plan_rules.py tests/capture/test_switch_controls.py tests/parametric/test_hyper_a2_packed.py -q -o addopts= --basetemp .test-temp
+      - name: Targeted capture and HyperA2 regression checks (Windows)
+        if: runner.os == 'Windows'
+        run: python -m pytest tests/paranam/test_control_dialog_knob.py tests/paranam/test_plan_rules.py tests/capture/test_switch_controls.py tests/parametric/test_hyper_a2_packed.py -q -o addopts= --basetemp .test-temp
+      - name: Verify FiLMA2 training, baking and native playback
+        run: python -m pytest tests/parametric/test_film_a2.py -q -o addopts= --basetemp .test-temp
+      - name: Model Editor migration tests
+        run: python -m pytest tests/paranam/test_model_editor.py -q -o addopts= --basetemp .test-temp
+      - name: Model Editor UI regression tests
+        run: python tests/run_pytest_isolated.py tests/paranam/test_model_editor_ui.py -q -o addopts= --basetemp .test-temp
+      - name: Capture stream integrity regression tests
+        env:
+          PARANAM_REQUIRE_NATIVE_CAPTURE: '1'
+        run: python -m pytest tests/capture/test_audio.py tests/capture/test_asio_stream.py tests/capture/test_mono_audio.py -q -o addopts= --basetemp .test-temp
+      - name: Verify static pairing, capture levels, and loopback timing
+        run: >-
+          python -m pytest -q -o addopts= --basetemp .test-temp
+          tests/capture/test_capture_gain.py
+          tests/capture/test_session.py::test_the_loopback_carries_an_independent_timing_pilot
+          tests/capture/test_session.py::test_clipped_loopback_is_rejected_before_capture_is_saved
+          tests/capture/test_session.py::test_coreaudio_rejects_mid_program_shift_with_stable_ends
+          tests/paranam/test_static.py::test_static_plan_keeps_validation_only_with_the_active_train_take
+          tests/paranam/test_workflow052.py::test_static_progress_reaches_one_for_each_recording
+          tests/paranam/test_workspace.py::test_parametric_training_rejects_mixed_routes_but_allows_buffer_changes
+      - name: Waveform loss regression tests
+        run: python -m pytest tests/parametric/test_train.py tests/paranam/test_advanced_training.py -k "segment_esr or rms_level_loss or dual_file_esr_level" -q -o addopts= --basetemp .test-temp
+      - name: Verify static capture removal, ESR defaults and ASIO metering
+        run: >-
+          python -m pytest -q -o addopts= --basetemp .test-temp
+          tests/paranam/test_static.py::test_static_capture_removal_dialog
+          tests/paranam/test_static.py::test_removing_last_static_capture_persists_empty_plan
+          tests/paranam/test_static.py::test_static_capture_removal_preserves_shared_and_external_wavs
+          tests/paranam/test_hypera2_defaults059.py::test_new_projects_use_requested_preset_and_old_projects_keep_settings
+          tests/paranam/test_workflow057.py::test_asio_meter_reports_send_return_and_loopback_without_touching_recording
+      - name: Verify persistent interface and queue storage
+        run: |
+          python tests/run_pytest_isolated.py tests/paranam/test_settings_audio.py -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_training_controls.py::test_generation_controls_persist_and_presets_reset_visible_values -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_calibration.py::test_capture_level_scales_send_and_preserves_last_voltage -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_calibration.py::test_calibration_dialog_prefills_and_scales_the_last_measured_voltage -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_workflow056.py::test_interface_routes_survive_disconnect_other_device_and_new_indices -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_retrain_restores_original_job_plan_into_independent_editable_copy -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_multiselection_actions_and_epoch_menu -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_removal_keeps_scroll_position -q -o addopts= --basetemp .test-temp
+          python tests/run_pytest_isolated.py tests/paranam/test_projects_metadata073.py -q -o addopts= --basetemp .test-temp
+          python -m pytest -q -o addopts= --basetemp .test-temp tests/paranam/test_queue.py::test_delete_training_data_preserves_models_and_prunes_only_unused_audio tests/paranam/test_queue.py::test_clear_cache_removes_unused_retrain_and_removed_jobs
+      - name: Verify simultaneous capture and input selector UI
+        run: python -m pytest tests/paranam/test_multi_input_capture.py tests/paranam/test_additional_sends.py tests/paranam/test_settings_polish.py tests/paranam/test_interface_calibration.py tests/paranam/test_input_calibration.py tests/paranam/test_settings_audio.py tests/paranam/test_hypernetwork_trunk.py -q -o addopts= --basetemp .test-temp-multi
+      - name: Verify 0.9.3 feature integrations
+        run: python -m pytest tests/paranam/test_features093.py -q -o addopts= --basetemp .test-temp-093
+      - name: Freeze application and package installer
+        run: python packaging/build.py --flavor ${{ matrix.flavor }}
+      - name: Verify single-width Fast CPU jobs with the built library
+        run: |
+          python -c "from paranam.fast_cpu_model import available; assert available()"
+          python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-093-fast
+      - name: Verify native and remote training
+        run: >-
+          python -m pytest -q -o addopts= --basetemp .test-temp-cloud
+          tests/paranam/test_fast_cpu.py tests/paranam/test_fast_cpu_build.py tests/paranam/test_deterministic_training.py
+          tests/paranam/test_training_controls.py::test_fast_cpu_advanced_options_visibility_persistence_and_reset
+          tests/paranam/test_remote_training.py tests/paranam/test_colab_backend.py
+          tests/paranam/test_backend_migration.py tests/paranam/test_native_scheduler.py tests/paranam/test_native_checkpoint_layout.py
+          tests/paranam/test_rate_controls.py::test_decay_speed_changes_effective_gamma_but_keeps_both_clocks
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ParaNAM-${{ matrix.id }}
+          path: installers/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+  draft-release:
+    needs: [targets, build, prepare-draft]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ParaNAM-*
+          path: installers
+          merge-multiple: true
+      - name: Upload verified 0.9.3 installers to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare-draft.outputs.release_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/feature/0.9.3-training-capture ]]
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
+          conclusion=""
+          for attempt in $(seq 1 240); do
+            conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '[.workflow_runs[] | select(.name == "ParaNAM tests")][0].conclusion // ""')
+            if [[ "$conclusion" == "success" ]]; then break; fi
+            if [[ -n "$conclusion" && "$conclusion" != "null" ]]; then
+              echo "Exact-source tests ended with $conclusion"; exit 1
+            fi
+            sleep 10
+          done
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::Exact-source tests did not complete successfully before the deadline."
+            exit 1
+          fi
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
+          packages=(
+            installers/ParaNAM-Trainer-0.9.3-Windows-x64-Setup.exe
+            installers/ParaNAM-Trainer-0.9.3-Linux-amd64.deb
+            installers/ParaNAM-Trainer-0.9.3-Linux-x86_64.tar.gz
+            installers/ParaNAM-Trainer-0.9.3-macOS-arm64.dmg
+            installers/ParaNAM-Trainer-0.9.3-macOS-x86_64.dmg
+          )
+          for package in "${packages[@]}"; do test -s "$package"; done
+          endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
+          gh api "$endpoint" > before.json
+          jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.9.3" and (.tag_name == "v0.9.3" or (.tag_name | startswith("untagged-")))' before.json
+          old_target=$(jq -er .target_commitish before.json)
+          git merge-base --is-ancestor "$old_target" "$publish_head"
+          declare -A staged original
+          asset_api="repos/$GH_REPO/releases/assets"
+          for package in "${packages[@]}"; do
+            name="${package##*/}"
+            digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
+            gh api "$endpoint/assets?per_page=100" > assets.json
+            if jq -e --arg name "$name" --arg digest "$digest" 'any(.[]; .name == $name and .digest == $digest and .state == "uploaded")' assets.json; then
+              continue
+            fi
+            original[$name]=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' assets.json)
+            staging_name="$name.staged-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1],safe=""))' "$staging_name")
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$package" \
+              "https://uploads.github.com/$endpoint/assets?name=$encoded" > uploaded.json
+            jq -e --arg name "$staging_name" --arg digest "$digest" '.name == $name and .digest == $digest and .state == "uploaded"' uploaded.json
+            staged[$name]=$(jq -er .id uploaded.json)
+          done
+          # Recheck the live ref immediately before swapping staged assets.
+          # If the branch advanced incompatibly, discard only this run's staged
+          # files. The original verified downloads remain untouched.
+          if ! git fetch --no-tags origin "$GITHUB_REF" ||
+             ! branch_head=$(git rev-parse FETCH_HEAD) ||
+             ! publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head") ||
+             ! git show "$publish_head:docs/release-0.9.3.md" > release-notes.md; then
+            for id in "${staged[@]}"; do
+              gh api --method DELETE "$asset_api/$id" --silent ||
+                echo "::warning::Could not remove this run's staged asset $id"
+            done
+            exit 1
+          fi
+          # Keep the existing downloads available until all replacements are uploaded and verified.
+          for package in "${packages[@]}"; do
+            name="${package##*/}"
+            [[ -n "${staged[$name]:-}" ]] || continue
+            existing="${original[$name]}"
+            if [ -n "$existing" ]; then
+              gh api --method PATCH "$asset_api/$existing" -f name="$name.previous-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --silent
+            fi
+            if ! gh api --method PATCH "$asset_api/${staged[$name]}" -f name="$name" --silent; then
+              if [ -n "$existing" ]; then
+                gh api --method PATCH "$asset_api/$existing" -f name="$name" --silent
+              fi
+              exit 1
+            fi
+          done
+          for existing in "${original[@]}"; do
+            if [ -n "$existing" ]; then
+              gh api --method DELETE "$asset_api/$existing" --silent
+            fi
+          done
+          jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
+            '{tag_name:"v0.9.3",target_commitish:$sha,draft:true,body:$notes}' \
+            | gh api --method PATCH "$endpoint" --input - > verified.json
+          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.3" and (.assets | length == 5)' verified.json
+          for package in "${packages[@]}"; do
+            digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
+            jq -e --arg name "${package##*/}" --arg digest "$digest" '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' verified.json
+          done

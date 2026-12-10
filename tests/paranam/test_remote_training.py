@@ -113,6 +113,7 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
 
 
 def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
     entry = TrainingQueue(tmp_path / "queue").add(workspace)
@@ -187,9 +188,11 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
     assert any("--remote-training" in command for command in started)
     window.refresh_queue()
     table = window.queue_table
-    assert table.horizontalHeaderItem(7).text() == "Device"
-    assert [table.item(row, 7).text() for row in range(2)] == ["CPU", "Kaggle"]
-    controller._finish(1)
+    assert table.horizontalHeaderItem(3).text() == "Device"
+    assert [table.item(row, 3).text() for row in range(2)] == ["CPU", "Kaggle"]
+    controller._finish_local("cpu", 1, local["id"])
+    assert not controller.is_local_active(local["id"])
+    assert controller.remote_ids["kaggle"] == cloud["id"]
     controller._finish_remote("kaggle", 1)
 
 
@@ -317,6 +320,7 @@ def test_queue_runs_one_colab_and_one_kaggle_independently(window, workspace, mo
 
 
 def test_kaggle_name_conflict_recovers_using_same_dataset(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
     entry = TrainingQueue(tmp_path / "queue").add(workspace)
@@ -519,6 +523,7 @@ def test_remote_bootstrap_stages_real_package_layouts(workspace, tmp_path, layou
 
 
 def test_kaggle_failed_legacy_run_retry_updates_dataset_and_notebook(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
     entry = TrainingQueue(tmp_path / "queue").add(workspace)
@@ -609,3 +614,171 @@ def test_kaggle_cancel_acknowledgement_is_terminal(tmp_path, monkeypatch):
     progress = remote._read(tmp_path / "progress.json")
     assert progress["status"] == "stopped"
     assert progress["resume_available"] is False
+
+
+
+def test_interactive_operation_parses_wrapped_session_and_redacts_endpoint():
+    import json
+    from types import SimpleNamespace
+    from paranam.kaggle_interactive import _operation_details
+
+    url = "https://kkb-production.jupyter-proxy.kaggle.net/k/example/credential/proxy"
+    operation = SimpleNamespace(response=json.dumps({"kernelSession": {
+        "id": 123, "tokenizedJupyterUrl": url + "/lab?token=secret"
+    }}), metadata=None)
+    session_id, candidates = _operation_details(operation)
+    assert session_id == 123
+    assert (url, "secret") in candidates
+    operation = SimpleNamespace(response={"kernelSessionId": 456,
+        "jupyterUrl": "https://jupyter-proxy.kaggle.net.evil.example/proxy"}, metadata=None)
+    assert _operation_details(operation) == (456, [])
+
+
+def test_batch_training_log_is_scoped_and_survives_resume(tmp_path):
+    from paranam.training_log import TrainingLog, member_marker, epoch_line
+
+    path = tmp_path / "worker.log"
+    first = epoch_line(1, 2, "A2 Full + Lite: Clean", .5, "Training")
+    second = epoch_line(1, 2, "A2 Full + Lite: Lead", 1, "Validation ESR")
+    path.write_text("Preparing\n" + member_marker(0) + first + "\n"
+                    + member_marker(1) + second + "\n", encoding="utf-8")
+    clean, lead = TrainingLog(path, member=0), TrainingLog(path, member=1)
+    assert first in clean.read() and second not in clean.read()
+    assert second in lead.read() and first not in lead.read()
+    assert "PARANAM_MEMBER" not in TrainingLog(path).read()
+    with path.open("a", encoding="utf-8") as log:
+        log.write(member_marker(-1) + "Preparing resume\n" + member_marker(0) + "Resumed Clean\n")
+    assert "Resumed Clean" in clean.read()
+    assert "Preparing resume" not in clean.read() and "Resumed Clean" not in lead.read()
+
+
+
+def test_reset_unlaunched_kaggle_keeps_checkpoint(tmp_path, monkeypatch):
+    from paranam import kaggle_interactive as interactive
+
+    state = dict(interactive=True, session_requested=True, operation="operations/test",
+                 notebook_saved=True, reference="user/private-data")
+    remote._write(tmp_path / remote.REMOTE_METADATA, state)
+    remote._write(tmp_path / "instance.json", {"id": "a" * 32})
+    checkpoint = tmp_path / "resume-0.ckpt"
+    checkpoint.write_bytes(b"checkpoint")
+    monkeypatch.setattr(interactive, "_delete_secret", lambda _: None)
+    interactive.reset_unlaunched_session(tmp_path)
+    saved = remote._read(tmp_path / remote.REMOTE_METADATA)
+    assert saved["released"] is True and saved["notebook_saved"] is True
+    assert checkpoint.read_bytes() == b"checkpoint"
+    state["launch_requested"] = True
+    remote._write(tmp_path / remote.REMOTE_METADATA, state)
+    with pytest.raises(interactive.KaggleSessionError):
+        interactive.reset_unlaunched_session(tmp_path)
+
+
+def test_batch_legacy_log_recovers_only_matching_epoch(tmp_path):
+    from paranam.training_log import TrainingLog, epoch_line
+
+    path = tmp_path / "worker.log"
+    first = epoch_line(1, 2, "A2 Full + Lite: Clean", 1, "Validation ESR")
+    second = epoch_line(1, 2, "A2 Full + Lite: Lead", 1, "Validation ESR")
+    path.write_text(first + "\n" + second + "\n", encoding="utf-8")
+    rendered = TrainingLog(path, member=0, legacy_name="Clean").read()
+    assert first in rendered and second not in rendered
+
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_kaggle_download_accepts_jupyter_base64_and_checksums(tmp_path, wrapped):
+    import base64
+    from paranam.kaggle_interactive import _download
+
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    source = directory / "checkpoint.zip"
+    payload = bytes(range(256)) * 17000  # two chunks, exercising a partial final chunk
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("resume-0.ckpt", payload)
+    class Connection:
+        def execute(self, code):
+            exec(code, {})
+        def json(self, path):
+            return json.loads((directory / Path(path).name).read_text())
+        def get(self, path, **params):
+            data = (directory / Path(path).name).read_bytes()
+            encode = base64.encodebytes if wrapped else base64.b64encode
+            return {"format": "base64", "content": encode(data).decode("ascii")}
+
+    target = tmp_path / "saved.zip"
+    _download(Connection(), "prefix", str(directory), source.name, target)
+    assert source.read_bytes() == target.read_bytes()
+    with zipfile.ZipFile(target) as archive:
+        assert archive.read("resume-0.ckpt") == payload
+        assert archive.testzip() is None
+    assert not list(directory.glob("download-part-*"))
+
+
+@pytest.mark.parametrize("fault", ["alphabet", "checksum", "truncated", "missing", "format"])
+def test_kaggle_download_rejects_bad_parts_and_keeps_previous_checkpoint(tmp_path, monkeypatch, fault):
+    import base64
+    from paranam import kaggle_interactive as interactive
+
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    source = directory / "checkpoint.zip"
+    source.write_bytes(b"checkpoint bytes" * 100)
+    target = tmp_path / "saved.zip"
+    target.write_bytes(b"previous valid checkpoint")
+    calls = []
+    class Connection:
+        def execute(self, code):
+            exec(code, {})
+        def json(self, path):
+            return json.loads((directory / Path(path).name).read_text())
+        def get(self, path, **params):
+            calls.append(path)
+            data = (directory / Path(path).name).read_bytes()
+            if fault == "missing":
+                return None
+            if fault == "checksum":
+                data = b"x" + data[1:]
+            elif fault == "truncated":
+                data = data[:-1]
+            encoded = base64.encodebytes(data).decode("ascii")
+            if fault == "alphabet":
+                encoded = "!" + encoded
+            return {"format": "text" if fault == "format" else "base64", "content": encoded}
+
+    monkeypatch.setattr(interactive.time, "sleep", lambda _: None)
+    with pytest.raises(interactive.KaggleSessionError, match="remote session was retained"):
+        interactive._download(Connection(), "prefix", str(directory), source.name, target)
+    assert len(calls) == 3
+    assert target.read_bytes() == b"previous valid checkpoint"
+    assert not target.with_suffix(".partial").exists()
+    assert source.is_file()
+    assert list(directory.glob("download-part-*"))
+
+
+def test_kaggle_download_retries_transient_part_failure(tmp_path, monkeypatch):
+    import base64
+    from paranam import kaggle_interactive as interactive
+
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    source = directory / "checkpoint.zip"
+    source.write_bytes(b"checkpoint bytes" * 100)
+    calls = []
+    class Connection:
+        def execute(self, code):
+            exec(code, {})
+        def json(self, path):
+            return json.loads((directory / Path(path).name).read_text())
+        def get(self, path, **params):
+            calls.append(path)
+            if len(calls) == 1:
+                return None
+            data = (directory / Path(path).name).read_bytes()
+            return {"format": "base64", "content": base64.encodebytes(data).decode("ascii")}
+
+    monkeypatch.setattr(interactive.time, "sleep", lambda _: None)
+    target = tmp_path / "saved.zip"
+    interactive._download(Connection(), "prefix", str(directory), source.name, target)
+    assert len(calls) == 2
+    assert target.read_bytes() == source.read_bytes()

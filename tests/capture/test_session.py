@@ -1795,3 +1795,100 @@ def test_system_mono_refuses_capture_without_saving(tmp_path, monkeypatch, durin
     assert entry.status == "pending"
     assert not (project_dir / entry.y_path).exists()
     assert not any(path.exists() for path in _raw_paths(project_dir, entry.y_path))
+
+
+@_pytest.mark.parametrize("passes", [2, 4])
+def test_multipass_averages_different_integer_latencies_without_level_change(tmp_path, passes):
+    class VaryingRecorder(_FakeRecorder):
+        def playrec(self, playback, sample_rate, **kwargs):
+            self.delay = self.loopback_delay = 48 + 7 * len(self.calls)
+            return super().playrec(playback, sample_rate, **kwargs)
+
+    project_dir = _make_project_dir(tmp_path)
+    project = _load_project(project_dir)
+    _enable_loopback(project)
+    recorder = VaryingRecorder(delay=48, noise=0)
+    session = _CaptureSession(project, project_dir, recorder=recorder)
+    entry = project.pending_entries()[0]
+    session.capture_entry(entry, passes=passes)
+    assert len(recorder.calls) == passes
+    assert entry.capture_passes == passes
+    assert _load_project(project_dir).captured_entries()[0].capture_passes == passes
+    from nam.capture.session import build_playback
+    x = _wav_to_np(project_dir / project.input_for_entry(entry))
+    playback, preamble = build_playback(x, _RATE)
+    expected = session._aligned_target(recorder.returns[0][0], preamble, len(x), entry.qa.subsample_shift or 0)
+    _np.testing.assert_allclose(_wav_to_np(project_dir / entry.y_path), expected, atol=2e-6)
+    manifest = _json.loads((project_dir / _CAPTURES_RAW_DIRNAME / _RAW_MANIFEST_FILENAME).read_text())
+    record, = [r for r in manifest["captures"] if r["y_path"] == entry.y_path]
+    assert len(record["passes"]) == passes
+    assert all((project_dir / _CAPTURES_RAW_DIRNAME / p["raw"]).is_file() for p in record["passes"])
+
+
+def test_failed_second_pass_preserves_previous_capture(tmp_path):
+    project_dir = _make_project_dir(tmp_path)
+    project = _load_project(project_dir)
+    _enable_loopback(project)
+    entry = project.pending_entries()[0]
+    session = _CaptureSession(project, project_dir, recorder=_FakeRecorder(delay=48))
+    session.capture_entry(entry)
+    before = (project_dir / entry.y_path).read_bytes()
+    before_entry = entry.model_dump()
+
+    class BrokenSecond(_FakeRecorder):
+        def playrec(self, playback, sample_rate, **kwargs):
+            if self.calls:
+                self.loopback_silent = True
+            return super().playrec(playback, sample_rate, **kwargs)
+
+    session = _CaptureSession(project, project_dir, recorder=BrokenSecond(delay=48))
+    with _pytest.raises(_CaptureSessionError):
+        session.capture_entry(entry, passes=2)
+    assert (project_dir / entry.y_path).read_bytes() == before
+    assert entry.model_dump() == before_entry
+
+
+@_pytest.mark.parametrize("reject", [False, True])
+def test_timestamp_review_archives_are_quarantined_until_capture_committed(tmp_path, reject):
+    import soundfile as sf
+    from nam.capture.audio import SounddeviceRecorder, AudioDeviceError, _CallbackTimestampJump
+    from nam.capture._asio_stream import review_recording
+
+    project_dir = _make_project_dir(tmp_path)
+    project = _load_project(project_dir)
+    project.audio.loopback_output_channel = None
+    project.audio.loopback_input_channel = None
+    project.audio.blocksize = 1024
+    entry = project.pending_entries()[0]
+
+    class ReviewingRecorder(SounddeviceRecorder):
+        def playrec(self, playback, sample_rate, **kwargs):
+            returned, _ = _FakeRecorder(480).playrec(playback, sample_rate, **kwargs)
+            pos = _BlipPreamble(sample_rate).n_samples + 4096
+            jump = _CallbackTimestampJump("ADC", pos + 1024, pos, 1024, sample_rate)
+            if reject:
+                returned[pos:pos + 1024] = 0
+            self.returned = returned.copy()
+            review_recording(playback, returned, None, None, sample_rate, [jump],
+                             kwargs.get("cancel"), blocksize=1024,
+                             archive=kwargs["on_timing_recording"], warnings=kwargs["timing_warnings"])
+            return returned, None
+
+    recorder = ReviewingRecorder()
+    session = _CaptureSession(project, project_dir, recorder=recorder)
+    if reject:
+        with _pytest.raises(AudioDeviceError, match="Unexpected digital silence"):
+            session.capture_entry(entry)
+        assert entry.status == "pending"
+        assert not (project_dir / entry.y_path).exists()
+        assert not (project_dir / _CAPTURES_RAW_DIRNAME / _RAW_MANIFEST_FILENAME).exists()
+        [archive] = list((project_dir / "history").glob("timing-review-*"))
+        saved, rate = sf.read(archive / "return.wav", dtype="float32")
+        _np.testing.assert_array_equal(saved, recorder.returned)
+        assert rate == _RATE
+        assert _json.loads((archive / "timing.json").read_text())["status"] == "rejected"
+    else:
+        qa = session.capture_entry(entry)
+        assert entry.status == "captured"
+        assert any("no clean loopback" in message for message in qa.messages)
+        assert not list((project_dir / "history").glob("timing-review-*"))

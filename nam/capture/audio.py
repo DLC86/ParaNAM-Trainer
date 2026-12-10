@@ -558,6 +558,8 @@ class PlaybackRecorder(_Protocol):
         progress: _Optional[_Callable[[float], None]] = None,
         cancel: _Optional[_Callable[[], bool]] = None,
         meter: _Optional[_Callable[[float, float, float, float], None]] = None,
+        on_timing_recording=None,
+        timing_warnings=None,
     ) -> _Tuple[_np.ndarray, _Optional[_np.ndarray]]:
         """
         Play ``playback`` (mono, float32 in [-1, 1]) on ``output_channel`` (1-based)
@@ -690,6 +692,8 @@ class SounddeviceRecorder:
         progress: _Optional[_Callable[[float], None]] = None,
         cancel: _Optional[_Callable[[], bool]] = None,
         meter=None,
+        on_timing_recording=None,
+        timing_warnings=None,
     ) -> _Tuple[_np.ndarray, _Optional[_np.ndarray]]:
         import sounddevice as sd
 
@@ -738,6 +742,8 @@ class SounddeviceRecorder:
                 progress=progress,
                 cancel=cancel,
                 **({"meter": meter} if meter is not None else {}),
+                on_timing_recording=on_timing_recording,
+                timing_warnings=timing_warnings,
             )
             return main, loopback
 
@@ -840,6 +846,8 @@ class SounddeviceRecorder:
         position = 0
         dropout = None
         timing_guard = _CallbackTimingGuard(sample_rate)
+        timestamp_jumps = []
+        review_blocks = []
 
         def callback(incoming, outgoing, frames, timing, status):
             nonlocal position, dropout
@@ -848,13 +856,17 @@ class SounddeviceRecorder:
                 if status.input_overflow or status.output_underflow:
                     dropout = status
                     raise sd.CallbackAbort
-                timing_guard.check(frames, timing)
+                try:
+                    timing_guard.check(frames, timing)
+                except _CallbackTimestampJump as exc:
+                    timestamp_jumps.append(exc)
                 if incoming.shape[0] < frames or outgoing.shape[0] < frames:
                     raise AudioDropoutError(
                         "The audio driver supplied an incomplete callback block. The capture was not saved."
                     )
                 count = min(frames, len(playback) - position)
                 end = position + count
+                review_blocks.append((position, count))
                 outgoing[:count] = playback_frame[position:end]
                 monitoring = (
                     monitor_return_enabled() if callable(monitor_return_enabled)
@@ -937,6 +949,10 @@ class SounddeviceRecorder:
             if use_loopback
             else None
         )
+        from ._asio_stream import review_recording
+        review_recording(playback, main, loopback_playback if use_loopback else None,
+                         loopback, sample_rate, timestamp_jumps, cancel, blocksize=blocksize,
+                         blocks=review_blocks, archive=on_timing_recording, warnings=timing_warnings)
         if meter is not None:
             meter(
                 float(_np.max(_np.abs(playback))),

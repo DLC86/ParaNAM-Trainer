@@ -147,8 +147,10 @@ def test_retrain_and_start_queue_restore_paused_old_recipe(
     spec["preferences"]["advanced_parametric"]["rate_preset"] = "manual"
     atomic_write_json(job / "spec.json", spec)
     controller.store.update(paused["id"], state="paused")
-    controller.paused_queue_id = paused["id"]
+    # Read the old single-job control file through the actual migration path.
     atomic_write_json(controller.control_path, {"paused_job": paused["id"]})
+    controller = QueueController(tmp_path / "queue")
+    assert controller.paused_queue_ids == [paused["id"]]
     restored = controller.store.retrain(paused["id"])
     assert restored.training_options()["rate_preset"] == "a2_updates"
     assert restored.training_options()["hypernetwork_rate_preset"] == "a2_updates"

@@ -39,7 +39,7 @@ def test_capture_modes_keep_independent_batch_defaults(window, tmp_path):
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
     assert window.batch_size.value() == 16
     assert ws.training_batch_size() == 16
-    assert ws.training_options()["cudnn_benchmark"] is False
+    assert ws.training_options()["cudnn_benchmark"] is True
     window.batch_size.setValue(8)
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
     assert window.batch_size.value() == 4

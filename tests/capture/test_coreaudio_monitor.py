@@ -152,3 +152,27 @@ def test_coreaudio_can_toggle_return_monitor_between_audio_blocks(mock_coreaudio
     np.testing.assert_allclose(observed[0][:, 2], 0)
     np.testing.assert_allclose(observed[1][:, 2], 0.4)
     np.testing.assert_allclose(recorded, 0.4)
+
+
+def test_coreaudio_completes_capture_after_metadata_jump(mock_coreaudio):
+    from types import SimpleNamespace
+    rng = np.random.default_rng(10)
+    incoming = rng.normal(0, .03, (3072, 4)).astype(np.float32)
+    class TimestampStream(_MockStream):
+        def __enter__(self):
+            for i, t in enumerate((1., 1. - .000151, 1. - .000151 + 1024 / 48000)):
+                outgoing = np.zeros((1024, 6), np.float32)
+                try:
+                    self.callback(incoming[i*1024:(i+1)*1024], outgoing, 1024,
+                                  SimpleNamespace(inputBufferAdcTime=t), _Flags())
+                except _Finished:
+                    self.active = False
+            return self
+    mock_coreaudio.Stream = TimestampStream
+    played = rng.normal(0, .03, 3072).astype(np.float32)
+    warnings = []
+    returned, loop = SounddeviceRecorder().playrec(
+        played, 48000, host_api="Core Audio", input_device=1, output_device=1,
+        blocksize=1024, timing_warnings=warnings)
+    np.testing.assert_array_equal(returned, incoming[:, 0])
+    assert loop is None and "no clean loopback" in warnings[0]

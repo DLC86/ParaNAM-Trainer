@@ -36,7 +36,7 @@ def display_take_groups(project, entries):
         if entry.synthetic_mute or project.classification_for_entry(entry) is not None:
             result.append([entry])
             continue
-        key = (entry.split, tuple(sorted((k, v) for k, v in entry.params.items() if k != selector.name)))
+        key = (entry.split, entry.input_path, bool(entry.user_metadata.get("drift_reference")), tuple(sorted((k, v) for k, v in entry.params.items() if k != selector.name)))
         channel = entry_channel(project, entry)
         buckets = groups.setdefault(key, [])
         take = next((take for channels, take in buckets if channel not in channels), None)
@@ -62,6 +62,8 @@ def simultaneous_entries(project, entry):
         physical = lambda e: {k: v for k, v in e.params.items() if k != selector.name}
         params = physical(entry)
         matches = [e for e in project.entries if e.split == entry.split
+                   and e.input_path == entry.input_path
+                   and bool(e.user_metadata.get("drift_reference")) == bool(entry.user_metadata.get("drift_reference"))
                    and physical(e) == params
                    and not e.synthetic_mute and project.classification_for_entry(e) is None]
     else:

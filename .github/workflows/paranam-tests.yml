@@ -1,7 +1,7 @@
 name: ParaNAM tests
 on:
   push:
-    branches: [main, release/0.9.2-cloud]
+    branches: [main, release/0.9.2-cloud, feature/0.9.3-training-capture]
     # Pure packaging/installer workflow fixes do not change application
     # behavior. Do not repeat the full ~816-test suite for those commits.
     paths-ignore:
@@ -19,6 +19,7 @@ jobs:
       QT_QPA_PLATFORM: offscreen
       OMP_NUM_THREADS: '1'
       MKL_NUM_THREADS: '1'
+      PYTHONFAULTHANDLER: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -36,6 +37,8 @@ jobs:
         run: python -c "import PySide6; from PySide6.QtCore import qVersion; print('PySide6', PySide6.__version__, 'Qt', qVersion()); assert PySide6.__version__ == qVersion() == '6.12.1'"
       - name: Verify cloud client imports before full test suite
         run: python -c "from paranam.cloud_accounts import verify_cloud_clients; verify_cloud_clients()"
+      - name: Verify native checkpoint migration and Kaggle control before native compilation
+        run: python -m pytest tests/paranam/test_backend_migration.py -q -o addopts= --basetemp .test-backend-migration
       - name: Use verified Eigen GitHub mirror instead of overloaded GitLab
         run: git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
       - name: Validate switch schema and parametric model exports
@@ -80,7 +83,9 @@ jobs:
           tests/paranam/test_playback.py::test_native_full_lite_multiple_switch_combinations_and_calibration
           tests/paranam/test_playback.py::test_compare_uses_plugin_weight_update_cadence_while_controls_move
           tests/parametric/test_film_a2.py::test_native_playback_matches_scaled_python_bake
-      - run: python -m pytest tests/paranam tests/capture tests/test_nam/test_data.py tests/parametric/test_dataset.py tests/parametric/test_a2_recipe.py tests/parametric/test_hyper_a2.py tests/parametric/test_hyper_a2_packed.py tests/parametric/test_film_a2.py -v -o addopts= --basetemp .test-temp
+      - name: Run full ParaNAM regression suite
+        timeout-minutes: 30
+        run: python -m pytest tests/paranam tests/capture tests/test_nam/test_data.py tests/parametric/test_dataset.py tests/parametric/test_a2_recipe.py tests/parametric/test_hyper_a2.py tests/parametric/test_hyper_a2_packed.py tests/parametric/test_film_a2.py -v -o addopts= -o faulthandler_timeout=120 --basetemp .test-temp
 
 
   checkpoint-migration:

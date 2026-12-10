@@ -1,13 +1,21 @@
 """Freeze the app's model schema and initial weights when a native job is queued."""
 import torch
+from copy import deepcopy
 
 
 def build_template(model, metadata, sample_rate, seed=938):
     from nam.models.parametric import HyperA2, FiLMA2
     from nam.models.wavenet import PackedWaveNet
 
-    config = model["net"]["config"]
+    config = deepcopy(model["net"]["config"])
     kind = model["net"]["name"]
+    # Native state keeps its two-slot checkpoint ABI. The worker evaluates only
+    # the selected slot and finalization removes the unused export branch.
+    config.pop("sizes", None)
+    config["size"] = "full"
+    if kind == "PackedWaveNet":
+        from nam.train.core import _get_packed_model_config
+        config = _get_packed_model_config()["net"]["config"]
     cls = PackedWaveNet if kind == "PackedWaveNet" else (
         FiLMA2 if "conditioning" in config else HyperA2)
     with torch.random.fork_rng(devices=[]), torch.no_grad():
@@ -36,4 +44,44 @@ def build_template(model, metadata, sample_rate, seed=938):
             else:
                 for size in net.sizes:
                     shapes.append([list(v.shape) for v in net.branch(size)._hypernet.parameters()])
-        return dict(model=payload, shapes=shapes, layout=layout)
+        template = dict(model=payload, shapes=shapes, layout=layout)
+        if cls is PackedWaveNet:
+            from .native_checkpoint_layout import NativeLayout
+            native_layout = NativeLayout(net)
+            template["inactive_adam_spans"] = native_layout.inactive_spans()
+            template["inactive_adam_count"] = len(native_layout.inactive_parameters)
+        return template
+
+
+def prepare_switch_template(job, spec, workspace):
+    """Prepare native state for a job which has not performed any optimizer step."""
+    from .fast_cpu_model import available
+    from nam.capture.project import atomic_write_json
+    from nam.capture.export import apply_model_display_indices
+    if not available():
+        raise ValueError("The Fast CPU native engine is unavailable on this computer")
+    options = spec["preferences"]["advanced_training"]
+    if spec["model"]["loss"].get("mrstft_weight") and options["ny"] <= 1024:
+        raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
+    if spec["preferences"].get("mode") == "active_learning":
+        raise ValueError("Fast CPU requires Normal capture planning")
+    metadata = dict(workspace.project.user_metadata)
+    for key in ("input_level_dbu", "output_level_dbu"):
+        value = getattr(workspace.project, key, None)
+        if value is not None:
+            metadata.setdefault(key, value)
+    template = build_template(spec["model"], metadata, workspace.project.sample_rate,
+                              seed=spec["learning"].get("seed", 938))
+    template["native_recipe_version"] = 2
+    if spec.get("static_captures") is not None:
+        template["capture_paths"] = {
+            c["id"]: [e.y_path for e in workspace.project.entries if e.capture_id == c["id"]]
+            for c in workspace.static_model_captures()
+        }
+        spec["learning"]["snr_weighted_loss_normalization"] = False
+        spec["learning"]["rms_loss_normalization"] = False
+    else:
+        template["parametric_recipe_version"] = 1
+        apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
+                                    output_gain=spec["model"].get("output_gain"))
+    atomic_write_json(job / "fast-cpu-template.json", template)

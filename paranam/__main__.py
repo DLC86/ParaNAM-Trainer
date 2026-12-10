@@ -107,6 +107,8 @@ def main():
         job = Path(args[1]).resolve()
         with (job / "worker.log").open("a", encoding="utf-8", buffering=1) as log:
             with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                from .training_log import member_marker
+                print(member_marker(-1), end="", flush=True)
                 try:
                     import json
                     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
@@ -122,7 +124,19 @@ def main():
 
                         gpu_runtime.activate()
                         if not gpu_runtime.can_compute()[0]:
+                            if "--require-gpu" in args:
+                                if preferences.get("device") == "auto":
+                                    print("Automatic: GPU startup probe failed; returning to queue.", flush=True)
+                                    return 75
+                                raise RuntimeError("GPU unavailable. Retry with CPU or restore the GPU runtime.")
                             os.environ["PARANAM_FORCE_CPU"] = "1"
+                    if "--require-gpu" in args:
+                        import torch
+                        if not (torch.cuda.is_available() or torch.backends.mps.is_available()):
+                            if preferences.get("device") == "auto":
+                                print("Automatic: GPU is unavailable; returning to queue.", flush=True)
+                                return 75
+                            raise RuntimeError("GPU unavailable. Retry with CPU or restore the GPU runtime.")
                     from .training import run_job
 
                     run_job(job)
@@ -132,9 +146,17 @@ def main():
                     from nam.capture.project import atomic_write_json
                     from .training import job_progress
 
-                    progress = job_progress(job)
-                    progress.update(status="failed", message=str(error))
-                    atomic_write_json(job / "progress.json", progress)
+                    from .recovery import is_blocked, RecoveryRequired
+                    from filelock import Timeout
+
+                    # A blocked recovery or a competing worker must not be
+                    # replaced by a synthetic failure record. Keep the
+                    # original damaged bytes and checkpoints for recovery.
+                    if not isinstance(error, (RecoveryRequired, Timeout)):
+                        progress = job_progress(job)
+                        if not progress.get("recovery_required") and not is_blocked(job / "progress.json"):
+                            progress.update(status="failed", message=str(error))
+                            atomic_write_json(job / "progress.json", progress)
                     return 1
     if args and args[0] == "--queue-check":
         import json

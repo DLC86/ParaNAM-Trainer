@@ -421,6 +421,7 @@ class QAModel(_BaseModel):
 
 class CaptureEntryModel(_BaseModel):
     index: int
+    input_path: _Optional[str] = None  # Shared dry signal for anchor/chunk captures.
     capture_id: _Optional[str] = None
     capture_name: _Optional[str] = None
     input_channel: _Optional[int] = _Field(default=None, ge=1)
@@ -430,6 +431,7 @@ class CaptureEntryModel(_BaseModel):
     # explicitly uncalibrated take; None identifies a legacy recording.
     return_calibration: _Optional[dict[str, float]] = None
     validation_from_tail: bool = False  # Static WAV import reserves the last 9 seconds.
+    capture_passes: _Optional[Literal[1, 2, 4]] = None  # Actual physical recording count, if known.
     user_metadata: dict[str, _Any] = _Field(default_factory=dict)
     split: Literal["train", "validation", "gain"]
     params: dict[str, float | str]
@@ -605,6 +607,9 @@ class CaptureProject(_BaseModel):
 
     def input_for_split(self, split: Literal["train", "validation", "gain"]) -> str:
         return self.train_input if split == "train" else self.validation_input
+
+    def input_for_entry(self, entry: CaptureEntryModel) -> str:
+        return entry.input_path or self.input_for_split(entry.split)
 
     def window_for_split(
         self, split: Literal["train", "validation", "gain"]
@@ -851,6 +856,12 @@ def classify_capture(
             index=planned.index, split=split, params=planned.params,
             y_path=planned.y_path, is_corner=corner,
             replaces_avoided_capture=old.y_path if classification == "avoid" else None,
+            # Replace the omitted training take using its exact dry stimulus.
+            # This keeps the original chunk quota and never falls back to the
+            # project's first/default chunk for a dynamically added setting.
+            input_path=old.input_path if split == old.split else None,
+            user_metadata=({"input_chunk": dict(old.user_metadata["input_chunk"])}
+                           if split == old.split and "input_chunk" in old.user_metadata else {}),
         )
         before = next(
             (i for i, existing in enumerate(draft.entries)

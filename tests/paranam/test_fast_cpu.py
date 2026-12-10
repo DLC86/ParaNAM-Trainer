@@ -173,9 +173,19 @@ def test_native_static_worker_resumes_and_exports(tmp_path, monkeypatch):
     save(job / "command.json", dict(action="pause"))
     run(job)
     assert read(job / "progress.json")["status"] == "paused"
-    save(job / "command.json", {})
-    run(job)
+    save(job / "command.json", dict(action="switch_device"))
     save(job / "epoch-target.json", dict(epochs=2))
+    run(job)
+    assert read(job / "progress.json")["status"] == "paused"
+    assert read(job / "resume-0.json")["completed_epoch"] == 1
+    with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
+        assert int(checkpoint["epoch"]) == 1
+        assert int(checkpoint["step"]) > 0
+        info = read(job / "resume-0.json")
+        assert info["restart_epoch"] == 2
+        assert info["adam_step"] == int(checkpoint["step"])
+        assert info["global_step"] == int(checkpoint["schedule_step"] if "schedule_step" in checkpoint else checkpoint["step"])
+    save(job / "command.json", {})
     run(job)
     progress = read(job / "progress.json")
     assert progress["status"] == "completed" and progress["completed_epoch"] == 2

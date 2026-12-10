@@ -17,12 +17,15 @@ def library_path():
 def available():
     if not library_path().is_file():
         return False
-    if sys.platform == "win32":
+    import platform
+    x86_linux = sys.platform.startswith("linux") and platform.machine().lower() in ("x86_64", "amd64")
+    if sys.platform == "win32" or x86_linux:
         try:
             from numpy._core._multiarray_umath import __cpu_features__
         except ImportError:
             from numpy.core._multiarray_umath import __cpu_features__
-        return bool(__cpu_features__.get("AVX2"))
+        return bool(__cpu_features__.get("AVX2") and
+                    (not x86_linux or __cpu_features__.get("FMA3")))
     return True
 
 

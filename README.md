@@ -3,16 +3,25 @@
 Capture your gear, train a model, and compare it with the real rig in one desktop app.
 ParaNAM supports parametric models with knobs and switches, and batches of static models.
 
-**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [Latest published release: 0.9.1](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.1) · [0.9.2 release notes](docs/release-0.9.2.md)
+**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [Latest published release: 0.9.2](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.2) · [0.9.2 release notes](docs/release-0.9.2.md)
 
-This README describes the **0.9.2 development version**. Until 0.9.2 is published, the download link points to the latest public release.
+This README describes the **0.9.3 development version**. The download link points to the latest published release; 0.9.3 is being prepared as a draft.
 
-**Highlights in 0.9.2**
+**Highlights in 0.9.3**
+
+- Save personal training presets and recall all hyperparameters in another project.
+- Choose Packed, Only Full or Only Lite for A2 training and export.
+- Choose full-length or fixed-anchor + rotating sample-exact chunks for any parametric training input.
+- Prioritize knob moves over switch flips, use low-to-high sweeps, and optionally enable Tube drift/wear check to repeat the first setting.
+
+See the [0.9.3 release notes](docs/release-0.9.3.md).
+
+**Included from 0.9.2**
 
 - **Fast CPU (Mike Oliphant)**: native A2 training for static A2, HyperWavenet A2 and both FiLMA2 architectures, with optimized parallel execution, selectable native MRSTFT backends, thread control and optional performance profiling.
 - **Cloud GPU training**: bundled Kaggle and automatic Google Colab clients, browser authentication, concurrent local and remote jobs, live progress/logs, and automatic Colab checkpoint pause/resume.
 - **Faster AMD GPU training**: ROCm convolution backward optimization contributed by [IllusionFpv](https://github.com/IllusionFpv). Optimized native Compare playback includes AVX2/FMA and AArch64 NEON inference kernels.
-- **Updated HyperWavenet A2 recipe**: independent per-epoch decay, low-rank 4 hypernetwork, 80 dB relative energy floor. Existing projects can adopt it using **Reset to default**; frozen jobs retain their settings.
+- **Updated HyperWavenet A2 recipe**: independent per-epoch decay, low-rank 4 hypernetwork, 80 dB relative energy floor. Existing projects can adopt it using **Default** in the Training preset selector; frozen jobs retain their settings.
 - **Audio and installer improvements**: independent Core Audio input/output devices, system mono-audio protection, Python 3.12 and Qt 6.12.1, and safer NVIDIA runtime upgrades and disk-space checks.
 
 The Dual File-normalized ESR loss from Faverooo and revised training recipe introduced in 0.9.0 can substantially reduce ESR on unseen validation captures compared with 0.8.5. Results depend on the rig and dataset. Simultaneous multi-input capture, calibrated multiple sends, improved recording-integrity checks, experimental FiLMA2 models, bundled Faverooo CaptureStimulus and bulk queue management remain available.
@@ -69,7 +78,7 @@ installed. The GPU engine is downloaded from official sources, stored outside th
 app and reused across updates. A compatible NVIDIA driver is required. CPU
 training and the bundled capture signals work offline.
 
-All 0.9.2 desktop installers include CPython 3.12 and PySide6/Qt 6.12.1. Managed NVIDIA runtime upgrades remove obsolete components safely, preserve compatible cached downloads and check peak required disk space. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
+All 0.9.3 desktop installers include CPython 3.12 and PySide6/Qt 6.12.1. Managed NVIDIA runtime upgrades remove obsolete components safely, preserve compatible cached downloads and check peak required disk space. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
 Builds are unsigned, so macOS may require allowing the app through its normal
 security interface. Linux packages target Ubuntu 22.04 or newer and compatible
 system libraries.
@@ -161,7 +170,7 @@ Capture planning normally uses the Normal workflow. In Static mode, parametric p
 
 ### Capture — set the gear and record
 
-For a parametric project, the diagram shows the knob and switch positions for the selected capture. Set the real gear to match, confirm the checkbox, then choose **Record this setting**. **Capture order** can minimize control changes or alternate high/low gain and volume settings (a scheduling heuristic, not a guarantee of reduced valve wear).
+For a parametric project, the diagram shows the knob and switch positions for the selected capture. Set the real gear to match, confirm the checkbox, then choose **Record this setting**. **Capture passes** supports one, two or four independently timing-checked recordings of the same setting, averaged sample by sample without increasing the signal level. **Capture order** can minimize control changes or alternate high/low gain and volume settings (a scheduling heuristic, not a guarantee of reduced valve wear).
 
 Simultaneous-input selectors record all assigned inputs in one duplex stream for each physical setting. The app preserves independent raw recordings, targets and quality checks. Static projects show named captures with one or more selected inputs; each input produces a separate model. Recording a new static Train take also records fresh Validation audio. If validation is interrupted, the previous take is excluded. Individual static captures can be deleted with optional WAV removal; shared and external files are protected.
 
@@ -211,9 +220,11 @@ FiLMA2 jointly trains nested Full (8-channel) and Lite (3-channel) networks, wit
 
 New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and no weight decay. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, no weight decay and traditional RMS/SNR weighting off.
 
-Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0, cuDNN benchmarking off and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
+Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0 and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
 
-**Reset to default** restores the selected architecture's current recipe and batch size. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
+cuDNN Benchmark is enabled by default for static and parametric training and all three Submodel architecture recipes. Deterministic training forces it off. Existing projects and saved presets retain their explicit settings.
+
+**Default** in the Training preset selector restores the capture type's default advanced settings and batch size. Personal presets save only the Advanced training settings; epochs and training device are independent. Unsaved advanced settings are labelled **(not saved)**. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
 #### Training devices and Fast CPU
 
@@ -434,3 +445,15 @@ must be assigned before starting those operations. Unassigned Settings meter cha
 read silence and do not receive the test tone.
 
 Headless Linux installer builds also require `xvfb` and `xauth` for the frozen application's native XCB GUI smoke test. These are build/test tools, not end-user package dependencies.
+
+Local queue scheduling supports one CPU (including Fast CPU) and one GPU training instance concurrently, alongside independent remote providers. Automatic uses the CPU slot if no GPU is available. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.
+
+For parametric capture, Fixed anchor + rotating chunks preserves the first 10 seconds and final 9-second ESR reference of each bundled input, rotating only slices of the middle. Custom inputs expose Fixed anchor duration to select the initial section; chunks use only the remaining audio, with standard timing and ESR references added. Every physical capture retains its exact dry input and source sample range. Chunk duration is bounded by the remaining source.
+
+### Training queue device switching
+
+Right-click a single PyTorch job and choose **Switch training device** to select Automatic, CPU, GPU or automatic Colab. A running job finishes its current epoch and writes a durable checkpoint before switching. A paused job stays paused until resumed. Fast CPU uses a different checkpoint format; running Kaggle and manual Colab jobs cannot be migrated. Static batches can be expanded to inspect individual trainings; Created and Completed are the final queue columns.
+
+Device switching also supports Fast CPU before the first training step and Kaggle before submission (including sending an existing PyTorch checkpoint to Kaggle). Compatible completed jobs retain their completion status and timestamp. Newly completed Kaggle and automatic Colab runs also download a portable PyTorch checkpoint, allowing migration after completion. Native/PyTorch checkpoint conversion and cooperative pause of an already submitted Kaggle version are not supported; no training state is discarded to force a switch.
+
+Automatic now prefers a usable GPU and otherwise selects Fast CPU for compatible fresh jobs, using the CPU slot. If the native engine or recipe is unsupported, or an existing PyTorch checkpoint must be resumed, Automatic uses ordinary PyTorch CPU instead. Native checkpoint instances retain the native backend until a safe cross-backend converter is available.

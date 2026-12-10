@@ -524,7 +524,7 @@ def test_pause_queue_prevents_successors_and_resumes_current_first(
     entries = [controller.store.add(workspace) for _ in range(3)]
     current = entries[0]
     controller.store.update(current["id"], state="running")
-    controller.active_id = current["id"]
+    controller.local_ids["cpu"] = current["id"]
     controller.enabled = True
     controller.pause_queue()
     assert not controller.enabled
@@ -535,7 +535,7 @@ def test_pause_queue_prevents_successors_and_resumes_current_first(
         "queued",
     ]
     atomic_write_json(Path(current["job"]) / "progress.json", {"status": "paused"})
-    controller._finish()
+    controller._finish_local("cpu", 0, current["id"])
     controller.tick()
     assert controller.active_id is None
     assert [entry["state"] for entry in controller.store.entries()] == [
@@ -545,7 +545,7 @@ def test_pause_queue_prevents_successors_and_resumes_current_first(
     ]
     # Even if waiting jobs were moved while paused, resume the interrupted job first.
     restarted = QueueController(tmp_path / "queue-pause")
-    assert restarted.paused_queue_id == current["id"]
+    assert restarted.paused_queue_ids == [current["id"]]
     monkeypatch.setattr(restarted, "tick", lambda: None)
     restarted.start()
     assert restarted.enabled and restarted.paused_queue_id is None

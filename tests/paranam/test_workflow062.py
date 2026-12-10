@@ -275,7 +275,7 @@ def test_new_recipe_and_independent_epoch_budgets(window, workspace):
     assert recipe["rate_preset"] == recipe["hypernetwork_rate_preset"] == "manual"
     assert recipe["lr_decay_factor"] == 4
     assert recipe.get("hypernetwork_lr_decay_factor", 1) == 1
-    assert not recipe["cudnn_benchmark"]
+    assert recipe["cudnn_benchmark"] is True
     window._attach(workspace)
     window.epochs.setValue(57)
     window.save_preferences()

@@ -85,8 +85,8 @@ def test_static_capture_loads_one_sweep_without_interface(
     dialogs = []
     def choose(*args):
         dialogs.append(args)
-        return str(wav), ""
-    monkeypatch.setattr(window, "choose_open_file", choose)
+        return [str(wav)], ""
+    monkeypatch.setattr(window, "choose_open_files", choose)
     monkeypatch.setattr(window, "notify_error", lambda error: pytest.fail(str(error)))
     window.load_static_wav()
     assert window.capture_progress.value() == 100

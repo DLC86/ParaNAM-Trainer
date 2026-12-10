@@ -22,7 +22,9 @@ def verify_cloud_clients():
     from colab_cli.contents import ContentsClient
     from colab_cli.runtime import ColabRuntime
     from colab_cli.state import SessionState
-    from jupyter_kernel_client import JupyterSubprotocol
+    from jupyter_kernel_client import JupyterSubprotocol, KernelClient
+    from kagglesdk.kernels.types.kernels_api_service import ApiCreateKernelSessionRequest, ApiCancelKernelSessionRequest
+    from kagglesdk.common.types.operations_service import GetOperationRequest
     from kaggle.api.kaggle_api_extended import KaggleApi
     import keyring
     import six
@@ -35,6 +37,13 @@ def verify_cloud_clients():
     assert version("google-colab-cli") == "0.8.0"
     assert version("kaggle") == "2.2.5"
     assert hasattr(JupyterSubprotocol, "DEFAULT")
+    # Colab 0.8.0 pins jupyter-kernel-client 0.9.0. Its public class
+    # is KernelClient and its kernel identifier is exposed as .id.
+    assert version("jupyter-kernel-client") == "0.9.0"
+    assert callable(KernelClient) and isinstance(KernelClient.id, property)
+    assert callable(KernelClient.start) and callable(KernelClient.execute) and callable(KernelClient.stop)
+    assert callable(ApiCreateKernelSessionRequest) and callable(ApiCancelKernelSessionRequest)
+    assert callable(GetOperationRequest)
     assert hasattr(KaggleApi, "auth_login_cli")
     assert hasattr(KaggleApi, "kernels_logs_stream")
 
@@ -142,7 +151,10 @@ def _kaggle_command(api, args):
                 raise ValueError("Kaggle notebook owner differs from authenticated account")
             if slugify(metadata["title"]) != slug:
                 raise ValueError("Kaggle notebook title does not match slug")
-        result = api.kernels_push(args[3], acc=args[args.index("--accelerator")+1])
+        kwargs = {"acc": args[args.index("--accelerator")+1]}
+        if "--no-run" in args:
+            kwargs["no_run"] = True
+        result = api.kernels_push(args[3], **kwargs)
         if result is None or result.error:
             # The SDK may return a failed save in a successful HTTP response.
             # Do not print arbitrary service data containing account details.

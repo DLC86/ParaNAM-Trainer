@@ -51,7 +51,12 @@ DEFAULTS = {
     "lhs_method": "sobol",
     "validation_method": "independent",
     "input_mode": "trunc",
+    "signal_strategy": "full",
     "custom_input": "",
+    "chunk_seconds": 10.0,
+    "anchor_seconds": 10.0,
+    "repeat_capture_reference": False,
+    "capture_passes": 1,
 }
 
 
@@ -63,13 +68,13 @@ def recommended_epochs(kind: str, input_mode: str) -> int:
 def new_project_training_defaults(kind):
     """Return the batch size and advanced settings for a fresh project."""
     if kind == "static":
-        return DEFAULTS["static_batch_size"], {"cudnn_benchmark": False, "ny": 8192}
+        return DEFAULTS["static_batch_size"], {"cudnn_benchmark": True, "ny": 8192}
     from .recipes import preset_batch_size, training_preset
 
     return preset_batch_size("HyperA2"), training_preset("HyperA2")
 
 
-def read_json(path: Path, default=None, *, tolerate_corrupt=False):
+def read_json(path: Path, default=None, *, tolerate_corrupt=False, worker_lock_held=False):
     path = Path(path)
     for attempt in range(10):
         try:
@@ -88,13 +93,15 @@ def read_json(path: Path, default=None, *, tolerate_corrupt=False):
                 from .recovery import recover_json
 
                 return recover_json(
-                    path, error, default, tolerate_corrupt=tolerate_corrupt
+                    path, error, default, tolerate_corrupt=tolerate_corrupt,
+                    worker_lock_held=worker_lock_held,
                 )
             return default
         except (ValueError, UnicodeError) as error:
             from .recovery import recover_json
 
-            return recover_json(path, error, default, tolerate_corrupt=tolerate_corrupt)
+            return recover_json(path, error, default, tolerate_corrupt=tolerate_corrupt,
+                                worker_lock_held=worker_lock_held)
         except PermissionError:
             if attempt == 9:
                 raise
@@ -162,6 +169,12 @@ class Workspace:
         self.project._global_capture_audio_options = True
         stored = read_json(self.directory / "paranam.json", {})
         self.preferences = {**DEFAULTS, **stored}
+        # Only the selected training input is used for new anchor/chunk plans.
+        # Existing dry WAVs and queued snapshots are never modified in place.
+        self.preferences.pop("chunk_anchor", None)
+        # Retired ordering modes must not invalidate an existing capture plan.
+        if self.preferences.get("capture_order") not in (None, "controls", "alternate", "knobs", "monotonic"):
+            self.preferences["capture_order"] = "controls"
         if ("include_default_as_additional_capture" not in stored
                 and self.project.include_default_as_additional_capture is not None):
             self.preferences["include_default_as_additional_capture"] = (
@@ -172,6 +185,12 @@ class Workspace:
         if "validation_method" not in stored:
             self.preferences["validation_method"] = self.project.validation_method
         current_kind = stored.get("capture_type", self.project.capture_type)
+        # 0.9.3 drafts encoded chunks as a source rather than a strategy.
+        if any(stored.get(k) == "chunks" for k in ("input_mode", "parametric_input_mode")):
+            self.preferences["signal_strategy"] = "chunks"
+        for key in ("input_mode", "parametric_input_mode", "static_input_mode"):
+            if self.preferences.get(key) == "chunks":
+                self.preferences[key] = "custom"
         if "input_mode" not in stored and current_kind == "static":
             self.preferences["input_mode"] = "standard"
         for kind, default_mode in (("parametric", "trunc"), ("static", "standard")):
@@ -680,6 +699,14 @@ class Workspace:
         self.save()
 
     def desired_train_input(self):
+        from .chunk_signals import chunks_enabled
+        if chunks_enabled(self.preferences):
+            from .chunk_signals import chunk_plan, ensure_chunk, input_signature
+            applied = self.preferences.get("chunk_applied_input")
+            if applied and (self.directory / applied).is_file() and self.preferences.get("chunk_applied_settings") == input_signature(self.directory, self.preferences):
+                return applied
+            manifest = chunk_plan(self.directory, self.preferences)
+            return ensure_chunk(self.directory, self.preferences, manifest, 0)
         referenced = Path(self.project.train_input)
         stock = {"standard": "input_standard.wav", "tts": "input_tts_v11.wav",
                  "trunc": "input_trunc.wav", "faverooo": "input_faverooo.wav"}
@@ -736,6 +763,7 @@ class Workspace:
             return True
         return (
             self.desired_train_input() != self.project.train_input
+            or bool(self.preferences.get("repeat_capture_reference")) != any(e.user_metadata.get("drift_reference") for e in self.project.entries)
             or not self.validation_matches()
             or [c.to_dict() for c in self.controls()]
             != [c.to_dict() for c in self.project.control_specs()]
@@ -761,28 +789,40 @@ class Workspace:
         )
 
     @staticmethod
-    def _recording_context(project, split, *, validation_matches):
+    def _recording_context(project, split, *, validation_matches, entry=None):
         if split != "train" and not validation_matches:
             return None
         return [
-            project.capture_type, project.input_for_split(split),
+            project.capture_type, project.input_for_entry(entry) if entry else project.input_for_split(split),
             project.capture_level_dbfs, project.input_level_dbu,
             project.output_level_dbu, project.sample_rate,
         ]
 
     def _reuse_plan_recordings(self, replacement):
+        from .chunk_signals import assign_chunks
+        assign_chunks(replacement, self.directory, self.preferences, existing=self.project)
+        if self.preferences.get("repeat_capture_reference") and replacement.capture_type == "parametric":
+            from .capture_order import order_captures
+            candidates = [e for e in replacement.entries if e.split == "train" and replacement.classification_for_entry(e) is None]
+            if candidates:
+                first = order_captures(candidates, replacement.control_specs(), self.preferences.get("capture_order", "controls"))[0]
+                reference = first.model_copy(deep=True)
+                reference.index = max(e.index for e in replacement.entries) + 1
+                reference.y_path = "captures/drift-reference.wav"
+                reference.user_metadata = {**reference.user_metadata, "drift_reference": True}
+                replacement.entries.append(reference)
         previous = self.project
         validation_matches = self.validation_matches() if previous.captured_entries() else True
         pool = dict(previous.unused_recordings)
         for entry in previous.captured_entries():
-            context = self._recording_context(previous, entry.split, validation_matches=validation_matches)
+            context = self._recording_context(previous, entry.split, validation_matches=validation_matches, entry=entry)
             if (self.directory / entry.y_path).is_file():
                 pool[entry.y_path] = {
                     "entry": entry.model_dump(mode="json"), "context": context,
                 }
 
         def key(entry, context, channel):
-            return (tuple(context), entry.split, entry.capture_id, channel, tuple(sorted(entry.params.items())))
+            return (tuple(context), entry.split, entry.capture_id, channel, tuple(sorted(entry.params.items())), bool(entry.user_metadata.get("drift_reference")))
 
         static = replacement.capture_type == "static"
         active_paths = {entry.y_path for entry in previous.captured_entries()}
@@ -815,7 +855,7 @@ class Workspace:
                 # must not be reused as training data.
                 pool.pop(entry.y_path, None)
                 continue
-            context = self._recording_context(replacement, entry.split, validation_matches=True)
+            context = self._recording_context(replacement, entry.split, validation_matches=True, entry=entry)
             from nam.capture.input_routes import entry_channel
             recorded = available.pop(key(entry, context, entry_channel(replacement, entry)), None)
             if static:
@@ -828,7 +868,7 @@ class Workspace:
                 if entry.split == "train" and entry.is_corner is None:
                     entry.is_corner = False
                 for field in ("y_path", "status", "delay", "captured_at", "qa",
-                              "stream_config", "validation_from_tail", "return_calibration"):
+                              "stream_config", "validation_from_tail", "return_calibration", "capture_passes"):
                     setattr(entry, field, getattr(recorded, field))
                 if entry.split == "gain":
                     entry.user_metadata = dict(recorded.user_metadata)
@@ -1085,7 +1125,7 @@ class Workspace:
                 ):
                     for field in (
                         "y_path", "status", "delay", "captured_at",
-                        "qa", "stream_config", "is_corner",
+                        "qa", "stream_config", "is_corner", "capture_passes",
                     ):
                         setattr(match, field, getattr(old, field))
         from nam.capture.output_gain import initialize_calibration
@@ -1100,6 +1140,11 @@ class Workspace:
 
         install_signals(self.directory)
         self.project = replacement
+        from .chunk_signals import chunks_enabled
+        if chunks_enabled(self.preferences):
+            from .chunk_signals import input_signature
+            self.preferences["chunk_applied_settings"] = input_signature(self.directory, self.preferences)
+            self.preferences["chunk_applied_input"] = replacement.train_input
         synthetic = replacement.capture_type == "parametric"
         if synthetic:
             from .synthetic_mute import materialize_synthetic_mutes
@@ -1128,8 +1173,8 @@ class Workspace:
         if self.project.capture_type != "static":
             return [
                 e for e in entries
-                if self.project.classification_for_entry(e) is None
-                or e.synthetic_mute
+                if (self.project.classification_for_entry(e) is None or e.synthetic_mute)
+                and not e.user_metadata.get("drift_reference")
             ]
         imported = {
             e.capture_id for e in entries
@@ -1241,6 +1286,7 @@ class Workspace:
             gradient_clip_val=1.0,
             check_nonfinite_gradients=(kind == "parametric"),
             hypernetwork_recipe="HyperA2",
+            a2_flavor="packed",
             synthetic_mute_reference_rms=False,
         )
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
@@ -1366,7 +1412,9 @@ class Workspace:
             },
             "files": [],
         }
-        for relative in [self.project.train_input, self.project.validation_input] + [
+        for relative in list(dict.fromkeys([self.project.train_input, self.project.validation_input] + [
+            e.input_path for e in self.training_capture_entries() if e.input_path
+        ])) + [
             e.y_path for e in self.training_capture_entries()
         ]:
             path = self.directory / relative
@@ -1375,6 +1423,8 @@ class Workspace:
         data["settings"]["batch_size"] = self.training_batch_size()
         if include_advanced:
             options = self.training_options()
+            if options.get("a2_flavor") == "packed":
+                options.pop("a2_flavor")
             from .fast_cpu_options import FAST_CPU_DEFAULTS
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.

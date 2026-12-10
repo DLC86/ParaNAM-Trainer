@@ -453,7 +453,8 @@ def test_reset_advanced_settings_matches_a_new_project(window, workspace, tmp_pa
     previous_other = workspace.training_options(other)
     assert workspace.training_options(kind) != fresh.training_options(kind)
 
-    window.reset_advanced_button.click()
+    window.saved_training_preset.setCurrentIndex(0)
+    window.load_saved_training_preset()
 
     restored = Workspace(workspace.directory)
     assert restored.training_options(kind) == fresh.training_options(kind)
