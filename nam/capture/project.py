@@ -388,6 +388,8 @@ class QAModel(_BaseModel):
     # dBFS (0 = full scale, negative below). Projects saved before this was tracked in
     # dB store a linear 0-1 amplitude here instead; see migrate_legacy_peak_values.
     peak: _Optional[float] = None
+    # Compare repeated dry stimulus segments; None means no valid reference.
+    replicate_esr: _Optional[float] = _Field(default=None, ge=0, allow_inf_nan=False)
     clipping: _Optional[bool] = None
     impulse_detected: _Optional[bool] = None
     delay_disagreement: _Optional[bool] = None
@@ -463,6 +465,9 @@ class CaptureProject(_BaseModel):
     version: int = _PROJECT_VERSION
     name: str = ""
     capture_type: Literal["parametric", "static"] = "parametric"
+    # Preserve the evaluation split of older frozen jobs. Editable Trainer
+    # workspaces use the first 9 seconds for static validation from 0.9.4.
+    static_validation_from_head: bool = False
     capture_level_dbfs: _Optional[float] = _Field(
         default=0.0, le=0, allow_inf_nan=False
     )

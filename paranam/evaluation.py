@@ -17,16 +17,31 @@ def reserve_validation_audio(data):
         for row in (entry, held_out):
             for key in ("start", "stop", "start_samples", "stop_samples"):
                 row.pop(key, None)
-        entry.update(start_seconds=10.0, stop_seconds=-9.0)
+        # Generated chunk rows may reserve an additional silence guard before
+        # the nine-second ESR tail. The capture exporter sets their stop.
+        stop = entry.get("stop_seconds")
+        entry.update(start_seconds=10.0, stop_seconds=-9.4 if stop == -9.4 else -9.0)
         held_out.update(start_seconds=-9.0, stop_seconds=None, ny=None)
         evaluation.append(held_out)
     data["train_evaluation"] = evaluation
 
 
+def chunk_esr_with_context(row, receptive_field, rate):
+    """Include input history while keeping the scored output at the ESR boundary."""
+    row = dict(row)
+    # The loader crops first, then a negative delay removes samples from the
+    # start of the input. Supply those samples in addition to the receptive field.
+    preceding = receptive_field - 1 + max(0, -int(row.get("delay") or 0))
+    start = int(row.pop("start_seconds") * rate)
+    row.update(start_samples=start - preceding, require_input_pre_silence=None)
+    return row
+
+
 class TrainEvaluator:
     """Evaluate frozen end-of-epoch weights; average ESR equally over captures."""
 
-    def __init__(self, data, model_config, net, *, synthetic_indices=(), target_scale=1.0):
+    def __init__(self, data, model_config, net, *, synthetic_indices=(), target_scale=1.0,
+                 chunked=False):
         from nam.data import ConcatDataset, Split, init_dataset
 
         config = deepcopy(data)
@@ -37,6 +52,11 @@ class TrainEvaluator:
             row for index, row in enumerate(config.pop("train_evaluation"))
             if index not in excluded
         ]
+        if chunked:
+            config["validation"] = [
+                chunk_esr_with_context({**config.get("common", {}), **row}, net.receptive_field, 48000)
+                for row in config["validation"]
+            ]
         for capture in config["validation"]:
             capture["ny"] = None  # One complete validation clip, as in official NAM.
         config.setdefault("common", {})["nx"] = net.receptive_field

@@ -24,6 +24,10 @@ from typing import Union as _Union
 
 import numpy as _np
 
+VERIFIED_TIMESTAMP_NOTICE = (
+    "loopback timing checks passed. Driver timestamps may be unreliable."
+)
+
 
 def _enable_asio_on_windows() -> None:
     """
@@ -961,3 +965,4 @@ class SounddeviceRecorder:
                 float(_np.max(_np.abs(loopback))) if use_loopback else 0.0,
             )
         return main, loopback
+

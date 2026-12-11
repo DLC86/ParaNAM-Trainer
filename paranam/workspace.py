@@ -254,6 +254,12 @@ class Workspace:
                         and (self.directory.parent / "spec.json").is_file())
         frozen = ("_queue_source_project" in stored
                   and ("_retrain_source_job" not in stored or has_job_spec))
+        migrate_static_validation = (
+            not frozen and self.project.capture_type == "static"
+            and not self.project.static_validation_from_head
+        )
+        if migrate_static_validation:
+            self.project.static_validation_from_head = True
         raw_project_controls = [c.model_dump() for c in self.project.knobs]
         raw_drafts = self.preferences.get("draft_controls", raw_project_controls)
         if frozen:
@@ -280,6 +286,12 @@ class Workspace:
                 for c in raw_project_controls
             ]
         reconcile_with_disk(self.project, self.directory)
+        if migrate_static_validation:
+            # Keep all old validation WAVs/rows as historical recordings.
+            # Do not rewrite any frozen job or discard existing audio.
+            from nam.capture.export import update_data_json
+            save_project(self.project, self.directory)
+            update_data_json(self.project, self.directory)
         from nam.capture.output_gain import (
             volume_control,
             initialize_calibration,
@@ -833,7 +845,8 @@ class Workspace:
                 entry = CaptureEntryModel.model_validate(record["entry"])
                 if static and entry.split == "validation" and path not in active_paths:
                     continue
-                if entry.validation_from_tail and not validation_matches:
+                if (entry.validation_from_tail and not validation_matches
+                        and not replacement.static_validation_from_head):
                     continue
                 import re
                 route = re.search(r"\|in(\d+)\|", entry.stream_config or "")
@@ -923,6 +936,7 @@ class Workspace:
                 name=self.project.name,
                 knobs=[],
                 capture_type="static",
+                static_validation_from_head=True,
                 capture_level_dbfs=prefs["capture_level_dbfs"],
                 user_metadata=dict(self.project.user_metadata),
                 train_input=self.desired_train_input(),
@@ -1176,6 +1190,8 @@ class Workspace:
                 if (self.project.classification_for_entry(e) is None or e.synthetic_mute)
                 and not e.user_metadata.get("drift_reference")
             ]
+        if self.project.static_validation_from_head:
+            return [e for e in entries if e.split == "train"]
         imported = {
             e.capture_id for e in entries
             if e.split == "train" and e.status == "captured" and e.validation_from_tail

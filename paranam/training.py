@@ -1580,6 +1580,7 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                 evaluation_data if evaluation_data is not None else spec.get("data", {})
             )
             if data.get("train_evaluation"):
+                from .chunk_signals import chunks_enabled
                 from .evaluation import TrainEvaluator
 
                 if self.train_evaluator is None:
@@ -1589,6 +1590,7 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
                             "synthetic_mute_train_indices", ()
                         ),
                         target_scale=self.train_output_scale or 1.0,
+                        chunked=chunks_enabled(spec.get("preferences", {})),
                     )
                 self.print_progress(trainer, 1, "Evaluating Train ESR")
                 train_scores = self.train_evaluator.compute(

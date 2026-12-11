@@ -39,7 +39,8 @@ def test_retired_capture_order_migrates_without_changing_plan(workspace, retired
 
 
 def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_path):
-    from paranam.chunk_signals import RATE, chunk_plan
+    from paranam.chunk_signals import ESR_GUARD_SAMPLES, RATE, chunk_plan
+    from paranam.evaluation import reserve_validation_audio
     from paranam.training_queue import snapshot_workspace
     from paranam.workspace import Workspace
     from nam.capture.export import build_data_config
@@ -55,7 +56,7 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
     assert rows[0].input_path == rows[2].input_path
     for index, row in enumerate(rows):
         x, rate = sf.read(workspace.directory / row.input_path)
-        assert len(x) == 39 * RATE
+        assert len(x) == 39 * RATE + ESR_GUARD_SAMPLES
         chunk = row.user_metadata["input_chunk"]
         start = manifest["chunks"][chunk["index"]]["start"]
         assert chunk["start_sample"] == start
@@ -64,12 +65,16 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
         assert start >= 10 * RATE
         np.testing.assert_allclose(x[10 * RATE:20 * RATE], source[:10 * RATE], atol=2e-7)
         np.testing.assert_allclose(x[20 * RATE:30 * RATE], source[start:start + 10 * RATE], atol=2e-7)
+        assert not np.any(x[30 * RATE:-9 * RATE])
         row.status = "captured"
         row.delay = 0
         (workspace.directory / row.y_path).parent.mkdir(parents=True, exist_ok=True)
         sf.write(workspace.directory / row.y_path, x * .5, rate, subtype="PCM_24")
     data = build_data_config(workspace.project)
     assert [r["x_path"] for r in data["train"]] == [r.input_path for r in rows]
+    reserve_validation_audio(data)
+    assert {r["stop_seconds"] for r in data["train"]} == {-9.4}
+    assert {r["start_seconds"] for r in data["train_evaluation"]} == {-9.0}
     frozen = snapshot_workspace(workspace, tmp_path / "queue")
     frozen = frozen if isinstance(frozen, Workspace) else Workspace(frozen)
     for original, entry in zip(workspace.project.entries, frozen.project.entries):
@@ -83,24 +88,46 @@ def test_chunk_samples_rotation_shared_inputs_and_queue_snapshot(workspace, tmp_
 
 
 @pytest.mark.parametrize("mode", ["standard", "tts", "trunc", "faverooo"])
-def test_chunk_strategy_accepts_bundled_sources(workspace, mode):
+def test_chunk_strategy_trains_on_adjustable_bundled_anchor(workspace, mode):
     from paranam.chunk_signals import RATE, chunk_plan
-    workspace.preferences.update(input_mode=mode, signal_strategy="chunks", n_train=5)
+    from paranam.evaluation import reserve_validation_audio
+    workspace.preferences.update(input_mode=mode, signal_strategy="chunks", n_train=5,
+                                 anchor_seconds=6)
     workspace.generate_plan()
     manifest = chunk_plan(workspace.directory, workspace.preferences)
-    assert manifest["chunks"][0]["start"] == 10 * RATE
+    assert manifest["chunks"][0]["start"] == 16 * RATE
     assert manifest["chunks"][-1]["stop"] == manifest["source_stop"]
-    assert manifest["anchor_start"] == 0
-    assert manifest["anchor_samples"] == 10 * RATE
+    assert manifest["anchor_start"] == 10 * RATE
+    assert manifest["anchor_samples"] == 6 * RATE
     source = workspace.directory / manifest["source"]
-    first = workspace.directory / manifest["chunks"][0]["input_path"]
-    x, _ = sf.read(first)
-    assert len(x) == (10 + 9) * RATE + manifest["chunk_samples"]
-    original_lead, _ = sf.read(source, start=0, stop=10 * RATE)
+    original_prefix, _ = sf.read(source, stop=16 * RATE)
     original_tail, _ = sf.read(source, start=manifest["source_stop"])
-    np.testing.assert_allclose(x[:10 * RATE], original_lead, atol=2e-7)
-    np.testing.assert_allclose(x[-9 * RATE:], original_tail, atol=2e-7)
+    dry_paths = {row.input_path for row in workspace.project.entries if row.split == "train"}
+    assert len(dry_paths) > 1
+    for chunk in manifest["chunks"]:
+        assert chunk["start"] >= 16 * RATE
+        assert chunk["stop"] <= manifest["source_stop"]
+        if chunk["input_path"] not in dry_paths:
+            continue
+        x, _ = sf.read(workspace.directory / chunk["input_path"])
+        data = {"train": [{"x_path": chunk["input_path"], "stop_seconds": -9.4}]}
+        reserve_validation_audio(data)
+        start = int(data["train"][0]["start_seconds"] * RATE)
+        stop = int(data["train"][0]["stop_seconds"] * RATE)
+        expected_chunk, _ = sf.read(source, start=chunk["start"], stop=chunk["stop"])
+        np.testing.assert_allclose(x[:start], original_prefix[:10 * RATE], atol=2e-7)
+        np.testing.assert_allclose(x[start:stop], np.concatenate(
+            (original_prefix[10 * RATE:], expected_chunk)), atol=2e-7)
+        assert not np.any(x[stop:-9 * RATE])
+        np.testing.assert_allclose(x[-9 * RATE:], original_tail, atol=2e-7)
     assert workspace.project.train_input == workspace.desired_train_input()
+    old_input = workspace.project.train_input
+    old_dry = (workspace.directory / old_input).read_bytes()
+    workspace.preferences["anchor_seconds"] = 4
+    assert workspace.plan_changed()
+    workspace.generate_plan()
+    assert workspace.project.train_input != old_input
+    assert (workspace.directory / old_input).read_bytes() == old_dry
 
 
 def test_chunk_strategy_controls_are_independent_and_static_hidden(window, workspace):
@@ -110,7 +137,8 @@ def test_chunk_strategy_controls_are_independent_and_static_hidden(window, works
     assert workspace.preferences["input_mode"] == "standard"
     assert workspace.preferences["signal_strategy"] == "chunks"
     assert window.custom_label.isHidden()
-    assert window.anchor_seconds.isHidden()
+    assert not window.anchor_seconds.isHidden()
+    assert window.anchor_seconds.isEnabled()
     window.signal_mode.setCurrentIndex(window.signal_mode.findData("custom"))
     assert not window.custom_label.isHidden()
     assert not window.anchor_seconds.isHidden()
@@ -118,9 +146,62 @@ def test_chunk_strategy_controls_are_independent_and_static_hidden(window, works
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
     assert window.signal_strategy.isHidden()
     assert window.chunk_seconds.isHidden()
+    assert window.anchor_seconds.isHidden()
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
     assert not window.signal_strategy.isHidden()
     assert window.signal_strategy.currentData() == "chunks"
+
+
+@pytest.mark.parametrize("delay", [-3, 0, 3])
+def test_legacy_chunk_esr_reads_context_without_scoring_it(tmp_path, delay):
+    import torch
+    from nam.data import Dataset, XYError
+    from paranam.chunk_signals import RATE
+    from paranam.evaluation import chunk_esr_with_context
+    from paranam.fast_cpu_training import load_capture
+
+    frames = 12 * RATE
+    boundary = frames - 9 * RATE
+    nx = 6347
+    dry = torch.linspace(0.1, 0.9, frames)
+    wet = torch.roll(dry, delay)
+    with pytest.raises(XYError, match="19200 samples"):
+        Dataset(dry, wet, nx=nx, ny=None, delay=delay, sample_rate=RATE,
+                start_seconds=-9.0)
+    row = chunk_esr_with_context({"start_seconds": -9.0, "delay": delay}, nx, RATE)
+    model_input, target = Dataset(dry, wet, nx=nx, ny=None, sample_rate=RATE, **row)[0]
+    end = frames - max(0, delay)
+    torch.testing.assert_close(model_input, dry[boundary - nx + 1:end])
+    torch.testing.assert_close(target, dry[boundary:end])
+
+    sf.write(tmp_path / "dry.wav", dry.numpy(), RATE, subtype="FLOAT")
+    sf.write(tmp_path / "wet.wav", wet.numpy(), RATE, subtype="FLOAT")
+    native_x, native_y, _ = load_capture(
+        tmp_path, {**row, "x_path": "dry.wav", "y_path": "wet.wav"}, [], RATE
+    )
+    np.testing.assert_array_equal(native_x, model_input.numpy())
+    np.testing.assert_array_equal(native_y[nx - 1:], target.numpy())
+
+
+@pytest.mark.parametrize("mode, version", [("custom", 4), ("trunc", 5)])
+def test_applied_chunk_plan_retains_legacy_dry_audio(workspace, mode, version):
+    from paranam.chunk_signals import RATE, chunk_plan, input_signature
+
+    sf.write(workspace.directory / "custom.wav", np.full(25 * RATE, 0.1), RATE)
+    prefs = workspace.preferences
+    prefs.update(input_mode=mode, custom_input="custom.wav", signal_strategy="chunks")
+    prefs["chunk_applied_settings"] = input_signature(workspace.directory, prefs, version=version)
+    workspace.generate_plan()
+    before = workspace.project.train_input
+    original = (workspace.directory / before).read_bytes()
+    assert chunk_plan(workspace.directory, prefs)["esr_guard_samples"] == 0
+    assert workspace.desired_train_input() == before
+
+    prefs["anchor_seconds"] = 6
+    workspace.generate_plan()
+    assert chunk_plan(workspace.directory, prefs)["esr_guard_samples"] == 19200
+    assert workspace.project.train_input != before
+    assert (workspace.directory / before).read_bytes() == original
 
 
 def test_optional_drift_capture_is_last_and_excluded_from_training(workspace):
@@ -367,7 +448,9 @@ def test_capture_pass_preference_does_not_change_plan(window, workspace):
         assert workspace.preferences["capture_passes"] == count
         assert [e.model_dump() for e in workspace.project.entries] == before
         assert not workspace.plan_changed()
-    assert window.capture_table.horizontalHeaderItem(window.capture_table.columnCount() - 1).text() == "Passes"
+    headers = [window.capture_table.horizontalHeaderItem(i).text()
+               for i in range(window.capture_table.columnCount())]
+    assert headers[-2:] == ["Passes", "Replicate ESR"]
 
 
 def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeypatch):
@@ -497,3 +580,4 @@ def test_unstable_chunk_capture_replacement_keeps_exact_dry_input(workspace):
             assert row.input_path == original.input_path
             assert row.user_metadata["input_chunk"] == original.user_metadata["input_chunk"]
             assert replacement.input_for_entry(row) == original.input_path
+

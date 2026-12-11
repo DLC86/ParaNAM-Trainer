@@ -140,6 +140,8 @@ def load_capture(root, row, specs, rate):
     if xr != rate or yr != rate or x.ndim != 1 or y.shape != x.shape:
         raise ValueError("Fast CPU requires matching mono capture files at the project sample rate")
     def sample(key):
+        if row.get(key + "_samples") is not None:
+            return row[key + "_samples"]
         val = row.get(key + "_seconds")
         return None if val is None else round(rate*val)
     mark = slice(sample("start"), sample("stop"))
@@ -461,6 +463,10 @@ def _run(job, spec, project, reporter):
     completed = list(progress.get("completed_members", []))
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
                    train_batches=None, batch_fraction=0)
+    from .chunk_signals import chunks_enabled
+    from .evaluation import chunk_esr_with_context
+
+    chunked = chunks_enabled(prefs)
     for member, capture in enumerate(members):
         saved = read(job / f"resume-{member}.json", {})
         target_epochs = read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
@@ -499,6 +505,8 @@ def _run(job, spec, project, reporter):
             for index, row in enumerate(rows, 1):
                 if interrupted():
                     return
+                if split == "train_evaluation" and chunked:
+                    row = chunk_esr_with_context(row, 6347, model.payload["sample_rate"])
                 splits[split].append(load_capture(project, row, params, model.payload["sample_rate"]))
                 now = time.monotonic()
                 if now-last_report >= .5 or index == len(rows):

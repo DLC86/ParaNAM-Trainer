@@ -1892,3 +1892,36 @@ def test_timestamp_review_archives_are_quarantined_until_capture_committed(tmp_p
         assert entry.status == "captured"
         assert any("no clean loopback" in message for message in qa.messages)
         assert not list((project_dir / "history").glob("timing-review-*"))
+
+
+
+@_pytest.mark.parametrize("delay", [-3, 0, 4])
+def test_replicate_esr_uses_identical_dry_sections_and_common_delay(delay):
+    import numpy as np
+    from nam.capture.session import replicate_esr
+
+    rate = 100
+    n = 9 * rate
+    a = np.random.default_rng(42).normal(0, .1, n)
+    x = np.concatenate((a, np.zeros(2 * rate), a))
+    y = np.concatenate((1.1 * a, np.zeros(2 * rate), a))
+    if delay < 0:
+        y = np.concatenate((y[-delay:], np.zeros(-delay)))
+    elif delay > 0:
+        y = np.concatenate((np.zeros(delay), y[:-delay]))
+    assert replicate_esr(x, y, rate, delay) == _pytest.approx(.01)
+    x[-1] += .01
+    assert replicate_esr(x, y, rate, delay) is None
+
+
+def test_replicate_esr_unavailable_for_nonrepeated_or_silent_references():
+    import numpy as np
+    from nam.capture.session import replicate_esr
+
+    rate = 100
+    n = 9 * rate
+    assert replicate_esr(np.ones(n), np.ones(n), rate) is None
+    x = np.ones(2 * n + 1)
+    assert replicate_esr(x, np.zeros_like(x), rate) is None
+    assert replicate_esr(np.zeros_like(x), x, rate) is None
+    assert replicate_esr(x, x, rate) == 0

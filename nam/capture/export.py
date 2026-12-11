@@ -140,15 +140,17 @@ def build_data_config(project: CaptureProject, *, include_synthetic=True) -> dic
     from .input_calibration import common_reference, dataset_gain
     reference = common_reference(project)
     splits: dict[str, list[dict[str, _Any]]] = {"train": [], "validation": []}
+    static_head = project.capture_type == "static" and project.static_validation_from_head
     imported = {
         e.capture_id for e in project.captured_entries()
-        if project.capture_type == "static" and e.split == "train" and e.validation_from_tail
+        if project.capture_type == "static" and e.split == "train"
+        and (static_head or e.validation_from_tail)
     }
     for entry in project.captured_entries(include_synthetic=include_synthetic):
         if entry.user_metadata.get("drift_reference"):
             continue
         if entry.split not in splits or (
-            entry.split == "validation" and entry.capture_id in imported
+            entry.split == "validation" and (static_head or entry.capture_id in imported)
         ):
             continue
         window = project.window_for_split(entry.split)
@@ -179,15 +181,26 @@ def build_data_config(project: CaptureProject, *, include_synthetic=True) -> dic
             }
         )
         gain = dataset_gain(project, entry, reference)
+        chunk = entry.user_metadata.get("input_chunk") or {}
+        if entry.split == "train" and chunk.get("esr_guard_samples"):
+            splits["train"][-1]["stop_seconds"] = -9.0 - (
+                chunk["esr_guard_samples"] / chunk["sample_rate"]
+            )
         if gain != 1.0:
             splits[entry.split][-1]["y_scale"] = gain
             splits[entry.split][-1]["require_unclipped_raw_output"] = True
         if entry.split == "train" and entry.capture_id in imported:
             training = splits["train"][-1]
             training.update(start_seconds=10.0, stop_seconds=-9.0)
-            splits["validation"].append(
-                {**training, "start_seconds": -9.0, "stop_seconds": None, "ny": None}
-            )
+            # Static models have no unseen control combinations. Use a held-out
+            # head from this very take; Train ESR still uses its final 9 seconds.
+            # Older frozen imports keep their original tail validation split.
+            splits["validation"].append({
+                **training,
+                "start_seconds": 0.0 if static_head else -9.0,
+                "stop_seconds": 9.0 if static_head else None,
+                "ny": None,
+            })
     return {
         "type": "dataset" if project.capture_type == "static" else "parametric",
         "common": {"delay": 0},

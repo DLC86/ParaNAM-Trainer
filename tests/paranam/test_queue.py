@@ -579,6 +579,14 @@ def test_actual_queue_worker_finishes_and_resumes_its_frozen_instance(
         frozen.save()
         assert frozen.fingerprint() == spec["fingerprint"]
     for item in spec["data"]["validation"]:
+        if kind == "static":
+            # The production spec must use the held-out head of the same take.
+            assert (item["start_seconds"], item["stop_seconds"]) == (0.0, 9.0)
+            assert item["x_path"] == spec["data"]["train"][0]["x_path"]
+            assert item["y_path"] == spec["data"]["train"][0]["y_path"]
+            # small_ready replaces the actual sweep with 7000 samples. As with
+            # train and train_evaluation above, adapt the window to the fixture.
+            item.update(start_seconds=0, stop_seconds=None)
         item["x_path"] = frozen.project.train_input
         item["y_path"] = frozen.project.entries[0].y_path
     if kind == "parametric":

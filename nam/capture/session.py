@@ -619,6 +619,53 @@ def build_playback(
     return playback, preamble
 
 
+REPLICATE_ESR_THRESHOLD = 0.01
+
+
+def replicate_esr(x, y, sample_rate, delay=0):
+    """NAM v3 first/last 9 s repeatability, using corresponding recorded samples.
+
+    Do not infer a repeat from similar waveforms or re-align the two responses
+    independently: timing and amplitude variations belong in the metric.
+    Trim only unavailable edge samples caused by the common capture delay.
+    """
+    x, y = _np.asarray(x), _np.asarray(y)
+    n = 9 * int(sample_rate)
+    if n <= 0 or x.ndim != 1 or y.shape != x.shape or len(x) < 2 * n:
+        return None
+    if not _np.any(x[:n]) or not _np.array_equal(x[:n], x[-n:]):
+        return None
+    if not _np.isfinite(x[:n]).all():
+        return None
+    delay = int(delay or 0)
+    tail = len(x) - n
+    lo = max(0, -delay)
+    hi = min(n, len(y) - tail - delay)
+    if hi <= lo:
+        return None
+    a = y[lo + delay:hi + delay].astype(_np.float64)
+    b = y[tail + lo + delay:tail + hi + delay].astype(_np.float64)
+    if not (_np.isfinite(a).all() and _np.isfinite(b).all()):
+        return None
+    energy = float(_np.dot(b, b))
+    if energy <= 0:
+        return None
+    error = a - b
+    score = float(_np.dot(error, error) / energy)
+    return score if _math.isfinite(score) else None
+
+
+def _replicate_qa(qa, entry, x, y, rate, delay=0):
+    if entry.split == "gain" or entry.synthetic_mute:
+        return
+    qa.replicate_esr = replicate_esr(x, y, rate, delay)
+    if qa.replicate_esr is not None and qa.replicate_esr > REPLICATE_ESR_THRESHOLD:
+        qa.messages.append(
+            f"Replicate ESR {qa.replicate_esr:.8g} exceeds {REPLICATE_ESR_THRESHOLD:g}. "
+            "The repeated hardware responses differ; check noise, drift and settings."
+        )
+
+
 def _build_timing_loopback(main_playback, preamble_samples, input_samples):
     """Keep the timing blips and send a broadband reference on the clean cable."""
     playback = main_playback.copy()
@@ -1462,6 +1509,7 @@ class CaptureSession:
             drift_limit=drift_limit,
         )
         qa.messages.extend(getattr(self, "_timing_warnings", []))
+        _replicate_qa(qa, entry, x, y, sample_rate, delay)
 
         # Test-signal absence is determined from the amp return's timing blips,
         # not from the recording's absolute RMS/peak (which include interface noise).
@@ -1700,6 +1748,10 @@ class CaptureSession:
                         f"Pass {n}: {message}" for n, take in enumerate(staged[index], 1)
                         for message in take["qa"].messages
                     ]
+                    # Store the score of the final averaged WAV, not pass one.
+                    # Retain per-pass warnings as evidence of hardware variation.
+                    x, rate = self._input_for_entry(entry)
+                    _replicate_qa(qa, entry, x, mean, rate, delay)
                     raw_records = []
                     token = _time.time_ns()
                     for n, take in enumerate(staged[index], 1):
@@ -1738,7 +1790,7 @@ class CaptureSession:
                 self._capture_input_channel = None
 
     def import_static_return(self, capture_id, path):
-        """Import the selected sweep's aligned return; validation uses its held-out tail."""
+        """Import the selected sweep's aligned return and evaluate its held-out audio."""
         from ..data import wav_to_np
         import shutil
 
@@ -1767,6 +1819,7 @@ class CaptureSession:
             peak=_peak_to_dbfs(peak),
             messages=["Imported WAV: alignment and stream continuity were not measured."],
         )
+        _replicate_qa(qa, group["train"], x, y, rate, -1)
         root = self.project_dir.resolve()
         backup = root / "history" / ("wav-import-" + str(_time.time_ns()))
         stale = []
@@ -1905,6 +1958,12 @@ class CaptureSession:
                 alignment_shift=shift,
                 delay=delay,
             )
+            # Recovery must still succeed when a historical input is unavailable.
+            try:
+                x, rate = self._input_for_entry(entry)
+                _replicate_qa(qa, entry, x, y, rate, delay)
+            except Exception:
+                pass
             _mark_captured(entry, delay=delay, qa=qa)
             notes.append(f"{entry.y_path}: restored from disk (delay={delay}).")
         if notes:

@@ -448,7 +448,9 @@ Headless Linux installer builds also require `xvfb` and `xauth` for the frozen a
 
 Local queue scheduling supports one CPU (including Fast CPU) and one GPU training instance concurrently, alongside independent remote providers. Automatic uses the CPU slot if no GPU is available. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.
 
-For parametric capture, Fixed anchor + rotating chunks preserves the first 10 seconds and final 9-second ESR reference of each bundled input, rotating only slices of the middle. Custom inputs expose Fixed anchor duration to select the initial section; chunks use only the remaining audio, with standard timing and ESR references added. Every physical capture retains its exact dry input and source sample range. Chunk duration is bounded by the remaining source.
+For parametric capture, **Fixed anchor + rotating chunks** keeps the first 10 seconds of each bundled input as a timing lead and the final 9 seconds for Train ESR. The adjustable training anchor starts after the lead, and the rotating chunks come from the remaining training audio after the anchor. Custom inputs start the anchor at the beginning of the file and receive a separate timing lead and Train ESR reference. Anchor and chunk durations are bounded by the available audio. Every physical capture retains its exact dry input and source sample range. To use the new layout for an existing bundled plan, apply the plan again and record the affected training takes. Existing queued jobs keep their original dry WAVs.
+
+Newly generated Anchor + chunks signals include 400 milliseconds of silence before the Train ESR reference. Training ends before that silence. The evaluator reads preceding samples for model context and scores the final nine-second region, including for compatible recordings made before the silence was added.
 
 ### Training queue device switching
 

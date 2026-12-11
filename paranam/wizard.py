@@ -64,7 +64,7 @@ from PySide6.QtWidgets import (
 
 from nam.capture.audio import (
     AudioDeviceError, CoreAudioDevicePair, SounddeviceRecorder,
-    device_indices, device_names, list_devices,
+    VERIFIED_TIMESTAMP_NOTICE, device_indices, device_names, list_devices,
 )
 from nam.capture.export import update_data_json
 from nam.capture.gui.workers import CancelToken, SessionWorker
@@ -1100,7 +1100,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom WAVs must be mono at 48 kHz. Ordinary Custom input retains the initial/final validation segments. Anchor + chunks uses the first 10 seconds of bundled inputs as the fixed lead, rotating chunks from the middle, and the original final ESR reference. For Custom input, choose the length of its initial anchor; chunks use only the remaining audio. Timing and ESR references are added automatically for Custom.",
+                "Custom WAVs must be mono at 48 kHz. Anchor + chunks trains on an adjustable fixed anchor and a rotating chunk after it. Bundled inputs keep their original timing lead and Train ESR reference. Custom inputs start the anchor at the beginning of the file and receive separate timing and ESR references. Newly generated WAVs leave 0.4 seconds of silence between the chunk and the 9-second Train ESR reference.",
                 "muted",
             )
         )
@@ -3055,16 +3055,15 @@ class WizardWindow(
         prefs = self.workspace.preferences
         if prefs["capture_type"] != "parametric" or prefs["signal_strategy"] != "chunks":
             return
-        from .chunk_signals import custom_anchor_limit, duration_limit
+        from .chunk_signals import anchor_duration_limit, duration_limit
         try:
-            if prefs["input_mode"] == "custom":
-                anchor_limit = custom_anchor_limit(self.workspace.directory, prefs)
-                maximum_anchor = math.floor(anchor_limit * 1e6 + 1e-8) / 1e6
-                with QSignalBlocker(self.anchor_seconds):
-                    self.anchor_seconds.setEnabled(True)
-                    self.anchor_seconds.setRange(1, maximum_anchor)
-                    self.anchor_seconds.setValue(min(prefs.get("anchor_seconds", 10), maximum_anchor))
-                prefs["anchor_seconds"] = self.anchor_seconds.value()
+            anchor_limit = anchor_duration_limit(self.workspace.directory, prefs)
+            maximum_anchor = math.floor(anchor_limit * 1e6 + 1e-8) / 1e6
+            with QSignalBlocker(self.anchor_seconds):
+                self.anchor_seconds.setEnabled(True)
+                self.anchor_seconds.setRange(1, maximum_anchor)
+                self.anchor_seconds.setValue(min(prefs.get("anchor_seconds", 10), maximum_anchor))
+            prefs["anchor_seconds"] = self.anchor_seconds.value()
             limit = duration_limit(self.workspace.directory, prefs)
         except (ValueError, OSError, RuntimeError):
             self.anchor_seconds.setEnabled(False)
@@ -4112,8 +4111,9 @@ class WizardWindow(
         self.signal_form.setRowVisible(self.custom_label, custom)
         self.signal_form.setRowVisible(self.custom_button, custom)
         self.signal_form.setRowVisible(self.signal_strategy, not static)
-        self.signal_form.setRowVisible(self.anchor_seconds, custom and not static and prefs["signal_strategy"] == "chunks")
-        self.signal_form.setRowVisible(self.chunk_seconds, not static and prefs["signal_strategy"] == "chunks")
+        chunked = not static and prefs["signal_strategy"] == "chunks"
+        self.signal_form.setRowVisible(self.anchor_seconds, chunked)
+        self.signal_form.setRowVisible(self.chunk_seconds, chunked)
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
     def apply_plan(self):
@@ -4331,14 +4331,18 @@ class WizardWindow(
             )
 
     @staticmethod
-    def _capture_metrics(entry):
-        qa = entry.qa
-        warnings = [
+    def _capture_warnings(entry):
+        return [
             m
-            for m in (qa.messages if qa else [])
+            for m in (entry.qa.messages if entry.qa else [])
             if "loopback and amp-return" not in m.lower()
             and not (m.startswith("Delay ") and "project's typical" in m)
         ]
+
+    @classmethod
+    def _capture_metrics(cls, entry):
+        qa = entry.qa
+        warnings = cls._capture_warnings(entry)
         delay = (
             entry.delay
             if entry.delay is not None
@@ -4409,7 +4413,7 @@ class WizardWindow(
                 next((e for e in group if e.status != "captured"), group[0])
                 for group in groups
             ]
-            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings", "Passes"]
+            headers = ["Name", "Status", "Latency", "Peak (dBFS)", "Tags/Warnings", "Passes", "Replicate ESR"]
         else:
             planned_entries = tuple(project.entries)
             from nam.capture.input_routes import display_take_groups, input_selector
@@ -4428,6 +4432,7 @@ class WizardWindow(
                 "Peak (dBFS)",
                 "Tags/Warnings",
                 "Passes",
+                "Replicate ESR",
             ]
         self._capture_entries = entries
         # Legacy captures can store params with Linear Volume (or a fixed
@@ -4454,7 +4459,7 @@ class WizardWindow(
         )
         self.capture_table.setHorizontalHeaderLabels(headers)
         if changed_kind:
-            sizes = (160, 85, 260, 120, 290, 70) if static else (70, 220, 85, 200, 110, 230, 70)
+            sizes = (160, 85, 230, 115, 280, 70, 105) if static else (70, 220, 85, 200, 110, 230, 70, 105)
             for column, width in enumerate(sizes):
                 header.resizeSection(column, width)
             saved = self.settings.value("capture_columns/" + kind)
@@ -4511,7 +4516,7 @@ class WizardWindow(
                     "Drift check" if entry.user_metadata.get("drift_reference") else "Volume" if entry.split == "gain" else entry.split.title(),
                     params,
                     entry.status.title(),
-                    *(metrics := self._capture_metrics(entry)),
+                    *self._capture_metrics(entry),
                 ]
                 from nam.capture.input_routes import simultaneous_entries, entry_channel
                 take = take_groups[row]
@@ -4521,8 +4526,10 @@ class WizardWindow(
                     )
                     columns[2] = "Captured" if all(e.status == "captured" for e in take) else "Pending"
                     combined = [self._capture_metrics(e) for e in take]
-                    metrics = tuple(" | ".join(f"{e.params[selector.name]}: {values[i]}" for e, values in zip(take, combined) if values[i] not in ("—", "")) or "—" for i in range(3))
-                    columns[3:] = metrics
+                    columns[3:] = [
+                        " | ".join(f"{e.params[selector.name]}: {values[i]}" for e, values in zip(take, combined) if values[i] not in ("—", "")) or "—"
+                        for i in range(3)
+                    ]
                 mark = project.classification_for_entry(entry)
                 if mark is not None:
                     warning = "Mute" if mark == "mute" else "Unstable"
@@ -4530,18 +4537,27 @@ class WizardWindow(
                         warning if columns[-1] == "—"
                         else f"{warning} / {columns[-1]}"
                     )
-                    metrics = (*metrics[:2], columns[-1])
-            has_warning = (
-                any(values[2] not in ("—", "") for _, values in metrics)
-                if static
-                else metrics[2] not in ("—", "")
-            )
             pass_rows = group if static else take
+            has_warning = any(
+                not message.endswith(VERIFIED_TIMESTAMP_NOTICE)
+                for captured in pass_rows for message in self._capture_warnings(captured)
+            )
             counts = sorted({
                 e.capture_passes or 1 for e in pass_rows
                 if e.status == "captured" and not e.synthetic_mute and not e.validation_from_tail
             })
             columns.append(" / ".join(map(str, counts)) if counts else "—")
+            replicate_rows = [
+                e for e in pass_rows if e.status == "captured" and e.qa
+                and e.qa.replicate_esr is not None
+            ]
+            if len(pass_rows) > 1:
+                columns.append(" | ".join(
+                    f"{e.input_name or (str(e.params[selector.name]) if not static and selector else e.split.title())}: {e.qa.replicate_esr:.6g}"
+                    for e in replicate_rows
+                ) or "—")
+            else:
+                columns.append(f"{replicate_rows[0].qa.replicate_esr:.6g}" if replicate_rows else "—")
             for col, text in enumerate(columns):
                 item = self.capture_table.item(row, col)
                 if item is None:
@@ -4576,7 +4592,7 @@ class WizardWindow(
         counted = self.workspace.training_capture_entries()
         completed = sum(e.status == "captured" for e in counted)
         self.capture_summary.setText(
-            f"{len(entries)} static model(s) · {completed} of {len(counted)} required signals captured. Imported WAVs use their held-out tail for validation."
+            f"{len(entries)} static model(s) · {completed} of {len(counted)} required signals captured. Validation uses the first 9 seconds; Train ESR uses the final 9 seconds."
             if static
             else f"{completed} of {len(counted)} captured · {len(counted) - completed} remaining · "
             f"{sum(e.synthetic_mute for e in project.entries)} Mute captures / "
@@ -4872,6 +4888,10 @@ class WizardWindow(
                          or (not entry.take_group and e.capture_id == entry.capture_id)]
             else:
                 group = simultaneous_entries(self.workspace.project, entry)
+            if static and self.workspace.project.static_validation_from_head:
+                # The separate validation take is no longer needed. Preserve
+                # any old validation WAVs, but never play/recapture them.
+                group = [e for e in group if e.split == "train"]
             captures = sorted(group, key=lambda e: e.split != "train") if static else group
             if any(e.status == "captured" for e in captures):
                 backup = (
@@ -4977,7 +4997,10 @@ class WizardWindow(
                 self, "_recorded_capture_path", following.y_path
             ):
                 self.capture_progress.setValue(0)
-        messages = [message for report in reports for message in report.messages]
+        messages = [
+            message for report in reports for message in report.messages
+            if not message.endswith(VERIFIED_TIMESTAMP_NOTICE)
+        ]
         if messages:
             QMessageBox.warning(self, "Capture quality check", "\n".join(messages))
 
@@ -5267,3 +5290,4 @@ class WizardWindow(
                 else f"Export failed: {result.get('error', 'Unknown error')}"
             )
         self.update_enabled()
+
