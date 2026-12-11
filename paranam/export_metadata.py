@@ -59,15 +59,24 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
                 capture = captures[member]
                 user.update(capture.get("metadata", {}), name=capture["name"])
             metadata.update(user)
-            for child in children:
+            flavor = flavor_for(spec)
+            # Native single-width jobs keep both slots for checkpoint ABI;
+            # never measure or inherit metadata from an untrained sibling.
+            measured = children if flavor == "packed" else [children[0 if flavor == "lite" else -1]]
+            for child in measured:
                 model = child["model"]
                 net = init_from_nam(model).cpu().eval()
                 md = model.setdefault("metadata", {})
                 md.update(user)
+                for key in ("loudness", "gain"):
+                    md.pop(key, None)
                 md.update(net._get_non_user_metadata())
             metadata.update(Exportable._get_non_user_metadata(None))
-            highest = max(children, key=lambda child: child["max_value"])["model"]["metadata"]
-            metadata.update({k: highest[k] for k in ("loudness", "gain")})
+            highest = max(measured, key=lambda child: child["max_value"])["model"]["metadata"]
+            for key in ("loudness", "gain"):
+                metadata.pop(key, None)
+                if key in highest:
+                    metadata[key] = highest[key]
             from nam.capture.input_calibration import clear_unset_output_calibration
             clear_unset_output_calibration(payload)
         else:
@@ -77,8 +86,11 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
             net = cls.init_from_config(config).cpu().eval()
             net.import_weights(payload["weights"])
             flavor = flavor_for(spec)
-            net.set_size(flavor if flavor != "packed" else payload["config"].get("size", "full"))
+            net.set_size(net.sizes[-1])
+            for key in ("loudness", "gain"):
+                metadata.pop(key, None)
             metadata.update(net._get_non_user_metadata())
+            net.populate_size_metadata(payload)
     if training.get("validation_esr_full") is not None:
         full, lite = training["validation_esr_full"], training["validation_esr_lite"]
         epoch = training.get("epoch_full", training["epoch"])

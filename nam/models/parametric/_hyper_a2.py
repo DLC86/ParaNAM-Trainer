@@ -49,6 +49,34 @@ class SlimmableA2(_ParametricNet):
     def size(self):
         return self._size
 
+    def _get_export_dict(self):
+        # The outer metadata describes the highest available quality, regardless
+        # of the active preview width. Each child has its own normalization.
+        with self.using_size(self.sizes[-1]):
+            payload = super()._get_export_dict()
+        self.populate_size_metadata(payload)
+        return payload
+
+    @_torch.no_grad()
+    def populate_size_metadata(self, payload):
+        """Attach branch measurements without changing the model layout/weights.
+
+        The caller has already measured the highest available width for the root.
+        Native exports use the same routine after reconstructing the final net.
+        """
+        for entry in payload.get("config", {}).get("submodels", []):
+            size = entry["name"]
+            if size == self.sizes[-1]:
+                source = payload["metadata"]
+            else:
+                with self.using_size(size):
+                    source = self._get_non_user_metadata()
+            metadata = entry.setdefault("metadata", {})
+            for key in ("loudness", "gain"):
+                metadata.pop(key, None)
+                if key in source:
+                    metadata[key] = source[key]
+
     def set_size(self, size):
         if size not in self.sizes:
             raise ValueError(f"A2 size must be 'lite' or 'full'; got {size!r}")
@@ -112,7 +140,11 @@ class HyperA2(SlimmableA2):
             branches[name] = _HyperWaveNet.init_from_config(branch_config)
         if exported_submodels is not None:
             expected = cls(branches=branches, size=size, sample_rate=sample_rate)
-            if exported_submodels != expected._export_submodels():
+            layout = [
+                {k: v for k, v in entry.items() if k != "metadata"}
+                for entry in exported_submodels
+            ]
+            if layout != expected._export_submodels():
                 raise ValueError(
                     "HyperA2 submodel layout does not match its configuration"
                 )

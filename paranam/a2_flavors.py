@@ -16,7 +16,13 @@ def select_export(payload, flavor, *, finalize=True):
     if result["architecture"] == "SlimmableContainer":
         child = children[0 if flavor == "lite" else -1]
         model = child["model"]
-        model["metadata"] = {**model.get("metadata", {}), **result.get("metadata", {})}
+        child_metadata = model.get("metadata", {})
+        # Root metadata describes Full for a packed container. Retain the
+        # selected branch's measured loudness and compression instead.
+        model["metadata"] = {**child_metadata, **result.get("metadata", {})}
+        for key in ("loudness", "gain"):
+            if key in child_metadata:
+                model["metadata"][key] = child_metadata[key]
         result = model
     elif result["architecture"] in ("HyperA2", "ParametricSlimmableContainer"):
         child = next(c for c in children if c["name"] == flavor)
@@ -24,6 +30,9 @@ def select_export(payload, flavor, *, finalize=True):
         result["weights"] = result["weights"][start:start + child["weight_count"]]
         result["architecture"] = child["architecture"]
         result["config"] = child["config"]
+        for key in ("loudness", "gain"):
+            if key in child.get("metadata", {}):
+                result.setdefault("metadata", {})[key] = child["metadata"][key]
     metadata = result.setdefault("metadata", {})
     key = "training" if isinstance(metadata.get("training", {}), dict) else "paranam_training"
     training = metadata.setdefault(key, {})

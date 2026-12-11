@@ -44,6 +44,7 @@ class _HyperA2ScaleOutputHook(_Dataset._ScaleOutputHook):
             entry["config"]["head_scale"] *= self.scale
             slot = entry["weight_offset"] + entry["base_weight_count"] - 1
             model_dict["weights"][slot] *= self.scale
+            self._adjust_metadata_loudness(entry)
         self._adjust_metadata_loudness(model_dict)
         return model_dict
 

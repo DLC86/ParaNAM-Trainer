@@ -150,7 +150,9 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
 
         container = {
             "version": _MODEL_VERSION,
-            "metadata": self._get_non_user_metadata(),
+            # A packed forward contains multiple audio channels, not a single
+            # loudness stimulus response. Use the already measured child.
+            "metadata": dict(models[-1]["metadata"]),
             "architecture": "SlimmableContainer",
             "config": {
                 "submodels": [
