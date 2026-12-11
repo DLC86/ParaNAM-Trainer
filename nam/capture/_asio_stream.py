@@ -18,6 +18,7 @@ from .audio import (
     asio_com_apartment,
 )
 from ._native_duplex import NativeDuplex, capture_runtime
+from ._capture_duplicates import check_return_duplicates
 
 
 class _UnstableReference(AudioDeviceError):
@@ -375,7 +376,7 @@ def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, canc
     """Find strong digital artefacts without claiming an unverified take is clean.
 
     Reject isolated all-zero digital blocks surrounded by active audio and
-    exact nonconstant, nonperiodic repeated blocks with dissimilar active input.
+    review exact repeated fragments for recurring callback-edge faults.
     Unmeasurable continuity on nonlinear returns alone is not a failure.
     """
     samples = np.asarray(recorded)
@@ -392,7 +393,10 @@ def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, canc
         if b >= 64:
             candidates.update((p, b) for p in (jump.frame - b, jump.frame, jump.frames_played,
                                                 jump.frames_played + b))
-    warnings = []
+    callback_sizes = dict(blocks) if blocks else (
+        {pos: blocksize for pos in range(0, len(samples) - blocksize + 1, blocksize)}
+        if blocksize >= 64 else {}
+    )
     for index, (pos, b) in enumerate(sorted(candidates)):
         if index % 256 == 0 and cancel is not None and cancel():
             raise CaptureCancelled()
@@ -405,17 +409,6 @@ def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, canc
             continue
         for channel in range(samples.shape[1]):
             v, w = before[:, channel], current[:, channel]
-            if np.array_equal(v, w) and np.unique(v).size >= 32 and np.std(v) >= 1e-5:
-                # Reject only exact repetitions with substantial nonperiodic
-                # content and different stimulus blocks.
-                periodic = any(np.array_equal(v[:-period], v[period:])
-                               for period in (1, 2, 4, 8, 16, 32, b // 2)
-                               if 0 < period < b)
-                if not periodic and not np.array_equal(x0, x1):
-                    raise AudioDeviceError(
-                        f"Identical nonconstant audio blocks near {pos / rate:.3f} seconds "
-                        f"(Return {channel + 1}). Possible duplicated samples. Capture rejected."
-                    )
             if (not np.any(w) and pos + 2 * b <= len(samples)
                     and np.max(np.abs(v)) > 1e-4
                     and np.max(np.abs(samples[pos + b:pos + 2 * b, channel])) > 1e-4):
@@ -423,6 +416,7 @@ def _unreferenced_timing_checks(playback, recorded, rate, jumps, blocksize, canc
                     f"Unexpected digital silence near {pos / rate:.3f} seconds "
                     f"(Return {channel + 1}). Capture rejected."
                 )
+    warnings = check_return_duplicates(playback, samples, rate, callback_sizes, cancel)
     if jumps:
         warnings.insert(0, f"{len(jumps)} audio timestamp discontinuity/discontinuities; "
                            "no clean loopback was available to verify sample continuity. "
@@ -441,7 +435,9 @@ def review_recording(playback, main, loop, recorded, rate, jumps, cancel, *,
                 _verify_timestamp_jumps(loop, recorded, rate, jumps, cancel)
             # A continuous loopback cannot rule out a defect isolated to a
             # separate return channel. Check actual callback blocks there too.
-            _unreferenced_timing_checks(playback, main, rate, (), blocksize, cancel, blocks)
+            notes = _unreferenced_timing_checks(playback, main, rate, (), blocksize, cancel, blocks)
+            if warnings is not None:
+                warnings.extend(notes)
             if jumps and warnings is not None:
                 warnings.append(
                     f"{len(jumps)} audio timestamp discontinuity/discontinuities; "

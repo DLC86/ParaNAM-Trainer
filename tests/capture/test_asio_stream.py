@@ -701,9 +701,11 @@ def test_no_loopback_checks_detect_duplicates_and_digital_silence(signal):
     duplicated = signal.copy()
     duplicated[2048:3072] = duplicated[1024:2048]
     archived = []
-    with pytest.raises(AudioDeviceError, match="Identical nonconstant"):
-        review_recording(signal, duplicated, None, None, 48000, [jump], None,
-                         blocksize=1024, archive=lambda *args: archived.append(args))
+    warnings = []
+    review_recording(signal, duplicated, None, None, 48000, [jump], None,
+                     blocksize=1024, archive=lambda *args: archived.append(args),
+                     warnings=warnings)
+    assert any("Possible duplicated samples" in warning for warning in warnings)
     assert len(archived) == 1
     np.testing.assert_array_equal(archived[0][0], duplicated)
     zeroed = signal.copy()
@@ -720,6 +722,44 @@ def test_no_loopback_checks_detect_duplicates_and_digital_silence(signal):
     silent_source[2048:3072] = 0
     review_recording(silent_source, zeroed, None, None, 48000, [], None,
                      blocks=[(0, 2048), (2048, 1024), (3072, 1024)])
+
+
+@pytest.mark.parametrize("with_loopback", [False, True])
+def test_capture_rejects_recurring_partial_callback_copies(with_loopback):
+    from nam.capture._asio_stream import review_recording
+
+    rate, block, lag, width = 48000, 2048, 12000, 288
+    playback = np.random.default_rng(42).normal(0, .04, 2 * rate).astype(np.float32)
+    recorded = playback.copy()
+    for start in range(5 * block, 15 * block, block):
+        recorded[start + lag:start + lag + width] = playback[start:start + width]
+    blocks = [(start, min(block, len(playback) - start))
+              for start in range(0, len(playback), block)]
+    loop = playback if with_loopback else None
+    with pytest.raises(AudioDeviceError, match=r"288-sample fragments repeated after 12000"):
+        review_recording(playback, recorded, loop, loop, rate, [], None, blocks=blocks)
+
+
+def test_capture_accepts_intentional_delay_and_repeated_dry_audio():
+    from nam.capture._asio_stream import review_recording
+
+    rate, block, lag, width = 48000, 2048, 12000, 288
+    rng = np.random.default_rng(31)
+    playback = np.zeros(2 * rate, dtype=np.float32)
+    # Even echoes whose start/end happen to match callback edges are allowed
+    # when the corresponding later dry signal is silent.
+    for start in range(block, 6 * block, block):
+        playback[start:start + width] = rng.normal(0, .04, width)
+    echo = playback.copy()
+    echo[lag:] += playback[:-lag]
+    warnings = []
+    review_recording(playback, echo, None, None, rate, [], None,
+                     blocksize=block, warnings=warnings)
+    assert any("Possible duplicated samples" in warning for warning in warnings)
+    warnings.clear()
+    review_recording(echo, echo, None, None, rate, [], None,
+                     blocksize=block, warnings=warnings)
+    assert warnings == []
 
 
 @pytest.mark.parametrize("fault", ["none", "shift", "duplicate", "silence"])
@@ -792,10 +832,12 @@ def test_framed_loopback_with_early_timestamp_jump(signal, fault):
     elif fault == "return_zero":
         main[pos:pos + b] = 0
     warnings = []
-    if fault == "none":
+    if fault in ("none", "return_duplicate"):
         review_recording(playback, main, playback, recorded, rate, jumps, None,
                          blocksize=b, warnings=warnings)
         assert any("loopback timing checks passed" in warning for warning in warnings)
+        if fault == "return_duplicate":
+            assert any("Possible duplicated samples" in warning for warning in warnings)
     else:
         with pytest.raises(AudioDeviceError):
             review_recording(playback, main, playback, recorded, rate, jumps, None, blocksize=b)

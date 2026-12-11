@@ -660,7 +660,7 @@ def replicate_esr(x, y, sample_rate, delay=0):
 
 
 def _replicate_qa(qa, entry, x, y, rate, delay=0):
-    if entry.split == "gain" or entry.synthetic_mute:
+    if qa.clipping or entry.split == "gain" or entry.synthetic_mute:
         return
     qa.replicate_esr = replicate_esr(x, y, rate, delay)
     if qa.replicate_esr is not None and qa.replicate_esr > REPLICATE_ESR_THRESHOLD:
@@ -1542,7 +1542,6 @@ class CaptureSession:
             drift_limit=drift_limit,
         )
         qa.messages.extend(getattr(self, "_timing_warnings", []))
-        _replicate_qa(qa, entry, x, y, sample_rate, delay)
 
         # Test-signal absence is determined from the amp return's timing blips,
         # not from the recording's absolute RMS/peak (which include interface noise).
@@ -1631,9 +1630,12 @@ class CaptureSession:
                 preamble.n_samples, latency.peak_delay, cancel,
             )
 
+        if _defer and (qa.clipping or len(y) != len(x) or not _np.isfinite(y).all()):
+            raise CaptureSessionError("Invalid or clipped capture pass; no averaged capture was saved.")
+        # A repeatability warning is only meaningful once the take's timing
+        # and return integrity checks have accepted it.
+        _replicate_qa(qa, entry, x, y, sample_rate, delay)
         if _defer:
-            if qa.clipping or len(y) != len(x) or not _np.isfinite(y).all():
-                raise CaptureSessionError("Invalid or clipped capture pass; no averaged capture was saved.")
             return dict(
                 main=main, loopback=loopback, sample_rate=sample_rate, preamble=preamble,
                 input_samples=len(played_input), main_playback=main_playback,

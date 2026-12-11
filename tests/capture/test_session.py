@@ -248,7 +248,13 @@ def test_capture_entry_records_measures_and_persists(tmp_path):
     assert data["validation"] == []
 
 
-def test_audit_checks_program_timing_after_agreeing_initial_blips(tmp_path):
+def test_audit_checks_program_timing_after_agreeing_initial_blips(tmp_path, monkeypatch):
+    from nam.capture import session as session_module
+
+    def unexpected_replicate_esr(*args):
+        _pytest.fail("Replicate ESR ran on a take with invalid timing")
+
+    monkeypatch.setattr(session_module, "replicate_esr", unexpected_replicate_esr)
     project_dir = _make_project_dir(tmp_path)
     x = _np.random.default_rng(8).normal(0, 0.04, 4 * _RATE).astype(_np.float32)
     _np_to_wav(x, project_dir / "input_train.wav", rate=_RATE)
@@ -269,6 +275,7 @@ def test_audit_checks_program_timing_after_agreeing_initial_blips(tmp_path):
         session.capture_entry(entry)
     assert entry.status == "pending"
     assert abs(entry.qa.clock_drift_samples) >= 1
+    assert entry.qa.replicate_esr is None
 
 
 def test_capture_saves_response_content_aligned_by_delay(tmp_path):
