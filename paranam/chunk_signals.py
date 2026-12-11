@@ -14,6 +14,8 @@ from .signals import asset_path, install_signals
 RATE = 48000
 TIMING_SAMPLES = 10 * RATE
 ESR_SAMPLES = 9 * RATE
+ESR_GUARD_SAMPLES = 2 * RATE // 5
+PADDED_CHUNK_VERSION = 6
 
 
 STOCK_INPUTS = {
@@ -54,15 +56,21 @@ def source_for_chunks(directory, preferences):
     return source
 
 
-def input_signature(directory, preferences):
+def input_signature(directory, preferences, *, version=None):
     root = Path(directory)
     source, start, stop = source_region(root, preferences)
     stat = (root / source).stat()
-    return dict(strategy_version=_strategy_version(preferences), custom_input=source,
-                source_mode=preferences.get("input_mode", "custom"),
-                source_start=start, source_stop=stop,
-                chunk_samples=chunk_frames(preferences, stop - start),
-                custom_input_stat=[stat.st_size, stat.st_mtime_ns])
+    signature = dict(strategy_version=PADDED_CHUNK_VERSION, custom_input=source,
+                     source_mode=preferences.get("input_mode", "custom"),
+                     source_start=start, source_stop=stop,
+                     chunk_samples=chunk_frames(preferences, stop - start),
+                     custom_input_stat=[stat.st_size, stat.st_mtime_ns])
+    if version is not None:
+        return {**signature, "strategy_version": version}
+    legacy_version = 5 if preferences.get("input_mode") in STOCK_INPUTS else 4
+    legacy = {**signature, "strategy_version": legacy_version}
+    # Keep an applied plan's original dry files until its settings change.
+    return legacy if preferences.get("chunk_applied_settings") == legacy else signature
 
 
 def _info(path):
@@ -77,11 +85,6 @@ def _samples(path, start, stop):
     if not np.isfinite(audio).all() or np.max(np.abs(audio), initial=0) > 1:
         raise ValueError("Anchor and chunk inputs must contain finite, unclipped audio")
     return audio
-
-
-def _strategy_version(preferences):
-    # Only bundled dry signals change. Preserve paths and signatures for Custom.
-    return 5 if preferences.get("input_mode") in STOCK_INPUTS else 4
 
 
 def _training_region(directory, preferences):
@@ -125,16 +128,17 @@ def chunk_frames(preferences, limit):
 
 def chunk_plan(directory, preferences):
     root = Path(directory)
-    source, source_start, source_stop = source_region(root, preferences)
+    signature = input_signature(root, preferences)
+    source = signature["custom_input"]
+    source_start, source_stop = signature["source_start"], signature["source_stop"]
     stock = preferences.get("input_mode") in STOCK_INPUTS
     anchor_start = TIMING_SAMPLES if stock else 0
     anchor_frames = source_start - anchor_start
     remaining_frames = source_stop - source_start
-    frames = chunk_frames(preferences, remaining_frames)
-    version = _strategy_version(preferences)
-    stat = (root / source).stat()
+    frames = signature["chunk_samples"]
+    version = signature["strategy_version"]
     config = dict(strategy_version=version, source=source,
-                  source_stat=[stat.st_size, stat.st_mtime_ns],
+                  source_stat=signature["custom_input_stat"],
                   source_start=source_start, source_stop=source_stop,
                   chunk_samples=frames, anchor_samples=anchor_frames, sample_rate=RATE)
     digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
@@ -153,6 +157,7 @@ def chunk_plan(directory, preferences):
         ]
         manifest = dict(version=version, **config, stock_input=stock,
                         lead_samples=TIMING_SAMPLES, tail_samples=ESR_SAMPLES,
+                        esr_guard_samples=ESR_GUARD_SAMPLES if version == PADDED_CHUNK_VERSION else 0,
                         anchor_start=anchor_start, chunks=[
                             dict(start=start, stop=start + frames,
                                  input_path=(folder / f"chunk-{index:05d}.wav").as_posix())
@@ -184,6 +189,7 @@ def ensure_chunk(directory, preferences, manifest, index):
             lead,
             _samples(anchor_path, anchor_start, anchor_start + manifest["anchor_samples"]),
             _samples(root / manifest["source"], chunk["start"], chunk["stop"]),
+            np.zeros(manifest.get("esr_guard_samples", 0), dtype="float64"),
             tail,
         ))
         temporary = path.with_suffix(".pending.wav")
@@ -291,4 +297,6 @@ def assign_chunks(project, directory, preferences, existing=None):
                 "anchor_stop_sample": manifest["anchor_start"] + manifest["anchor_samples"],
                 "sample_rate": RATE,
             }
+            if manifest.get("esr_guard_samples"):
+                entry.user_metadata["input_chunk"]["esr_guard_samples"] = manifest["esr_guard_samples"]
 

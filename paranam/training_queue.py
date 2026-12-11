@@ -119,7 +119,9 @@ def _snapshot_workspace(workspace, root, *, editable):
         # Do not relabel an already captured legacy plan as the new strategy.
         # Frozen jobs retain their exact recorded dry WAVs even after migration.
         if current_chunk_plan:
-            preferences["chunk_applied_settings"] = input_signature(destination, preferences)
+            preferences["chunk_applied_settings"] = input_signature(
+                destination, preferences, version=applied_signature["strategy_version"]
+            )
         preferences.pop("chunk_anchor", None)
         preferences["chunk_applied_input"] = project.train_input
     else:

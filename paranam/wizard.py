@@ -1100,7 +1100,7 @@ class WizardWindow(
         box.addLayout(signal_form)
         box.addWidget(
             label(
-                "Custom WAVs must be mono at 48 kHz. With Anchor + chunks, the fixed anchor and rotating chunk both train the model. Bundled inputs keep their original first 10 seconds for timing and final 9 seconds for Train ESR; the adjustable anchor starts after the timing lead. Custom inputs start the anchor at the beginning of the file and receive separate timing and ESR references. Chunks always start after the anchor.",
+                "Custom WAVs must be mono at 48 kHz. Anchor + chunks trains on an adjustable fixed anchor and a rotating chunk after it. Bundled inputs keep their original timing lead and Train ESR reference. Custom inputs start the anchor at the beginning of the file and receive separate timing and ESR references. Newly generated WAVs leave 0.4 seconds of silence between the chunk and the 9-second Train ESR reference.",
                 "muted",
             )
         )

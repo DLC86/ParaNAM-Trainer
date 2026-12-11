@@ -181,6 +181,11 @@ def build_data_config(project: CaptureProject, *, include_synthetic=True) -> dic
             }
         )
         gain = dataset_gain(project, entry, reference)
+        chunk = entry.user_metadata.get("input_chunk") or {}
+        if entry.split == "train" and chunk.get("esr_guard_samples"):
+            splits["train"][-1]["stop_seconds"] = -9.0 - (
+                chunk["esr_guard_samples"] / chunk["sample_rate"]
+            )
         if gain != 1.0:
             splits[entry.split][-1]["y_scale"] = gain
             splits[entry.split][-1]["require_unclipped_raw_output"] = True
