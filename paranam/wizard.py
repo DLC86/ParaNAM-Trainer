@@ -4813,7 +4813,8 @@ class WizardWindow(
         if imported:
             self.select_static_id(imported[-1])
             self.capture_status.setText(
-                f"Imported {len(imported)} WAV(s). The last nine seconds of each are reserved for validation."
+                f"Imported {len(imported)} WAV(s). Validation uses the first nine seconds. "
+                "Replicate ESR is available when the input repeats the same audio at the start and end."
             )
         else:
             self.capture_progress.setValue(0)

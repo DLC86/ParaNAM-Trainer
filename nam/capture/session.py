@@ -622,6 +622,14 @@ def build_playback(
 REPLICATE_ESR_THRESHOLD = 0.01
 
 
+def _has_repeated_reference(x, n):
+    return (
+        n > 0 and x.ndim == 1 and len(x) >= 2 * n
+        and _np.any(x[:n]) and _np.array_equal(x[:n], x[-n:])
+        and _np.isfinite(x[:n]).all()
+    )
+
+
 def replicate_esr(x, y, sample_rate, delay=0):
     """NAM v3 first/last 9 s repeatability, using corresponding recorded samples.
 
@@ -631,11 +639,7 @@ def replicate_esr(x, y, sample_rate, delay=0):
     """
     x, y = _np.asarray(x), _np.asarray(y)
     n = 9 * int(sample_rate)
-    if n <= 0 or x.ndim != 1 or y.shape != x.shape or len(x) < 2 * n:
-        return None
-    if not _np.any(x[:n]) or not _np.array_equal(x[:n], x[-n:]):
-        return None
-    if not _np.isfinite(x[:n]).all():
+    if y.shape != x.shape or not _has_repeated_reference(x, n):
         return None
     delay = int(delay or 0)
     tail = len(x) - n
@@ -664,6 +668,35 @@ def _replicate_qa(qa, entry, x, y, rate, delay=0):
             f"Replicate ESR {qa.replicate_esr:.8g} exceeds {REPLICATE_ESR_THRESHOLD:g}. "
             "The repeated hardware responses differ; check noise, drift and settings."
         )
+
+
+def measure_missing_imported_replicate_esr(project, project_dir):
+    """Fill in repeatability QA for aligned static returns imported earlier."""
+    from ..data import wav_to_np
+
+    pending = [
+        entry for entry in project.entries
+        if entry.split == "train" and entry.status == "captured"
+        and entry.validation_from_tail and entry.qa is not None
+        and entry.qa.replicate_esr is None
+    ]
+    if not pending:
+        return False
+    try:
+        x, info = wav_to_np(project_dir / project.train_input, info=True)
+    except (OSError, EOFError, AssertionError, RuntimeError, ValueError):
+        return False
+    if not _has_repeated_reference(x, 9 * info.rate):
+        return False
+    updated = False
+    for entry in pending:
+        try:
+            y = wav_to_np(project_dir / entry.y_path, rate=info.rate)
+        except (OSError, EOFError, AssertionError, RuntimeError, ValueError):
+            continue
+        _replicate_qa(entry.qa, entry, x, y, info.rate)
+        updated |= entry.qa.replicate_esr is not None
+    return updated
 
 
 def _build_timing_loopback(main_playback, preamble_samples, input_samples):
@@ -1819,7 +1852,9 @@ class CaptureSession:
             peak=_peak_to_dbfs(peak),
             messages=["Imported WAV: alignment and stream continuity were not measured."],
         )
-        _replicate_qa(qa, group["train"], x, y, rate, -1)
+        # Imports are already aligned. The dataset's historical -1 label
+        # does not represent a measured offset in the supplied WAV.
+        _replicate_qa(qa, group["train"], x, y, rate)
         root = self.project_dir.resolve()
         backup = root / "history" / ("wav-import-" + str(_time.time_ns()))
         stale = []

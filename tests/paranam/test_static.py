@@ -60,6 +60,7 @@ def test_load_multiple_static_wavs_names_and_preserves_existing(window, workspac
     assert [g[0].capture_name for g in groups] == ["Clean.take", "Lead"]
     assert groups[0][0].capture_id == first_id
     assert all(g[0].status == "captured" and g[0].validation_from_tail for g in groups)
+    assert all(g[0].qa.replicate_esr is None for g in groups)
     assert all((workspace.directory / g[0].y_path).is_file() for g in groups)
     assert len(errors) == 1 and "Invalid.wav" in errors[0]
     assert window.capture_table.rowCount() == 2
@@ -73,6 +74,51 @@ def test_load_multiple_static_wavs_names_and_preserves_existing(window, workspac
     assert (workspace.directory / groups[1][0].y_path).read_bytes() == original
     reopened = Workspace(workspace.directory)
     assert [g[0].capture_name for g in reopened.static_groups()] == ["Clean.take", "Lead", "Lead (2)"]
+
+
+def test_imported_replicate_esr_is_shown_and_backfilled(
+    window, workspace, tmp_path, monkeypatch
+):
+    workspace.preferences["capture_type"] = "static"
+    workspace.generate_plan()
+    rate = 48000
+    n = 9 * rate
+    # A difference at the first sample catches a spurious -1 offset in QA.
+    dry = np.zeros(20 * rate, dtype=np.float32)
+    dry[[0, n // 2, len(dry) - n, len(dry) - n // 2]] = 0.125
+    wet = dry.copy()
+    wet[0] = 0.25
+    np_to_wav(dry, workspace.directory / workspace.project.train_input, rate=rate)
+    imported = tmp_path / "Repeat.wav"
+    np_to_wav(wet, imported, rate=rate)
+    monkeypatch.setattr(window, "choose_open_files", lambda *_: ([str(imported)], ""))
+    monkeypatch.setattr(window, "notify_error", lambda error: pytest.fail(str(error)))
+    window._attach(workspace)
+    window.navigate(2)
+    window.load_static_wav()
+
+    entry = workspace.static_groups()[0][0]
+    assert entry.qa.replicate_esr == pytest.approx(0.5)
+    assert entry.delay == -1
+    assert "Replicate ESR 0.5" in window.capture_table.item(0, 4).text()
+    assert window.capture_table.item(0, 6).text().endswith("0.5")
+
+    project_path = workspace.directory / "capture_project.json"
+    old_project = read_json(project_path)
+    saved_qa = next(e["qa"] for e in old_project["entries"] if e["y_path"] == entry.y_path)
+    saved_qa.pop("replicate_esr")
+    saved_qa["messages"] = [
+        message for message in saved_qa["messages"] if not message.startswith("Replicate ESR")
+    ]
+    atomic_write_json(project_path, old_project)
+    captured_wav = workspace.directory / entry.y_path
+    original = captured_wav.read_bytes()
+
+    for _ in range(2):
+        reopened = Workspace(workspace.directory).static_groups()[0][0]
+        assert reopened.qa.replicate_esr == pytest.approx(0.5)
+        assert sum(m.startswith("Replicate ESR") for m in reopened.qa.messages) == 1
+    assert captured_wav.read_bytes() == original
 
 
 def test_load_wav_into_empty_static_plan(window, workspace, tmp_path, monkeypatch):

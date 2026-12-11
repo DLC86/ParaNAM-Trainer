@@ -286,11 +286,19 @@ class Workspace:
                 for c in raw_project_controls
             ]
         reconcile_with_disk(self.project, self.directory)
+        imported_qa_updated = False
+        if not frozen and self.project.capture_type == "static":
+            from nam.capture.session import measure_missing_imported_replicate_esr
+
+            imported_qa_updated = measure_missing_imported_replicate_esr(
+                self.project, self.directory
+            )
+        if migrate_static_validation or imported_qa_updated:
+            save_project(self.project, self.directory)
         if migrate_static_validation:
             # Keep all old validation WAVs/rows as historical recordings.
             # Do not rewrite any frozen job or discard existing audio.
             from nam.capture.export import update_data_json
-            save_project(self.project, self.directory)
             update_data_json(self.project, self.directory)
         from nam.capture.output_gain import (
             volume_control,
