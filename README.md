@@ -450,6 +450,8 @@ Local queue scheduling supports one CPU (including Fast CPU) and one GPU trainin
 
 For parametric capture, **Fixed anchor + rotating chunks** keeps the first 10 seconds of each bundled input as a timing lead and the final 9 seconds for Train ESR. The adjustable training anchor starts after the lead, and the rotating chunks come from the remaining training audio after the anchor. Custom inputs start the anchor at the beginning of the file and receive a separate timing lead and Train ESR reference. Anchor and chunk durations are bounded by the available audio. Every physical capture retains its exact dry input and source sample range. To use the new layout for an existing bundled plan, apply the plan again and record the affected training takes. Existing queued jobs keep their original dry WAVs.
 
+Newly generated Anchor + chunks signals include 400 milliseconds of silence before the Train ESR reference. Training ends before that silence. The evaluator reads preceding samples for model context and scores the final nine-second region, including for compatible recordings made before the silence was added.
+
 ### Training queue device switching
 
 Right-click a single PyTorch job and choose **Switch training device** to select Automatic, CPU, GPU or automatic Colab. A running job finishes its current epoch and writes a durable checkpoint before switching. A paused job stays paused until resumed. Fast CPU uses a different checkpoint format; running Kaggle and manual Colab jobs cannot be migrated. Static batches can be expanded to inspect individual trainings; Created and Completed are the final queue columns.

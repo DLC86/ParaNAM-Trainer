@@ -1,7 +1,5 @@
 name: ParaNAM 0.9.4 draft release
 on:
-  push:
-    branches: [release/0.9.4-anchor]
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/release/0.9.4-anchor ]]
+          [[ "$GITHUB_REF" = refs/heads/main ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
@@ -240,7 +238,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/release/0.9.4-anchor ]]
+          [[ "$GITHUB_REF" = refs/heads/main ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
