@@ -68,26 +68,28 @@ def resolve_enabled(setting, compile_enabled: bool, device) -> bool:
     return not compile_enabled if setting == "auto" else setting
 
 
-def _disable_pinned_memory(device, values) -> None:
-    """Turn off pin_memory on the DataLoaders of a ROCm GPU fit.
+def _disable_pinned_validation(device, args, kwargs) -> None:
+    """Turn off pin_memory on the validation DataLoader of a ROCm GPU fit.
 
     Lightning copies each batch with non_blocking=True. On ROCm/Windows (RX 7600)
     that copy from pinned memory can still be incomplete when the forward starts:
     the first validation batch after training then reaches the model with the
     wrong input, so one capture scores ESR ~1 and the best checkpoint is picked
-    almost at random. Copies from pageable memory do not show this.
+    almost at random. Training batches have not shown this and are about 9%
+    faster pinned, so their DataLoader is left alone.
     """
     if not _is_amd_gpu(device):
         return
-    for value in values:
-        if isinstance(value, _DataLoader):
-            value.pin_memory = False
+    # Trainer.fit(model, train_dataloaders, val_dataloaders)
+    loader = args[2] if len(args) > 2 else kwargs.get("val_dataloaders")
+    if isinstance(loader, _DataLoader):
+        loader.pin_memory = False
 
 
 def fit(trainer, learning_config, *args, **kwargs):
     """Run Lightning's fit with the AMD ROCm adjustments scoped to it."""
     device = getattr(getattr(trainer, "strategy", None), "root_device", None)
-    _disable_pinned_memory(device, (*args, *kwargs.values()))
+    _disable_pinned_validation(device, args, kwargs)
     enabled = resolve_enabled(
         learning_config.get("fast_conv_backward", "auto"),
         bool(learning_config.get("torch_compile", {}).get("enabled", False)),
