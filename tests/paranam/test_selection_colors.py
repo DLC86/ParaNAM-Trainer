@@ -126,10 +126,11 @@ def test_real_running_capture_row_is_bright_green_even_with_warning(window, work
     entry.status = "pending"
     entry.qa = None
     # Simulate a capture with a warning. Running must always take priority.
-    from types import SimpleNamespace
-    entry.qa = SimpleNamespace(
-        messages=["Capture level warning"], peak=None, loopback_delay=None,
-        subsample_shift=None,
+    from nam.capture.project import QAModel
+    entry.qa = QAModel(
+        messages=["Capture level warning"],
+        recheck_messages=["Offline clipping warning"],
+        recheck_unavailable=["Live callback data not retained"],
     )
     window.worker = object()
     window._recorded_capture_path = entry.y_path
@@ -223,4 +224,18 @@ def test_verified_timestamp_notice_stays_in_capture_list(window, workspace, monk
     window._capture_done(entry.qa)
     assert popups == [warning]
     check_row("#ffff00")
+
+    # Offline findings use the same warning color without a capture popup.
+    entry.qa.messages = [notice]
+    entry.qa.recheck_messages = ["Replicate ESR 0.04 exceeds 0.01."]
+    window.refresh_captures()
+    check_row("#ffff00")
+    row = next(i for i, candidate in enumerate(window._capture_entries)
+               if candidate.y_path == entry.y_path)
+    assert "Replicate ESR 0.04" in window.capture_table.item(row, 5).text()
+    assert popups == [warning]
+
+    entry.qa.recheck_messages = []
+    window.refresh_captures()
+    check_row("#00ffff")
 
