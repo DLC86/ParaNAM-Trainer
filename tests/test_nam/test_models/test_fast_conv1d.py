@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
 from nam.models import _fast_conv1d
 
@@ -151,3 +152,21 @@ def test_cpu_fallback_even_if_forced_on(monkeypatch, mocker):
         assert spy.call_count == 0
     finally:
         _fast_conv1d.set_enabled(False)
+
+
+@pytest.mark.parametrize(
+    "hip, device, pinned",
+    [("7.0", "cuda", False), (None, "cuda", True), ("7.0", "cpu", True)],
+)
+def test_fit_disables_pinned_memory_only_on_rocm_gpu(monkeypatch, hip, device, pinned):
+    monkeypatch.setattr(torch.version, "hip", hip, raising=False)
+    loaders = [DataLoader([0], pin_memory=True) for _ in range(2)]
+    seen = []
+    trainer = SimpleNamespace(
+        strategy=SimpleNamespace(root_device=torch.device(device)),
+        fit=lambda *args, **kwargs: seen.extend(x.pin_memory for x in loaders),
+    )
+
+    _fast_conv1d.fit(trainer, {}, object(), loaders[0], val_dataloaders=loaders[1])
+
+    assert seen == [pinned, pinned]
