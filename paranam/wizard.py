@@ -4846,6 +4846,9 @@ class WizardWindow(
 
         workspace = self.workspace
         snapshot = workspace.project.model_copy(deep=True)
+        if self.session is not None:
+            self.session.project = workspace.project
+        self._recorded_capture_path = None
         self.capture_progress.setValue(0)
         self.capture_status.setText("Re-checking saved captures…")
         self.capture_status.setToolTip("")

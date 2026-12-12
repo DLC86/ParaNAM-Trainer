@@ -973,6 +973,12 @@ class QueueActions:
         )
         self.recheck_captures_button.setEnabled(
             present and not active and not preparing_here
+            and not (
+                "_queue_source_project" in self.workspace.preferences
+                and ("_retrain_source_job" not in self.workspace.preferences
+                     or (self.workspace.directory.name == "project"
+                         and (self.workspace.directory.parent / "spec.json").is_file()))
+            )
             and any(e.status == "captured" and not e.synthetic_mute
                     for e in self.workspace.project.entries)
         )

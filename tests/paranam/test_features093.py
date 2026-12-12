@@ -451,6 +451,9 @@ def test_capture_pass_preference_does_not_change_plan(window, workspace):
     headers = [window.capture_table.horizontalHeaderItem(i).text()
                for i in range(window.capture_table.columnCount())]
     assert headers[-2:] == ["Passes", "Replicate ESR"]
+    assert window.capture_passes.minimumHeight() == window.capture_order.minimumHeight()
+    assert window.capture_passes.maximumHeight() == window.capture_order.maximumHeight()
+    assert window.capture_passes.styleSheet() == window.capture_order.styleSheet()
 
 
 def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeypatch):
@@ -581,3 +584,37 @@ def test_unstable_chunk_capture_replacement_keeps_exact_dry_input(workspace):
             assert row.user_metadata["input_chunk"] == original.user_metadata["input_chunk"]
             assert replacement.input_for_entry(row) == original.input_path
 
+
+
+def test_recheck_backfills_missing_replicate_esr_in_capture_table(window, workspace, monkeypatch):
+    from nam.capture.project import load_project
+
+    rate = 48000
+    a = np.random.default_rng(42).normal(0, .03, 9*rate).astype("float32")
+    x = np.concatenate((a, np.zeros(2*rate, dtype="float32"), a))
+    y = x.copy()
+    y[:len(a)] *= 1.2
+    entry = next(e for e in workspace.project.entries if e.split == "train")
+    entry.input_path = "test-repeated-input.wav"
+    sf.write(workspace.directory / entry.input_path, x, rate, subtype="FLOAT")
+    path = workspace.directory / entry.y_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(path, y, rate, subtype="FLOAT")
+    entry.status, entry.delay, entry.qa = "captured", 0, None
+    workspace.project.sample_rate = rate
+    workspace.save()
+    window._attach(workspace)
+
+    def displayed():
+        row = next(i for i, e in enumerate(window._capture_entries) if e.y_path == entry.y_path)
+        return window.capture_table.item(row, window.capture_table.columnCount()-1).text()
+
+    assert displayed() == "—"
+    assert window.recheck_captures_button.isEnabled()
+    # Execute the same worker callable synchronously without requiring hardware.
+    monkeypatch.setattr(window, "run_audio", lambda operation, done: done(operation(None, None)))
+    window.recheck_captures_button.click()
+    assert float(displayed()) == pytest.approx(.04, abs=1e-6)
+    saved = next(e for e in load_project(workspace.directory).entries if e.y_path == entry.y_path)
+    assert saved.qa.replicate_esr == pytest.approx(.04, abs=1e-7)
+    assert saved.status == "captured" and saved.delay == 0

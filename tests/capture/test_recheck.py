@@ -72,3 +72,40 @@ def test_recheck_checks_every_archived_pass(tmp_path, monkeypatch):
     assert recheck_all_captures(project, tmp_path)["warnings"] == 1
     assert calls == ["a.wav", "b.wav"]
     assert project.entries[0].qa.recheck_messages == ["Pass 2: Raw return clipped."]
+
+
+def test_recheck_measures_real_archived_start_and_end(tmp_path):
+    from nam.capture.session import build_playback
+    from nam.capture.planner import CAPTURES_RAW_DIRNAME, RAW_MANIFEST_FILENAME
+    import json
+
+    rate = 48000
+    x = np.random.default_rng(37).normal(0, .02, rate*2).astype("float32")
+    send, preamble = build_playback(x, rate)
+    delay = 480
+    raw = np.zeros_like(send)
+    raw[delay:] = .5 * send[:-delay]
+    # A real sample slip after the training region but before the ending blips.
+    end = preamble.n_samples + len(x)
+    raw[end:-6] = raw[end+6:]
+    raw[-6:] = 0
+    base = tmp_path/CAPTURES_RAW_DIRNAME
+    base.mkdir()
+    sf.write(base/"send.wav", send, rate, subtype="FLOAT")
+    sf.write(base/"raw.wav", raw, rate, subtype="FLOAT")
+    sf.write(tmp_path/"x.wav", x, rate, subtype="FLOAT")
+    sf.write(tmp_path/"y.wav", .5*x, rate, subtype="FLOAT")
+    (base/RAW_MANIFEST_FILENAME).write_text(json.dumps({"captures": [{
+        "y_path": "y.wav", "raw": "raw.wav", "playback": "send.wav",
+        "preamble_samples": preamble.n_samples, "input_samples": len(x),
+        "postamble_samples": preamble.n_samples}]}))
+    project = CaptureProject(knobs=[], sample_rate=rate, train_input="x.wav", entries=[
+        CaptureEntryModel(index=0, split="train", params={}, y_path="y.wav",
+            status="captured", delay=delay-1)])
+    report = recheck_all_captures(project, tmp_path)
+    qa = project.entries[0].qa
+    assert report["warnings"] == 1
+    assert qa.impulse_detected and qa.end_timing_detected
+    assert qa.clock_drift_samples == pytest.approx(-6., abs=.05)
+    assert any("Timing changed" in note for note in qa.recheck_messages)
+    assert project.entries[0].delay == delay-1
