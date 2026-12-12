@@ -419,6 +419,8 @@ class QAModel(_BaseModel):
     # count-in, and such a capture is untrustworthy however ordinary its other fields look.
     blip_delays: list[int] = _Field(default_factory=list)
     messages: list[str] = _Field(default_factory=list)
+    recheck_messages: list[str] = _Field(default_factory=list)
+    recheck_unavailable: list[str] = _Field(default_factory=list)
 
 
 class CaptureEntryModel(_BaseModel):

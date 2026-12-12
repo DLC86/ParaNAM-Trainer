@@ -971,6 +971,11 @@ class QueueActions:
                 and self._capture_entries[self.capture_table.currentRow()].synthetic_mute
             )
         )
+        self.recheck_captures_button.setEnabled(
+            present and not active and not preparing_here
+            and any(e.status == "captured" and not e.synthetic_mute
+                    for e in self.workspace.project.entries)
+        )
         self.load_capture_button.setEnabled(
             present and not active and not preparing_here
             and self.workspace.project.capture_type == "static"

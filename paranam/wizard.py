@@ -1298,6 +1298,13 @@ class WizardWindow(
         self.load_capture_button.hide()
         row.addWidget(self.load_capture_button)
         row.addWidget(self.cancel_button)
+        self.recheck_captures_button = button("Re-check all captures", self.recheck_captures)
+        self.recheck_captures_button.setEnabled(False)
+        self.recheck_captures_button.setToolTip(
+            "Re-run offline quality checks on saved captures and raw passes; "
+            "no audio interface required. Audio and delay labels are unchanged."
+        )
+        row.addWidget(self.recheck_captures_button)
         self.volume_check_button = button(
             "Review volume check", self.review_volume_check
         )
@@ -1318,7 +1325,8 @@ class WizardWindow(
         self.capture_passes = QComboBox()
         for title, count in (("Single pass", 1), ("2 passes", 2), ("4 passes", 4)):
             self.capture_passes.addItem(title, count)
-        self.capture_passes.setFixedHeight(26)
+        self.capture_passes.setFixedHeight(self.capture_order.maximumHeight())
+        self.capture_passes.setStyleSheet(self.capture_order.styleSheet())
         self.capture_passes.setAccessibleName("Capture passes")
         self.capture_passes.setToolTip("Record the same setting repeatedly, check and align each recording, then average the samples. Volume calibration keeps its dedicated procedure.")
         self.capture_passes.currentIndexChanged.connect(self._capture_passes_changed)
@@ -3231,6 +3239,14 @@ class WizardWindow(
             self.save_metadata(metadata)
         self.refresh_captures()
         self.update_enabled()
+        report = getattr(self, "_capture_recheck_report", None)
+        if report is not None:
+            self._capture_recheck_report = None
+            summary = (f"Re-checked {report['checked']} capture(s); "
+                       f"{report['warnings']} with findings, {report['limited']} with unavailable checks. "
+                       f"{report['synthetic']} synthetic Mute capture(s) skipped.")
+            self.capture_status.setText(summary)
+            self.capture_status.setToolTip("\n".join(report["details"]))
         self._audio_hold_key = None
         self._sync_capture_audio_hold()
         if self._close_after_pause:
@@ -4334,7 +4350,7 @@ class WizardWindow(
     def _capture_warnings(entry):
         return [
             m
-            for m in (entry.qa.messages if entry.qa else [])
+            for m in (entry.qa.messages + entry.qa.recheck_messages if entry.qa else [])
             if "loopback and amp-return" not in m.lower()
             and not (m.startswith("Delay ") and "project's typical" in m)
         ]
@@ -4360,6 +4376,8 @@ class WizardWindow(
                 else f"{delay} samples"
             )
         peak = f"{qa.peak:.1f}" if qa and qa.peak is not None else "—"
+        if qa and qa.recheck_unavailable:
+            warnings = warnings + ["Re-check limited: " + "; ".join(qa.recheck_unavailable)]
         return latency, peak, " / ".join(warnings) or "—"
 
     def refresh_captures(self):
@@ -4820,6 +4838,44 @@ class WizardWindow(
             self.capture_progress.setValue(0)
         if errors:
             self.notify_error("\n".join(errors))
+
+    def recheck_captures(self):
+        if not self.workspace or self.busy() or not self.recheck_captures_button.isEnabled():
+            return
+        from nam.capture.recheck import recheck_all_captures
+
+        workspace = self.workspace
+        snapshot = workspace.project.model_copy(deep=True)
+        self.capture_progress.setValue(0)
+        self.capture_status.setText("Re-checking saved captures…")
+        self.capture_status.setToolTip("")
+
+        def operation(progress, cancel):
+            return recheck_all_captures(snapshot, workspace.directory, progress, cancel)
+
+        def done(report):
+            # Apply only QA fields; metadata edits during the scan survive.
+            rows = {e.y_path: e for e in workspace.project.entries}
+            previous = {}
+            try:
+                for entry in snapshot.entries:
+                    if entry.status == "captured" and not entry.synthetic_mute:
+                        target = rows.get(entry.y_path)
+                        if target is not None and target.status == "captured":
+                            previous[entry.y_path] = target.qa
+                            target.qa = entry.qa
+                save_project(workspace.project, workspace.directory)
+            except Exception as error:
+                for path, qa in previous.items():
+                    rows[path].qa = qa
+                self.notify_error(error)
+                return
+            if self.session is not None:
+                self.session.project = workspace.project
+            self._capture_recheck_report = report
+            self.refresh_captures()
+
+        self.run_audio(operation, done)
 
     def record(self):
         if not self.workspace or self.busy() or not self.rig_ready.isChecked():
