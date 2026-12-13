@@ -95,6 +95,7 @@ struct Base {
     std::vector<double> lastMs;
     bool profile = false;
     std::string deviceName, tag;
+    uint32_t subgroupSize = 64;
     uint64_t arenaFloats = 0, stagingFloats = 0;
     VkPhysicalDeviceLimits limits{};
     int B = 1;
@@ -131,6 +132,7 @@ struct Base {
         vkGetPhysicalDeviceProperties2(phys, &pr2);
         const VkPhysicalDeviceProperties& pr = pr2.properties;
         deviceName = pr.deviceName;
+        subgroupSize = sub.subgroupSize;
         limits = pr.limits;
         tsPeriod = pr.limits.timestampPeriod > 0 ? pr.limits.timestampPeriod : 1;
         if (VK_API_VERSION_MAJOR(pr.apiVersion) == 1 && VK_API_VERSION_MINOR(pr.apiVersion) < 2)
@@ -323,7 +325,7 @@ constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 struct Engine : Base {
-    int C, S = 16; uint32_t N, L0, Hn, count, NCH; float scale;
+    int C, S = 16, wgShared = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
     uint64_t sW, sIn, sOut, sE, sG;
@@ -372,7 +374,7 @@ struct Engine : Base {
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
-              dispatch("layer_wgrad", spec(kK[i]), pc, NCH, B); }
+              dispatch("layer_wgrad", {C, kK[i], S, wgShared}, pc, NCH, B); }
             cur_dx = 1 - cur_dx;
         }
         Region dX0 = dX[1 - cur_dx];
@@ -396,6 +398,11 @@ struct Engine : Base {
         uint32_t off = C;  // rechannel first
         for (int i = 0; i < 23; i++) { wOff[i] = off; off += C * C * kK[i] + 2 * C + C * C + C; }
         headOff = off; count = off + C * 16 + 1;
+        // Weight-gradient sums through shared memory on 32-lane subgroups for the Full width (measured on a T4:
+        // layer_wgrad 17 -> 10 ms); subgroupAdd elsewhere (RX 7600, and Lite everywhere). Overrides for tuning only.
+        wgShared = subgroupSize < 64 && C >= 8;
+        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
+        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
