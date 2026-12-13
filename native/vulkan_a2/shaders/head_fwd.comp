@@ -1,0 +1,16 @@
+#version 450
+#include "common.glsl"
+layout(push_constant) uniform P { uint hB, hS, Hn, oB, oS, N, wB, wS, scale; } p;
+shared float w[C * 16 + 1];
+void main() {
+    uint b = gl_WorkGroupID.y;
+    for (uint i = gl_LocalInvocationID.x; i < C * 16 + 1; i += 64) w[i] = m[p.wB + b * p.wS + i];
+    barrier();
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= p.N) return;
+    float y = w[C * 16];
+    uint hb = p.hB + b * p.hS;
+    for (int c = 0; c < C; c++)
+        for (int k = 0; k < 16; k++) y += w[c * 16 + k] * m[hb + c * p.Hn + t + k];
+    m[p.oB + b * p.oS + t] = uintBitsToFloat(p.scale) * y;
+}

@@ -1,0 +1,9 @@
+#version 450
+#include "common.glsl"
+layout(push_constant) uniform P { uint inB, inS, xB, xS, wB, wS, L0; } p;
+void main() {
+    uint t = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
+    if (t >= p.L0) return;
+    float v = m[p.inB + b * p.inS + t];
+    for (int c = 0; c < C; c++) m[p.xB + b * p.xS + c * p.L0 + t] = m[p.wB + b * p.wS + c] * v;
+}

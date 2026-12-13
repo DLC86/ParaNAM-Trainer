@@ -177,6 +177,7 @@ class Audio:
         self.batch = []
         self.spectral = []
         self.active_sides = (0, 1)
+        self.gpu = None  # VulkanPair when the A2 runs on a Vulkan GPU (PARANAM_FAST_CPU_ENGINE=vulkan)
 
     def batch_kernels(self, count):
         """One Lite/Full kernel pair per batch window, so a backward reuses
@@ -210,6 +211,32 @@ class Audio:
             self.spectral.append(Spectral(self.frames, choice == "native-pffft"))
         return self.spectral[:count]
 
+    def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
+        """Mean MSE gradient of a batch per side, as audio.window(..., True) averaged over windows."""
+        outputs = self.gpu.forward(weights, samples, pool)
+        errors = [None, None]
+        for side in self.active_sides:
+            diff = outputs[side][:len(samples)] - targets
+            errors[side] = diff * (2*mse_multiplier/targets.shape[1])
+        grads = self.gpu.backward(errors, pool)
+        return [np.mean(grads[side], axis=0) if side in self.active_sides else np.zeros_like(weights[side])
+                for side in range(2)]
+
+    def gpu_errors(self, jobs, pool):
+        """Squared errors [Lite, Full] of each (weights, x, target) window, as audio.window(..., False)."""
+        outputs = self.gpu.forward([np.stack([w[0] for w, _, _ in jobs]), np.stack([w[1] for w, _, _ in jobs])],
+                                   [x for _, x, _ in jobs], pool)
+        result = []
+        for n, (_, _, target) in enumerate(jobs):
+            error = np.zeros(2)
+            for side in self.active_sides:
+                diff = outputs[side][n, :len(target)] - target
+                error[side] = float(np.sum(diff**2, dtype=np.float64))
+            if len(self.active_sides) == 1:
+                error[1 - self.active_sides[0]] = error[self.active_sides[0]]
+            result.append(error)
+        return result
+
     def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):
         size = len(target)
         cache = getattr(self.local, "kernels", None)
@@ -239,6 +266,18 @@ class Audio:
             other = 1 - selected
             result[other] = (np.zeros_like(weights[other]) if train or output_gradient is not None else result[selected])
         return result
+
+
+class _Done:
+    """An already computed window result, read like a Future."""
+    def __init__(self, value):
+        self.value = value
+
+    def result(self):
+        return self.value
+
+    def cancel(self):
+        return False
 
 
 def active_adam_views(params, inactive_spans):
@@ -293,7 +332,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
                          timer=PhaseTimer(False)):
     count = len(samples)
-    kernels = audio.batch_kernels(count)
+    kernels = audio.batch_kernels(count) if audio.gpu is None else None
     # Lite and Full of each window are separate tasks, Full (about 4x the
     # work) first, so workers finish together when the batch is not a
     # multiple of the worker count.
@@ -305,8 +344,13 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
 
     with timer("native forward"):
         predictions = np.empty((count, 2, len(targets[0])), np.float32)
-        for (i, side), output in zip(tasks, pool.map(predict, tasks)):
-            predictions[i, side] = output
+        if audio.gpu is not None:
+            for side, output in enumerate(audio.gpu.forward(weights, samples, pool)):
+                if output is not None:
+                    predictions[:, side] = output[:count]
+        else:
+            for (i, side), output in zip(tasks, pool.map(predict, tasks)):
+                predictions[i, side] = output
     gradients = np.empty_like(predictions)
     for i in audio.active_sides:
         pred = predictions[:, i].copy()
@@ -322,9 +366,12 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         return kernels[i][side].backward(gradients[i, side])
 
     with timer("native backward"):
-        by_side = [[None]*count, [None]*count]
-        for (i, side), result in zip(tasks, pool.map(backward, tasks)):
-            by_side[side][i] = result
+        if audio.gpu is not None:
+            by_side = audio.gpu.backward([gradients[:, 0], gradients[:, 1]], pool)
+        else:
+            by_side = [[None]*count, [None]*count]
+            for (i, side), result in zip(tasks, pool.map(backward, tasks)):
+                by_side[side][i] = result
     # Summed in window order, as before, so the totals are unchanged.
     return [np.sum(by_side[i], axis=0) if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
 
@@ -466,6 +513,9 @@ def _run(job, spec, project, reporter):
     alpha = options.get("checkpoint_alpha", .75)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     backend, workers, profile = effective_native_options(options, batch, deterministic)
+    engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "cpu").lower()
+    if engine not in ("cpu", "vulkan"):
+        raise ValueError("PARANAM_FAST_CPU_ENGINE must be cpu or vulkan")
     print(f"Fast CPU options: MRSTFT {backend} | Workers {workers} | Profiling {'on' if profile else 'off'}", flush=True)
     completed = list(progress.get("completed_members", []))
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
@@ -494,6 +544,10 @@ def _run(job, spec, project, reporter):
         if flavor != "packed":
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
+        if engine == "vulkan":
+            from .vulkan_model import VulkanPair
+            audio.gpu = VulkanPair(frames, batch, model.scales, audio.active_sides)
+            print(f"Fast CPU: A2 on Vulkan ({audio.gpu.device})", flush=True)
         params = model.payload["config"].get("params", [])
         splits = {}
         train_rows = []
@@ -674,9 +728,12 @@ def _run(job, spec, project, reporter):
                         # native forward when no batch spectral objective is needed.
                         scale = (1. if index in synthetic_indices and waveform != "mse" else scales[index]) * reduction
                         with timer("native forward + backward (mse)"):
-                            grads = list(pool.map(lambda row: audio.window(
-                                weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
-                            acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                            if audio.gpu is not None:
+                                acoustic = audio.gpu_mse_gradients(weights, samples, targets, scale, pool)
+                            else:
+                                grads = list(pool.map(lambda row: audio.window(
+                                    weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
+                                acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
                     elif use_recipe:
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
@@ -684,8 +741,11 @@ def _run(job, spec, project, reporter):
                             timer=timer)
                     else:
                         with timer("native forward + backward (mse)"):
-                            grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
-                            acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                            if audio.gpu is not None:
+                                acoustic = audio.gpu_mse_gradients(weights, samples, targets, 1., pool)
+                            else:
+                                grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
+                                acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
                     with timer("conditioner backward"):
                         gradients = model.backward(acoustic)
                     if model_config.get("check_nonfinite_gradients") and not all(
@@ -730,9 +790,32 @@ def _run(job, spec, project, reporter):
                         if power == 0:
                             continue
                         w = model.forward(p)
+                        if audio.gpu is not None:
+                            queued.append((i, power, [(w, x[pos:pos+frames+6346], target[pos:pos+frames])
+                                                      for pos in range(0, len(target), frames)]))
+                            continue
                         queued.append((i, power, [
                             pool.submit(audio.window, w, x[pos:pos+frames+6346], target[pos:pos+frames], False)
                             for pos in range(0, len(target), frames)]))
+                    if audio.gpu is not None:
+                        # Windows of every capture go to the GPU a batch at a time (weights per window);
+                        # each capture's errors are then summed in window order, as on the CPU.
+                        jobs = [job for _, _, windows in queued for job in windows]
+                        results = []
+                        last_report = 0.
+                        for start in range(0, len(jobs), batch):
+                            if interrupted():
+                                return
+                            results.extend(audio.gpu_errors(jobs[start:start+batch], pool))
+                            now = time.monotonic()
+                            if now-last_report >= .5:
+                                message = f"{phase}: {100*len(results)/len(jobs):.0f}%"
+                                progress_write(message=message)
+                                print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, message,
+                                                        timing.iterations_per_second), end="", flush=True)
+                                last_report = now
+                        done = iter(results)
+                        queued = [(i, power, [_Done(next(done)) for _ in windows]) for i, power, windows in queued]
                     scores = []
                     last_report = 0.
                     for i, power, windows in queued:
@@ -792,7 +875,9 @@ def _run(job, spec, project, reporter):
                             sub["model"]["config"]["head_scale"] = weights[-1]
                         for m in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:
                             m["metadata"].update(capture.get("metadata", {}), name=capture["name"])
-                    training = dict(backend="Fast CPU (Mike Oliphant)", optimizer=optimizer.get("class", "Adam"),
+                    backend_name = ("Fast CPU (Mike Oliphant)" if audio.gpu is None
+                                    else f"Fast CPU with Vulkan A2 ({audio.gpu.device})")
+                    training = dict(backend=backend_name, optimizer=optimizer.get("class", "Adam"),
                         waveform_loss=waveform, mrstft_weight=spectral_weight, validation_reference="full",
                         validation_esr=full, validation_esr_full=full, validation_esr_lite=lite,
                         train_esr_full=tf, train_esr_lite=tl, epoch=epoch, epoch_full=epoch, epoch_lite=epoch)

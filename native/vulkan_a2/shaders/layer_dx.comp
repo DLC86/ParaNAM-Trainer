@@ -1,0 +1,26 @@
+#version 450
+#include "common.glsl"
+// Gradient at the layer input: transposed dilated conv of dPre, plus the residual path.
+layout(push_constant) uniform P { uint dpB, dpS, n, dOB, dOS, dxB, dxS, Lin, D, wB, wS, last; } p;
+shared float w[C * C * K];
+void main() {
+    uint b = gl_WorkGroupID.y;
+    for (uint i = gl_LocalInvocationID.x; i < C * C * K; i += 64) w[i] = m[p.wB + b * p.wS + i];
+    barrier();
+    uint u = gl_GlobalInvocationID.x;
+    if (u >= p.Lin) return;
+    uint rf = p.Lin - p.n;
+    float acc[C];
+    for (int j = 0; j < C; j++)
+        acc[j] = (p.last == 0 && u >= rf) ? m[p.dOB + b * p.dOS + j * p.n + u - rf] : 0.0;
+    uint db = p.dpB + b * p.dpS;
+    for (int k = 0; k < K; k++) {
+        int t = int(u) - int(p.D) * k;
+        if (t < 0 || t >= int(p.n)) continue;
+        for (int c = 0; c < C; c++) {
+            float v = m[db + c * p.n + uint(t)];
+            for (int j = 0; j < C; j++) acc[j] += w[(c * C + j) * K + k] * v;
+        }
+    }
+    for (int j = 0; j < C; j++) m[p.dxB + b * p.dxS + j * p.Lin + u] = acc[j];
+}
