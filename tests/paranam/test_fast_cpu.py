@@ -456,6 +456,17 @@ def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
     assert effective_native_options(saved, 16, True) == ("numpy", 1, False)
 
 
+def test_switch_position_names_map_like_pytorch():
+    from paranam.fast_cpu_training import controls
+    options = [dict(name=n, value=v, index_sw=v) for v, n in enumerate(("1", "2", "3"))]
+    specs = [dict(name="Tone", type="switch", options=options), dict(name="Gain", min=0, max=10)]
+    by_name = controls(dict(params={"Tone": "3", "Gain": 5}), specs)
+    assert by_name.tolist() == controls(dict(params={"Tone": 2, "Gain": 5}), specs).tolist() == [0, 0, 1, 0]
+    assert controls(dict(params={"Tone": "b"}), [dict(name="Tone", type="switch", enum_names=["a", "b"])]).tolist() == [0, 1]
+    with pytest.raises(ValueError):
+        controls(dict(params={"Tone": "9", "Gain": 5}), specs)
+
+
 def test_vulkan_engine_is_opt_in_per_job_with_developer_override(monkeypatch):
     from paranam.fast_cpu_training import effective_engine
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
