@@ -480,6 +480,36 @@ def test_switch_position_names_map_like_pytorch():
         controls(dict(params={"Tone": "9", "Gain": 5}), specs)
 
 
+def test_vulkan_engine_is_opt_in_per_job_with_developer_override(monkeypatch):
+    from paranam.fast_cpu_training import effective_engine
+    monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
+    assert effective_engine({}) == "cpu"
+    assert effective_engine(dict(fast_cpu_vulkan=False)) == "cpu"
+    assert effective_engine(dict(fast_cpu_vulkan=True)) == "vulkan"
+    monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", "cpu")
+    assert effective_engine(dict(fast_cpu_vulkan=True)) == "cpu"
+    monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", "opencl")
+    with pytest.raises(ValueError):
+        effective_engine({})
+
+
+def test_missing_vulkan_falls_back_to_the_cpu(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from paranam import fast_cpu_training as native, vulkan_model
+    audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
+    monkeypatch.setattr(vulkan_model, "available", lambda: False)
+    assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
+    assert audio.gpu is None and "not installed" in capsys.readouterr().out
+
+    def no_device(*args):
+        raise RuntimeError("no Vulkan device")
+    monkeypatch.setattr(vulkan_model, "available", lambda: True)
+    monkeypatch.setattr(vulkan_model, "VulkanPair", no_device)
+    assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
+    assert audio.gpu is None and audio.gpu_spectral is None
+    assert "no Vulkan device" in capsys.readouterr().out
+
+
 def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
     from types import SimpleNamespace
     from paranam import fast_cpu_training as native

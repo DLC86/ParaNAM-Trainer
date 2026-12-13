@@ -591,6 +591,8 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
+    fields["fast_cpu_vulkan"].setEnabled(True)  # whether or not the Vulkan library is built here
+    fields["fast_cpu_vulkan"].setChecked(True)
     fields["deterministic_training"].setChecked(True)
     assert not fields["fast_cpu_threads"].isEnabled()
     fields["deterministic_training"].setChecked(False)
@@ -598,6 +600,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     reopened = Workspace(workspace.directory)
     opts = reopened.training_options()
     assert (opts["fast_cpu_mrstft"], opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == ("native-pffft", 12, True)
+    assert opts["fast_cpu_vulkan"] is True
     engine.setCurrentIndex(engine.findData("cpu"))
     assert fields["fast_cpu_threads"].isHidden()
     engine.setCurrentIndex(index)

@@ -96,7 +96,7 @@ def test_mrstft_gradient_matches_spectral_gradient(samples):
     np.testing.assert_array_equal(gpu.gradient(pred, target), result)
 
 
-def _parametric_job(root, ny, batch, epochs):
+def _parametric_job(root, ny, batch, epochs, vulkan=False):
     import soundfile as sf
     from paranam.recipes import training_preset
 
@@ -109,6 +109,7 @@ def _parametric_job(root, ny, batch, epochs):
                   hypernet=dict(hidden_sizes=[8], mode="low_rank", rank=2))
     options = training_preset("HyperA2")
     options["ny"] = ny
+    options["fast_cpu_vulkan"] = vulkan
     model_config = dict(net=dict(name="HyperA2", config=config), optimizer={"class": "Adam"},
                         loss=dict(mrstft_weight=.0005, training_recipe="a2"))
     template = build_template(model_config, {}, 48000)
@@ -130,10 +131,10 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     results = {}
-    for engine in ("cpu", "vulkan"):
-        monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", engine)
-        job = _parametric_job(tmp_path / engine, ny=2048, batch=2, epochs=2)
+    for engine in ("cpu", "vulkan"):  # chosen by the job's frozen fast_cpu_vulkan option
+        job = _parametric_job(tmp_path / engine, ny=2048, batch=2, epochs=2, vulkan=engine == "vulkan")
         run(job)
         progress = read(job / "progress.json")
         assert progress["status"] == "completed"

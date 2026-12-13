@@ -1322,6 +1322,8 @@ class Workspace:
             options["fast_cpu_threads"] = 0
         if type(options["fast_cpu_profile"]) is not bool:
             options["fast_cpu_profile"] = False
+        if type(options["fast_cpu_vulkan"]) is not bool:
+            options["fast_cpu_vulkan"] = False
         # Retire the old beta mute objectives without breaking older projects.
         options.pop("mute_training_mode", None)
         for legacy_key in ("mute_anchor_interval", "mute_anchor_batch_size", "mute_anchor_ny"):
