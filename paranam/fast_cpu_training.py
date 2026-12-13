@@ -126,6 +126,11 @@ def controls(row, specs):
         raw = row["params"][spec["name"]]
         if spec.get("type") == "switch":
             n = len(spec.get("options") or spec["enum_names"])
+            if isinstance(raw, str):  # a position name, as imported projects store them (PyTorch: enum_names.index)
+                names = spec.get("enum_names") or [o["name"] for o in sorted(spec["options"], key=lambda o: o["value"])]
+                if raw not in names:
+                    raise ValueError(f"Invalid switch position {raw!r} for {spec['name']}")
+                raw = names.index(raw)
             if int(raw) != raw or not 0 <= raw < n:
                 raise ValueError(f"Invalid switch index {raw}")
             values.extend(float(i == raw) for i in range(n))
