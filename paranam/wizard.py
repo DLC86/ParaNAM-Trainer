@@ -1746,7 +1746,19 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+        from . import vulkan_model
+        vulkan = QCheckBox("Use a Vulkan GPU (experimental)")
+        if vulkan_model.available():
+            vulkan.setToolTip(
+                "Run the A2 forward and backward passes and the MRSTFT loss on a Vulkan GPU; everything else stays "
+                "on the CPU. If no suitable GPU is found, training continues on the CPU and the log says why.")
+        else:
+            vulkan.setEnabled(False)
+            vulkan.setToolTip("The Vulkan engine is not installed (build it with packaging/build_vulkan_a2.py).")
+        self.advanced_fields["fast_cpu_vulkan"] = vulkan
+        advanced_form.addRow(vulkan)
+        vulkan.toggled.connect(self.save_preferences)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -2032,7 +2044,7 @@ class WizardWindow(
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], device == "fast_cpu")
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
