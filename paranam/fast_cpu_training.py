@@ -721,6 +721,10 @@ def _run(job, spec, project, reporter):
                     for i, (x, y, p) in enumerate(splits[split]):
                         if split == "validation" and i in excluded_validation:
                             continue
+                        if split == "train_evaluation" and not capture and i in synthetic_indices:
+                            # Rows match the train indices; a synthetic mute has no meaningful ESR
+                            # denominator (as paranam.evaluation.TrainEvaluator).
+                            continue
                         target = y[6346:]
                         power = np.sum(target**2, dtype=np.float64)
                         if power == 0:

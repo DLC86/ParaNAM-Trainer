@@ -490,3 +490,45 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
     assert native.Audio.spectral_states(audio, 2) == [(8192, True)] * 2
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="numpy")
     assert native.Audio.spectral_states(audio, 2) is None
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
+    import soundfile as sf
+    from pathlib import Path
+    from paranam.recipes import training_preset
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    (tmp_path / "training").mkdir()
+    rng = np.random.default_rng(128)
+    n = 6346+3*2048+57
+    x = rng.normal(0, .1, n).astype("float32")
+    sf.write(tmp_path / "x.wav", x, 48000, subtype="FLOAT")
+    sf.write(tmp_path / "y.wav", np.tanh(3*x)*.5, 48000, subtype="FLOAT")
+    # A near-silent target as the synthetic mute: its ESR would be enormous and swamp the mean, as PyTorch avoids.
+    sf.write(tmp_path / "mute.wav", np.full(n, 1e-7, "float32"), 48000, subtype="FLOAT")
+    config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01,
+                  hypernet=dict(hidden_sizes=[8], mode="low_rank", rank=2))
+    options = training_preset("HyperA2")
+    options["ny"] = 2048
+    model_config = dict(net=dict(name="HyperA2", config=config), optimizer={"class": "Adam"},
+                        loss=dict(mrstft_weight=.0005, training_recipe="a2"))
+    template = build_template(model_config, {}, 48000)
+    template["parametric_recipe_version"] = 1
+    template["native_recipe_version"] = 2
+    row = dict(x_path="x.wav", y_path="y.wav", params=dict(Drive=2.5))
+    mute = dict(x_path="x.wav", y_path="mute.wav", params=dict(Drive=7.5))
+    spec = dict(project=str(tmp_path), model=model_config,
+                learning=dict(waveform_loss="dual_file_esr", dual_pre_emphasis=options["dual_pre_emphasis"],
+                              trainer=dict(gradient_clip_val=1), synthetic_mute_train_indices=[1]),
+                data=dict(train=[row, mute], validation=[row], train_evaluation=[row, mute]),
+                preferences=dict(device="fast_cpu", batch_size=2, epochs=1, advanced_training=options))
+    job = tmp_path / "job"
+    save(job / "spec.json", spec)
+    save(job / "fast-cpu-template.json", template)
+    run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
+        assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]
