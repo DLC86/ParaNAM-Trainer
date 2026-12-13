@@ -345,8 +345,7 @@ class Workspace:
         project._global_capture_audio_options = True
         save_project(project, directory)
         workspace = cls(directory)
-        from nam._training_defaults import DEFAULT_WEIGHT_DECAY
-from nam.capture.params import capture_recommendations
+        from nam.capture.params import capture_recommendations
 
         suggested_train, suggested_val, _ = capture_recommendations(
             controls, include_default_as_additional_capture=True,
