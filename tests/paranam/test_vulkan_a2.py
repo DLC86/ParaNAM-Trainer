@@ -96,7 +96,7 @@ def test_mrstft_gradient_matches_spectral_gradient(samples):
     np.testing.assert_array_equal(gpu.gradient(pred, target), result)
 
 
-def _parametric_job(root, ny, batch, epochs, vulkan=False):
+def _parametric_job(root, ny, batch, epochs, vulkan=False, kind="HyperA2"):
     import soundfile as sf
     from paranam.recipes import training_preset
 
@@ -105,12 +105,17 @@ def _parametric_job(root, ny, batch, epochs, vulkan=False):
     x = rng.normal(0, .1, 6346+3*ny+57).astype("float32")  # the last validation window is short
     sf.write(root / "x.wav", x, 48000, subtype="FLOAT")
     sf.write(root / "y.wav", np.tanh(3*x)*.5, 48000, subtype="FLOAT")
-    config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01,
-                  hypernet=dict(hidden_sizes=[8], mode="low_rank", rank=2))
-    options = training_preset("HyperA2")
+    config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01)
+    if kind == "HyperA2":
+        config["hypernet"] = dict(hidden_sizes=[8], mode="low_rank", rank=2)
+        options = training_preset("HyperA2")
+    else:  # "neural" or "linear" FiLM conditioning
+        config["conditioning"] = kind
+        options = training_preset(f"FiLMA2 {kind.title()}")
     options["ny"] = ny
     options["fast_cpu_vulkan"] = vulkan
-    model_config = dict(net=dict(name="HyperA2", config=config), optimizer={"class": "Adam"},
+    model_config = dict(net=dict(name="HyperA2" if kind == "HyperA2" else "FiLMA2", config=config),
+                        optimizer={"class": "Adam"},
                         loss=dict(mrstft_weight=.0005, training_recipe="a2"))
     template = build_template(model_config, {}, 48000)
     template["parametric_recipe_version"] = 1
@@ -127,18 +132,46 @@ def _parametric_job(root, ny, batch, epochs, vulkan=False):
     return job
 
 
-def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch):
+def _static_job(root, ny, batch, epochs, vulkan=False):
+    import soundfile as sf
+    from nam.train.core import _get_packed_model_config
+
+    (root / "training").mkdir(parents=True)
+    rng = np.random.default_rng(64)
+    x = rng.normal(0, .1, 6346+3*ny+57).astype("float32")
+    sf.write(root / "x.wav", x, 48000, subtype="FLOAT")
+    sf.write(root / "y.wav", np.tanh(3*x)*.5, 48000, subtype="FLOAT")
+    config = _get_packed_model_config()
+    template = build_template(config, {}, 48000)
+    template["capture_paths"] = {"test": ["y.wav"]}
+    row = dict(x_path="x.wav", y_path="y.wav")
+    spec = dict(project=str(root), model=config, static_captures=[dict(id="test", name="Test")],
+                data={key: [row] for key in ("train", "validation", "train_evaluation")},
+                preferences=dict(device="fast_cpu", batch_size=batch, epochs=epochs,
+                                 advanced_training=dict(ny=ny, learning_rate=.001, fast_cpu_vulkan=vulkan)))
+    job = root / "job"
+    save(job / "spec.json", spec)
+    save(job / "fast-cpu-template.json", template)
+    return job
+
+
+@pytest.mark.parametrize("kind", ["HyperA2", "neural", "linear", "static"])
+def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     results = {}
     for engine in ("cpu", "vulkan"):  # chosen by the job's frozen fast_cpu_vulkan option
-        job = _parametric_job(tmp_path / engine, ny=2048, batch=2, epochs=2, vulkan=engine == "vulkan")
+        make = _static_job if kind == "static" else lambda *a, **k: _parametric_job(*a, **k, kind=kind)
+        job = make(tmp_path / engine, ny=2048, batch=2, epochs=2, vulkan=engine == "vulkan")
         run(job)
         progress = read(job / "progress.json")
         assert progress["status"] == "completed"
         results[engine] = (progress["esr_history"], read(Path(progress["export"])))
+        log = capsys.readouterr().out
+        if engine == "vulkan":
+            assert "on Vulkan" in log and "WARNING" not in log
     (cpu_history, cpu_export), (gpu_history, gpu_export) = results["cpu"], results["vulkan"]
     assert "Vulkan" in gpu_export["metadata"]["training"]["backend"]
     for a, b in zip(cpu_history, gpu_history):
