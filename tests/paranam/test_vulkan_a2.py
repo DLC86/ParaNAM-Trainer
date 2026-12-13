@@ -81,6 +81,21 @@ def test_pair_pads_short_windows_and_partial_batches():
         assert np.linalg.norm(grads[side][0]-expected) <= 1e-4*np.linalg.norm(expected)
 
 
+@pytest.mark.parametrize("samples", [2048 + 77, 8192])
+def test_mrstft_gradient_matches_spectral_gradient(samples):
+    from paranam.fast_cpu_loss import spectral_gradient
+    rng = np.random.default_rng(7)
+    target = rng.normal(0, .1, (5, samples)).astype("float32")
+    target[1] = 0  # Silent window exercises the magnitude floors.
+    pred = (target*.7 + rng.normal(0, .01, target.shape)).astype("float32")
+    gpu = vulkan_model.VulkanSpectral(samples, 5)
+    result = gpu.gradient(pred, target)
+    expected = spectral_gradient(pred, target)
+    # Float32 FFTs on both sides; the NumPy and native CPU versions differ from each other by as much.
+    np.testing.assert_allclose(result, expected, rtol=1e-3, atol=1e-3*np.abs(expected).max())
+    np.testing.assert_array_equal(gpu.gradient(pred, target), result)
+
+
 def _parametric_job(root, ny, batch, epochs):
     import soundfile as sf
     from paranam.recipes import training_preset

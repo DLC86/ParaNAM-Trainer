@@ -49,6 +49,13 @@ def _library():
         lib.vk_a2_backward.argtypes = [handle, array, array]
         lib.vk_a2_gpu_ms.argtypes = [handle, np.ctypeslib.ndpointer(np.float64)]
         lib.vk_a2_gpu_ms.restype = None
+        lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
+        lib.vk_mrstft_create.restype = handle
+        lib.vk_mrstft_destroy.argtypes = [handle]
+        lib.vk_mrstft_destroy.restype = None
+        lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
+        lib.vk_mrstft_gpu_ms.argtypes = [handle]
+        lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
         _lib = lib
     return _lib
 
@@ -89,6 +96,37 @@ class VulkanA2:
         out = np.zeros(2)
         self.lib.vk_a2_gpu_ms(self.handle, out)
         return out
+
+
+class VulkanSpectral:
+    """Gradient of the batch MRSTFT loss on a Vulkan GPU, as fast_cpu_loss.spectral_gradient.
+
+    Fewer windows than the batch are not allowed: the spectral convergence norms span the whole batch.
+    """
+
+    def __init__(self, samples, batch):
+        self.lib = lib = _library()
+        self.samples, self.batch = samples, batch
+        self.handle = lib.vk_mrstft_create(samples, batch)
+        if not self.handle:
+            raise RuntimeError(f"Vulkan MRSTFT unavailable: {lib.vk_a2_error().decode(errors='replace')}")
+
+    def __del__(self):
+        if getattr(self, "handle", None):
+            self.lib.vk_mrstft_destroy(self.handle)
+
+    def gradient(self, pred, target):
+        pred = np.ascontiguousarray(pred, np.float32)
+        target = np.ascontiguousarray(target, np.float32)
+        if pred.shape != (self.batch, self.samples) or target.shape != pred.shape:
+            raise ValueError("Vulkan MRSTFT batch shape mismatch")
+        grad = np.empty_like(pred)
+        if self.lib.vk_mrstft_gradient(self.handle, pred, target, grad):
+            raise RuntimeError(f"Vulkan MRSTFT failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return grad
+
+    def gpu_ms(self):
+        return self.lib.vk_mrstft_gpu_ms(self.handle)
 
 
 class VulkanPair:

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// A2 forward/backward for a batch of windows on a Vulkan compute device. Same math and weight order as the
-// Fast CPU bridge (nam-cpu-trainer A2BackpropT with ParaNAM's conditioning fix), with weights per window.
-// Gradients are summed in a fixed order without atomics, so results repeat bit for bit on one device.
+// Vulkan compute engines for the Fast CPU worker.
+// - vk_a2_*: A2 forward/backward for a batch of windows. Same math and weight order as the Fast CPU bridge
+//   (nam-cpu-trainer A2BackpropT with ParaNAM's conditioning fix), with weights per window.
+// - vk_mrstft_*: the gradient of the batch MRSTFT loss of paranam/fast_cpu_loss.py (spectral_gradient).
+// Sums run in a fixed order without atomics, so results repeat bit for bit on one device.
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +19,9 @@
 #define PUBLIC extern "C" __declspec(dllexport)
 #else
 #define PUBLIC extern "C" __attribute__((visibility("default")))
+#endif
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
 #endif
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) throw std::runtime_error(std::string(#x) + " = " + std::to_string(r_)); } while (0)
 
@@ -51,45 +57,99 @@ SHADER(rech_wgrad)
 SHADER(reduce)
 #include "reduce.inc"
 ;
+SHADER(mr_fwd)
+#include "mr_fwd.inc"
+;
+SHADER(mr_norm)
+#include "mr_norm.inc"
+;
+SHADER(mr_bwd)
+#include "mr_bwd.inc"
+;
+SHADER(mr_ola)
+#include "mr_ola.inc"
+;
 #define ENTRY(name) {#name, kSpv_##name, sizeof kSpv_##name}
 struct Spirv { const char* name; const uint32_t* code; size_t bytes; };
 const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), ENTRY(head_bwd), ENTRY(layer_dpre),
-                          ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce)};
+                          ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce),
+                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola)};
 
 thread_local std::string lastError;  // per thread: Full and Lite run on two threads
 
 namespace {
-const int kK[23] = {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6};
-const int kD[23] = {1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239};
-constexpr uint32_t kWG = 64;
-
 struct Region { uint32_t base = 0, stride = 0; };
 
-struct Engine {
-    int C, B, S = 16; uint32_t N, L0, Hn, count, NCH; float scale;
-    uint32_t L[24], n[23], wOff[23], headOff;
-    // Arena regions (float indices)
-    Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
-    uint64_t arenaFloats = 0;
-    // Staging layout (float indices)
-    uint64_t sW, sIn, sOut, sE, sG, stagingFloats;
-
+// One device, one storage buffer ("arena") holding every array, a host-visible staging buffer, and command
+// buffers recorded once and resubmitted. Kernels address the arena by float index (push constants).
+struct Base {
     VkInstance inst{}; VkPhysicalDevice phys{}; VkDevice dev{}; VkQueue queue{}; uint32_t family = 0;
     VkBuffer arena{}, staging{}; VkDeviceMemory arenaMem{}, stagingMem{}; float* mapped = nullptr;
     VkDescriptorSetLayout dsl{}; VkDescriptorPool pool{}; VkDescriptorSet set{}; VkPipelineLayout layout{};
     std::map<std::string, VkShaderModule> modules;
     std::map<std::string, VkPipeline> pipes;
-    VkCommandPool cpool{}; VkCommandBuffer fwd{}, bwd{}; VkFence fence{};
+    VkCommandPool cpool{}; std::vector<VkCommandBuffer> cmds; VkFence fence{};
     VkQueryPool qpool{}; double tsPeriod = 1;
-    std::vector<std::string> qnames[2]; uint32_t qfirst[2] = {0, 0};
-    double lastMs[2] = {0, 0};
+    static constexpr uint32_t kQueries = 256;  // per command buffer
+    std::vector<std::vector<std::string>> qnames;
+    std::vector<double> lastMs;
     bool profile = false;
-    std::string deviceName;
+    std::string deviceName, tag;
+    uint64_t arenaFloats = 0, stagingFloats = 0;
+    VkPhysicalDeviceLimits limits{};
+    int B = 1;
 
     uint32_t alloc(uint64_t perWindow, Region& r) {
         r.base = uint32_t(arenaFloats); r.stride = uint32_t(perWindow);
         arenaFloats += perWindow * B;
         return r.base;
+    }
+    uint32_t allocOnce(uint64_t floats) { uint32_t b = uint32_t(arenaFloats); arenaFloats += floats; return b; }
+
+    // Instance, device and queue; call before laying out the arena (limits are needed to check it).
+    void openDevice(const char* name) {
+        tag = name;
+        profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "paranam_vulkan_a2";
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
+        const char* layer = "VK_LAYER_KHRONOS_validation";
+        if (std::getenv("PARANAM_VULKAN_VALIDATION")) { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer; }
+        CHECK(vkCreateInstance(&ici, nullptr, &inst));
+        uint32_t nd = 0; vkEnumeratePhysicalDevices(inst, &nd, nullptr);
+        std::vector<VkPhysicalDevice> devs(nd); vkEnumeratePhysicalDevices(inst, &nd, devs.data());
+        if (!nd) throw std::runtime_error("no Vulkan device");
+        int want = std::getenv("PARANAM_VULKAN_DEVICE") ? std::atoi(std::getenv("PARANAM_VULKAN_DEVICE")) : -1;
+        if (want >= int(nd)) throw std::runtime_error("PARANAM_VULKAN_DEVICE is " + std::to_string(want) + " but there are " + std::to_string(nd) + " devices");
+        phys = devs[want >= 0 ? want : 0];
+        if (want < 0)
+            for (uint32_t i = 0; i < nd; i++) {
+                VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(devs[i], &pr);
+                if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { phys = devs[i]; break; }
+            }
+        VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 pr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2}; pr2.pNext = &sub;
+        vkGetPhysicalDeviceProperties2(phys, &pr2);
+        const VkPhysicalDeviceProperties& pr = pr2.properties;
+        deviceName = pr.deviceName;
+        limits = pr.limits;
+        tsPeriod = pr.limits.timestampPeriod > 0 ? pr.limits.timestampPeriod : 1;
+        if (VK_API_VERSION_MAJOR(pr.apiVersion) == 1 && VK_API_VERSION_MINOR(pr.apiVersion) < 2)
+            throw std::runtime_error(deviceName + " supports Vulkan 1." + std::to_string(VK_API_VERSION_MINOR(pr.apiVersion)) + ", 1.2 is required");
+        if (!(sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || !(sub.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
+            || sub.subgroupSize < 32 || sub.subgroupSize > 64)
+            throw std::runtime_error(deviceName + ": compute subgroups of 32 or 64 lanes with arithmetic are required");
+        if (limits.maxComputeSharedMemorySize < 32768 || limits.maxComputeWorkGroupSize[0] < 256 || limits.maxComputeWorkGroupInvocations < 256)
+            throw std::runtime_error(deviceName + ": 32 KB of shared memory and 256-thread workgroups are required");
+        uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
+        std::vector<VkQueueFamilyProperties> qf(nq); vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf.data());
+        family = UINT32_MAX;
+        for (uint32_t i = 0; i < nq; i++) if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits) { family = i; break; }
+        if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
+        float prio = 1;
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
+        vkGetDeviceQueue(dev, family, 0, &queue);
     }
 
     uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid = 0) {
@@ -112,191 +172,11 @@ struct Engine {
         CHECK(vkBindBufferMemory(dev, buf, mem, 0));
     }
 
-    VkPipeline pipe(const std::string& name, int K) {
-        std::string key = name + "/" + std::to_string(K);
-        auto it = pipes.find(key); if (it != pipes.end()) return it->second;
-        if (!modules.count(name)) {
-            const Spirv* spv = nullptr;
-            for (auto& sh : kShaders) if (name == sh.name) spv = &sh;
-            if (!spv) throw std::runtime_error("missing shader " + name);
-            VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            mi.codeSize = spv->bytes; mi.pCode = spv->code;
-            CHECK(vkCreateShaderModule(dev, &mi, nullptr, &modules[name]));
-        }
-        int spec[3] = {C, K, S};
-        VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-        VkSpecializationInfo si{3, me, sizeof spec, spec};
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, modules[name], "main", &si};
-        ci.layout = layout;
-        CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipes[key]));
-        return pipes[key];
-    }
-
-    // Recording helpers
-    VkCommandBuffer cur{}; int curIdx = 0;
-    void stamp(const char* name) {
-        if (!profile) return;
-        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, qfirst[curIdx] + uint32_t(qnames[curIdx].size()));
-        qnames[curIdx].push_back(name);
-    }
-    void barrier() {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    }
-    template <size_t S>
-    void dispatch(const char* name, int K, const uint32_t (&pc)[S], uint32_t gx, bool bar = true) {
-        static_assert(S * 4 <= 128, "push constants");
-        vkCmdBindPipeline(cur, VK_PIPELINE_BIND_POINT_COMPUTE, pipe(name, K));
-        vkCmdPushConstants(cur, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, S * 4, pc);
-        vkCmdDispatch(cur, gx, uint32_t(B), 1);
-        if (bar) barrier();
-        stamp(name);
-    }
-    static uint32_t groups(uint32_t n) { return (n + kWG - 1) / kWG; }
-    void copy(uint64_t src, uint64_t dst, uint64_t floats, bool toArena) {
-        VkBufferCopy r{src * 4, dst * 4, floats * 4};
-        vkCmdCopyBuffer(cur, toArena ? staging : arena, toArena ? arena : staging, 1, &r);
-    }
-
-    void begin(VkCommandBuffer cb, int idx) {
-        cur = cb; curIdx = idx; qnames[idx].clear();
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        CHECK(vkBeginCommandBuffer(cb, &bi));
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-        vkCmdResetQueryPool(cb, qpool, qfirst[idx], 128);
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, qfirst[idx]);
-        qnames[idx].push_back("start");
-    }
-    void end(int idx) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cur, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, qfirst[idx] + uint32_t(qnames[idx].size()));
-        qnames[idx].push_back("end");
-        CHECK(vkEndCommandBuffer(cur));
-    }
-
-    void recordForward() {
-        begin(fwd, 0);
-        copy(sW, W.base, uint64_t(B) * count, true);
-        copy(sIn, in.base, uint64_t(B) * L0, true);
-        barrier(); stamp("upload");
-        { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0};
-          dispatch("rechannel", 6, pc, groups(L0)); }
-        for (int i = 0; i < 23; i++) {
-            bool last = i == 22;
-            uint32_t pc[] = {x[i].base, x[i].stride, L[i], act[i].base, act[i].stride, n[i],
-                             last ? 0u : x[i + 1].base, last ? 0u : x[i + 1].stride, in.base, in.stride, L0,
-                             W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u};
-            dispatch("layer_fwd", kK[i], pc, groups(n[i]));
-        }
-        uint32_t sc; std::memcpy(&sc, &scale, 4);
-        { uint32_t pc[] = {head.base, head.stride, Hn, out.base, out.stride, N, W.base + headOff, W.stride, sc};
-          dispatch("head_fwd", 6, pc, groups(N)); }
-        copy(out.base, sOut, uint64_t(B) * N, false);
-        end(0);
-    }
-
-    void recordBackward() {
-        begin(bwd, 1);
-        copy(sE, e.base, uint64_t(B) * N, true);
-        barrier(); stamp("upload");
-        { uint32_t pc[] = {e.base, e.stride, N, dHead.base, dHead.stride, Hn, W.base + headOff, W.stride};
-          dispatch("head_bwd", 6, pc, groups(Hn), false); }
-        { uint32_t pc[] = {e.base, e.stride, N, head.base, head.stride, Hn, part.base, headOff, count, NCH};
-          dispatch("head_wgrad", 6, pc, NCH); }
-        int cur_dx = 0;  // dX[cur_dx] receives this layer's input gradient; the other holds dOut
-        for (int i = 22; i >= 0; i--) {
-            bool last = i == 22;
-            Region dOut = dX[1 - cur_dx], dIn = dX[cur_dx];
-            { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
-                               W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride};
-              dispatch("layer_dpre", kK[i], pc, groups(n[i])); }
-            { uint32_t pc[] = {dPre.base, dPre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
-                               uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u};
-              dispatch("layer_dx", kK[i], pc, groups(L[i]), false); }
-            { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
-                               act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
-                               part.base, wOff[i], count, NCH};
-              dispatch("layer_wgrad", kK[i], pc, NCH); }
-            cur_dx = 1 - cur_dx;
-        }
-        Region dX0 = dX[1 - cur_dx];
-        { uint32_t pc[] = {dX0.base, dX0.stride, L0, in.base, in.stride, part.base, count, NCH};
-          dispatch("rech_wgrad", 6, pc, NCH); }
-        { uint32_t pc[] = {part.base, count, NCH, G.base};
-          dispatch("reduce", 6, pc, groups(count)); }
-        copy(G.base, sG, uint64_t(B) * count, false);
-        end(1);
-    }
-
-    Engine(int channels, int frames, int batch, float headScale) : C(channels), B(batch), N(frames), scale(headScale) {
-        if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
-        if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
-        profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
-        // Geometry
-        uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
-        L0 = N + rf + 15; L[0] = L0;
-        for (int i = 0; i < 23; i++) { n[i] = L[i] - (kK[i] - 1) * kD[i]; L[i + 1] = n[i]; }
-        Hn = L[23];
-        uint32_t off = C;  // rechannel first
-        for (int i = 0; i < 23; i++) { wOff[i] = off; off += C * C * kK[i] + 2 * C + C * C + C; }
-        headOff = off; count = off + C * 16 + 1;
-        NCH = (L0 + 64 * S - 1) / (64 * S);
-        alloc(L0, in);
-        for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
-        for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], act[i]);
-        alloc(uint64_t(C) * Hn, head); alloc(N, out); alloc(N, e); alloc(uint64_t(C) * Hn, dHead);
-        alloc(uint64_t(C) * L0, dPre); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
-        alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G);
+    // Buffers, descriptor set, pipeline layout, command buffers; after the arena layout is known.
+    void openBuffers(int commandBuffers) {
         if (arenaFloats >= (1ull << 32)) throw std::runtime_error("arena too large");
-        sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
-        sG = sE + uint64_t(B) * N; stagingFloats = sG + uint64_t(B) * count;
-
-        // Vulkan setup
-        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "vk_a2";
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
-        const char* layer = "VK_LAYER_KHRONOS_validation";
-        if (std::getenv("PARANAM_VULKAN_VALIDATION")) { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer; }
-        CHECK(vkCreateInstance(&ici, nullptr, &inst));
-        uint32_t nd = 0; vkEnumeratePhysicalDevices(inst, &nd, nullptr);
-        std::vector<VkPhysicalDevice> devs(nd); vkEnumeratePhysicalDevices(inst, &nd, devs.data());
-        if (!nd) throw std::runtime_error("no Vulkan device");
-        int want = std::getenv("PARANAM_VULKAN_DEVICE") ? std::atoi(std::getenv("PARANAM_VULKAN_DEVICE")) : -1;
-        phys = devs[0];
-        for (uint32_t i = 0; i < nd; i++) {
-            VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(devs[i], &pr);
-            if (int(i) == want || (want < 0 && pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)) { phys = devs[i]; break; }
-        }
-        VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-        VkPhysicalDeviceProperties2 pr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2}; pr2.pNext = &sub;
-        vkGetPhysicalDeviceProperties2(phys, &pr2);
-        const VkPhysicalDeviceProperties& pr = pr2.properties;
-        deviceName = pr.deviceName;
-        tsPeriod = pr.limits.timestampPeriod;
-        if (VK_API_VERSION_MAJOR(pr.apiVersion) == 1 && VK_API_VERSION_MINOR(pr.apiVersion) < 2)
-            throw std::runtime_error(deviceName + " supports Vulkan " + std::to_string(VK_API_VERSION_MINOR(pr.apiVersion)) + ", 1.2 is required");
-        if (!(sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || !(sub.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
-            || sub.subgroupSize < 32 || sub.subgroupSize > 64)
-            throw std::runtime_error(deviceName + ": compute subgroups of 32 or 64 lanes with arithmetic are required");
-        if (arenaFloats * 4 > pr.limits.maxStorageBufferRange)
+        if (arenaFloats * 4 > limits.maxStorageBufferRange)
             throw std::runtime_error(deviceName + ": a " + std::to_string(arenaFloats * 4 / 1000000) + " MB storage buffer exceeds the device limit; reduce NY or batch size");
-        if (pr.limits.timestampPeriod <= 0) tsPeriod = 1;
-        uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
-        std::vector<VkQueueFamilyProperties> qf(nq); vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf.data());
-        family = UINT32_MAX;
-        for (uint32_t i = 0; i < nq; i++) if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits) { family = i; break; }
-        if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
-        float prio = 1;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
-        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-        CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
-        vkGetDeviceQueue(dev, family, 0, &queue);
-
         makeBuffer(arenaFloats * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, arena, arenaMem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         makeBuffer(stagingFloats * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -320,56 +200,308 @@ struct Engine {
         pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
         CHECK(vkCreatePipelineLayout(dev, &pli, nullptr, &layout));
 
-        VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 256;
+        VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpi.queryCount = kQueries * commandBuffers;
         CHECK(vkCreateQueryPool(dev, &qpi, nullptr, &qpool));
-        qfirst[0] = 0; qfirst[1] = 128;
         VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; cpi.queueFamilyIndex = family;
         CHECK(vkCreateCommandPool(dev, &cpi, nullptr, &cpool));
-        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cai.commandPool = cpool; cai.commandBufferCount = 2;
-        VkCommandBuffer cbs[2]; CHECK(vkAllocateCommandBuffers(dev, &cai, cbs)); fwd = cbs[0]; bwd = cbs[1];
+        cmds.resize(commandBuffers); qnames.resize(commandBuffers); lastMs.assign(commandBuffers, 0);
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cai.commandPool = cpool; cai.commandBufferCount = commandBuffers;
+        CHECK(vkAllocateCommandBuffers(dev, &cai, cmds.data()));
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; CHECK(vkCreateFence(dev, &fi, nullptr, &fence));
-        recordForward(); recordBackward();
     }
 
-    ~Engine() {
-        if (!dev) return;
+    virtual ~Base() {
+        if (!dev) { if (inst) vkDestroyInstance(inst, nullptr); return; }
         vkDeviceWaitIdle(dev);
         for (auto& p : pipes) vkDestroyPipeline(dev, p.second, nullptr);
         for (auto& m : modules) vkDestroyShaderModule(dev, m.second, nullptr);
-        vkDestroyFence(dev, fence, nullptr); vkDestroyCommandPool(dev, cpool, nullptr); vkDestroyQueryPool(dev, qpool, nullptr);
-        vkDestroyPipelineLayout(dev, layout, nullptr); vkDestroyDescriptorPool(dev, pool, nullptr); vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
-        vkDestroyBuffer(dev, arena, nullptr); vkFreeMemory(dev, arenaMem, nullptr);
-        vkDestroyBuffer(dev, staging, nullptr); vkFreeMemory(dev, stagingMem, nullptr);
+        if (fence) vkDestroyFence(dev, fence, nullptr);
+        if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
+        if (qpool) vkDestroyQueryPool(dev, qpool, nullptr);
+        if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+        if (pool) vkDestroyDescriptorPool(dev, pool, nullptr);
+        if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        if (arena) vkDestroyBuffer(dev, arena, nullptr);
+        if (arenaMem) vkFreeMemory(dev, arenaMem, nullptr);
+        if (staging) vkDestroyBuffer(dev, staging, nullptr);
+        if (stagingMem) vkFreeMemory(dev, stagingMem, nullptr);
         vkDestroyDevice(dev, nullptr); vkDestroyInstance(inst, nullptr);
     }
 
-    void run(int idx) {
-        VkCommandBuffer cb = idx ? bwd : fwd;
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+    // Pipeline of a shader with specialization constants 0..n-1
+    VkPipeline pipe(const std::string& name, const std::vector<int>& spec) {
+        std::string key = name;
+        for (int v : spec) key += "/" + std::to_string(v);
+        auto it = pipes.find(key); if (it != pipes.end()) return it->second;
+        if (!modules.count(name)) {
+            const Spirv* spv = nullptr;
+            for (auto& sh : kShaders) if (name == sh.name) spv = &sh;
+            if (!spv) throw std::runtime_error("missing shader " + name);
+            VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            mi.codeSize = spv->bytes; mi.pCode = spv->code;
+            CHECK(vkCreateShaderModule(dev, &mi, nullptr, &modules[name]));
+        }
+        std::vector<VkSpecializationMapEntry> me;
+        for (uint32_t i = 0; i < spec.size(); i++) me.push_back({i, 4 * i, 4});
+        VkSpecializationInfo si{uint32_t(me.size()), me.data(), spec.size() * 4, spec.data()};
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, modules[name], "main", &si};
+        ci.layout = layout;
+        CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipes[key]));
+        return pipes[key];
+    }
+
+    // Recording helpers
+    VkCommandBuffer cur{}; int curIdx = 0;
+    void stamp(const char* name) {
+        if (!profile) return;
+        auto& names = qnames[curIdx];
+        if (names.size() + 2 > kQueries) return;
+        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, curIdx * kQueries + uint32_t(names.size()));
+        names.push_back(name);
+    }
+    void barrier() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    template <size_t S>
+    void dispatch(const char* name, const std::vector<int>& spec, const uint32_t (&pc)[S], uint32_t gx, uint32_t gy, bool bar = true) {
+        static_assert(S * 4 <= 128, "push constants");
+        vkCmdBindPipeline(cur, VK_PIPELINE_BIND_POINT_COMPUTE, pipe(name, spec));
+        vkCmdPushConstants(cur, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, S * 4, pc);
+        vkCmdDispatch(cur, gx, gy, 1);
+        if (bar) barrier();
+        stamp(name);
+    }
+    void copy(uint64_t src, uint64_t dst, uint64_t floats, bool toArena) {
+        VkBufferCopy r{src * 4, dst * 4, floats * 4};
+        vkCmdCopyBuffer(cur, toArena ? staging : arena, toArena ? arena : staging, 1, &r);
+    }
+    void begin(int idx) {
+        cur = cmds[idx]; curIdx = idx; qnames[idx].clear();
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        CHECK(vkBeginCommandBuffer(cur, &bi));
+        vkCmdBindDescriptorSets(cur, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+        vkCmdResetQueryPool(cur, qpool, idx * kQueries, kQueries);
+        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, idx * kQueries);
+        qnames[idx].push_back("start");
+    }
+    void end() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cur, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, curIdx * kQueries + uint32_t(qnames[curIdx].size()));
+        qnames[curIdx].push_back("end");
+        CHECK(vkEndCommandBuffer(cur));
+    }
+    void run(int idx, const char* label) {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmds[idx];
         CHECK(vkResetFences(dev, 1, &fence));
         CHECK(vkQueueSubmit(queue, 1, &si, fence));
         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         auto& names = qnames[idx];
         std::vector<uint64_t> ts(names.size());
-        CHECK(vkGetQueryPoolResults(dev, qpool, qfirst[idx], uint32_t(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        CHECK(vkGetQueryPoolResults(dev, qpool, idx * kQueries, uint32_t(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         lastMs[idx] = (ts.back() - ts.front()) * tsPeriod * 1e-6;
         if (profile) {
             std::map<std::string, double> tot;
             for (size_t i = 1; i < ts.size(); i++) tot[names[i]] += (ts[i] - ts[i - 1]) * tsPeriod * 1e-6;
-            std::fprintf(stderr, "vk_a2 %s %.3f ms:", idx ? "backward" : "forward", lastMs[idx]);
+            std::fprintf(stderr, "%s %s %.3f ms:", tag.c_str(), label, lastMs[idx]);
             for (auto& t : tot) std::fprintf(stderr, " %s %.3f", t.first.c_str(), t.second);
             std::fprintf(stderr, "\n");
         }
     }
 };
+
+const int kK[23] = {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6};
+const int kD[23] = {1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239};
+constexpr uint32_t kWG = 64;
+uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
+
+struct Engine : Base {
+    int C, S = 16; uint32_t N, L0, Hn, count, NCH; float scale;
+    uint32_t L[24], n[23], wOff[23], headOff;
+    Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
+    uint64_t sW, sIn, sOut, sE, sG;
+
+    std::vector<int> spec(int K) const { return {C, K, S}; }
+
+    void recordForward() {
+        begin(0);
+        copy(sW, W.base, uint64_t(B) * count, true);
+        copy(sIn, in.base, uint64_t(B) * L0, true);
+        barrier(); stamp("upload");
+        { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0};
+          dispatch("rechannel", spec(6), pc, groups(L0), B); }
+        for (int i = 0; i < 23; i++) {
+            bool last = i == 22;
+            uint32_t pc[] = {x[i].base, x[i].stride, L[i], act[i].base, act[i].stride, n[i],
+                             last ? 0u : x[i + 1].base, last ? 0u : x[i + 1].stride, in.base, in.stride, L0,
+                             W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u};
+            dispatch("layer_fwd", spec(kK[i]), pc, groups(n[i]), B);
+        }
+        uint32_t sc; std::memcpy(&sc, &scale, 4);
+        { uint32_t pc[] = {head.base, head.stride, Hn, out.base, out.stride, N, W.base + headOff, W.stride, sc};
+          dispatch("head_fwd", spec(6), pc, groups(N), B); }
+        copy(out.base, sOut, uint64_t(B) * N, false);
+        end();
+    }
+
+    void recordBackward() {
+        begin(1);
+        copy(sE, e.base, uint64_t(B) * N, true);
+        barrier(); stamp("upload");
+        { uint32_t pc[] = {e.base, e.stride, N, dHead.base, dHead.stride, Hn, W.base + headOff, W.stride};
+          dispatch("head_bwd", spec(6), pc, groups(Hn), B, false); }
+        { uint32_t pc[] = {e.base, e.stride, N, head.base, head.stride, Hn, part.base, headOff, count, NCH};
+          dispatch("head_wgrad", spec(6), pc, NCH, B); }
+        int cur_dx = 0;  // dX[cur_dx] receives this layer's input gradient; the other holds dOut
+        for (int i = 22; i >= 0; i--) {
+            bool last = i == 22;
+            Region dOut = dX[1 - cur_dx], dIn = dX[cur_dx];
+            { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
+                               W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride};
+              dispatch("layer_dpre", spec(kK[i]), pc, groups(n[i]), B); }
+            { uint32_t pc[] = {dPre.base, dPre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
+                               uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u};
+              dispatch("layer_dx", spec(kK[i]), pc, groups(L[i]), B, false); }
+            { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
+                               act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
+                               part.base, wOff[i], count, NCH};
+              dispatch("layer_wgrad", spec(kK[i]), pc, NCH, B); }
+            cur_dx = 1 - cur_dx;
+        }
+        Region dX0 = dX[1 - cur_dx];
+        { uint32_t pc[] = {dX0.base, dX0.stride, L0, in.base, in.stride, part.base, count, NCH};
+          dispatch("rech_wgrad", spec(6), pc, NCH, B); }
+        { uint32_t pc[] = {part.base, count, NCH, G.base};
+          dispatch("reduce", spec(6), pc, groups(count), B); }
+        copy(G.base, sG, uint64_t(B) * count, false);
+        end();
+    }
+
+    Engine(int channels, int frames, int batch, float headScale) : C(channels), N(frames), scale(headScale) {
+        if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
+        if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
+        B = batch;
+        openDevice("vk_a2");
+        uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
+        L0 = N + rf + 15; L[0] = L0;
+        for (int i = 0; i < 23; i++) { n[i] = L[i] - (kK[i] - 1) * kD[i]; L[i + 1] = n[i]; }
+        Hn = L[23];
+        uint32_t off = C;  // rechannel first
+        for (int i = 0; i < 23; i++) { wOff[i] = off; off += C * C * kK[i] + 2 * C + C * C + C; }
+        headOff = off; count = off + C * 16 + 1;
+        NCH = (L0 + 64 * S - 1) / (64 * S);
+        alloc(L0, in);
+        for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
+        for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], act[i]);
+        alloc(uint64_t(C) * Hn, head); alloc(N, out); alloc(N, e); alloc(uint64_t(C) * Hn, dHead);
+        alloc(uint64_t(C) * L0, dPre); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
+        alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G);
+        sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
+        sG = sE + uint64_t(B) * N; stagingFloats = sG + uint64_t(B) * count;
+        openBuffers(2);
+        recordForward(); recordBackward();
+    }
+};
+
+// Batch MRSTFT gradient (paranam/fast_cpu_loss.py: RESOLUTIONS, hann, spectral_gradient)
+constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}};
+
+struct Mrstft : Base {
+    uint32_t N;
+    Region pred, tgt, grad;
+    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm; } res[3];
+    uint64_t sPred, sTgt, sGrad, sConst;
+    std::vector<float> constants;  // windows and twiddles, uploaded once
+
+    void record() {
+        begin(0);
+        copy(sPred, pred.base, uint64_t(B) * N, true);
+        copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        barrier(); stamp("upload");
+        for (auto& r : res) {
+            uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part};
+            dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
+        }
+        barrier(); stamp("spectra");
+        for (auto& r : res) {
+            uint32_t pc[] = {r.part, uint32_t(B) * r.count, r.norm};
+            dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
+        }
+        barrier(); stamp("norms");
+        for (auto& r : res) {
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B)};
+            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+        }
+        barrier(); stamp("frame gradients");
+        for (int i = 0; i < 3; i++) {
+            auto& r = res[i];
+            uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
+            dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
+        }
+        copy(grad.base, sGrad, uint64_t(B) * N, false);
+        end();
+    }
+
+    Mrstft(int samples, int batch) : N(samples) {
+        if (samples <= 1024 || batch < 1 || batch > 4096) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
+        B = batch;
+        openDevice("vk_mrstft");
+        alloc(N, pred); alloc(N, tgt); alloc(N, grad);
+        for (int i = 0; i < 3; i++) {
+            Res& r = res[i];
+            r.fft = kRes[i][0]; r.hop = kRes[i][1]; r.length = kRes[i][2];
+            r.log = 0; while ((1 << r.log) < r.fft) r.log++;
+            r.count = (N + r.fft - r.fft) / r.hop + 1;  // (samples + 2*pad - fft)//hop + 1
+            r.bins = r.fft / 2 + 1;
+            // Hann window of `length` points zero-padded to the FFT size, as hann() in fast_cpu_loss.py
+            r.win = uint32_t(constants.size());
+            int left = (r.fft - r.length) / 2;
+            for (int j = 0; j < r.fft; j++) {
+                int k = j - left;
+                constants.push_back(k >= 0 && k < r.length ? float(.5f - .5f * std::cos(2 * M_PI * k / r.length)) : 0.f);
+            }
+            r.tw = uint32_t(constants.size());
+            for (int k = 0; k < r.fft / 2; k++) {
+                double a = 2 * M_PI * k / r.fft;
+                constants.push_back(float(std::cos(a))); constants.push_back(float(-std::sin(a)));
+            }
+        }
+        uint32_t constBase = allocOnce(constants.size());
+        for (auto& r : res) {
+            r.win += constBase; r.tw += constBase;
+            r.spec = allocOnce(uint64_t(B) * r.count * r.bins * 3);
+            r.part = allocOnce(uint64_t(B) * r.count * 2);
+            r.frames = allocOnce(uint64_t(B) * r.count * r.fft);
+            r.norm = allocOnce(2);
+        }
+        sPred = 0; sTgt = sPred + uint64_t(B) * N; sGrad = sTgt + uint64_t(B) * N; sConst = sGrad + uint64_t(B) * N;
+        stagingFloats = sConst + constants.size();
+        openBuffers(2);
+        // Upload the windows and twiddles once.
+        std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
+        begin(1);
+        copy(sConst, constBase, constants.size(), true);
+        end();
+        run(1, "constants");
+        record();
+    }
+};
 }
+
+// Why the last failing call on this thread failed, or the empty string.
+PUBLIC const char* vk_a2_error() { return lastError.c_str(); }
 
 PUBLIC Engine* vk_a2_create(int channels, int frames, int batch, float scale) noexcept {
     try { lastError.clear(); return new Engine(channels, frames, batch, scale); }
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
-// Why the last failing call failed, or the empty string.
-PUBLIC const char* vk_a2_error() { return lastError.c_str(); }
 PUBLIC const char* vk_a2_device_name(Engine* e) { return e->deviceName.c_str(); }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }
@@ -380,7 +512,7 @@ PUBLIC int vk_a2_forward(Engine* e, const float* weights, const float* input, fl
     try {
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
         std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
-        e->run(0);
+        e->run(0, "forward");
         std::memcpy(output, e->mapped + e->sOut, size_t(e->B) * e->N * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -391,7 +523,7 @@ PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept
     try {
         float* dst = e->mapped + e->sE;
         for (size_t i = 0, n = size_t(e->B) * e->N; i < n; i++) dst[i] = error[i] * e->scale;
-        e->run(1);
+        e->run(1, "backward");
         std::memcpy(result, e->mapped + e->sG, size_t(e->B) * e->count * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -399,3 +531,21 @@ PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept
 
 // GPU time of the last forward and backward submissions, in ms
 PUBLIC void vk_a2_gpu_ms(Engine* e, double* out) { out[0] = e->lastMs[0]; out[1] = e->lastMs[1]; }
+
+PUBLIC Mrstft* vk_mrstft_create(int samples, int batch) noexcept {
+    try { lastError.clear(); return new Mrstft(samples, batch); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC void vk_mrstft_destroy(Mrstft* m) { delete m; }
+
+// pred, target, grad: batch x samples. grad = gradient of the mean MRSTFT loss of the batch.
+PUBLIC int vk_mrstft_gradient(Mrstft* m, const float* pred, const float* target, float* grad) noexcept {
+    try {
+        std::memcpy(m->mapped + m->sPred, pred, size_t(m->B) * m->N * 4);
+        std::memcpy(m->mapped + m->sTgt, target, size_t(m->B) * m->N * 4);
+        m->run(0, "gradient");
+        std::memcpy(grad, m->mapped + m->sGrad, size_t(m->B) * m->N * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC double vk_mrstft_gpu_ms(Mrstft* m) { return m->lastMs[0]; }

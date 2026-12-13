@@ -172,6 +172,7 @@ class Audio:
         self.spectral = []
         self.active_sides = (0, 1)
         self.gpu = None  # VulkanPair when the A2 runs on a Vulkan GPU (PARANAM_FAST_CPU_ENGINE=vulkan)
+        self.gpu_spectral = None  # VulkanSpectral for the training batches' MRSTFT on that GPU
 
     def batch_kernels(self, count):
         """One Lite/Full kernel pair per batch window, so a backward reuses
@@ -352,7 +353,11 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
         if spectral_weight and not synthetic:
             with timer("loss mrstft"):
-                gradient += spectral_weight*spectral_scale*spectral_gradient(pred, targets, pool.map, audio.spectral_states(count))
+                if audio.gpu_spectral is not None and count == audio.gpu_spectral.batch:
+                    spectral = audio.gpu_spectral.gradient(pred, targets)
+                else:
+                    spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count))
+                gradient += spectral_weight*spectral_scale*spectral
         gradients[:, i] = gradient * reduction
 
     def backward(task):
@@ -510,6 +515,10 @@ def _run(job, spec, project, reporter):
     engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "cpu").lower()
     if engine not in ("cpu", "vulkan"):
         raise ValueError("PARANAM_FAST_CPU_ENGINE must be cpu or vulkan")
+    gpu_mrstft = os.environ.get("PARANAM_VULKAN_MRSTFT", "gpu").lower()
+    if gpu_mrstft not in ("gpu", "cpu"):
+        raise ValueError("PARANAM_VULKAN_MRSTFT must be gpu or cpu")
+    gpu_mrstft = gpu_mrstft == "gpu"
     print(f"Fast CPU options: MRSTFT {backend} | Workers {workers} | Profiling {'on' if profile else 'off'}", flush=True)
     completed = list(progress.get("completed_members", []))
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
@@ -541,7 +550,11 @@ def _run(job, spec, project, reporter):
         if engine == "vulkan":
             from .vulkan_model import VulkanPair
             audio.gpu = VulkanPair(frames, batch, model.scales, audio.active_sides)
-            print(f"Fast CPU: A2 on Vulkan ({audio.gpu.device})", flush=True)
+            on_gpu = bool(spectral_weight) and frames > 1024 and gpu_mrstft
+            if on_gpu:
+                from .vulkan_model import VulkanSpectral
+                audio.gpu_spectral = VulkanSpectral(frames, batch)
+            print(f"Fast CPU: A2{' and MRSTFT' if on_gpu else ''} on Vulkan ({audio.gpu.device})", flush=True)
         params = model.payload["config"].get("params", [])
         splits = {}
         train_rows = []
