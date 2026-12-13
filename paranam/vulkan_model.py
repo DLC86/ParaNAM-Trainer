@@ -194,6 +194,33 @@ class VulkanPair:
             out[s] = f.result()
         return out
 
+    def errors(self, weights, samples, targets):
+        """Squared error sum of each window, float64, shape (windows, 2); any number of windows.
+
+        weights[side]: (windows, count), one vector per window. Each side runs all its batches in a row on its
+        own thread, so the GPU always has the other side's work while one side sums errors on the CPU.
+        An inactive side gets the active side's errors, as the CPU path does."""
+        n = len(samples)
+        result = np.zeros((n, 2))
+
+        def chain(side):
+            engine = self.engines[side]
+            for start in range(0, n, self.batch):
+                stop = min(n, start + self.batch)
+                prediction = engine.forward(self._weights(side, {side: weights[side][start:stop]}, stop - start),
+                                            self._inputs(samples[start:stop]))
+                for i in range(stop - start):
+                    target = targets[start + i]
+                    diff = prediction[i, :len(target)] - target
+                    result[start + i, side] = float(np.sum(diff**2, dtype=np.float64))
+
+        sides = [s for s in (1, 0) if s in self.active_sides]
+        for f in [self._chains.submit(chain, s) for s in sides]:
+            f.result()
+        if len(sides) == 1:
+            result[:, 1 - sides[0]] = result[:, sides[0]]
+        return result
+
     def forward(self, weights, samples, pool=None):
         """Predictions per side, each (batch, frames); None for an inactive side."""
         x = self._inputs(samples)

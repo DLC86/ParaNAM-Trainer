@@ -217,20 +217,11 @@ class Audio:
         return [np.mean(grads[side], axis=0) if side in self.active_sides else np.zeros_like(weights[side])
                 for side in range(2)]
 
-    def gpu_errors(self, jobs, pool):
+    def gpu_errors(self, jobs):
         """Squared errors [Lite, Full] of each (weights, x, target) window, as audio.window(..., False)."""
-        outputs = self.gpu.forward([np.stack([w[0] for w, _, _ in jobs]), np.stack([w[1] for w, _, _ in jobs])],
-                                   [x for _, x, _ in jobs], pool)
-        result = []
-        for n, (_, _, target) in enumerate(jobs):
-            error = np.zeros(2)
-            for side in self.active_sides:
-                diff = outputs[side][n, :len(target)] - target
-                error[side] = float(np.sum(diff**2, dtype=np.float64))
-            if len(self.active_sides) == 1:
-                error[1 - self.active_sides[0]] = error[self.active_sides[0]]
-            result.append(error)
-        return result
+        weights = [np.stack([w[side] for w, _, _ in jobs]) if side in self.active_sides else None
+                   for side in range(2)]
+        return list(self.gpu.errors(weights, [x for _, x, _ in jobs], [t for _, _, t in jobs]))
 
     def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):
         size = len(target)
@@ -844,10 +835,11 @@ def _run(job, spec, project, reporter):
                         jobs = [job for _, _, windows in queued for job in windows]
                         results = []
                         last_report = 0.
-                        for start in range(0, len(jobs), batch):
+                        group = 8*batch  # windows per call: both sides stay busy, progress and stop stay responsive
+                        for start in range(0, len(jobs), group):
                             if interrupted():
                                 return
-                            results.extend(audio.gpu_errors(jobs[start:start+batch], pool))
+                            results.extend(audio.gpu_errors(jobs[start:start+group]))
                             now = time.monotonic()
                             if now-last_report >= .5:
                                 message = f"{phase}: {100*len(results)/len(jobs):.0f}%"
@@ -862,7 +854,9 @@ def _run(job, spec, project, reporter):
                     for i, power, windows in queued:
                         error = np.zeros(2)
                         for n, future in enumerate(windows, 1):
-                            if interrupted():
+                            # interrupted() reads request files: skip it for results the GPU already computed
+                            # (checked once per group above), as it cost more than the validation forwards.
+                            if not isinstance(future, _Done) and interrupted():
                                 for _, _, pending in queued:
                                     for f in pending:
                                         f.cancel()
