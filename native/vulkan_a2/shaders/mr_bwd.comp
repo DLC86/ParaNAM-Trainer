@@ -1,0 +1,30 @@
+#version 450
+#include "fft.glsl"
+// Gradient of one frame: the derivative per bin times the spectrum, inverse real FFT, times the scaled window.
+layout(push_constant) uniform P { uint count, twB, winB, specB, normB, frameB, batch; } p;
+void main() {
+    uint f = gl_WorkGroupID.x, b = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    const uint bins = uint(NF) / 2 + 1;
+    load_twiddles(p.twB);
+    float norm = m[p.normB], gnorm = m[p.normB + 1];
+    float size = float(p.batch * p.count * bins);
+    uint sb = p.specB + (b * p.count + f) * bins * 3;
+    for (uint k = lid; k < bins; k += 256) {
+        float re = m[sb + 3 * k], im = m[sb + 3 * k + 1], goal = m[sb + 3 * k + 2];
+        float energy = re * re + im * im;
+        float mag = sqrt(max(energy, 1e-8));
+        float diff = mag - goal;
+        float d = sign(diff) / mag * (1.0 / size);
+        if (norm != 0.0) d += diff * (1.0 / (norm * gnorm));
+        d /= mag;
+        if (energy < 1e-8) d = 0.0;
+        vec2 a = vec2(re * d, im * d);
+        if (k == 0 || k == bins - 1) a = vec2(2.0 * a.x, 0.0);  // irfft ignores their imaginary parts
+        // Inverse FFT as conj(FFT(conj(X))): conj of the Hermitian spectrum.
+        buf[k] = vec2(a.x, -a.y);
+        if (k > 0 && k < bins - 1) buf[NF - k] = a;
+    }
+    fft();
+    uint fb = p.frameB + (b * p.count + f) * NF;
+    for (uint j = lid; j < uint(NF); j += 256) m[fb + j] = buf[j].x * (1.0 / float(NF)) * m[p.winB + j] * float(NF / 2);
+}

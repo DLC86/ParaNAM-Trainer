@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(paranam_vulkan_a2 LANGUAGES CXX)
 # The Vulkan SDK provides the loader import library, the headers and glslc.
 find_package(Vulkan REQUIRED COMPONENTS glslc)
-set(shaders rechannel layer_fwd head_fwd head_bwd layer_dpre layer_dx layer_wgrad head_wgrad rech_wgrad reduce)
+set(shaders rechannel layer_fwd head_fwd head_bwd layer_dpre layer_dx layer_wgrad head_wgrad rech_wgrad reduce mr_fwd mr_norm mr_bwd mr_ola)
 set(generated)
 foreach(shader IN LISTS shaders)
   set(out "${CMAKE_CURRENT_BINARY_DIR}/${shader}.inc")
@@ -10,7 +10,7 @@ foreach(shader IN LISTS shaders)
     OUTPUT "${out}"
     COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -mfmt=c -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
             -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.comp"
-    DEPENDS "shaders/${shader}.comp" "shaders/common.glsl"
+    DEPENDS "shaders/${shader}.comp" "shaders/common.glsl" "shaders/fft.glsl"
     VERBATIM)
   list(APPEND generated "${out}")
 endforeach()
