@@ -12,6 +12,7 @@ from filelock import FileLock
 import numpy as np
 import soundfile as sf
 
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel, Spectral, has_native_mrstft
 from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
@@ -269,7 +270,7 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
     if clip is not None:
         norm = np.sqrt(sum(np.sum(np.square(g, dtype=np.float64)) for g in gradients))
         gradients = [g*min(1.0, clip/(norm+1e-6)) for g in gradients]
-    decay = optimizer.get("weight_decay", 0.0)
+    decay = optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY)
     for w, g, (m, v), lr in zip(params, gradients, moments, rates):
         if optimizer.get("class") == "AdamW":
             w *= 1-lr*decay

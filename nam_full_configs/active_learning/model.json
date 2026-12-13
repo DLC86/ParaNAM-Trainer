@@ -64,7 +64,7 @@
     },
     "optimizer": {
         "lr": 0.008,
-        "weight_decay": 0.0
+        "weight_decay": 0.000000317000
     },
     "lr_scheduler": {
         "class": "ExponentialLR",

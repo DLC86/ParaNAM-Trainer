@@ -218,7 +218,7 @@ FiLMA2 jointly trains nested Full (8-channel) and Lite (3-channel) networks, wit
 | Waveform loss | Dual File-normalized ESR | Dual File-normalized ESR | Official NAM A2 recipe |
 | Pre-emphasis / raw weight / relative floor | 0 / 1 / 80 dB | 0.85 / 1 / 30 dB | — |
 
-New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and no weight decay. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, no weight decay and traditional RMS/SNR weighting off.
+New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and weight decay of 0.000000317. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, weight decay of 0.000000317 and traditional RMS/SNR weighting off.
 
 Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0 and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
 

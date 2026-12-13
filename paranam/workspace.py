@@ -9,6 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from nam.capture.params import KnobSpec, SwitchSpec, validate_knobs
 from nam.capture.plan_rules import PlanRule
 from nam.capture.planner import CAPTURES_DIRNAME, rule_capture_limits
@@ -1305,7 +1306,7 @@ class Workspace:
             segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
-            weight_decay=3.17e-7,
+            weight_decay=DEFAULT_WEIGHT_DECAY,
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
             check_nonfinite_gradients=(kind == "parametric"),
