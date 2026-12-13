@@ -1164,9 +1164,7 @@ class _ParametricLightningModule(_LightningModule):
                 {"params": base},
                 {"params": hyper, "lr": lr * self._hypernet_lr_scale},
             ]
-        optimizer = self._make_optimizer(
-            "AdamW", parameters=parameters, weight_decay=0.0
-        )
+        optimizer = self._make_optimizer("AdamW", parameters=parameters)
         if self._scheduler_config is None:
             return optimizer
         if independent_rates:

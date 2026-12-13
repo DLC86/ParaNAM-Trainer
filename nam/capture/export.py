@@ -18,6 +18,7 @@ from pathlib import Path as _Path
 from typing import Any as _Any
 from typing import Optional as _Optional
 
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from .planner import mute_corner_settings as _mute_corner_settings
 from .project import CONCAT_LEARNING_CONFIG_FILENAME
 from .project import CONCAT_MODEL_CONFIG_FILENAME
@@ -79,9 +80,8 @@ AL_WARMUP_EPOCHS = 16
 AL_LR_GAMMA = 0.995
 
 # Retain the stabilized trainer's exceptional-gradient protection and diagnostics around
-# the PANAMA recipe. Weight decay zero makes AdamW's update identical to Adam's.
+# the PANAMA recipe.
 AL_GRADIENT_CLIP_VAL = 1.0
-AL_WEIGHT_DECAY = 0.0
 AL_LOG_EVERY_N_STEPS = 1
 # The ConcatLSTM proxy is tiny and each optimizer step is short, so a synchronous
 # (num_workers=0) dataloader stalls the GPU between steps assembling the next batch. Prefetch
@@ -487,7 +487,7 @@ def build_concat_model_config(project: CaptureProject) -> dict[str, _Any]:
         **_calibration_metadata(project),
         "net": {"name": "ConcatWaveNet", "config": config},
         "loss": loss,
-        "optimizer": {"lr": 0.003, "weight_decay": 3.17e-07},
+        "optimizer": {"lr": 0.003, "weight_decay": DEFAULT_WEIGHT_DECAY},
         "lr_scheduler": {"class": "ExponentialLR", "kwargs": {"gamma": 0.994}},
     }
 
@@ -548,7 +548,7 @@ def build_hyper_model_config(project: CaptureProject) -> dict[str, _Any]:
         **_calibration_metadata(project),
         "net": {"name": "HyperWaveNet", "config": config},
         "loss": loss,
-        "optimizer": {"lr": 0.002, "weight_decay": 3.17e-07},
+        "optimizer": {"lr": 0.002, "weight_decay": DEFAULT_WEIGHT_DECAY},
         "lr_scheduler": {"class": "ExponentialLR", "kwargs": {"gamma": 0.994}},
     }
 
@@ -588,7 +588,7 @@ def build_al_model_config(
         },
         "optimizer": {
             "lr": active_learning_learning_rate(batch_size),
-            "weight_decay": AL_WEIGHT_DECAY,
+            "weight_decay": DEFAULT_WEIGHT_DECAY,
         },
         "lr_scheduler": {
             "class": "ExponentialLR",

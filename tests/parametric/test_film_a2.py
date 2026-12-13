@@ -229,7 +229,7 @@ def test_colab_recipe(name):
     assert options["lr_decay"] == options["hypernetwork_lr_decay"] == 0.95
     assert options["rate_preset"] == options["hypernetwork_rate_preset"] == "fixed_1000"
     assert options["ny"] == 48000 and preset_batch_size(name) == 12
-    assert options["weight_decay"] == 0 and not options["rms_loss_normalization"]
+    assert options["weight_decay"] == 0.000000317000 and not options["rms_loss_normalization"]
 
 
 def test_faverooo_exact_scheduler_clock():

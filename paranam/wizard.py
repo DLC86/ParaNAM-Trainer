@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from nam.capture.audio import (
     AudioDeviceError, CoreAudioDevicePair, SounddeviceRecorder,
     VERIFIED_TIMESTAMP_NOTICE, device_indices, device_names, list_devices,
@@ -1465,7 +1466,7 @@ class WizardWindow(
             ("hypernetwork_lr_decay", "Hypernetwork LR Decay", 0.994, 0, 1, 9),
             ("ny", "NY (samples)", 8192, 1, 1048576, 0),
             ("mrstft_weight", "MRSTFT Weight", 0.0005, 0, 10, 9),
-            ("weight_decay", "Weight Decay", 3.17e-7, 0, 10, 12),
+            ("weight_decay", "Weight Decay", DEFAULT_WEIGHT_DECAY, 0, 10, 12),
         ):
             field = QSpinBox() if key == "ny" else QDoubleSpinBox()
             if decimals:

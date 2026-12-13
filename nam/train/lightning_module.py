@@ -28,6 +28,7 @@ import pytorch_lightning as _pl
 import torch as _torch
 import torch.nn as _nn
 
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from .._core import InitializableFromConfig as _InitializableFromConfig
 from .._dependencies import auraloss as _auraloss
 from ..models.base import BaseNet as _BaseNet
@@ -304,7 +305,7 @@ class LightningModule(_pl.LightningModule, _InitializableFromConfig):
         return self._net
 
     def _make_optimizer(self, default_class="Adam", *, parameters=None, **defaults):
-        config = {**defaults, **self._optimizer_config}
+        config = {"weight_decay": DEFAULT_WEIGHT_DECAY, **defaults, **self._optimizer_config}
         name = config.pop("class", default_class)
         optimizers = {"Adam": _torch.optim.Adam, "AdamW": _torch.optim.AdamW}
         if name not in optimizers:

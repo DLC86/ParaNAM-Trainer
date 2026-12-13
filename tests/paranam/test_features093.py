@@ -476,10 +476,13 @@ def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeyp
     assert "epochs" not in saved and "device" not in saved
     window.advanced_fields["learning_rate"].setValue(.00123)
     assert field.currentText() == "(not saved)"
+    window.advanced_fields["weight_decay"].setValue(0.01)
     field.setCurrentIndex(field.findText("Default"))
     window.load_saved_training_preset()
     assert field.currentText() == "Default"
     assert workspace.training_batch_size() == new_project_training_defaults("parametric")[0]
+    assert window.advanced_fields["weight_decay"].value() == 0.000000317000
+    assert workspace.training_options()["weight_decay"] == 0.000000317000
     assert workspace.preferences["epochs"] == 87
     assert workspace.preferences["device"] == "cpu"
     field.setCurrentIndex(field.findText("Small batch"))
