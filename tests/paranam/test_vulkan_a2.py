@@ -132,6 +132,28 @@ def _parametric_job(root, ny, batch, epochs, vulkan=False, kind="HyperA2"):
     return job
 
 
+def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
+    import soundfile as sf
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", "cpu")
+    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=1)
+    spec = read(job / "spec.json")
+    # A near-silent target as the synthetic mute: its ESR would be enormous and swamp the mean, as PyTorch avoids.
+    sf.write(tmp_path / "mute.wav", np.full(6346+3*2048+57, 1e-7, "float32"), 48000, subtype="FLOAT")
+    mute = dict(x_path="x.wav", y_path="mute.wav", params=dict(Drive=7.5))
+    spec["data"]["train"].append(mute)
+    spec["data"]["train_evaluation"].append(mute)
+    spec["learning"]["synthetic_mute_train_indices"] = [1]
+    save(job / "spec.json", spec)
+    run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
+        assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]
+
+
 def _static_job(root, ny, batch, epochs, vulkan=False):
     import soundfile as sf
     from nam.train.core import _get_packed_model_config
