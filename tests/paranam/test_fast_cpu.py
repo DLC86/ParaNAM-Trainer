@@ -96,13 +96,16 @@ def test_parametric_lr_groups_advance_at_their_frozen_boundaries():
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
-@pytest.mark.parametrize("kind", ["HyperA2", "linear", "neural"])
+@pytest.mark.parametrize("kind", ["HyperA2", "HyperA2 LeakyReLU", "linear", "neural"])
 def test_native_conditioned_training(kind):
     config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01)
-    if kind != "HyperA2":
+    if not kind.startswith("HyperA2"):
         config["conditioning"] = kind
-    else:
+    elif kind == "HyperA2":
         config["hypernet"] = dict(hidden_sizes=[8], mode="low_rank", rank=2)
+    else:  # as imported capture projects declare it: two LeakyReLU hidden layers
+        config["hypernet"] = dict(hidden_sizes=[8, 8], activation="LeakyReLU", mode="low_rank", rank=2)
+        kind = "HyperA2"
     template = build_template(dict(net=dict(name=kind, config=config)), {}, 48000)
     native = Model(template)
     rng = np.random.default_rng(42)
@@ -454,6 +457,16 @@ def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
     monkeypatch.setenv("PARANAM_FAST_CPU_PROFILE", "0")
     assert effective_native_options(saved, 16, False) == ("numpy", 20, False)
     assert effective_native_options(saved, 16, True) == ("numpy", 1, False)
+
+
+def test_hidden_activation_is_read_or_refused():
+    from paranam.fast_cpu_model import hidden_slope
+    assert hidden_slope(None) == hidden_slope("ReLU") == 0
+    assert hidden_slope("LeakyReLU") == .01
+    assert hidden_slope(dict(name="LeakyReLU", negative_slope=.2)) == .2
+    for unsupported in ("Tanh", dict(name="PReLU"), dict(type="LeakyReLU", negative_slope=.2)):
+        with pytest.raises(ValueError):
+            hidden_slope(unsupported)
 
 
 def test_switch_position_names_map_like_pytorch():
