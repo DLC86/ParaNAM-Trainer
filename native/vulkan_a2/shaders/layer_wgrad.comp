@@ -1,67 +1,112 @@
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 // Weight gradients of one layer over a chunk of T = 64*S samples. Lanes run along time (coalesced loads), each
-// accumulates its samples in registers, then the subgroups are summed in a fixed order: one partial per chunk.
+// accumulates its samples in registers (loops over channels unrolled, so the accumulators stay in registers on
+// every driver), then the 64 lanes' sums are added in a fixed order: one partial per chunk, repeatable bit for bit.
+// Two ways to add them, chosen by the engine per device and width:
+//   SHARED = 0: one subgroupAdd per sum, a row per subgroup (best on 64-lane AMD subgroups, and for small C);
+//   SHARED = 1: up to 88 sums at a time go through shared memory, transposed, and lane o adds sum o over the
+//               64 lanes (on 32-lane NVIDIA subgroups a subgroupAdd per weight cost more than the arithmetic).
+layout(constant_id = 3) const int SHARED = 0;
 layout(push_constant) uniform P {
     uint dpB, dpS, n, xB, xS, Lin, dOB, dOS, actB, actS, inB, inS, L0, D, last, pB, wOff, count, NCH;
 } p;
 const int CB = C * C * K, CC = CB + C, W1 = CB + 2 * C, B1 = W1 + C * C, NW = B1 + C;
-shared float red[2 * NW];  // one row per subgroup (wave64: one, wave32: two)
-void put(int o, float v) {
+const uint PAD = 89;  // row stride of the transpose: >= C*C + 3C sums, odd so writes and reads avoid bank conflicts
+const uint RED = 64 * PAD;  // SHARED = 1: the weight sums follow the transpose area
+// SHARED = 0: 2*NW floats, one row per subgroup (wave32: two); sized per variant to keep occupancy on AMD.
+shared float sh[SHARED == 1 ? 64 * PAD + NW : 2 * NW];
+uint lane;
+void put(int o, float v) {  // SHARED = 0
     v = subgroupAdd(v);
-    if (subgroupElect()) red[gl_SubgroupID * NW + o] = v;
+    if (subgroupElect()) sh[gl_SubgroupID * NW + o] = v;
+}
+float lanes(uint o) {  // SHARED = 1: sum o over the 64 lanes, in lane order
+    float v = 0.0;
+    for (uint l = 0; l < 64; l++) v += sh[l * PAD + o];
+    return v;
 }
 void main() {
-    uint lane = gl_LocalInvocationID.x, chunk = gl_WorkGroupID.x, b = gl_WorkGroupID.y, t0 = chunk * T;
+    lane = gl_LocalInvocationID.x;
+    uint chunk = gl_WorkGroupID.x, b = gl_WorkGroupID.y, t0 = chunk * T;
     uint dpb = p.dpB + b * p.dpS, xb = p.xB + b * p.xS, dob = p.dOB + b * p.dOS, ab = p.actB + b * p.actS;
     uint ib = p.inB + b * p.inS + p.L0 - p.n;
     {   // bias, conditioning, 1x1 weights and bias
         float sb[C], sc[C], sb1[C], sw1[C * C];
-        for (int c = 0; c < C; c++) { sb[c] = 0.0; sc[c] = 0.0; sb1[c] = 0.0; }
-        for (int i = 0; i < C * C; i++) sw1[i] = 0.0;
+        [[unroll]] for (int c = 0; c < C; c++) { sb[c] = 0.0; sc[c] = 0.0; sb1[c] = 0.0; }
+        [[unroll]] for (int i = 0; i < C * C; i++) sw1[i] = 0.0;
         for (int i = 0; i < S; i++) {
             uint t = t0 + uint(i) * 64 + lane;
             if (t < p.n) {
                 float inv = m[ib + t];
-                for (int c = 0; c < C; c++) { float d = m[dpb + c * p.n + t]; sb[c] += d; sc[c] += d * inv; }
+                [[unroll]] for (int c = 0; c < C; c++) { float d = m[dpb + c * p.n + t]; sb[c] += d; sc[c] += d * inv; }
                 if (p.last == 0) {
                     float dO[C];
-                    for (int c = 0; c < C; c++) { dO[c] = m[dob + c * p.n + t]; sb1[c] += dO[c]; }
-                    for (int j = 0; j < C; j++) {
+                    [[unroll]] for (int c = 0; c < C; c++) { dO[c] = m[dob + c * p.n + t]; sb1[c] += dO[c]; }
+                    [[unroll]] for (int j = 0; j < C; j++) {
                         float a = m[ab + j * p.n + t];
-                        for (int c = 0; c < C; c++) sw1[c * C + j] += dO[c] * a;
+                        [[unroll]] for (int c = 0; c < C; c++) sw1[c * C + j] += dO[c] * a;
                     }
                 }
             }
         }
-        for (int c = 0; c < C; c++) { put(CB + c, sb[c]); put(CC + c, sc[c]); put(B1 + c, sb1[c]); }
-        for (int i = 0; i < C * C; i++) put(W1 + i, sw1[i]);
+        if (SHARED == 0) {
+            [[unroll]] for (int c = 0; c < C; c++) { put(CB + c, sb[c]); put(CC + c, sc[c]); put(B1 + c, sb1[c]); }
+            [[unroll]] for (int i = 0; i < C * C; i++) put(W1 + i, sw1[i]);
+        } else {
+            [[unroll]] for (int i = 0; i < C * C; i++) sh[lane * PAD + i] = sw1[i];
+            [[unroll]] for (int c = 0; c < C; c++) {
+                sh[lane * PAD + C * C + c] = sb[c];
+                sh[lane * PAD + C * C + C + c] = sc[c];
+                sh[lane * PAD + C * C + 2 * C + c] = sb1[c];
+            }
+            barrier();
+            for (uint o = lane; o < uint(C * C + 3 * C); o += 64) {
+                int i = int(o);
+                int dst = i < C * C ? W1 + i : i < C * C + C ? CB + (i - C * C)
+                        : i < C * C + 2 * C ? CC + (i - C * C - C) : B1 + (i - C * C - 2 * C);
+                sh[RED + dst] = lanes(o);
+            }
+            barrier();
+        }
     }
     for (int k = 0; k < K; k++) {   // dilated conv taps
         float acc[C * C];
-        for (int i = 0; i < C * C; i++) acc[i] = 0.0;
+        [[unroll]] for (int i = 0; i < C * C; i++) acc[i] = 0.0;
         for (int i = 0; i < S; i++) {
             uint t = t0 + uint(i) * 64 + lane;
             if (t < p.n) {
                 float xv[C];
-                for (int j = 0; j < C; j++) xv[j] = m[xb + j * p.Lin + t + p.D * k];
-                for (int c = 0; c < C; c++) {
+                [[unroll]] for (int j = 0; j < C; j++) xv[j] = m[xb + j * p.Lin + t + p.D * k];
+                [[unroll]] for (int c = 0; c < C; c++) {
                     float d = m[dpb + c * p.n + t];
-                    for (int j = 0; j < C; j++) acc[c * C + j] += d * xv[j];
+                    [[unroll]] for (int j = 0; j < C; j++) acc[c * C + j] += d * xv[j];
                 }
             }
         }
-        for (int c = 0; c < C; c++)
-            for (int j = 0; j < C; j++) put((c * C + j) * K + k, acc[c * C + j]);
+        if (SHARED == 0) {
+            [[unroll]] for (int c = 0; c < C; c++)
+                [[unroll]] for (int j = 0; j < C; j++) put((c * C + j) * K + k, acc[c * C + j]);
+        } else {
+            [[unroll]] for (int i = 0; i < C * C; i++) sh[lane * PAD + i] = acc[i];
+            barrier();
+            if (lane < uint(C * C)) sh[RED + lane * K + k] = lanes(lane);  // sum c*C+j -> weight (c*C+j)*K + k
+            barrier();
+        }
     }
     barrier();
     uint pbase = p.pB + (b * p.NCH + chunk) * p.count + p.wOff;
-    uint nsub = gl_NumSubgroups;
     for (uint o = lane; o < NW; o += 64) {
-        float v = red[o];
-        if (nsub > 1) v += red[NW + o];
+        float v;
+        if (SHARED == 0) {
+            v = sh[o];
+            if (gl_NumSubgroups > 1) v += sh[NW + o];
+        } else {
+            v = sh[RED + o];
+        }
         m[pbase + o] = v;
     }
 }
