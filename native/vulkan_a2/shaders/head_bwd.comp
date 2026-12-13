@@ -1,0 +1,21 @@
+#version 450
+#include "common.glsl"
+// e is the output error already multiplied by the head scale.
+layout(push_constant) uniform P { uint eB, eS, N, dhB, dhS, Hn, wB, wS; } p;
+shared float w[C * 16];
+void main() {
+    uint b = gl_WorkGroupID.y;
+    for (uint i = gl_LocalInvocationID.x; i < C * 16; i += 64) w[i] = m[p.wB + b * p.wS + i];
+    barrier();
+    uint s = gl_GlobalInvocationID.x;
+    if (s >= p.Hn) return;
+    float acc[C];
+    for (int c = 0; c < C; c++) acc[c] = 0.0;
+    for (int k = 0; k < 16; k++) {
+        int u = int(s) - k;
+        if (u < 0 || u >= int(p.N)) continue;
+        float e = m[p.eB + b * p.eS + uint(u)];
+        for (int c = 0; c < C; c++) acc[c] += w[c * 16 + k] * e;
+    }
+    for (int c = 0; c < C; c++) m[p.dhB + b * p.dhS + c * p.Hn + s] = acc[c];
+}

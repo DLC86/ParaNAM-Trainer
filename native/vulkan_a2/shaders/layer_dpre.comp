@@ -1,0 +1,26 @@
+#version 450
+#include "common.glsl"
+// Gradient at the pre-activation: 1x1 transposed of dOut, plus the head gradient on the tail, through LeakyReLU.
+layout(push_constant) uniform P { uint dOB, dOS, actB, actS, n, dhB, dhS, Hn, wB, wS, last, dpB, dpS; } p;
+const int W1 = C * C * K + 2 * C;
+shared float w[C * C];
+void main() {
+    uint b = gl_WorkGroupID.y;
+    for (uint i = gl_LocalInvocationID.x; i < C * C; i += 64) w[i] = m[p.wB + b * p.wS + W1 + i];
+    barrier();
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= p.n) return;
+    float s[C];
+    for (int j = 0; j < C; j++) s[j] = 0.0;
+    if (p.last == 0)
+        for (int c = 0; c < C; c++) {
+            float d = m[p.dOB + b * p.dOS + c * p.n + t];
+            for (int j = 0; j < C; j++) s[j] += w[c * C + j] * d;
+        }
+    if (t + p.Hn >= p.n) {
+        uint h = t - (p.n - p.Hn);
+        for (int j = 0; j < C; j++) s[j] += m[p.dhB + b * p.dhS + j * p.Hn + h];
+    }
+    uint ab = p.actB + b * p.actS, db = p.dpB + b * p.dpS;
+    for (int j = 0; j < C; j++) m[db + j * p.n + t] = m[ab + j * p.n + t] < 0.0 ? 0.01 * s[j] : s[j];
+}

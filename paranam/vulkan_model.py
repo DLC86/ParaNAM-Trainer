@@ -1,0 +1,143 @@
+"""Experimental Vulkan engine for the Fast CPU A2 worker. No torch dependency.
+
+The native library (packaging/build_vulkan_a2.py) runs the A2 forward and backward of a whole batch of
+windows on a Vulkan GPU, with the weight layout of the Fast CPU library. The worker keeps everything
+else (conditioner, losses, MRSTFT, Adam, checkpoints) unchanged.
+"""
+import ctypes
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+
+RECEPTIVE_FIELD = 6346
+CHANNELS = (3, 8)  # Lite, Full (same order as the Fast CPU kernels)
+
+
+def library_path():
+    filename = {"win32": "paranam_vulkan_a2.dll", "darwin": "libparanam_vulkan_a2.dylib"}.get(
+        sys.platform, "libparanam_vulkan_a2.so")
+    override = os.environ.get("PARANAM_VULKAN_LIBRARY")
+    return Path(override) if override else Path(__file__).with_name(filename)
+
+
+def available():
+    return library_path().is_file()
+
+
+_lib = None
+
+
+def _library():
+    global _lib
+    if _lib is None:
+        lib = ctypes.CDLL(str(library_path().resolve()))
+        handle = ctypes.c_void_p
+        array = np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
+        lib.vk_a2_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        lib.vk_a2_create.restype = handle
+        lib.vk_a2_error.argtypes = []
+        lib.vk_a2_error.restype = ctypes.c_char_p
+        lib.vk_a2_device_name.argtypes = [handle]
+        lib.vk_a2_device_name.restype = ctypes.c_char_p
+        lib.vk_a2_destroy.argtypes = [handle]
+        lib.vk_a2_destroy.restype = None
+        lib.vk_a2_count.argtypes = lib.vk_a2_input_length.argtypes = [handle]
+        lib.vk_a2_count.restype = lib.vk_a2_input_length.restype = ctypes.c_size_t
+        lib.vk_a2_forward.argtypes = [handle, array, array, array]
+        lib.vk_a2_backward.argtypes = [handle, array, array]
+        lib.vk_a2_gpu_ms.argtypes = [handle, np.ctypeslib.ndpointer(np.float64)]
+        lib.vk_a2_gpu_ms.restype = None
+        _lib = lib
+    return _lib
+
+
+class VulkanA2:
+    """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
+
+    def __init__(self, channels, frames, batch, scale):
+        self.lib = lib = _library()
+        self.frames, self.batch = frames, batch
+        self.handle = lib.vk_a2_create(channels, frames, batch, scale)
+        if not self.handle:
+            raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
+        self.count = lib.vk_a2_count(self.handle)
+        if lib.vk_a2_input_length(self.handle) != frames + RECEPTIVE_FIELD:
+            raise RuntimeError("Vulkan A2 receptive field differs from the Fast CPU kernels")
+        self.device = lib.vk_a2_device_name(self.handle).decode(errors="replace")
+
+    def __del__(self):
+        if getattr(self, "handle", None):
+            self.lib.vk_a2_destroy(self.handle)
+
+    def forward(self, weights, inputs):
+        """weights: (batch, count); inputs: (batch, frames + 6346). Returns (batch, frames)."""
+        output = np.empty((self.batch, self.frames), np.float32)
+        if self.lib.vk_a2_forward(self.handle, weights, inputs, output):
+            raise RuntimeError(f"Vulkan A2 forward failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return output
+
+    def backward(self, error):
+        """error: (batch, frames), dLoss/dOutput of the last forward. Returns (batch, count)."""
+        result = np.empty((self.batch, self.count), np.float32)
+        if self.lib.vk_a2_backward(self.handle, error, result):
+            raise RuntimeError(f"Vulkan A2 backward failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return result
+
+    def gpu_ms(self):
+        out = np.zeros(2)
+        self.lib.vk_a2_gpu_ms(self.handle, out)
+        return out
+
+
+class VulkanPair:
+    """Lite and Full engines for one batch size; both sides run concurrently on two threads.
+
+    Fewer windows than the batch are padded with silence and a zero error, which add nothing to the
+    gradients. Windows shorter than `frames` (the end of a validation capture) are padded likewise:
+    the network is causal, so the outputs of the real samples do not change.
+    """
+
+    def __init__(self, frames, batch, scales, active_sides=(0, 1)):
+        self.frames, self.batch, self.active_sides = frames, batch, tuple(active_sides)
+        self.engines = [VulkanA2(c, frames, batch, s) if side in self.active_sides else None
+                        for side, (c, s) in enumerate(zip(CHANNELS, scales))]
+        self.device = next(e.device for e in self.engines if e is not None)
+
+    def _inputs(self, samples):
+        if len(samples) > self.batch:
+            raise ValueError("More windows than the Vulkan batch")
+        x = np.zeros((self.batch, self.frames + RECEPTIVE_FIELD), np.float32)
+        for i, s in enumerate(samples):
+            x[i, :len(s)] = s
+        return x
+
+    def _weights(self, side, weights, count):
+        """weights[side] is one vector for every window, or one vector per window."""
+        w = np.asarray(weights[side], np.float32)
+        out = np.zeros((self.batch, self.engines[side].count), np.float32)
+        out[:count] = w if w.ndim == 2 else w[None, :]
+        return out
+
+    def _both(self, run, pool):
+        sides = [s for s in (1, 0) if s in self.active_sides]  # Full first: the longer job
+        results = list(pool.map(run, sides)) if pool is not None and len(sides) > 1 else [run(s) for s in sides]
+        out = [None, None]
+        for s, r in zip(sides, results):
+            out[s] = r
+        return out
+
+    def forward(self, weights, samples, pool=None):
+        """Predictions per side, each (batch, frames); None for an inactive side."""
+        x = self._inputs(samples)
+        count = len(samples)
+        return self._both(lambda side: self.engines[side].forward(self._weights(side, weights, count), x), pool)
+
+    def backward(self, errors, pool=None):
+        """errors[side]: (windows, frames). Per-window gradients per side, each (windows, count)."""
+        def run(side):
+            e = np.zeros((self.batch, self.frames), np.float32)
+            e[:len(errors[side])] = errors[side]
+            return self.engines[side].backward(e)[:len(errors[side])]
+        return self._both(run, pool)

@@ -1,0 +1,131 @@
+"""The experimental Vulkan A2 engine against the Fast CPU library it replaces."""
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from paranam import fast_cpu_model, vulkan_model
+from paranam.fast_cpu_model import Kernel
+from paranam.fast_cpu_prepare import build_template
+from paranam.fast_cpu_training import read, run, save
+
+
+def _vulkan_ready():
+    if not (vulkan_model.available() and fast_cpu_model.library_path().exists()):
+        return False
+    try:
+        vulkan_model.VulkanA2(3, 16, 1, .01)
+    except RuntimeError:
+        return False
+    return True
+
+
+pytestmark = pytest.mark.skipif(not _vulkan_ready(), reason="Vulkan A2 library, Fast CPU library or Vulkan GPU missing")
+
+
+def _weights(count, channels, rng):
+    """Random A2 weights of a sensible scale (about 1/sqrt(fan-in) per layer)."""
+    c = channels
+    parts = [np.full(c, 1.)]
+    for k in [6]*14 + [15, 15] + [6]*7:
+        parts += [np.full(c*c*k, 1/np.sqrt(c*k)), np.full(c, .1), np.full(c, .5), np.full(c*c, 1/np.sqrt(c)), np.full(c, .1)]
+    parts += [np.full(c*16, 1/np.sqrt(c*16)), np.full(1, .1)]
+    scale = np.concatenate(parts)
+    assert len(scale) == count
+    return (rng.standard_normal(count)*scale).astype(np.float32)
+
+
+@pytest.mark.parametrize("channels", [3, 8])
+def test_batch_matches_fast_cpu_windows(channels):
+    rng = np.random.default_rng(5)
+    frames, batch = 300, 3
+    engine = vulkan_model.VulkanA2(channels, frames, batch, .01)
+    cpu = Kernel(channels, frames, .01)
+    assert engine.count == cpu.count
+    w = np.stack([_weights(cpu.count, channels, rng) for _ in range(batch)])
+    x = (.3*rng.standard_normal((batch, frames+6346))).astype(np.float32)
+    err = rng.standard_normal((batch, frames)).astype(np.float32)
+    y = engine.forward(w, x)
+    g = engine.backward(err)
+    for b in range(batch):
+        np.testing.assert_allclose(y[b], cpu.forward(w[b], x[b]), rtol=1e-4, atol=1e-6*np.abs(y[b]).max())
+        expected = cpu.backward(err[b].copy())
+        assert np.linalg.norm(g[b]-expected) <= 1e-4*np.linalg.norm(expected)
+    # Same inputs, same bits.
+    np.testing.assert_array_equal(engine.forward(w, x), y)
+    np.testing.assert_array_equal(engine.backward(err), g)
+
+
+def test_pair_pads_short_windows_and_partial_batches():
+    rng = np.random.default_rng(9)
+    frames = 200
+    pair = vulkan_model.VulkanPair(frames, 4, (.01, .01))
+    weights = [_weights(pair.engines[s].count, c, rng) for s, c in enumerate((3, 8))]
+    short = (.3*rng.standard_normal(150+6346)).astype(np.float32)  # end of a capture
+    full = (.3*rng.standard_normal(frames+6346)).astype(np.float32)
+    outputs = pair.forward(weights, [full, short])
+    for side, c in enumerate((3, 8)):
+        np.testing.assert_allclose(outputs[side][1, :150], Kernel(c, 150, .01).forward(weights[side], short),
+                                   rtol=1e-4, atol=1e-7)
+        np.testing.assert_allclose(outputs[side][0], Kernel(c, frames, .01).forward(weights[side], full),
+                                   rtol=1e-4, atol=1e-7)
+    errors = [rng.standard_normal((2, frames)).astype(np.float32) for _ in range(2)]
+    grads = pair.backward(errors)
+    for side, c in enumerate((3, 8)):
+        assert grads[side].shape == (2, pair.engines[side].count)
+        cpu = Kernel(c, frames, .01)
+        cpu.forward(weights[side], full)
+        expected = cpu.backward(errors[side][0].copy())
+        assert np.linalg.norm(grads[side][0]-expected) <= 1e-4*np.linalg.norm(expected)
+
+
+def _parametric_job(root, ny, batch, epochs):
+    import soundfile as sf
+    from paranam.recipes import training_preset
+
+    (root / "training").mkdir(parents=True)
+    rng = np.random.default_rng(128)
+    x = rng.normal(0, .1, 6346+3*ny+57).astype("float32")  # the last validation window is short
+    sf.write(root / "x.wav", x, 48000, subtype="FLOAT")
+    sf.write(root / "y.wav", np.tanh(3*x)*.5, 48000, subtype="FLOAT")
+    config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01,
+                  hypernet=dict(hidden_sizes=[8], mode="low_rank", rank=2))
+    options = training_preset("HyperA2")
+    options["ny"] = ny
+    model_config = dict(net=dict(name="HyperA2", config=config), optimizer={"class": "Adam"},
+                        loss=dict(mrstft_weight=.0005, training_recipe="a2"))
+    template = build_template(model_config, {}, 48000)
+    template["parametric_recipe_version"] = 1
+    template["native_recipe_version"] = 2
+    row = dict(x_path="x.wav", y_path="y.wav", params=dict(Drive=2.5))
+    spec = dict(project=str(root), model=model_config,
+                learning=dict(waveform_loss="dual_file_esr", dual_pre_emphasis=options["dual_pre_emphasis"],
+                              trainer=dict(gradient_clip_val=1)),
+                data={key: [row] for key in ("train", "validation", "train_evaluation")},
+                preferences=dict(device="fast_cpu", batch_size=batch, epochs=epochs, advanced_training=options))
+    job = root / "job"
+    save(job / "spec.json", spec)
+    save(job / "fast-cpu-template.json", template)
+    return job
+
+
+def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    results = {}
+    for engine in ("cpu", "vulkan"):
+        monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", engine)
+        job = _parametric_job(tmp_path / engine, ny=2048, batch=2, epochs=2)
+        run(job)
+        progress = read(job / "progress.json")
+        assert progress["status"] == "completed"
+        results[engine] = (progress["esr_history"], read(Path(progress["export"])))
+    (cpu_history, cpu_export), (gpu_history, gpu_export) = results["cpu"], results["vulkan"]
+    assert "Vulkan" in gpu_export["metadata"]["training"]["backend"]
+    for a, b in zip(cpu_history, gpu_history):
+        for key in ("full", "lite", "train_full", "train_lite"):
+            assert b[key] == pytest.approx(a[key], rel=2e-3)
+    np.testing.assert_allclose(gpu_export["weights"], cpu_export["weights"], rtol=1e-2, atol=1e-4)

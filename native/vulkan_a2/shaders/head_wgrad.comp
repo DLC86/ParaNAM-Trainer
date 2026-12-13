@@ -1,0 +1,21 @@
+#version 450
+#include "common.glsl"
+layout(push_constant) uniform P { uint eB, eS, N, hB, hS, Hn, pB, wOff, count, NCH; } p;
+shared float se[T];
+void main() {
+    uint chunk = gl_WorkGroupID.x, b = gl_WorkGroupID.y, t0 = chunk * T;
+    uint len = t0 < p.N ? min(T, p.N - t0) : 0;
+    for (uint i = gl_LocalInvocationID.x; i < T; i += 64) se[i] = i < len ? m[p.eB + b * p.eS + t0 + i] : 0.0;
+    barrier();
+    uint pbase = p.pB + (b * p.NCH + chunk) * p.count + p.wOff;
+    for (int r = int(gl_LocalInvocationID.x); r <= C * 16; r += 64) {
+        float acc = 0.0;
+        if (r < C * 16) {
+            uint hb = p.hB + b * p.hS + (r / 16) * p.Hn + t0 + (r % 16);
+            for (uint tt = 0; tt < len; tt++) acc += se[tt] * m[hb + tt];
+        } else {
+            for (uint tt = 0; tt < len; tt++) acc += se[tt];
+        }
+        m[pbase + r] = acc;
+    }
+}
