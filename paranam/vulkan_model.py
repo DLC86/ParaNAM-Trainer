@@ -4,6 +4,7 @@ The native library (packaging/build_vulkan_a2.py) runs the A2 forward and backwa
 windows on a Vulkan GPU, with the weight layout of the Fast CPU library. The worker keeps everything
 else (conditioner, losses, MRSTFT, Adam, checkpoints) unchanged.
 """
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import os
 from pathlib import Path
@@ -142,6 +143,12 @@ class VulkanPair:
         self.engines = [VulkanA2(c, frames, batch, s) if side in self.active_sides else None
                         for side, (c, s) in enumerate(zip(CHANNELS, scales))]
         self.device = next(e.device for e in self.engines if e is not None)
+        self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
+        self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
+
+    def attach_spectral(self):
+        self.spectral = [VulkanSpectral(self.frames, self.batch) if side in self.active_sides else None
+                         for side in range(2)]
 
     def _inputs(self, samples):
         if len(samples) > self.batch:
@@ -164,6 +171,27 @@ class VulkanPair:
         out = [None, None]
         for s, r in zip(sides, results):
             out[s] = r
+        return out
+
+    def step(self, weights, samples, loss):
+        """One training step, each side as its own chain on its own thread: forward, then
+        loss(side, predictions) -> dLoss/dOutput (CPU waveform loss, GPU MRSTFT), then backward. While one
+        side computes its loss on the CPU the GPU runs the other, so it rarely idles. Each side's arithmetic
+        is the same as forward + backward. Per-window gradients per side, (windows, count); None if inactive."""
+        x = self._inputs(samples)
+        count = len(samples)
+
+        def chain(side):
+            prediction = self.engines[side].forward(self._weights(side, weights, count), x)[:count]
+            e = np.zeros((self.batch, self.frames), np.float32)
+            e[:count] = loss(side, prediction)
+            return self.engines[side].backward(e)[:count]
+
+        sides = [s for s in (1, 0) if s in self.active_sides]  # Full first: the longer chain
+        futures = [self._chains.submit(chain, s) for s in sides]
+        out = [None, None]
+        for s, f in zip(sides, futures):
+            out[s] = f.result()
         return out
 
     def forward(self, weights, samples, pool=None):

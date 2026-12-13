@@ -323,10 +323,27 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
         w -= (lr / (1-0.9**step))*m / (np.sqrt(v/(1-0.999**step)) + 1e-8)
 
 
+_cpu_spectral_lock = threading.Lock()
+
+
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
                          timer=PhaseTimer(False)):
     count = len(samples)
+    if audio.gpu is not None and audio.gpu_spectral is not None:
+        def side_loss(side, pred):
+            gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
+            if spectral_weight and not synthetic:
+                if count == audio.gpu.batch:
+                    spectral = audio.gpu.spectral[side].gradient(pred, targets)
+                else:  # incomplete batch: CPU MRSTFT, whose buffers the two sides must not share at once
+                    with _cpu_spectral_lock:
+                        spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count))
+                gradient += spectral_weight*spectral_scale*spectral
+            return gradient * reduction
+        with timer("vulkan step"):
+            by_side = audio.gpu.step(weights, samples, side_loss)
+        return [np.sum(by_side[i], axis=0) if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     kernels = audio.batch_kernels(count) if audio.gpu is None else None
     # Lite and Full of each window are separate tasks, Full (about 4x the
     # work) first, so workers finish together when the batch is not a
@@ -412,7 +429,8 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft):
     try:
         audio.gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides)
         if spectral_weight and frames > 1024 and gpu_mrstft:
-            audio.gpu_spectral = vulkan_model.VulkanSpectral(frames, batch)
+            audio.gpu.attach_spectral()
+            audio.gpu_spectral = audio.gpu.spectral
     except (OSError, RuntimeError) as error:
         audio.gpu = audio.gpu_spectral = None
         print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
