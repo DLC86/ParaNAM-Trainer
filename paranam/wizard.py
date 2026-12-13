@@ -4346,19 +4346,23 @@ class WizardWindow(
                 self.capture_table.horizontalHeader().saveState(),
             )
 
-    @staticmethod
-    def _capture_warnings(entry):
+    def _capture_warnings(self, entry):
+        from nam.capture.output_gain import is_volume_calibration_minimum
+
+        volume_minimum = self.workspace is not None and is_volume_calibration_minimum(
+            self.workspace.project, entry
+        )
         return [
             m
             for m in (entry.qa.messages + entry.qa.recheck_messages if entry.qa else [])
             if "loopback and amp-return" not in m.lower()
             and not (m.startswith("Delay ") and "project's typical" in m)
+            and not (volume_minimum and m.startswith("Capture is near-silent "))
         ]
 
-    @classmethod
-    def _capture_metrics(cls, entry):
+    def _capture_metrics(self, entry):
         qa = entry.qa
-        warnings = cls._capture_warnings(entry)
+        warnings = self._capture_warnings(entry)
         delay = (
             entry.delay
             if entry.delay is not None

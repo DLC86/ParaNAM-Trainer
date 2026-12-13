@@ -19,6 +19,13 @@ def volume_control(project):
     )
 
 
+def is_volume_calibration_minimum(project, entry):
+    if entry.split != "gain":
+        return False
+    control = volume_control(project)
+    return control is not None and entry.params.get(control.name) == control.min
+
+
 def _context(project, *, centered=False):
     """Choose the fixed controls for the Linear Volume sweep.
 

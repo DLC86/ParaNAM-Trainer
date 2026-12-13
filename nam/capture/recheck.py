@@ -10,6 +10,7 @@ from .audio import AudioDeviceError, CaptureCancelled, peak_to_dbfs
 from ._asio_stream import check_timing, transfer
 from ._capture_duplicates import check_return_duplicates
 from .latency import PlayedPreamble, measure_delay
+from .output_gain import is_volume_calibration_minimum, volume_control
 from .planner import CAPTURES_RAW_DIRNAME, RAW_MANIFEST_FILENAME
 from .project import QAModel
 from .session import (CLIPPING_THRESHOLD, MAX_CAPTURE_DRIFT_SAMPLES,
@@ -159,7 +160,7 @@ def recheck_all_captures(project, project_dir, progress=None, cancel=None):
             qa.peak, qa.clipping = peak_to_dbfs(peak), peak >= CLIPPING_THRESHOLD
             if qa.clipping:
                 notes.append(f"Clipping: peak {qa.peak:.1f} dBFS. Recapture recommended.")
-            if peak < 1e-4 and not silent:
+            if peak < 1e-4 and not silent and not is_volume_calibration_minimum(project, entry):
                 notes.append(f"Capture is near-silent (peak {qa.peak:.1f} dBFS).")
         except _READ_ERRORS as exc:
             qa.peak = qa.clipping = None
@@ -246,7 +247,6 @@ def recheck_all_captures(project, project_dir, progress=None, cancel=None):
             by_path[matched].recheck_messages.append(message[len(matched)+2:])
     # Re-run the existing Linear Volume scalar-only screen without changing
     # the user's calibration decision, the curve, or the capture plan.
-    from .output_gain import volume_control
     from .volume_linearity import classify_volume_capture
     control = volume_control(project)
     if control:

@@ -3,7 +3,7 @@ import pytest
 import soundfile as sf
 
 from nam.capture.audio import CaptureCancelled
-from nam.capture.project import CaptureEntryModel, CaptureProject, QAModel
+from nam.capture.project import CaptureEntryModel, CaptureProject, KnobModel, QAModel
 from nam.capture.recheck import recheck_all_captures
 
 
@@ -109,3 +109,40 @@ def test_recheck_measures_real_archived_start_and_end(tmp_path):
     assert qa.clock_drift_samples == pytest.approx(-6., abs=.05)
     assert any("Timing changed" in note for note in qa.recheck_messages)
     assert project.entries[0].delay == delay-1
+
+
+@pytest.mark.parametrize(
+    ("split", "volume", "warns"),
+    [("gain", 0, False), ("gain", 1, True), ("train", 0, True)],
+)
+def test_near_silent_warning_respects_volume_calibration_minimum(
+    tmp_path, split, volume, warns
+):
+    from nam.capture.latency import LatencyResult
+    from nam.capture.session import CaptureSession
+
+    rate = 48000
+    y = np.full(4800, 3e-5, dtype="float32")
+    for name in ("x.wav", "y.wav"):
+        sf.write(tmp_path / name, y, rate, subtype="FLOAT")
+    project = CaptureProject(
+        knobs=[KnobModel(name="Volume", min=0, max=10, clean_volume=True)],
+        train_input="x.wav",
+        validation_input="x.wav",
+        sample_rate=rate,
+        entries=[CaptureEntryModel(
+            index=0, split=split, params={"Volume": volume}, y_path="y.wav",
+            status="captured", delay=0,
+        )],
+    )
+    entry = project.entries[0]
+    latency = LatencyResult(delay=0, detected=True, disagreement_too_high=False, safety_factor=0)
+    entry.qa = CaptureSession(project, tmp_path)._qa(entry, y, latency)
+    assert any("near-silent" in message for message in entry.qa.messages) == warns
+
+    # Old projects may have saved the warning even at the calibrated minimum.
+    entry.qa.messages.append("Capture is near-silent (peak -90.5 dBFS).")
+    recheck_all_captures(project, tmp_path)
+    assert not any("near-silent" in message for message in entry.qa.messages)
+    assert any("near-silent" in message for message in entry.qa.recheck_messages) == warns
+    assert entry.qa.peak == pytest.approx(-90.46, abs=0.01)
