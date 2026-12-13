@@ -120,9 +120,31 @@ class Spectral:
             raise RuntimeError("Native MRSTFT backward failed")
 
 
+def hidden_slope(activation):
+    """Negative slope of a hypernetwork's hidden activation, as nam.models._activations builds it.
+
+    ReLU is 0. Imported capture projects declare LeakyReLU (PyTorch default slope 0.01). Anything else
+    is refused: training it with a different activation would export a model that plays differently.
+    """
+    if activation is None:
+        return 0.
+    if isinstance(activation, str):
+        name, slope = activation, None
+    elif isinstance(activation, dict) and set(activation) <= {"name", "negative_slope"}:
+        name, slope = activation.get("name"), activation.get("negative_slope")
+    else:
+        raise ValueError(f"Fast CPU does not support the hypernetwork activation {activation!r}")
+    if name == "ReLU" and slope is None:
+        return 0.
+    if name == "LeakyReLU":
+        return .01 if slope is None else float(slope)
+    raise ValueError(f"Fast CPU does not support the hypernetwork activation {activation!r}")
+
+
 class Conditioner:
-    """Linear/ReLU MLP in PNAM's serialized tensor order."""
-    def __init__(self, state, shapes):
+    """Linear MLP with ReLU or LeakyReLU hidden layers, in PNAM's serialized tensor order."""
+    def __init__(self, state, shapes, slope=0.):
+        self.slope = np.float32(slope)
         self.params = []
         start = 0
         for shape in shapes:
@@ -138,7 +160,7 @@ class Conditioner:
             self.inputs.append(x)
             x = self.params[i] @ x + self.params[i + 1]
             if i + 2 < len(self.params):
-                x = np.maximum(x, 0)
+                x = np.maximum(x, 0) if self.slope == 0 else np.where(x > 0, x, self.slope*x)
         return x
 
     def backward(self, gradient):
@@ -146,7 +168,8 @@ class Conditioner:
         for i in reversed(range(0, len(self.params), 2)):
             x = self.inputs[i // 2]
             gradients[i:i + 2] = [np.outer(gradient, x), gradient]
-            gradient = (self.params[i].T @ gradient) * (x > 0)
+            # x is the previous layer's output: with a positive slope its sign is that of the pre-activation.
+            gradient = (self.params[i].T @ gradient) * (x > 0 if self.slope == 0 else np.where(x > 0, 1, self.slope))
         return gradients
 
 

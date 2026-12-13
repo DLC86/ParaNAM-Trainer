@@ -13,7 +13,7 @@ import numpy as np
 import soundfile as sf
 
 from nam._training_defaults import DEFAULT_WEIGHT_DECAY
-from .fast_cpu_model import Conditioner, FilmBranch, HyperBranch, Kernel, Spectral, has_native_mrstft
+from .fast_cpu_model import Conditioner, hidden_slope, FilmBranch, HyperBranch, Kernel, Spectral, has_native_mrstft
 from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
 from .model_names import model_basename
@@ -75,7 +75,8 @@ class Model:
             group = [base]
             if not self.static:
                 shapes = template["shapes"][0 if self.film else i]
-                net = Conditioner(flat[count:].copy(), shapes)
+                slope = 0. if self.film else hidden_slope(sub["config"]["hypernet"].get("activation"))
+                net = Conditioner(flat[count:].copy(), shapes, slope)
                 branch = (FilmBranch(base, net, template["layout"]) if self.film else
                           HyperBranch(base, net, sub["config"]["hypernet"]["delta_map"]))
                 self.branches.append(branch)
