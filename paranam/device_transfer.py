@@ -258,6 +258,8 @@ def _paths(job, spec):
 def _rebase(value, old, new):
     # Rebase only paths rooted in this instance's two known directories.
     # Lightning callback dictionaries also contain checkpoint paths as keys.
+    if isinstance(value, Path):
+        return Path(_rebase(str(value), old, new))
     if isinstance(value, str):
         norm = value.replace("\\", "/")
         for key in ("models", "job"):

@@ -292,7 +292,8 @@ def test_resume_legacy_adamw_checkpoint_starts_full_ranking(workspace, monkeypat
             state.pop("validation_reference", None)
             state.pop("best_validation", None)
             state.pop("last_validation", None)
-    torch.save(checkpoint, checkpoint_path)
+    from paranam.safe_checkpoint import save_checkpoint
+    save_checkpoint(checkpoint, checkpoint_path)
     spec["model"]["optimizer"].pop("class")
     spec["preferences"]["advanced_training"].pop("optimizer")
     spec["fingerprint"] = workspace.fingerprint(include_optimizer=False)
@@ -335,7 +336,8 @@ def test_completed_parametric_member_exports_pnam_without_losing_metadata(
     }
     original = member / f"model_parametric{extension}"
     atomic_write_json(original, model)
-    torch.save({"callbacks": {"quality": {"best_esr": 0.01}}}, job / "resume-0.ckpt")
+    from paranam.safe_checkpoint import save_checkpoint
+    save_checkpoint({"callbacks": {"quality": {"best_esr": 0.01}}}, job / "resume-0.ckpt")
     progress = training.job_progress(job)
     progress["completed_members"] = [0]
     atomic_write_json(job / "progress.json", progress)

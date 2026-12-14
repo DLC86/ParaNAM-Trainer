@@ -3,6 +3,7 @@ import ast
 import hashlib
 import importlib.metadata
 import json
+import re
 import platform
 import subprocess
 import sys
@@ -42,8 +43,23 @@ def main():
         elif path.is_file():
             with path.open("rb") as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
-            components.append({"type": "file", "name": relative,
-                               "hashes": [{"alg": "SHA-256", "content": digest}]})
+            item = {"type": "file", "name": relative,
+                    "hashes": [{"alg": "SHA-256", "content": digest}]}
+            if re.match(r"(?i)(?:lib)?(?:ssl|crypto)(?:[-.0-9_]|$)", path.name):
+                # Query the shipped binary's embedded version, not Python's
+                # build-time ssl module which may link a different library.
+                with path.open("rb") as source:
+                    match = re.search(rb"OpenSSL [0-9]+\\.[0-9]+\\.[0-9]+[a-z]?", source.read())
+                if match:
+                    item["properties"] = [{"name": "paranam:embedded:openssl", "value": match.group().decode("ascii")}]
+            components.append(item)
+    for installer in sorted(Path("installers").iterdir()):
+        if installer.is_file() and installer.name.endswith((".exe", ".dmg", ".deb", ".tar.gz")):
+            with installer.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            components.append({"type": "file", "name": installer.name,
+                               "hashes": [{"alg": "SHA-256", "content": digest}],
+                               "properties": [{"name": "paranam:artifact", "value": "final installer"}]})
     properties = [
         {"name": "paranam:inventory:scope", "value": "Frozen bundle files and TOC-mapped Python distributions; native file versions may be unavailable"},
         {"name": "paranam:build:python", "value": platform.python_version()},

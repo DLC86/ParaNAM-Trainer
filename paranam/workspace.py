@@ -88,7 +88,8 @@ def read_json(path: Path, default=None, *, tolerate_corrupt=False, worker_lock_h
             has_backup = path.with_name(path.name + ".bak").is_file()
             has_checkpoint = (
                 path.name == "progress.json"
-                and (path.parent / "resume-0.ckpt").is_file()
+                and (any(path.parent.glob("resume-*.ckpt*"))
+                     or any(path.parent.glob("member-*/checkpoints/*.ckpt")))
             )
             if has_backup or has_checkpoint:
                 from .recovery import recover_json

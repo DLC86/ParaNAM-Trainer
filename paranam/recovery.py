@@ -407,7 +407,10 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lo
         # UI reads and registration must remain metadata-only. Never restore an
         # older progress backup silently when a newer checkpoint may exist.
         checkpoint_present = (
-            (path.name == "progress.json" and any(path.parent.glob("resume-*.ckpt*")))
+            (path.name == "progress.json" and (
+                any(path.parent.glob("resume-*.ckpt*"))
+                or any(path.parent.glob("member-*/checkpoints/*.ckpt"))
+            ))
             or (boundary and path.with_suffix(".ckpt").is_file())
         )
         if (path.name == "progress.json" or boundary) and not (allow_checkpoint or worker_lock_held) and checkpoint_present:

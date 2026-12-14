@@ -140,7 +140,7 @@ def checkpoint_io():
 
 def load_model(cls, path, config):
     checkpoint = load_checkpoint(path)
-    model = cls.init_from_config(config)
+    model = cls(**cls.parse_config(config))
     model.on_load_checkpoint(checkpoint)
     model.load_state_dict(checkpoint["state_dict"], strict=True)
     return model
