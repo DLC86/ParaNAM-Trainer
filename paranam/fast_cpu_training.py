@@ -424,11 +424,14 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft):
               "(packaging/build_vulkan_a2.py); training on the CPU.", flush=True)
         return False
     try:
-        audio.gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides)
+        # PARANAM_VULKAN_DEVICES=0,1: one training's batch split across several GPUs (same results as one GPU)
+        devices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
+        devices = [int(d) for d in devices.split(",")] if devices else None
+        audio.gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices)
         if spectral_weight and frames > 1024 and gpu_mrstft:
             audio.gpu.attach_spectral()
             audio.gpu_spectral = audio.gpu.spectral
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         audio.gpu = audio.gpu_spectral = None
         print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
