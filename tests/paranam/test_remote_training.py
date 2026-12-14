@@ -876,3 +876,27 @@ def test_kaggle_oauth_refreshes_expiring_tokens_before_the_first_request(monkeyp
         assert isinstance(authenticated_kaggle_api(), kaggle_api.KaggleApi)
 
     assert refreshed == [-5, 5]
+
+
+@pytest.mark.parametrize("http_status", [401, 404])
+def test_interactive_kaggle_retry_reconciles_missing_dataset(monkeypatch, tmp_path, http_status):
+    from paranam import kaggle_interactive as interactive
+
+    state = {"dataset_requested": True, "reference": "test-user/paranam-test"}
+    uploads = []
+
+    def poll(noun, reference):
+        assert noun == "datasets" and reference == state["reference"]
+        raise remote.KaggleRequestError("Kaggle dataset status failed", http_status)
+
+    monkeypatch.setattr(remote, "_poll_status", poll)
+    monkeypatch.setattr(remote, "_progress", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(remote, "_upload_kaggle_package", lambda job, state: uploads.append(state["reference"]))
+    monkeypatch.setattr(interactive, "_action", lambda job: "stop" if uploads else None)
+    if http_status == 401:
+        with pytest.raises(remote.KaggleRequestError):
+            interactive._ensure_notebook(tmp_path, state)
+        assert not uploads
+    else:
+        assert interactive._ensure_notebook(tmp_path, state) is False
+        assert uploads == [state["reference"]]
