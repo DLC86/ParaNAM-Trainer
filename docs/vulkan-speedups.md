@@ -87,6 +87,22 @@ srotolati: probabilmente meno onde in volo (più registri per `layer_dx`) e il s
 spinge fuori dalla Infinity Cache, come suggerisce `layer_wgrad` più lento. Sul Lite guadagna 0,12 ms (~1%): non
 vale la complessità.
 
+## Punto 4: gradiente della loss sulla GPU (misurato prima di farlo, scartato)
+
+Passo vero (`VulkanPair.step`, Lite e Full in parallelo sui loro thread, dopo il punto 2), 300 passi, script
+`vstomp_lavoro/vulkan_a2/speed/step_real.py`:
+
+| loss | ms per passo | it/s (solo passo) |
+|---|---|---|
+| completa (dual_file_esr sulla CPU + MRSTFT sulla GPU) | 13,94 | 71,8 |
+| solo forma d'onda sulla CPU | 12,28 | 81,4 |
+| nessuna (gradiente costante) | 12,13 | 82,5 |
+
+La loss sulla forma d'onda costa 0,15 ms per passo (~1%): portarla sulla GPU non vale il lavoro. La MRSTFT invece
+costa 1,66 ms ed è sul percorso critico: è il punto 5. Senza loss restano ~0,8 ms oltre il tempo GPU dei due modelli
+(11,3 ms): i buchi rimasti sono pochi. Nota: ogni motore (Lite, Full, due MRSTFT) apre il suo VkDevice; le code
+lavorano in parallelo sulla GPU, per questo la somma dei loro tempi GPU (~17 ms) supera il passo.
+
 ## Lista (ordinata per guadagno atteso, da rivedere dopo ogni misura)
 
 | # | cosa | parte | guadagno stimato | bit identici |
@@ -94,8 +110,8 @@ vale la complessità.
 | 1 | ~~dPre in shared memory dentro `layer_wgrad`~~ provato: nessun guadagno su RX 7600 (vedi sopra) | wgrad | 0% (Lite S=4: 2%) | sì |
 | 2 | ~~`layer_wgrad` diviso per tap~~ fatto (vedi sopra) | wgrad | 3,8% | sì |
 | 3 | ~~Fondere `layer_dpre` nella coda di `layer_dx`~~ provato: peggiora il Full (vedi sopra) | dpre | −6% sul Full | sì |
-| 4 | Gradiente della loss sulla forma d'onda calcolato sulla GPU (oggi l'uscita torna alla CPU e poi risale) | buchi tra forward e backward, ~1 ms | 5-8% | no (cambia dove si somma) |
-| 5 | MRSTFT più veloce: FFT reale impacchettata o radix-4 | MRSTFT, 1,86 ms | 4-7% | no |
+| 4 | ~~Gradiente della loss sulla GPU~~ misurato: la loss sulla CPU costa 0,15 ms (~1%) | | ~1% | |
+| 5 | MRSTFT più veloce: FFT reale impacchettata o radix-4 (sul percorso critico: 1,66 ms di 13,94) | MRSTFT | fino al 12% | no |
 | 6 | Somma delle 16 finestre sulla GPU (oggi np.sum sulla CPU, 777 KB scaricati a passo) | fine passo | 2-4% | sì, a pari ordine |
 | 7 | Forward del Full con le tecniche del backward | `layer_fwd`, 2,0 ms | 3-5% | sì |
 | 8 | Train evaluation: somma degli errori sulla GPU o ogni N epoche | 6-7% dell'epoca | 3-6% dell'epoca | sì / cambia cosa si misura |
