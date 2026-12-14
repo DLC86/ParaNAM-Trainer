@@ -25,9 +25,9 @@ def decode_log_blob(content):
 
 
 def _events(reference):
-    from kaggle.api.kaggle_api_extended import KaggleApi
-    api = KaggleApi()
-    api.authenticate()
+    from .cloud_accounts import authenticated_kaggle_api
+
+    api = authenticated_kaggle_api()
     yield from api.kernels_logs_stream(reference)
 
 
