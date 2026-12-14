@@ -5,6 +5,7 @@ import sys
 
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint
 
 from nam.capture.params import KnobSpec
 from paranam import training
@@ -36,7 +37,7 @@ def create(root):
             training.run_job(job)
     progress = training.job_progress(job)
     assert progress["completed_epoch"] == 1 and progress["resume_available"], progress
-    checkpoint = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    checkpoint = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert checkpoint["optimizer_states"] and checkpoint["lr_schedulers"]
     (root / "instance.json").write_text(json.dumps({"job": str(job), "step": checkpoint["global_step"]}))
 
@@ -55,7 +56,7 @@ def resume(root):
         training.run_job(job)
     progress = training.job_progress(job)
     assert progress["status"] == "completed", progress
-    checkpoint = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    checkpoint = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert checkpoint["global_step"] > receipt["step"]
     assert checkpoint["optimizer_states"] and checkpoint["lr_schedulers"]
     assert Path(progress["export"]).is_file()

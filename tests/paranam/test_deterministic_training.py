@@ -4,6 +4,7 @@ import shutil
 
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint
 from torch.utils.data import TensorDataset
 
 from nam.capture.project import atomic_write_json
@@ -212,7 +213,7 @@ def test_real_training_repeats_and_resumes_identically(
     shutil.copytree(job, pristine)
     training.run_job(job)
     assert training.job_progress(job)["status"] == "completed"
-    first = torch.load(job / "resume-0.ckpt", weights_only=False, map_location="cpu")
+    first = load_checkpoint(job / "resume-0.ckpt", weights_only=True, map_location="cpu")
     history = copy.deepcopy(training.job_progress(job)["esr_history"])
 
     def reset():
@@ -222,7 +223,7 @@ def test_real_training_repeats_and_resumes_identically(
 
     reset()
     training.run_job(job)
-    second = torch.load(job / "resume-0.ckpt", weights_only=False, map_location="cpu")
+    second = load_checkpoint(job / "resume-0.ckpt", weights_only=True, map_location="cpu")
     assert all(
         torch.equal(first["state_dict"][key], value)
         for key, value in second["state_dict"].items()
@@ -244,7 +245,7 @@ def test_real_training_repeats_and_resumes_identically(
     assert training.job_progress(job)["status"] == "paused"
     training.make_job(workspace, resume=True)
     training.run_job(job)
-    resumed = torch.load(job / "resume-0.ckpt", weights_only=False, map_location="cpu")
+    resumed = load_checkpoint(job / "resume-0.ckpt", weights_only=True, map_location="cpu")
     assert all(
         torch.equal(first["state_dict"][key], value)
         for key, value in resumed["state_dict"].items()

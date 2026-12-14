@@ -14,6 +14,7 @@ from tests.paranam.test_workflow055 import ready_audio
 
 def test_fractional_update_boundaries_do_not_drift_and_survive_resume():
     import torch
+from paranam.safe_checkpoint import load_checkpoint
     from nam.train._lr_scheduler import UpdateCadenceLR
 
     parameters = [torch.nn.Parameter(torch.zeros(1)) for _ in range(2)]
@@ -287,7 +288,7 @@ def test_real_training_restores_two_lightning_scheduler_states(
         )
         training.run_job(job)
     assert training.job_progress(job)["status"] == "paused"
-    paused = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    paused = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert len(paused["lr_schedulers"]) == 2
     if zeroed_progress:
         import hashlib
@@ -300,7 +301,7 @@ def test_real_training_restores_two_lightning_scheduler_states(
     assert training.make_job(workspace, resume=True) == job
     training.run_job(job)
     assert training.job_progress(job)["status"] == "completed"
-    final = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    final = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     groups = final["optimizer_states"][0]["param_groups"]
     assert groups[0]["lr"] == pytest.approx(0.004 * 0.9**2)
     assert groups[1]["lr"] == pytest.approx(0.0004 * 0.8)

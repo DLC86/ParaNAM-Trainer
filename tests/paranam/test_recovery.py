@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint
 from PySide6.QtWidgets import QMessageBox, QApplication
 
 from nam.capture.project import atomic_write_json, replace_file
@@ -42,7 +43,8 @@ def saved_checkpoint(path, completed=4):
             )
         },
     )
-    torch.save(checkpoint, path)
+    from paranam.safe_checkpoint import save_checkpoint
+    save_checkpoint(checkpoint, path)
     return checkpoint
 
 
@@ -131,15 +133,15 @@ def test_checkpoint_backup_is_durable_and_recovers_damaged_latest(workspace):
     saved_checkpoint(pending, completed=4)
     replace_file(pending, target)
     backup = target.with_name(target.name + ".bak")
-    assert torch.load(backup, weights_only=False)["global_step"] == 30
+    assert load_checkpoint(backup, weights_only=True)["global_step"] == 30
     target.write_bytes(b"\0" * 10)
     (job / "progress.json").write_bytes(b"\0" * 100)
     assert training.job_progress(job)["recovery_required"]
     recovery.retry(job / "progress.json")
     progress = training.job_progress(job)
     assert progress["completed_epoch"] == 3 and progress["restart_epoch"] == 4
-    assert torch.load(target, weights_only=False)["global_step"] == 30
-    assert torch.load(backup, weights_only=False)["global_step"] == 30
+    assert load_checkpoint(target, weights_only=True)["global_step"] == 30
+    assert load_checkpoint(backup, weights_only=True)["global_step"] == 30
     assert next(job.glob("resume-0.ckpt.corrupt-*")).read_bytes() == b"\0" * 10
     assert read_json(job / "resume-0.json")["global_step"] == 30
 
@@ -296,7 +298,7 @@ def test_resume_checks_backup_even_if_progress_json_is_valid(workspace):
     target.write_bytes(b"\0" * 50)
     recovery.ensure_resume_checkpoint(job)
     assert training.job_progress(job)["completed_epoch"] == 3
-    assert torch.load(target, weights_only=False)["global_step"] == 30
+    assert load_checkpoint(target, weights_only=True)["global_step"] == 30
 
 
 def test_corrupt_boundary_uses_checkpoint_epoch_instead_of_old_json(tmp_path):
@@ -410,6 +412,7 @@ def test_registration_does_not_deserialize_checkpoints(workspace, tmp_path, monk
         pytest.fail("Passive metadata read attempted to deserialize a checkpoint")
 
     monkeypatch.setattr(torch, "load", forbidden)
+    monkeypatch.setattr(recovery, "load_recovery_checkpoint", forbidden)
     store = TrainingQueue(tmp_path / "security-queue")
     store.register_legacy(workspace)
     assert store.entries()
@@ -419,6 +422,8 @@ def test_registration_does_not_deserialize_checkpoints(workspace, tmp_path, monk
 
 
 def test_recovery_loader_rejects_legacy_torch(tmp_path, monkeypatch):
+    path = tmp_path / "resume.ckpt"
+    torch.save({"weight": torch.ones(1)}, path)
     monkeypatch.setattr(torch, "__version__", "2.2.2")
     monkeypatch.setattr(torch, "load", lambda *a, **k: pytest.fail("Unsafe runtime used"))
     with pytest.raises(recovery.RecoveryRequired, match="2.10"):
@@ -426,6 +431,8 @@ def test_recovery_loader_rejects_legacy_torch(tmp_path, monkeypatch):
 
 
 def test_recovery_loader_never_falls_back_to_unrestricted_pickle(tmp_path, monkeypatch):
+    path = tmp_path / "resume.ckpt"
+    torch.save({"weight": torch.ones(1)}, path)
     monkeypatch.setattr(torch, "__version__", "2.10.0")
     calls = []
 

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint
 
 from nam.capture.project import atomic_write_json
 from paranam import training, kaggle_interactive as kaggle
@@ -70,7 +71,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
     assert training.job_progress(job)["status"] == "paused"
     assert read_json(job / "resume-0.json")["completed_epoch"] == 1
     checkpoint = job / "resume-0.ckpt"
-    before = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    before = load_checkpoint(checkpoint, weights_only=True, map_location="cpu")
     # Conversion itself is platform-independent; do not require a compiled engine.
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     controller.store.update(entry["id"], state="paused")
@@ -82,7 +83,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
         assert json.loads(str(native["frontier"]))["full"]
     assert (job / "member-0" / ("model.nam" if static else "model_parametric.pnam")).is_file()
     controller.store.switch_device(entry["id"], "cpu")
-    after = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    after = load_checkpoint(checkpoint, weights_only=True, map_location="cpu")
     assert after["global_step"] == before["global_step"]
     assert _history(after) == _history(before)
     assert after["state_dict"].keys() == before["state_dict"].keys()

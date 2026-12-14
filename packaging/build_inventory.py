@@ -22,7 +22,7 @@ def main():
     for toc in Path("build").rglob("Analysis-00.toc"):
         def visit(value):
             if isinstance(value, (tuple, list)):
-                if len(value) == 3 and value[2] == "PYMODULE" and isinstance(value[0], str):
+                if len(value) == 3 and isinstance(value[2], str) and value[2].startswith("PYMODULE") and isinstance(value[0], str):
                     modules.add(value[0].split(".")[0])
                 for child in value:
                     visit(child)

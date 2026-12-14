@@ -129,8 +129,8 @@ def checkpoint_io():
             save_checkpoint(checkpoint, path)
 
         def load_checkpoint(self, path, map_location=None, **kwargs):
-            if kwargs.get("weights_only") is False:
-                raise ValueError("Unrestricted checkpoint loading is disabled")
+            # Lightning versions differ in the weights_only argument; the
+            # storage backend always enforces the restricted loader.
             return load_checkpoint(path, map_location="cpu")
 
         def remove_checkpoint(self, path):
