@@ -5,6 +5,7 @@ Apache-2.0 distribution. No terminal, shell CLI or browser scraping is needed.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ import uuid
 from .remote_training import BOOTSTRAP, INPUT, RESULT, _progress, _read, _write, import_result, prepare, report_remote_metrics, sync_remote_log
 
 CHUNK_BYTES = 8 * 1024 * 1024
+RECONNECT_GRACE = 45
 
 
 class ColabJobError(RuntimeError):
@@ -296,16 +298,51 @@ def _new_client():
     return Client(Prod(), session)
 
 
-def _connection(client, state, job_id):
+def _connection(client, state, job_id, accelerator):
+    from colab_cli.client import Shape, Variant
     from colab_cli.state import SessionState
 
-    assignments = client.list_assignments()
-    assignment = next((a for a in assignments if a.endpoint == state["endpoint"]), None)
+    endpoint = state["endpoint"]
+    assignment = next((a for a in client.list_assignments() if a.endpoint == endpoint), None)
+    if assignment is None and state.get("allocation_id"):
+        # The pinned SDK's GET by notebook hash is a read-only lookup.
+        # Its public assign() also creates a runtime on a miss, so don't use it here.
+        candidate = client._get_assignment(uuid.UUID(state["allocation_id"]),
+                                           Variant.GPU, accelerator, Shape.STANDARD)
+        if getattr(candidate, "endpoint", None) == endpoint:
+            assignment = candidate
     if assignment is None:
-        raise _RuntimeExpired("The saved Colab runtime no longer exists.")
+        raise _RuntimeExpired("Colab no longer reports the saved runtime.")
     proxy = assignment.runtime_proxy_info
     return SessionState(name=job_id, endpoint=assignment.endpoint, url=proxy.url,
                         token=proxy.token, token_expires_at=proxy.expires_at())
+
+
+def _proxy_refresh_at(connection):
+    remaining = (connection.token_expires_at - datetime.now(timezone.utc)).total_seconds()
+    return time.monotonic() + min(180, max(3, remaining - 30))
+
+
+def _transient_connection_failure(error):
+    from requests.exceptions import ConnectionError, Timeout
+    from .cloud_accounts import http_status
+
+    return isinstance(error, (ConnectionError, Timeout)) or http_status(error) in {
+        401, 403, 408, 429, 500, 502, 503, 504,
+    }
+
+
+def _reconnect_saved_runtime(client, state, identifier, accelerator, job):
+    for attempt in range(3):
+        try:
+            return _connection(client, state, identifier, accelerator)
+        except _RuntimeExpired:
+            if attempt == 2:
+                raise
+            _check_stop(job)
+            time.sleep(3)
+
+
 
 
 def run_colab(job):
@@ -369,9 +406,11 @@ def run_colab(job):
         if state.get("released"):
             state = {}
             prefix = None
+        gpu = spec.get("preferences", {}).get("colab_accelerator", "T4")
+        accelerator = None if gpu == "Automatic" else Accelerator(gpu)
         if state.get("endpoint"):
             try:
-                connection = _connection(client, state, identifier)
+                connection = _reconnect_saved_runtime(client, state, identifier, accelerator, job)
             except _RuntimeExpired:
                 # The service confirmed this endpoint is gone. A user Retry
                 # can safely allocate a new runtime without duplicating one.
@@ -384,8 +423,6 @@ def run_colab(job):
                 state["allocation_id"] = str(uuid.uuid4())
                 _write(metadata, state)
             # Stable notebook hash across retries reconciles uncertain assignments.
-            gpu = spec.get("preferences", {}).get("colab_accelerator", "T4")
-            accelerator = None if gpu == "Automatic" else Accelerator(gpu)
             _progress(job, status="running", message="Allocating Colab GPU")
             assignment = client.assign(uuid.UUID(state["allocation_id"]), variant=Variant.GPU,
                                        accelerator=accelerator, shape=Shape.STANDARD)
@@ -451,7 +488,9 @@ def run_colab(job):
             runtime.stop(shutdown_kernel=False)
             runtime = None
         _progress(job, status="running", message="Colab training")
-        refresh_at = time.monotonic() + 180
+        refresh_at = _proxy_refresh_at(connection)
+        last_contact = time.monotonic()
+        missing_assignment = False
         log_at = 0.
         def fetch_log():
             try:
@@ -469,17 +508,48 @@ def run_colab(job):
         while True:
             if _stop_requested(job):
                 raise _StopRequested()
-            if time.monotonic() >= refresh_at:
-                connection = _connection(client, state, identifier)
-                contents = ContentsClient(connection)
-                refresh_at = time.monotonic() + 180
-            progress = _get_json(contents, prefix + "/work/progress.json")
+            now = time.monotonic()
+            if now >= refresh_at:
+                try:
+                    refreshed = _connection(client, state, identifier, accelerator)
+                except _RuntimeExpired:
+                    missing_assignment = True
+                    refresh_at = now + 9
+                except Exception as error:
+                    if not _transient_connection_failure(error):
+                        raise
+                    refresh_at = now + 9
+                else:
+                    connection = refreshed
+                    contents = ContentsClient(connection)
+                    refresh_at = _proxy_refresh_at(connection)
+                    missing_assignment = False
+            try:
+                progress = _get_json(contents, prefix + "/work/progress.json")
+                ended = _get_json(contents, prefix + "/exit.json")
+                if progress is not None or ended is not None:
+                    last_contact = time.monotonic()
+                elif missing_assignment and _get_json(contents, prefix + "/launched.json") is not None:
+                    # An existing launch marker proves that the original
+                    # proxy can still reach this job, even while provisioning.
+                    last_contact = time.monotonic()
+            except Exception as error:
+                if not _transient_connection_failure(error):
+                    raise
+                progress = ended = None
+                refresh_at = min(refresh_at, now + 3)
+                if time.monotonic() - last_contact >= RECONNECT_GRACE and not missing_assignment:
+                    raise ColabJobError("Colab stopped responding. Retry to reconnect to the saved runtime.") from None
+            if missing_assignment and time.monotonic() - last_contact >= RECONNECT_GRACE:
+                note = ("Retry to resume from the local checkpoint."
+                        if (remote / CHECKPOINT).is_file()
+                        else "Retry to allocate a replacement and re-upload the training package.")
+                raise _RuntimeExpired("Colab no longer reports the runtime and its training files are unreachable. " + note)
             if time.monotonic() >= log_at:
                 fetch_log()
                 log_at = time.monotonic() + 12
             if progress:
                 report_remote_metrics(job, progress, "Colab")
-            ended = _get_json(contents, prefix + "/exit.json")
             if ended is not None:
                 if progress and progress.get("status") == "paused":
                     fetch_log()
