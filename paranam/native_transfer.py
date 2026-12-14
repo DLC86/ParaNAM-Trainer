@@ -60,6 +60,9 @@ def _native_file(path):
         names = archive.namelist()
         if "w0.npy" in names and "epoch.npy" in names:
             return True
+        from .safe_checkpoint import MAGIC, TENSORS
+        if sorted(names) == sorted([MAGIC, TENSORS]):
+            return False
         if any(name.endswith("/data.pkl") for name in names):
             return False
     raise ValueError(f"Unrecognized checkpoint format: {path.name}")

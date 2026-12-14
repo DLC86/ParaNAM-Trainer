@@ -5,7 +5,6 @@ import sys
 
 import pytest
 import torch
-from paranam.safe_checkpoint import load_checkpoint
 
 from nam.capture.params import KnobSpec
 from paranam import training
@@ -37,12 +36,14 @@ def create(root):
             training.run_job(job)
     progress = training.job_progress(job)
     assert progress["completed_epoch"] == 1 and progress["resume_available"], progress
-    checkpoint = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
+    # This phase intentionally runs against the historical source tree.
+    checkpoint = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert checkpoint["optimizer_states"] and checkpoint["lr_schedulers"]
     (root / "instance.json").write_text(json.dumps({"job": str(job), "step": checkpoint["global_step"]}))
 
 
 def resume(root):
+    from paranam.safe_checkpoint import load_checkpoint
     assert sys.version_info[:2] == (3, 12)
     receipt = read_json(root / "instance.json")
     job = Path(receipt["job"])

@@ -1,3 +1,4 @@
+from paranam.safe_checkpoint import load_checkpoint
 import math
 
 import pytest
@@ -14,7 +15,6 @@ from tests.paranam.test_workflow055 import ready_audio
 
 def test_fractional_update_boundaries_do_not_drift_and_survive_resume():
     import torch
-from paranam.safe_checkpoint import load_checkpoint
     from nam.train._lr_scheduler import UpdateCadenceLR
 
     parameters = [torch.nn.Parameter(torch.zeros(1)) for _ in range(2)]

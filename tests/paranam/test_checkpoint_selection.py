@@ -1,3 +1,4 @@
+from paranam.safe_checkpoint import load_checkpoint
 """Both non-default checkpoint criteria select Full/Lite independently."""
 
 from pathlib import Path
@@ -94,7 +95,6 @@ def test_real_training_exports_selected_full_and_lite_checkpoints(
     workspace, monkeypatch, method
 ):
     import torch
-from paranam.safe_checkpoint import load_checkpoint
     from paranam import training
     from paranam.workspace import read_json
     from tests.paranam.test_training import tiny_job
