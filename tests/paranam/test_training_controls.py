@@ -1,4 +1,3 @@
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -574,7 +573,7 @@ def test_fast_cpu_uses_same_advanced_panel_as_pytorch(window, workspace, kind):
 
 
 
-def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace, monkeypatch):
+def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace):
     from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
     window._attach(workspace)
     window.advanced_toggle.setChecked(True)
@@ -584,16 +583,15 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
-    for key in FAST_CPU_DEFAULTS:
+    keys = FAST_CPU_DEFAULTS.keys() & fields.keys()
+    for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
-    for key in FAST_CPU_DEFAULTS:
-        assert form.isRowVisible(fields[key]) == (key != "fast_cpu_vulkan" or sys.platform != "darwin")
+    for key in keys:
+        assert form.isRowVisible(fields[key])
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
-    fields["fast_cpu_vulkan"].setEnabled(True)  # whether or not the Vulkan library is built here
-    fields["fast_cpu_vulkan"].setChecked(True)
     fields["deterministic_training"].setChecked(True)
     assert not fields["fast_cpu_threads"].isEnabled()
     fields["deterministic_training"].setChecked(False)
@@ -601,7 +599,6 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     reopened = Workspace(workspace.directory)
     opts = reopened.training_options()
     assert (opts["fast_cpu_mrstft"], opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == ("native-pffft", 12, True)
-    assert opts["fast_cpu_vulkan"] is True
     engine.setCurrentIndex(engine.findData("cpu"))
     assert fields["fast_cpu_threads"].isHidden()
     engine.setCurrentIndex(index)
@@ -610,14 +607,23 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert all(workspace.training_options()[key] == value for key, value in FAST_CPU_DEFAULTS.items())
 
 
-def test_vulkan_option_is_hidden_on_macos(window, workspace, monkeypatch):
+def test_vulkan_training_device_persists_and_uses_native_options(window, workspace):
+    from paranam.vulkan_model import training_device_supported
+
     window._attach(workspace)
-    window.advanced_toggle.setChecked(True)
     engine = window.accelerator
-    index = engine.findData("fast_cpu")
+    index = engine.findData("vulkan")
+    if not training_device_supported():
+        assert index == -1
+        return
+
+    assert engine.itemText(index) == "Vulkan GPU"
     engine.model().item(index).setEnabled(True)
-    monkeypatch.setattr(sys, "platform", "darwin")
     engine.setCurrentIndex(index)
-    form = window.advanced_panel.layout()
-    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"])
-    assert not form.isRowVisible(window.advanced_fields["fast_cpu_vulkan"])
+    window.advanced_toggle.setChecked(True)
+    assert window.advanced_panel.layout().isRowVisible(window.advanced_fields["fast_cpu_profile"])
+    assert Workspace(workspace.directory).preferences["device"] == "vulkan"
+    assert window.queue_controller._local_slot({"device": "vulkan"}) == "gpu"
+
+    window._attach(Workspace(workspace.directory))
+    assert engine.currentData() == "vulkan"

@@ -23,6 +23,16 @@ def library_path():
     return Path(override) if override else Path(__file__).with_name(filename)
 
 
+def training_device_supported():
+    return sys.platform == "win32" or sys.platform.startswith("linux")
+
+
+def training_device_available():
+    from .fast_cpu_model import available as native_available
+
+    return training_device_supported() and available() and native_available()
+
+
 def available():
     return library_path().is_file()
 

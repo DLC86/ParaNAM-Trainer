@@ -7,10 +7,11 @@ import tempfile
 import zipfile
 
 from nam.capture.project import atomic_write_json
+from .fast_cpu_options import NATIVE_TRAINING_DEVICES
 from .workspace import Workspace, read_json
 from . import training
 
-DEVICES = ("auto", "cpu", "gpu", "fast_cpu", "colab_auto", "kaggle")
+DEVICES = ("auto", "cpu", "gpu", "fast_cpu", "vulkan", "colab_auto", "kaggle")
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
 INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
 CLOUD = {"colab_auto", "kaggle", "colab"}
@@ -37,6 +38,9 @@ def switch_options(entry):
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
     options = list(DEVICES)
+    from .vulkan_model import training_device_available
+    if not training_device_available():
+        options.remove("vulkan")
     if old == "colab_auto":
         state = read_json(job / "colab.json", {})
         if active and state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):
@@ -72,11 +76,11 @@ def switch_options(entry):
     # Native migration supports the packed training architecture. Keep
     # single-width jobs on their original backend after training has begun.
     if (trained or active) and spec["preferences"].get("advanced_training", {}).get("a2_flavor", "packed") != "packed":
-        if old == "fast_cpu":
-            return []
-        options.remove("fast_cpu")
+        if old in NATIVE_TRAINING_DEVICES:
+            return [d for d in options if d in NATIVE_TRAINING_DEVICES and d != old]
+        options = [d for d in options if d not in NATIVE_TRAINING_DEVICES]
     if spec["preferences"].get("mode") == "active_learning":
-        options = [d for d in options if d not in ("fast_cpu", "colab_auto", "kaggle")]
+        options = [d for d in options if d not in (*NATIVE_TRAINING_DEVICES, "colab_auto", "kaggle")]
     return [d for d in options if d != old]
 
 
@@ -190,7 +194,7 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             atomic_write_json(job / "instance.json", instance)
             workspace.preferences["kaggle_username"] = kaggle_username
             spec["preferences"]["kaggle_username"] = kaggle_username
-        if device == "fast_cpu":
+        if device in NATIVE_TRAINING_DEVICES and old not in NATIVE_TRAINING_DEVICES:
             from .fast_cpu_prepare import prepare_switch_template
             from .native_transfer import convert_job
             prepare_switch_template(job, spec, workspace)
@@ -198,16 +202,18 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
                 restore_colab_checkpoint(job, spec)
                 progress = training.job_progress(job, worker_lock_held=True)
             convert_job(job, spec, native=True)
-        elif old == "fast_cpu":
+        elif old in NATIVE_TRAINING_DEVICES and device not in NATIVE_TRAINING_DEVICES:
             from .native_transfer import convert_job
             convert_job(job, spec, native=False)
+        if device == "fast_cpu":
+            spec["preferences"].get("advanced_training", {}).pop("fast_cpu_vulkan", None)
         workspace.save()
         spec["preferences"]["device"] = device
         spec["learning"]["trainer"]["accelerator"] = "gpu" if device in ("colab_auto", "kaggle") else device
         # Fast CPU ignores cuDNN; preserve the saved user option when leaving it.
         options = spec["preferences"].get("advanced_training", {})
         spec["learning"]["trainer"]["benchmark"] = (
-            device != "fast_cpu" and options.get("cudnn_benchmark", True)
+            device not in NATIVE_TRAINING_DEVICES and options.get("cudnn_benchmark", True)
             and not options.get("deterministic_training", False))
         atomic_write_json(job / "spec.json", spec)
         atomic_write_json(job / "command.json", {})

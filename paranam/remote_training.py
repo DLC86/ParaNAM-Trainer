@@ -30,6 +30,8 @@ def preferred_device(entry, spec):
 def device_label(device, progress):
     if device in REMOTE_DEVICES:
         return REMOTE_DEVICES[device]
+    if device == "vulkan" or str(progress.get("device_name") or "").startswith("Vulkan GPU"):
+        return "Vulkan GPU" if progress.get("device") != "cpu" else "Fast CPU"
     if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
         return "Fast CPU"
     actual = (progress.get("device") or "").split(":")[0]

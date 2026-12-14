@@ -484,6 +484,7 @@ def test_vulkan_engine_is_opt_in_per_job_with_developer_override(monkeypatch):
     from paranam.fast_cpu_training import effective_engine
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     assert effective_engine({}) == "cpu"
+    assert effective_engine({}, "vulkan") == "vulkan"
     assert effective_engine(dict(fast_cpu_vulkan=False)) == "cpu"
     assert effective_engine(dict(fast_cpu_vulkan=True)) == "vulkan"
     monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", "cpu")

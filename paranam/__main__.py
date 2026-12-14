@@ -112,7 +112,8 @@ def main():
                 try:
                     import json
                     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
-                    if preferences.get("device") == "fast_cpu":
+                    from .fast_cpu_options import NATIVE_TRAINING_DEVICES
+                    if preferences.get("device") in NATIVE_TRAINING_DEVICES:
                         from .fast_cpu_training import run
                         run(job)
                         return 0

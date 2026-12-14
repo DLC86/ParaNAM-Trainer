@@ -409,9 +409,10 @@ def effective_native_options(options, batch, deterministic):
     return backend, workers, profile
 
 
-def effective_engine(options):
-    """'vulkan' when the job asks for the Vulkan GPU (PARANAM_FAST_CPU_ENGINE overrides it), else 'cpu'."""
-    engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "vulkan" if options.get("fast_cpu_vulkan") is True else "cpu").lower()
+def effective_engine(options, device=None):
+    """Select the native engine, including the flag used by older jobs."""
+    requested = device == "vulkan" or options.get("fast_cpu_vulkan") is True
+    engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "vulkan" if requested else "cpu").lower()
     if engine not in ("cpu", "vulkan"):
         raise ValueError("PARANAM_FAST_CPU_ENGINE must be cpu or vulkan")
     return engine
@@ -561,7 +562,7 @@ def _run(job, spec, project, reporter):
     alpha = options.get("checkpoint_alpha", .75)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     backend, workers, profile = effective_native_options(options, batch, deterministic)
-    engine = effective_engine(options)
+    engine = effective_engine(options, prefs.get("device"))
     gpu_mrstft = os.environ.get("PARANAM_VULKAN_MRSTFT", "gpu").lower()
     if gpu_mrstft not in ("gpu", "cpu"):
         raise ValueError("PARANAM_VULKAN_MRSTFT must be gpu or cpu")
@@ -596,7 +597,9 @@ def _run(job, spec, project, reporter):
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
         if engine == "vulkan" and attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft):
-            progress_write(device_name=f"Fast CPU + Vulkan ({audio.gpu.device})")
+            progress_write(device="vulkan", device_name=f"Vulkan GPU ({audio.gpu.device})")
+        elif engine == "vulkan":
+            progress_write(device="cpu", device_name="Fast CPU (Vulkan GPU fallback)")
         params = model.payload["config"].get("params", [])
         splits = {}
         train_rows = []

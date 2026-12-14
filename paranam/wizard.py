@@ -78,6 +78,7 @@ from nam.capture.project import (
     PROJECT_FILENAME, AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
 )
 from nam.capture.session import CaptureSession, timebase_problem
+from .fast_cpu_options import NATIVE_TRAINING_DEVICES
 from .workspace import Workspace, control_from_dict, read_json
 from .value_format import format_knob_value
 from .plan_rules_ui import PlanRuleDialog, describe_rule
@@ -1430,6 +1431,15 @@ class WizardWindow(
         native_item.setEnabled(available())
         if not native_item.isEnabled():
             native_item.setToolTip("Native Fast CPU engine unavailable on this installation or processor")
+        from . import vulkan_model
+        if vulkan_model.training_device_supported():
+            self.accelerator.addItem("Vulkan GPU", "vulkan")
+            vulkan_item = self.accelerator.model().item(self.accelerator.count() - 1)
+            vulkan_item.setEnabled(native_item.isEnabled() and vulkan_model.available())
+            vulkan_item.setToolTip(
+                "Accelerates A2 and MRSTFT on a Vulkan GPU, with Fast CPU fallback."
+                if vulkan_item.isEnabled() else "The native Vulkan training engine is unavailable."
+            )
         self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
         self.accelerator.setItemData(
             self.accelerator.count() - 1, "Uploads training captures to a private Kaggle dataset.",
@@ -1754,19 +1764,7 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
-        from . import vulkan_model
-        vulkan = QCheckBox("Use a Vulkan GPU (experimental)")
-        if vulkan_model.available():
-            vulkan.setToolTip(
-                "Run the A2 forward and backward passes and the MRSTFT loss on a Vulkan GPU; everything else stays "
-                "on the CPU. If no suitable GPU is found, training continues on the CPU and the log says why.")
-        else:
-            vulkan.setEnabled(False)
-            vulkan.setToolTip("The Vulkan engine is not installed (build it with packaging/build_vulkan_a2.py).")
-        self.advanced_fields["fast_cpu_vulkan"] = vulkan
-        advanced_form.addRow(vulkan)
-        vulkan.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan"):
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -1973,6 +1971,9 @@ class WizardWindow(
         self.resume_device.addItem("CPU", "cpu")
         self.resume_device.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
         self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
+        if self.accelerator.findData("vulkan") >= 0:
+            self.resume_device.addItem("Vulkan GPU", "vulkan")
+            self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
         resume_options.addWidget(label("Resume batch size"))
         resume_options.addWidget(self.resume_batch_size)
         resume_options.addWidget(label("Device"))
@@ -2053,10 +2054,7 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], device == "fast_cpu")
-        # No Vulkan engine on macOS (it would need MoltenVK); the option stays off there.
-        self.advanced_panel.layout().setRowVisible(
-            self.advanced_fields["fast_cpu_vulkan"], device == "fast_cpu" and sys.platform != "darwin")
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], device in NATIVE_TRAINING_DEVICES)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 
@@ -2640,9 +2638,13 @@ class WizardWindow(
             self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
-            self.accelerator.setCurrentIndex(
-                max(0, self.accelerator.findData(prefs["device"]))
-            )
+            device = prefs["device"]
+            vulkan_index = self.accelerator.findData("vulkan")
+            if device == "fast_cpu" and vulkan_index >= 0 and workspace.training_options()["fast_cpu_vulkan"]:
+                device = "vulkan"
+            elif device == "vulkan" and vulkan_index < 0:
+                device = "fast_cpu"
+            self.accelerator.setCurrentIndex(max(0, self.accelerator.findData(device)))
         finally:
             self._loading = False
         self.save_preferences()
