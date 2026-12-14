@@ -200,6 +200,7 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
     ("auto", {"device": "cuda:0"}, "GPU"), ("auto", {"device": "mps"}, "GPU"),
     ("auto", {"device": "cpu"}, "CPU"), ("fast_cpu", {}, "Fast CPU"),
     ("colab", {"device": "cuda:0"}, "Colab"),
+    ("kaggle", {"device_name": "Vulkan GPU (Tesla T4)"}, "Kaggle · Vulkan GPU"),
 ])
 def test_device_labels_show_actual_local_device_and_remote_provider(configured, progress, label):
     assert remote.device_label(configured, progress) == label
@@ -808,3 +809,29 @@ def test_vulkan_remote_bundle_includes_native_template_and_linux_libraries(works
             import io
             with zipfile.ZipFile(io.BytesIO(archive.read("source.zip"))) as source:
                 assert all(f"paranam/{name}" in source.namelist() for name in cloud_vulkan.LIBRARIES)
+
+
+@pytest.mark.parametrize("provider,names,devices", [
+    ("kaggle", ("Tesla T4", "Tesla T4"), "0,1"),
+    ("colab_auto", ("NVIDIA L4",), None),
+])
+def test_cloud_vulkan_registers_nvidia_icd(tmp_path, monkeypatch, provider, names, devices):
+    import os
+    from types import SimpleNamespace
+    from paranam import cloud_vulkan
+
+    driver = tmp_path / "libEGL_nvidia.so.0"
+    driver.touch()
+    (tmp_path / "spec.json").write_text(json.dumps({"preferences": {"device": provider}}), encoding="utf-8")
+    monkeypatch.setattr(cloud_vulkan, "NVIDIA_LIBRARIES", (tmp_path,))
+    monkeypatch.setattr(cloud_vulkan.shutil, "which", lambda _: "/usr/bin/vulkaninfo")
+    monkeypatch.setattr(cloud_vulkan.ctypes.util, "find_library", lambda _: "libvulkan.so.1")
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICE", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    monkeypatch.setattr(cloud_vulkan.subprocess, "run", lambda *_, **kw: SimpleNamespace(
+        returncode=0, stderr="", stdout="".join(f"deviceName = {name}\n" for name in names)))
+    env = cloud_vulkan.runtime_environment(tmp_path)
+    assert env.get("PARANAM_VULKAN_DEVICES") == devices
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep)[0] == str(tmp_path)
+    icd = json.loads(Path(env["VK_DRIVER_FILES"]).read_text(encoding="utf-8"))
+    assert icd["ICD"]["library_path"] == str(driver)
