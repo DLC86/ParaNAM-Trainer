@@ -52,12 +52,29 @@ nessun guadagno sul Full. Solo il Lite guadagna, con S=4 e cache, 0,28 ms (~2% d
 Da notare: S più piccolo (più riduzioni per campione) rallenta molto il Full, quindi a pesare sono le riduzioni con
 `subgroupAdd`, non le letture: è l'argomento dell'idea 2. Su T4 (L2 da 4 MB) la cache potrebbe rendere: non misurato.
 
+## Punto 2: `layer_wgrad` diviso per tap (fatto)
+
+`SPLIT` (costante di specializzazione, `PARANAM_VULKAN_WGRAD_SPLIT=0` per tornare indietro): K+1 workgroup per
+blocco, uno per tap più uno per bias e pesi 1x1, invece di un workgroup che fa tutte le passate in fila. Ogni peso
+viene ancora da un solo workgroup con le stesse somme nello stesso ordine: impronte identiche in tutte e quattro le
+varianti (SHARED 0/1, S 16/8). GPU per passo, 50 passi:
+
+| | senza | con |
+|---|---|---|
+| Full backward | 6,90 | 6,76 |
+| — `layer_wgrad` Full | 3,59 | 3,37 |
+| Lite backward | 2,02 | 1,63 |
+| **totale** | **13,71** | **13,20 (−3,8%)** |
+
+Meno del previsto sul Full: le riduzioni restano le stesse, solo più in parallelo. Su T4 (occupazione bassa) potrebbe
+rendere di più: da misurare.
+
 ## Lista (ordinata per guadagno atteso, da rivedere dopo ogni misura)
 
 | # | cosa | parte | guadagno stimato | bit identici |
 |---|---|---|---|---|
 | 1 | ~~dPre in shared memory dentro `layer_wgrad`~~ provato: nessun guadagno su RX 7600 (vedi sopra) | wgrad | 0% (Lite S=4: 2%) | sì |
-| 2 | `layer_wgrad` diviso per tap: più workgroup, meno riduzioni in serie (il punto 1 indica che le riduzioni pesano) | wgrad, 4,7 ms | 5-10% (di più su T4) | sì |
+| 2 | ~~`layer_wgrad` diviso per tap~~ fatto (vedi sopra) | wgrad | 3,8% | sì |
 | 3 | Fondere `layer_dpre` dello strato i nella coda di `layer_dx` dello strato i+1 | dpre, 2,05 ms | 10-15% | sì, se resta l'ordine |
 | 4 | Gradiente della loss sulla forma d'onda calcolato sulla GPU (oggi l'uscita torna alla CPU e poi risale) | buchi tra forward e backward, ~1 ms | 5-8% | no (cambia dove si somma) |
 | 5 | MRSTFT più veloce: FFT reale impacchettata o radix-4 | MRSTFT, 1,86 ms | 4-7% | no |

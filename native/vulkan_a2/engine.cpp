@@ -347,7 +347,7 @@ constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 struct Engine : Base {
-    int C, S = 16, wgShared = 0; uint32_t N, L0, Hn, count, NCH; float scale;
+    int C, S = 16, wgShared = 0, wgSplit = 1; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
     uint64_t sW, sIn, sOut, sE, sG;
@@ -399,7 +399,7 @@ struct Engine : Base {
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
-              dispatch("layer_wgrad", {C, kK[i], S, wgShared}, pc, NCH, B); }
+              dispatch("layer_wgrad", {C, kK[i], S, wgShared, wgSplit}, pc, wgSplit ? NCH * (kK[i] + 1) : NCH, B); }
             cur_dx = 1 - cur_dx;
         }
         layerTag = -1;
@@ -430,6 +430,7 @@ struct Engine : Base {
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
         if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
