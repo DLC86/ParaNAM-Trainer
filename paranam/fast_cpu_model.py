@@ -174,44 +174,71 @@ class Conditioner:
 
 
 class HyperBranch:
+    """Adds the conditioner's deltas to the base weights: full targets directly, low-rank ones as u @ v.
+
+    The targets are gathered once into index arrays, so each step runs a few whole-array operations (low-rank
+    targets of one shape as one stacked matmul) instead of a Python loop over every target. Each weight still
+    gets the same float32 operations as one target at a time, so the results are bit for bit the same.
+    """
+
     def __init__(self, base, conditioner, targets):
         self.base = base
         self.net = conditioner
         self.targets = targets
+        full_export, full_delta, groups = [], [], {}
+        pos = 0
+        for t in targets:
+            start, n = t["export_offset"], t["numel"]
+            if t["mode"] == "full":
+                full_export.append(np.arange(start, start + n))
+                full_delta.append(np.arange(pos, pos + n))
+                pos += n
+            else:
+                out, rank, rest = t["out_features"], t["rank"], t["rest_features"]
+                if out * rest != n:
+                    raise ValueError("Low-rank target size differs from its factors")
+                mid, end = pos + out*rank, pos + rank*(out+rest)
+                group = groups.setdefault((out, rank, rest), ([], [], []))
+                group[0].append(np.arange(pos, mid))
+                group[1].append(np.arange(mid, end))
+                group[2].append(np.arange(start, start + n))
+                pos = end
+        if pos != self.net.anchor.size:
+            raise ValueError("Hypernetwork targets do not cover its output")
+        join = lambda parts: np.concatenate(parts) if parts else np.zeros(0, np.intp)
+        self._full = (join(full_export), join(full_delta))
+        self._groups = [(shape, np.stack(u), np.stack(v), np.stack(e)) for shape, (u, v, e) in groups.items()]
+        covered = np.concatenate([self._full[1]] + [np.concatenate((u.ravel(), v.ravel()))
+                                                    for _, u, v, _ in self._groups])
+        if not np.array_equal(np.sort(covered), np.arange(pos)):
+            raise ValueError("Hypernetwork targets overlap")
+        exports = np.concatenate([self._full[0]] + [e.ravel() for *_, e in self._groups])
+        if np.unique(exports).size != exports.size:
+            raise ValueError("Hypernetwork targets share base weights")
 
     def forward(self, controls):
         weights = self.base.copy()
         delta = self.net.forward(controls)
+        export, positions = self._full
+        weights[export] += delta[positions]
+        anchored = delta + self.net.anchor
         self.factors = []
-        pos = 0
-        for t in self.targets:
-            start, n = t["export_offset"], t["numel"]
-            if t["mode"] == "full":
-                weights[start:start+n] += delta[pos:pos+n]
-                pos += n
-            else:
-                out, rank, rest = t["out_features"], t["rank"], t["rest_features"]
-                mid, end = pos + out*rank, pos + rank*(out+rest)
-                u = (delta[pos:mid] + self.net.anchor[pos:mid]).reshape(out, rank)
-                v = (delta[mid:end] + self.net.anchor[mid:end]).reshape(rank, rest)
-                self.factors.append((u, v))
-                weights[start:start+n] += (u @ v).ravel()
-                pos = end
+        for (out, rank, rest), u_index, v_index, export in self._groups:
+            u = anchored[u_index].reshape(-1, out, rank)
+            v = anchored[v_index].reshape(-1, rank, rest)
+            self.factors.append((u, v))
+            weights[export] += (u @ v).reshape(len(export), -1)
         return weights
 
     def backward(self, grad):
-        parts = []
-        factors = iter(self.factors)
-        for t in self.targets:
-            start = t["export_offset"]
-            g = grad[start:start+t["numel"]]
-            if t["mode"] == "full":
-                parts.append(g)
-            else:
-                u, v = next(factors)
-                g = g.reshape(u.shape[0], v.shape[1])
-                parts.extend(((g @ v.T).ravel(), (u.T @ g).ravel()))
-        return [grad, *self.net.backward(np.concatenate(parts))]
+        delta = np.empty(self.net.anchor.size, grad.dtype)
+        export, positions = self._full
+        delta[positions] = grad[export]
+        for ((out, rank, rest), u_index, v_index, export), (u, v) in zip(self._groups, self.factors):
+            g = grad[export].reshape(-1, out, rest)
+            delta[u_index] = (g @ v.transpose(0, 2, 1)).reshape(len(export), -1)
+            delta[v_index] = (u.transpose(0, 2, 1) @ g).reshape(len(export), -1)
+        return [grad, *self.net.backward(delta)]
 
 
 class FilmBranch:

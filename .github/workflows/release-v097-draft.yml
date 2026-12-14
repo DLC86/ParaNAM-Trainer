@@ -209,6 +209,12 @@ jobs:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
         run: bash packaging/setup_macos_signing.sh
+      - name: Install Vulkan SDK for Windows and Linux packages
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          python packaging/install_vulkan_sdk.py "$RUNNER_TEMP/vulkan-sdk"
+          echo "PARANAM_REQUIRE_VULKAN=1" >> "$GITHUB_ENV"
       - name: Freeze application and package installer
         run: python packaging/build.py --flavor ${{ matrix.flavor }}
       - name: Remove temporary Apple signing keychain

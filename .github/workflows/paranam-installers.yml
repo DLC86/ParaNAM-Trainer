@@ -126,6 +126,12 @@ jobs:
           }
           [Console]::Error.WriteLine("Pytest failed, crashed, or did not finish. Exit code: $nativeStatus")
           exit 1
+      - name: Vulkan SDK for the optional Vulkan engine (Windows, Linux)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          python packaging/install_vulkan_sdk.py "$RUNNER_TEMP/vulkan-sdk"
+          echo "PARANAM_REQUIRE_VULKAN=1" >> "$GITHUB_ENV"
       - name: Freeze application and package installer
         run: python packaging/build.py --flavor ${{ matrix.flavor }}
       - name: Verify optional NVIDIA engine inside the frozen CPU app

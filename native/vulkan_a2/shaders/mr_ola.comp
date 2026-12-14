@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
+layout(constant_id = 0) const int NF = 1024;
+// Overlap-add of one resolution's frame gradients, folded back through the reflect padding; the last resolution
+// divides the sum by the number of resolutions.
+layout(push_constant) uniform P { uint N, hop, count, frameB, gB, first, last; } p;
+float centered(uint b, int c) {
+    int fmin = max(0, (c - NF + int(p.hop)) / int(p.hop));  // first frame with f*hop > c - NF
+    if (fmin * int(p.hop) <= c - NF) fmin++;
+    int fmax = min(int(p.count) - 1, c / int(p.hop));
+    float v = 0.0;
+    for (int f = fmin; f <= fmax; f++) v += m[p.frameB + (b * p.count + uint(f)) * NF + uint(c - f * int(p.hop))];
+    return v;
+}
+void main() {
+    uint t = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
+    if (t >= p.N) return;
+    int n = int(p.N), pad = NF / 2, ti = int(t);
+    float v = centered(b, pad + ti);
+    if (ti >= 1 && ti <= pad) v += centered(b, pad - ti);
+    if (ti >= n - pad - 1 && ti <= n - 2) v += centered(b, 2 * n + pad - 2 - ti);
+    uint g = p.gB + b * p.N + t;
+    float total = (p.first != 0 ? 0.0 : m[g]) + v;
+    m[g] = p.last != 0 ? total * (1.0 / 3.0) : total;
+}

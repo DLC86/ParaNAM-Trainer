@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from filelock import FileLock, Timeout
 
 from nam.capture.project import atomic_write_json, load_project, save_project
+from .fast_cpu_options import NATIVE_TRAINING_DEVICES
 from .workspace import Workspace, read_json
 from . import training
 
@@ -1072,7 +1073,7 @@ class TrainingQueue:
                 queue_snapshot=True,
             )
             atomic_write_json(job / "spec.json", spec)
-        if spec["preferences"].get("device") == "fast_cpu":
+        if spec["preferences"].get("device") in NATIVE_TRAINING_DEVICES:
             atomic_write_json(job / "command.json", {})
             self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
             progress = training.job_progress(job)

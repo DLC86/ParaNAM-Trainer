@@ -122,7 +122,7 @@ class QueueController(QObject):
         device = entry.get("device", "auto")
         if device in ("cpu", "fast_cpu"):
             return "cpu"
-        if device in ("gpu", "cuda", "mps"):
+        if device in ("gpu", "cuda", "mps", "vulkan"):
             return "gpu"
         return "gpu" if not entry.get("automatic_gpu_unavailable") and self._auto_has_gpu() else "cpu"
 
@@ -309,7 +309,7 @@ class QueueController(QObject):
         args = ["--train-worker", str(job)]
         from . import gpu_runtime
 
-        if slot == "gpu":
+        if slot == "gpu" and spec["preferences"]["device"] != "vulkan":
             args.append("--require-gpu")
             if spec["preferences"]["device"] in ("auto", "gpu") and gpu_runtime.ready():
                 args.append("--gpu-runtime")

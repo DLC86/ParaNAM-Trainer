@@ -1,0 +1,37 @@
+#version 450
+#include "fft.glsl"
+// One frame of one window: spectra of target and prediction (reflect padding, Hann window), the bins the backward
+// needs (re, im, goal) and the frame's share of the batch norms (sum of squared differences, sum of squared goals).
+layout(push_constant) uniform P { uint predB, tgtB, N, hop, count, winB, twB, specB, partB; } p;
+float padded(uint base, int q) {
+    int n = int(p.N), pad = NF / 2;
+    int s = q < pad ? pad - q : (q < n + pad ? q - pad : 2 * n + pad - 2 - q);
+    return m[base + uint(s)];
+}
+void main() {
+    uint f = gl_WorkGroupID.x, b = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    const uint bins = uint(NF) / 2 + 1;
+    load_twiddles(p.twB);
+    uint sb = p.specB + (b * p.count + f) * bins * 3;
+    for (int pass = 0; pass < 2; pass++) {
+        uint src = (pass == 0 ? p.tgtB : p.predB) + b * p.N;
+        barrier();
+        for (uint j = lid; j < uint(NF); j += 256) buf[j] = vec2(padded(src, int(f * p.hop + j)) * m[p.winB + j], 0.0);
+        fft();
+        if (pass == 0) {
+            for (uint k = lid; k < bins; k += 256) m[sb + 3 * k + 2] = max(length(buf[k]), 1e-4);
+        } else {
+            vec2 acc = vec2(0.0);
+            for (uint k = lid; k < bins; k += 256) {
+                vec2 c = buf[k];
+                float goal = m[sb + 3 * k + 2];
+                float mag = sqrt(max(c.x * c.x + c.y * c.y, 1e-8));
+                float d = mag - goal;
+                acc += vec2(d * d, goal * goal);
+                m[sb + 3 * k] = c.x; m[sb + 3 * k + 1] = c.y;
+            }
+            acc = reduce2(acc);
+            if (lid == 0) { m[p.partB + 2 * (b * p.count + f)] = acc.x; m[p.partB + 2 * (b * p.count + f) + 1] = acc.y; }
+        }
+    }
+}

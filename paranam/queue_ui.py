@@ -7,6 +7,7 @@ from PySide6.QtCore import QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QColor
 from PySide6.QtWidgets import QFileDialog, QTableWidgetItem, QInputDialog, QMenu, QMessageBox
 
+from .fast_cpu_options import NATIVE_TRAINING_DEVICES
 from . import training
 from .remote_training import COLAB_URL, REMOTE_DEVICES, device_label, preferred_device
 from .training_queue import ACTIVE, FINISHED
@@ -451,7 +452,7 @@ class QueueActions:
             return
         labels = {"auto": "Automatic", "cpu": "CPU", "gpu": "GPU",
                   "colab_auto": "Colab (Automatic)", "fast_cpu": "Fast CPU",
-                  "kaggle": "Kaggle"}
+                  "kaggle": "Kaggle", "vulkan": "Vulkan GPU"}
         choices = [labels[device] for device in options]
         chosen, ok = QInputDialog.getItem(self, "Switch training device",
                                         "Select the device for this training instance:", choices, 0, False)
@@ -1080,7 +1081,7 @@ class QueueActions:
         self.retrain_button.setEnabled(
             not multiple and state in FINISHED | {"queued", "starting", "running"} and not active and not preparing
         )
-        fast = self.resume_device.currentData() == "fast_cpu"
+        fast = self.resume_device.currentData() in NATIVE_TRAINING_DEVICES
         self.resume_batch_size.setEnabled(not multiple and resumable and not fast)
         self.resume_device.setEnabled(not multiple and resumable and not fast)
         self.resume_options_widget.hide()

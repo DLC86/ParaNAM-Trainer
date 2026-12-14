@@ -1322,6 +1322,8 @@ class Workspace:
             options["fast_cpu_threads"] = 0
         if type(options["fast_cpu_profile"]) is not bool:
             options["fast_cpu_profile"] = False
+        if type(options["fast_cpu_vulkan"]) is not bool:
+            options["fast_cpu_vulkan"] = False
         # Retire the old beta mute objectives without breaking older projects.
         options.pop("mute_training_mode", None)
         for legacy_key in ("mute_anchor_interval", "mute_anchor_batch_size", "mute_anchor_ny"):
@@ -1451,11 +1453,11 @@ class Workspace:
             options = self.training_options()
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
-            from .fast_cpu_options import FAST_CPU_DEFAULTS
+            from .fast_cpu_options import FAST_CPU_DEFAULTS, NATIVE_TRAINING_DEVICES
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.
             for key, default in FAST_CPU_DEFAULTS.items():
-                if self.preferences.get("device") != "fast_cpu" or options[key] == default:
+                if self.preferences.get("device") not in NATIVE_TRAINING_DEVICES or options[key] == default:
                     options.pop(key, None)
             for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
                 if options.get(key, 1) == 1:

@@ -573,7 +573,7 @@ def test_fast_cpu_uses_same_advanced_panel_as_pytorch(window, workspace, kind):
 
 
 
-def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace, monkeypatch):
+def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace):
     from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
     window._attach(workspace)
     window.advanced_toggle.setChecked(True)
@@ -583,10 +583,11 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
-    for key in FAST_CPU_DEFAULTS:
+    keys = FAST_CPU_DEFAULTS.keys() & fields.keys()
+    for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
-    for key in FAST_CPU_DEFAULTS:
+    for key in keys:
         assert form.isRowVisible(fields[key])
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
@@ -604,3 +605,25 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert fields["fast_cpu_threads"].value() == 12
     window.reset_advanced_options()
     assert all(workspace.training_options()[key] == value for key, value in FAST_CPU_DEFAULTS.items())
+
+
+def test_vulkan_training_device_persists_and_uses_native_options(window, workspace):
+    from paranam.vulkan_model import training_device_supported
+
+    window._attach(workspace)
+    engine = window.accelerator
+    index = engine.findData("vulkan")
+    if not training_device_supported():
+        assert index == -1
+        return
+
+    assert engine.itemText(index) == "Vulkan GPU"
+    engine.model().item(index).setEnabled(True)
+    engine.setCurrentIndex(index)
+    window.advanced_toggle.setChecked(True)
+    assert window.advanced_panel.layout().isRowVisible(window.advanced_fields["fast_cpu_profile"])
+    assert Workspace(workspace.directory).preferences["device"] == "vulkan"
+    assert window.queue_controller._local_slot({"device": "vulkan"}) == "gpu"
+
+    window._attach(Workspace(workspace.directory))
+    assert engine.currentData() == "vulkan"

@@ -24,6 +24,7 @@ from nam.models.losses import (
     waveform_loss_settings,
 )
 from .recipes import effective_lr_decay
+from .fast_cpu_options import NATIVE_TRAINING_DEVICES
 from .workspace import Workspace, read_json
 
 TERMINAL = {"completed", "paused", "stopped", "failed", "needs_captures"}
@@ -762,7 +763,7 @@ def make_job(workspace, resume=False, job_directory=None):
             logger=False,
             num_sanity_val_steps=0,
         )
-        if prefs["device"] == "fast_cpu":
+        if prefs["device"] in NATIVE_TRAINING_DEVICES:
             from .fast_cpu_model import available
             from .fast_cpu_prepare import build_template
             if not available():
@@ -1090,7 +1091,7 @@ def export_saved_best(job, target):
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-    if spec["preferences"].get("device") == "fast_cpu":
+    if spec["preferences"].get("device") in NATIVE_TRAINING_DEVICES:
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
         if not source.exists():
