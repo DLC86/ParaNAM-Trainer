@@ -500,7 +500,11 @@ def test_missing_vulkan_falls_back_to_the_cpu(monkeypatch, capsys):
     audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
     monkeypatch.setattr(vulkan_model, "available", lambda: False)
     assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
-    assert audio.gpu is None and "not installed" in capsys.readouterr().out
+    message = capsys.readouterr().out
+    assert audio.gpu is None
+    assert "training on the CPU" in message
+    expected = "not available on macOS" if native.sys.platform == "darwin" else "not installed"
+    assert expected in message
 
     def no_device(*args):
         raise RuntimeError("no Vulkan device")

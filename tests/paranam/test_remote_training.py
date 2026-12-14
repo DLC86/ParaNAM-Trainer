@@ -431,8 +431,8 @@ def test_kaggle_existing_private_notebook_recovery_checks_job_dataset(tmp_path, 
     assert remote._owned_kernel_metadata(tmp_path, reference, "user/other-data") is None
 
 
-@pytest.mark.parametrize("missing", [None, "wavio"])
-def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
+@pytest.mark.parametrize("missing, engine", [(None, None), ("wavio", None), (None, "vulkan")])
+def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing, engine):
     import subprocess
     from types import SimpleNamespace
 
@@ -441,6 +441,10 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
     calls = []
     checked = []
     source = tmp_path / "source"
+    preferences = {"device": "kaggle"}
+    if engine is not None:
+        preferences["cloud_training_engine"] = engine
+    remote._write(tmp_path / "spec.json", {"preferences": preferences})
 
     def find_spec(name):
         checked.append(name)
@@ -456,7 +460,11 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
     namespace["subprocess"] = SimpleNamespace(
         run=run, CalledProcessError=subprocess.CalledProcessError
     )
-    if missing is None:
+    if engine == "vulkan":
+        namespace["run_paranam"](tmp_path / "bundle", tmp_path)
+        assert len(calls) == 1
+        assert calls[0][1:3] == ["-m", "paranam.cloud_vulkan"]
+    elif missing is None:
         namespace["run_paranam"](tmp_path / "bundle", tmp_path)
         assert len(calls) == 2
         assert calls[0][1] == "-c"
@@ -481,6 +489,7 @@ def test_cuda_probe_failure_prevents_cloud_training(tmp_path):
     namespace = {}
     exec(compile(remote.BOOTSTRAP, "<cloud-bootstrap>", "exec"), namespace)
     namespace["stage_paranam"] = lambda bundle, work: tmp_path
+    remote._write(tmp_path / "spec.json", {"preferences": {"device": "colab_auto"}})
     namespace["importlib"] = SimpleNamespace(util=SimpleNamespace(find_spec=lambda name: object()))
     calls = []
 
