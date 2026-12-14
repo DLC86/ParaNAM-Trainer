@@ -103,6 +103,28 @@ costa 1,66 ms ed è sul percorso critico: è il punto 5. Senza loss restano ~0,8
 (11,3 ms): i buchi rimasti sono pochi. Nota: ogni motore (Lite, Full, due MRSTFT) apre il suo VkDevice; le code
 lavorano in parallelo sulla GPU, per questo la somma dei loro tempi GPU (~17 ms) supera il passo.
 
+## Punto 5: MRSTFT con metà delle FFT (fatto)
+
+- `mr_fwd`: target e predizione in una sola FFT complessa (target parte reale, predizione immaginaria), separati con
+  la simmetria hermitiana. 1,11 → 0,60 ms.
+- `mr_bwd`: due frame per ogni FFT inversa (IFFT(A + iB) = a + ib), metà dei workgroup. 0,57 → 0,34 ms.
+
+MRSTFT 1,86 → 1,19 ms per passo; passo vero (`step_real.py`) 13,94 → 13,41 ms. Precisione: scarto relativo L2 dal
+riferimento NumPy 6,99e-4 contro 6,88e-4 di prima (lo scarto float32 che c'era già fra NumPy, CPU nativa e GPU); i
+test passano. Non è più identico bit per bit al motore precedente.
+
+Addestramento vero, DC30 ricetta B + wd 4e-5, epoche 1-2 (stessi semi), motore col punto 2:
+
+| | epoca (s) | it/s | val Full ep 1 / 2 | val Lite ep 1 / 2 |
+|---|---|---|---|---|
+| MRSTFT vecchia | 84,2 / 85,0 | 60,6 | 0,0885 / 0,0717 | 0,0718 / 0,0666 |
+| MRSTFT nuova | 79,1 / 78,1 | 63,3 | 0,0483 / 0,0603 | 0,0734 / 0,0623 |
+| controllo: vecchia con S=8 | | | 0,0780 / 0,0585 | 0,0930 / 0,0558 |
+
+Nelle prime epoche l'addestramento amplifica anche le differenze nell'ultimo bit: il controllo (solo un altro ordine
+delle somme di `layer_wgrad`) si allontana dal vecchio quanto la MRSTFT nuova. Quindi equivalente. Passo Vulkan
+dell'epoca 69,2 → 64,9 s (−6%).
+
 ## Lista (ordinata per guadagno atteso, da rivedere dopo ogni misura)
 
 | # | cosa | parte | guadagno stimato | bit identici |
@@ -111,7 +133,7 @@ lavorano in parallelo sulla GPU, per questo la somma dei loro tempi GPU (~17 ms)
 | 2 | ~~`layer_wgrad` diviso per tap~~ fatto (vedi sopra) | wgrad | 3,8% | sì |
 | 3 | ~~Fondere `layer_dpre` nella coda di `layer_dx`~~ provato: peggiora il Full (vedi sopra) | dpre | −6% sul Full | sì |
 | 4 | ~~Gradiente della loss sulla GPU~~ misurato: la loss sulla CPU costa 0,15 ms (~1%) | | ~1% | |
-| 5 | MRSTFT più veloce: FFT reale impacchettata o radix-4 (sul percorso critico: 1,66 ms di 13,94) | MRSTFT | fino al 12% | no |
+| 5 | ~~MRSTFT più veloce~~ fatto: metà delle FFT (vedi sopra) | MRSTFT | 6% dell'epoca | no |
 | 6 | Somma delle 16 finestre sulla GPU (oggi np.sum sulla CPU, 777 KB scaricati a passo) | fine passo | 2-4% | sì, a pari ordine |
 | 7 | Forward del Full con le tecniche del backward | `layer_fwd`, 2,0 ms | 3-5% | sì |
 | 8 | Train evaluation: somma degli errori sulla GPU o ogni N epoche | 6-7% dell'epoca | 3-6% dell'epoca | sì / cambia cosa si misura |

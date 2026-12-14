@@ -485,7 +485,7 @@ struct Mrstft : Base {
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
         for (int i = 0; i < 3; i++) {
@@ -515,7 +515,7 @@ struct Mrstft : Base {
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B)};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
         for (int i = 0; i < 3; i++) {
