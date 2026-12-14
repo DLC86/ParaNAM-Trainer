@@ -395,7 +395,7 @@ def rebase_incoming_state(job, spec):
     marker = Path(job) / "transfer-paths.json"
     if marker.is_file():
         _rebase_files(Path(job), read_json(marker), _paths(Path(job), spec),
-                      native=uses_native_training(spec["preferences"]))
+                      native=uses_native_training(spec.get("preferences", {})))
         marker.unlink()
 
 
@@ -417,7 +417,7 @@ def restore_colab_checkpoint(job, spec):
                     shutil.copyfileobj(reader, writer, length=1024**2)
         old_root = f"/content/paranam-{identifier}/work"
         old = read_json(root / "transfer-paths.json", {"job": old_root, "models": old_root + "/models"})
-        _rebase_files(root, old, target_paths, native=uses_native_training(spec["preferences"]))
+        _rebase_files(root, old, target_paths, native=uses_native_training(spec.get("preferences", {})))
         # Keep the validated source archive intact until every file is installed.
         # Retry can repeat the import if interrupted. Never remove the old checkpoint
         # before the new complete, validated archive is available.
