@@ -627,3 +627,14 @@ def test_vulkan_training_device_persists_and_uses_native_options(window, workspa
 
     window._attach(Workspace(workspace.directory))
     assert engine.currentData() == "vulkan"
+
+
+def test_cloud_training_engine_is_visible_only_for_notebooks(window, workspace):
+    window._attach(workspace)
+    for device in ("cpu", "kaggle", "colab_auto", "colab"):
+        window.accelerator.setCurrentIndex(window.accelerator.findData(device))
+        assert window.cloud_engine_form.isRowVisible(window.cloud_training_engine) == (device != "cpu")
+    vulkan = window.cloud_training_engine.findData("vulkan")
+    window.cloud_training_engine.model().item(vulkan).setEnabled(True)
+    window.cloud_training_engine.setCurrentIndex(vulkan)
+    assert Workspace(workspace.directory).preferences["cloud_training_engine"] == "vulkan"

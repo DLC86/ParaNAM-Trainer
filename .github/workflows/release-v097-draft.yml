@@ -78,8 +78,10 @@ jobs:
               output.write('matrix=' + json.dumps(targets) + '\n')
               output.write('reuse_previous=' + str(reuse).lower() + '\n')
           PY
+  cloud-runtime:
+    uses: ./.github/workflows/build-cloud-vulkan.yml
   build:
-    needs: targets
+    needs: [targets, cloud-runtime]
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -102,6 +104,10 @@ jobs:
       PARANAM_QT_VERSION: ${{ matrix.id == 'macos-intel' && '6.8.3' || '6.12.1' }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloud-vulkan-linux
+          path: build/cloud-vulkan
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

@@ -15,6 +15,10 @@ data = [(str(root / "LICENSE"), "licenses"),
 cloud_source = root / "build" / "paranam-source.zip"
 cloud_source.parent.mkdir(parents=True, exist_ok=True)
 runpy.run_path(str(root / "paranam" / "remote_training.py"))["source_bundle"](root, cloud_source)
+if (root / "build" / "cloud-vulkan").is_dir():
+    from paranam.cloud_vulkan import bundle_has_libraries
+    if not bundle_has_libraries(cloud_source):
+        raise RuntimeError("The frozen source bundle is missing the Linux cloud Vulkan libraries")
 data.append((str(cloud_source), "paranam"))
 if sys.platform == "win32":
     # build.py generates the multi-resolution icon before PyInstaller runs.

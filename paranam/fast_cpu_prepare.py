@@ -53,12 +53,12 @@ def build_template(model, metadata, sample_rate, seed=938):
         return template
 
 
-def prepare_switch_template(job, spec, workspace):
+def prepare_switch_template(job, spec, workspace, *, require_local_engine=True):
     """Prepare native state for a job which has not performed any optimizer step."""
     from .fast_cpu_model import available
     from nam.capture.project import atomic_write_json
     from nam.capture.export import apply_model_display_indices
-    if not available():
+    if require_local_engine and not available():
         raise ValueError("The Fast CPU native engine is unavailable on this computer")
     options = spec["preferences"]["advanced_training"]
     if spec["model"]["loss"].get("mrstft_weight") and options["ny"] <= 1024:

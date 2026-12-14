@@ -236,3 +236,45 @@ def test_worker_split_across_devices_matches_one(tmp_path, monkeypatch):
     assert [{k: r[k] for k in ("full", "lite", "train_full", "train_lite")} for r in one_history] == \
            [{k: r[k] for k in ("full", "lite", "train_full", "train_lite")} for r in split_history]
     assert one_weights == split_weights
+
+
+@pytest.mark.parametrize("provider", ["kaggle", "colab_auto"])
+def test_remote_vulkan_worker_resumes_a_native_checkpoint(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+    from paranam import remote_worker
+    from paranam.device_transfer import rebase_incoming_state, write_local_checkpoint
+
+    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=2)
+    project = job / "project"
+    project.mkdir()
+    for name in ("x.wav", "y.wav"):
+        (tmp_path / name).rename(project / name)
+    spec = read(job / "spec.json")
+    spec["preferences"].update(device=provider, cloud_training_engine="vulkan")
+    save(job / "spec.json", spec)
+    (job / "instance-id.txt").write_text("vulkan-cloud-test", encoding="utf-8")
+    save(job / "command.json", {"action": "switch_device"})
+    remote_worker.main(job)
+    assert read(job / "progress.json")["status"] == "paused"
+    native = (job / "resume-0.ckpt").read_bytes()
+    spec = read(job / "spec.json")
+    portable = job / "portable.zip"
+    write_local_checkpoint(job, spec, portable)
+
+    # Re-download the same checkpoint to a replacement notebook's work folder.
+    import zipfile
+    with zipfile.ZipFile(portable) as archive:
+        archive.extractall(job)
+    rebase_incoming_state(job, spec)
+    assert (job / "resume-0.ckpt").read_bytes() == native
+    save(job / "command.json", {})
+    remote_worker.main(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    assert progress["completed_epoch"] == 2
+    assert progress["device"] == "vulkan"
+    assert (job / "paranam-result.zip").is_file()

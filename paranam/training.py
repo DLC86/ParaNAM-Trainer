@@ -24,7 +24,7 @@ from nam.models.losses import (
     waveform_loss_settings,
 )
 from .recipes import effective_lr_decay
-from .fast_cpu_options import NATIVE_TRAINING_DEVICES
+from .fast_cpu_options import uses_cloud_vulkan, uses_native_training
 from .workspace import Workspace, read_json
 
 TERMINAL = {"completed", "paused", "stopped", "failed", "needs_captures"}
@@ -763,10 +763,14 @@ def make_job(workspace, resume=False, job_directory=None):
             logger=False,
             num_sanity_val_steps=0,
         )
-        if prefs["device"] in NATIVE_TRAINING_DEVICES:
+        if uses_native_training(prefs):
             from .fast_cpu_model import available
             from .fast_cpu_prepare import build_template
-            if not available():
+            if uses_cloud_vulkan(prefs):
+                from .cloud_vulkan import available as cloud_available
+                if not cloud_available():
+                    raise ValueError("This installation does not include the Linux Vulkan training libraries.")
+            elif not available():
                 raise ValueError("The Fast CPU native engine is unavailable on this computer")
             metadata = dict(workspace.project.user_metadata)
             for key in ("input_level_dbu", "output_level_dbu"):
@@ -1091,7 +1095,7 @@ def export_saved_best(job, target):
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-    if spec["preferences"].get("device") in NATIVE_TRAINING_DEVICES:
+    if uses_native_training(spec["preferences"]):
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
         if not source.exists():

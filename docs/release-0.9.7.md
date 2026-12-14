@@ -18,3 +18,4 @@
 - Added **Vulkan GPU** to the Training device selector on Windows and Linux. The A2 forward and backward passes and the MRSTFT loss run on a Vulkan 1.2 GPU (tested on AMD and NVIDIA); the conditioner, losses, Adam, checkpoints and export stay on the CPU, so the trained model is the same Fast CPU model.
 - HyperA2 training runs about 3x faster on an NVIDIA T4 and about 7x faster on an AMD RX 7600 than the Fast CPU library, and 2.5-6x faster than PyTorch on the same GPU.
 - Off by default. If the GPU or driver is not suitable, the training log says why and training continues on the CPU.
+- Kaggle and Colab also offer **Vulkan GPU** in the Training engine selector. The notebook verifies hardware Vulkan before training, and Kaggle T4 ×2 can split the batch between both GPUs. The default cloud engine remains PyTorch (CUDA).

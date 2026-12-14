@@ -78,7 +78,7 @@ from nam.capture.project import (
     PROJECT_FILENAME, AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
 )
 from nam.capture.session import CaptureSession, timebase_problem
-from .fast_cpu_options import NATIVE_TRAINING_DEVICES
+from .fast_cpu_options import CLOUD_TRAINING_DEVICES, NATIVE_TRAINING_DEVICES
 from .workspace import Workspace, control_from_dict, read_json
 from .value_format import format_knob_value
 from .plan_rules_ui import PlanRuleDialog, describe_rule
@@ -1449,6 +1449,16 @@ class WizardWindow(
         self.accelerator.addItem("Colab (Manual) — run in a notebook", "colab")
         form.addRow("Epochs per model / round", self.epochs)
         form.addRow("Training device", self.accelerator)
+        from .cloud_vulkan import available as cloud_vulkan_available
+        self.cloud_training_engine = QComboBox()
+        self.cloud_training_engine.addItem("PyTorch (CUDA)", "pytorch")
+        self.cloud_training_engine.addItem("Vulkan GPU", "vulkan")
+        self.cloud_training_engine.model().item(1).setEnabled(cloud_vulkan_available())
+        self.cloud_training_engine.setToolTip("Vulkan uses the native training engine on the remote NVIDIA GPU.")
+        self.cloud_engine_form = form
+        form.addRow("Training engine", self.cloud_training_engine)
+        form.setRowVisible(self.cloud_training_engine, False)
+        self.cloud_training_engine.currentIndexChanged.connect(self.save_preferences)
         self.kaggle_account_button = button("Kaggle account…", self.configure_kaggle_account)
         form.addRow(self.kaggle_account_button)
         self.kaggle_account_button.hide()
@@ -2042,6 +2052,9 @@ class WizardWindow(
 
     def _refresh_engine_settings(self, *_):
         device = self.accelerator.currentData()
+        cloud = device in CLOUD_TRAINING_DEVICES
+        native = device in NATIVE_TRAINING_DEVICES or (cloud and self.cloud_training_engine.currentData() == "vulkan")
+        self.cloud_engine_form.setRowVisible(self.cloud_training_engine, cloud)
         self.kaggle_account_button.setVisible(device == "kaggle")
         self.colab_account_button.setVisible(device == "colab_auto")
         expanded = self.advanced_toggle.isChecked()
@@ -2049,12 +2062,12 @@ class WizardWindow(
         self.native_advanced_panel.hide()
         self.advanced_panel.layout().setRowVisible(
             self.advanced_fields["cudnn_benchmark"],
-            device in ("kaggle", "colab", "colab_auto") or (device == "auto" and self._cuda_training_available()),
+            (cloud and not native) or (device == "auto" and self._cuda_training_available()),
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], device in NATIVE_TRAINING_DEVICES)
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 
@@ -2638,6 +2651,9 @@ class WizardWindow(
             self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
+            self.cloud_training_engine.setCurrentIndex(
+                max(0, self.cloud_training_engine.findData(prefs.get("cloud_training_engine")))
+            )
             device = prefs["device"]
             vulkan_index = self.accelerator.findData("vulkan")
             if device == "fast_cpu" and vulkan_index >= 0 and workspace.training_options()["fast_cpu_vulkan"]:
@@ -4068,6 +4084,7 @@ class WizardWindow(
             capture_type=self.capture_kind.currentData(),
             mode="normal",  # Active Learning remains implemented but unavailable.
             device=self.accelerator.currentData(),
+            cloud_training_engine=self.cloud_training_engine.currentData(),
             corners=self.corners.isChecked(),
             include_default_as_additional_capture=(
                 self.include_default_as_additional_capture.isChecked()

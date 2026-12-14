@@ -782,3 +782,29 @@ def test_kaggle_download_retries_transient_part_failure(tmp_path, monkeypatch):
     interactive._download(Connection(), "prefix", str(directory), source.name, target)
     assert len(calls) == 2
     assert target.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("provider", ["kaggle", "colab", "colab_auto"])
+def test_vulkan_remote_bundle_includes_native_template_and_linux_libraries(workspace, tmp_path, monkeypatch, provider):
+    from paranam import cloud_vulkan
+
+    ready(workspace)
+    libraries = []
+    for name in cloud_vulkan.LIBRARIES:
+        library = tmp_path / name
+        library.write_bytes(b"test artifact")
+        libraries.append(library)
+    monkeypatch.setattr(cloud_vulkan, "library_files", lambda _: libraries)
+    workspace.preferences.update(device=provider, cloud_training_engine="vulkan")
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    bundle = remote.prepare(job, flat_source=provider == "kaggle")
+    with zipfile.ZipFile(bundle) as archive:
+        assert json.loads(archive.read("spec.json"))["preferences"]["cloud_training_engine"] == "vulkan"
+        assert json.loads(archive.read("fast-cpu-template.json"))["native_recipe_version"] == 2
+        if provider == "kaggle":
+            assert all(f"source/paranam/{name}" in archive.namelist() for name in cloud_vulkan.LIBRARIES)
+        else:
+            import io
+            with zipfile.ZipFile(io.BytesIO(archive.read("source.zip"))) as source:
+                assert all(f"paranam/{name}" in source.namelist() for name in cloud_vulkan.LIBRARIES)

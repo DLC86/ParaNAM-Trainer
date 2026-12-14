@@ -29,7 +29,7 @@ def preferred_device(entry, spec):
 
 def device_label(device, progress):
     if device in REMOTE_DEVICES:
-        return REMOTE_DEVICES[device]
+        return REMOTE_DEVICES[device] + (" · Vulkan GPU" if progress.get("device") == "vulkan" else "")
     if device == "vulkan" or str(progress.get("device_name") or "").startswith("Vulkan GPU"):
         return "Vulkan GPU" if progress.get("device") != "cpu" else "Fast CPU"
     if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
@@ -54,6 +54,11 @@ def source_bundle(root, destination):
                     or (package == "nam" and path.suffix in (".wav", ".txt"))
                 ):
                     archive.write(path, relative.as_posix())
+        from paranam.cloud_vulkan import library_files
+        for library in library_files(root):
+            archive.write(library, f"paranam/{library.name}")
+        for license in sorted((root / "build" / "cloud-vulkan").glob("LICENSE-*.txt")):
+            archive.write(license, f"licenses/{license.name}")
         for name in ("pyproject.toml", "README.md", "LICENSE"):
             archive.write(root / name, name)
 
@@ -174,6 +179,12 @@ def prepare(job, *, flat_source=False):
         source = bundled if bundled.is_file() else folder / "paranam-source.zip"
         if source != bundled:
             source_bundle(Path(__file__).resolve().parents[1], source)
+        from .fast_cpu_options import uses_cloud_vulkan
+        native = uses_cloud_vulkan(spec["preferences"])
+        if native:
+            from .cloud_vulkan import bundle_has_libraries
+            if not bundle_has_libraries(source):
+                raise ValueError("This installation does not include the Linux Vulkan training libraries.")
         entries = [spec["data"].get("common", {})]
         for split in ("train", "validation", "train_evaluation"):
             entries.extend(spec["data"].get(split, []))
@@ -198,6 +209,8 @@ def prepare(job, *, flat_source=False):
         with zipfile.ZipFile(folder / INPUT, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("spec.json", json.dumps(spec))
             archive.writestr("instance-id.txt", instance["id"])
+            if native:
+                archive.write(job / "fast-cpu-template.json", "fast-cpu-template.json")
             archive.writestr("project/paranam.json", json.dumps(preferences))
             archive.write(project / "capture_project.json", "project/capture_project.json")
             for path in sorted(paths):
@@ -363,8 +376,13 @@ def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=No
                 + ". Check the notebook Internet setting and PyPI connectivity, then retry."
             ) from error
     environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
-    check_cuda_runtime(environment, source)
-    subprocess.run([sys.executable, "-m", "paranam.remote_worker", str(work.resolve())],
+    import json
+    preferences = json.loads((work / "spec.json").read_text(encoding="utf-8"))["preferences"]
+    vulkan = preferences.get("device") in ("kaggle", "colab", "colab_auto") and preferences.get("cloud_training_engine") == "vulkan"
+    if not vulkan:
+        check_cuda_runtime(environment, source)
+    worker = "paranam.cloud_vulkan" if vulkan else "paranam.remote_worker"
+    subprocess.run([sys.executable, "-m", worker, str(work.resolve())],
                    cwd=str(source), env=environment, check=True)
 '''
 
@@ -422,8 +440,13 @@ def import_result(job, result):
             if not isinstance(name, str) or name != f"models/{index}{extension}":
                 raise ValueError("Unexpected filename in remote result")
             model = json_member(name, 100_000_000)
-            permitted = "SlimmableContainer" if captures is not None else "ParametricSlimmableContainer"
-            if model.get("architecture") != permitted or not isinstance(model.get("config"), dict):
+            from .a2_flavors import flavor_for
+            packed = flavor_for(spec) == "packed"
+            if captures is not None:
+                permitted = {"SlimmableContainer"} if packed else {"WaveNet"}
+            else:
+                permitted = {"ParametricSlimmableContainer"} if packed else {"HyperA2", "FiLMA2"}
+            if model.get("architecture") not in permitted or not isinstance(model.get("config"), dict):
                 raise ValueError("Unexpected model architecture in remote result")
             metadata = model.setdefault("metadata", {})
             # New remote workers use the same PyTorch final exporter, including
@@ -432,7 +455,7 @@ def import_result(job, result):
             from .export_metadata import training_provenance
             provenance = training_provenance(spec)
             targets = [model]
-            if captures is not None:
+            if captures is not None and packed:
                 targets += [child["model"] for child in model["config"].get("submodels", [])
                             if isinstance(child.get("model"), dict)]
             for item in targets:

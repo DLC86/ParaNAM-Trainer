@@ -7,7 +7,7 @@ import tempfile
 import zipfile
 
 from nam.capture.project import atomic_write_json
-from .fast_cpu_options import NATIVE_TRAINING_DEVICES
+from .fast_cpu_options import NATIVE_TRAINING_DEVICES, uses_cloud_vulkan, uses_native_training
 from .workspace import Workspace, read_json
 from . import training
 
@@ -25,6 +25,12 @@ def _has_training_state(job, spec):
         or any(job.glob("member-*/*.ckpt"))
         or spec.get("restore_colab_checkpoint")
     )
+
+
+def _destination_preferences(preferences, device):
+    engine = "vulkan" if device in CLOUD and (
+        preferences.get("device") == "vulkan" or uses_cloud_vulkan(preferences)) else "pytorch"
+    return {**preferences, "device": device, "cloud_training_engine": engine}
 
 
 def switch_options(entry):
@@ -75,10 +81,15 @@ def switch_options(entry):
             return []
     # Native migration supports the packed training architecture. Keep
     # single-width jobs on their original backend after training has begun.
-    if (trained or active) and spec["preferences"].get("advanced_training", {}).get("a2_flavor", "packed") != "packed":
-        if old in NATIVE_TRAINING_DEVICES:
-            return [d for d in options if d in NATIVE_TRAINING_DEVICES and d != old]
-        options = [d for d in options if d not in NATIVE_TRAINING_DEVICES]
+    prefs = spec["preferences"]
+    if (trained or active) and prefs.get("advanced_training", {}).get("a2_flavor", "packed") != "packed":
+        native = uses_native_training(prefs)
+        options = [d for d in options
+                   if uses_native_training(_destination_preferences(prefs, d)) == native]
+    if any(uses_cloud_vulkan(_destination_preferences(prefs, d)) for d in options):
+        from .cloud_vulkan import available
+        if not available():
+            options = [d for d in options if not uses_cloud_vulkan(_destination_preferences(prefs, d))]
     if spec["preferences"].get("mode") == "active_learning":
         options = [d for d in options if d not in (*NATIVE_TRAINING_DEVICES, "colab_auto", "kaggle")]
     return [d for d in options if d != old]
@@ -181,7 +192,16 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
                 import uuid
                 spec["kaggle_transfer_generation"] = uuid.uuid4().hex[:8]
                 (remote / "paranam-checkpoint.zip").unlink(missing_ok=True)
+        destination = _destination_preferences(spec["preferences"], device)
+        was_native = uses_native_training(spec["preferences"])
+        native = uses_native_training(destination)
+        if spec.get("restore_colab_checkpoint") and (native != was_native or (native and device not in CLOUD)):
+            restore_colab_checkpoint(job, spec)
+            progress = training.job_progress(job, worker_lock_held=True)
+            if device in CLOUD:
+                spec["transfer_local_state"] = True
         workspace.preferences["device"] = device
+        workspace.preferences["cloud_training_engine"] = destination["cloud_training_engine"]
         if colab_accelerator is not None:
             workspace.preferences["colab_accelerator"] = colab_accelerator
             spec["preferences"]["colab_accelerator"] = colab_accelerator
@@ -194,26 +214,28 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             atomic_write_json(job / "instance.json", instance)
             workspace.preferences["kaggle_username"] = kaggle_username
             spec["preferences"]["kaggle_username"] = kaggle_username
-        if device in NATIVE_TRAINING_DEVICES and old not in NATIVE_TRAINING_DEVICES:
+        if native and not was_native:
             from .fast_cpu_prepare import prepare_switch_template
             from .native_transfer import convert_job
-            prepare_switch_template(job, spec, workspace)
-            if spec.get("restore_colab_checkpoint"):
-                restore_colab_checkpoint(job, spec)
-                progress = training.job_progress(job, worker_lock_held=True)
+            if device in CLOUD:
+                prepare_switch_template(job, spec, workspace, require_local_engine=False)
+            else:
+                prepare_switch_template(job, spec, workspace)
             convert_job(job, spec, native=True)
-        elif old in NATIVE_TRAINING_DEVICES and device not in NATIVE_TRAINING_DEVICES:
+        elif was_native and not native:
             from .native_transfer import convert_job
             convert_job(job, spec, native=False)
         if device == "fast_cpu":
             spec["preferences"].get("advanced_training", {}).pop("fast_cpu_vulkan", None)
         workspace.save()
         spec["preferences"]["device"] = device
+        spec["preferences"]["cloud_training_engine"] = destination["cloud_training_engine"]
+        spec["fingerprint"] = workspace.fingerprint()
         spec["learning"]["trainer"]["accelerator"] = "gpu" if device in ("colab_auto", "kaggle") else device
         # Fast CPU ignores cuDNN; preserve the saved user option when leaving it.
         options = spec["preferences"].get("advanced_training", {})
         spec["learning"]["trainer"]["benchmark"] = (
-            device not in NATIVE_TRAINING_DEVICES and options.get("cudnn_benchmark", True)
+            not native and options.get("cudnn_benchmark", True)
             and not options.get("deterministic_training", False))
         atomic_write_json(job / "spec.json", spec)
         atomic_write_json(job / "command.json", {})
@@ -291,7 +313,7 @@ def _rebase(value, old, new):
     return value
 
 
-def _rebase_files(root, old, new):
+def _rebase_files(root, old, new, *, native=False):
     from .safe_checkpoint import load_checkpoint, save_checkpoint
     paths = list(root.glob("resume-*.json")) + list(root.glob("resume-*.ckpt"))
     paths += [p for folder in root.glob("member-*") for p in folder.rglob("*")
@@ -301,6 +323,19 @@ def _rebase_files(root, old, new):
         if not path.is_file():
             continue
         if path.suffix == ".ckpt":
+            if native and path.parent == root and path.name.startswith("resume-"):
+                # Native checkpoints are NumPy archives with no embedded file paths.
+                # Leave the optimizer arrays byte-for-byte unchanged on transfer.
+                with zipfile.ZipFile(path) as archive:
+                    names = archive.namelist()
+                    required = {"epoch.npy", "step.npy", "w0.npy", "m0.npy", "v0.npy"}
+                    import re
+                    if (not required.issubset(names) or len(set(names)) != len(names)
+                            or any(not re.fullmatch(
+                                r"(?:[wmv]\d+|epoch|step|best|lite_best|history|normalization|"
+                                r"frontier|schedule_step|inactive_adam_steps)\.npy", name) for name in names)):
+                        raise ValueError(f"Unexpected native checkpoint format: {path.name}")
+                continue
             # Only tensor/primitive checkpoint payloads may cross the cloud boundary.
             # Never fall back to unrestricted pickle deserialization here.
             try:
@@ -359,7 +394,8 @@ def write_local_checkpoint(job, spec, target):
 def rebase_incoming_state(job, spec):
     marker = Path(job) / "transfer-paths.json"
     if marker.is_file():
-        _rebase_files(Path(job), read_json(marker), _paths(Path(job), spec))
+        _rebase_files(Path(job), read_json(marker), _paths(Path(job), spec),
+                      native=uses_native_training(spec["preferences"]))
         marker.unlink()
 
 
@@ -381,7 +417,7 @@ def restore_colab_checkpoint(job, spec):
                     shutil.copyfileobj(reader, writer, length=1024**2)
         old_root = f"/content/paranam-{identifier}/work"
         old = read_json(root / "transfer-paths.json", {"job": old_root, "models": old_root + "/models"})
-        _rebase_files(root, old, target_paths)
+        _rebase_files(root, old, target_paths, native=uses_native_training(spec["preferences"]))
         # Keep the validated source archive intact until every file is installed.
         # Retry can repeat the import if interrupted. Never remove the old checkpoint
         # before the new complete, validated archive is available.
