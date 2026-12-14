@@ -1,0 +1,62 @@
+name: ParaNAM Release Signer (Windows)
+on:
+  push:
+    branches: [tools/release-signer]
+    paths:
+      - 'packaging/release_signer_gui.py'
+      - 'packaging/test_release_signer_gui.py'
+      - 'packaging/sign_draft_release.py'
+      - 'paranam/release_auth.py'
+      - '.github/workflows/release-signer-windows.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  signer:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install only standalone signer dependencies
+        run: python -m pip install "pyinstaller>=6.13,<7" "cryptography>=44,<48" pytest
+      - name: Run isolated signer tests
+        run: python -m pytest -q -o addopts= --confcutdir=packaging packaging/test_release_signer_gui.py
+      - name: Build Windows standalone executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gh = (Get-Command gh.exe).Source
+          & $gh --version
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name "ParaNAM Release Signer" --paths paranam --add-binary "$($gh):." packaging/release_signer_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Resolve-Path "dist/ParaNAM Release Signer.exe"
+          $check = Start-Process -FilePath $exe -ArgumentList "--self-test" -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "Frozen signer self-test failed: $($check.ExitCode)" }
+          $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          "$sha  ParaNAM Release Signer.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          "Source: ${{ github.sha }}" | Set-Content -Encoding utf8 dist/BUILD.txt
+          (& $gh --version) | Add-Content -Encoding utf8 dist/BUILD.txt
+          python -m pip freeze | Add-Content -Encoding utf8 dist/BUILD.txt
+          Copy-Item docs/release-signer-gui.md dist/README.md
+          Copy-Item LICENSE dist/LICENSE-ParaNAM.txt
+          # Include the upstream GitHub CLI license for the bundled binary.
+          $version = ((& $gh --version | Select-Object -First 1) -split ' ')[2]
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Unexpected GitHub CLI version" }
+          Invoke-WebRequest "https://raw.githubusercontent.com/cli/cli/v$version/LICENSE" -OutFile dist/LICENSE-GitHub-CLI.txt
+      - name: Attest the standalone signer
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/ParaNAM Release Signer.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ParaNAM-Release-Signer-Windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
