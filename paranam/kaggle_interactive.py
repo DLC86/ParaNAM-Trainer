@@ -41,9 +41,9 @@ def _action(job):
 
 
 def _sdk():
-    from kaggle.api.kaggle_api_extended import KaggleApi
-    api = KaggleApi()
-    api.authenticate()
+    from .cloud_accounts import authenticated_kaggle_api
+
+    api = authenticated_kaggle_api()
     return api.build_kaggle_client()
 
 
@@ -399,19 +399,35 @@ def _ensure_notebook(job, state):
     if state.get("notebook_saved"):
         return True
     metadata = job / remote.REMOTE_METADATA
-    if not state.get("dataset_requested"):
+    def dataset_status():
+        try:
+            return remote._poll_status("datasets", state["reference"])
+        except RuntimeError as error:
+            if getattr(error, "status", None) == 404 or remote._missing_dataset(error):
+                return None
+            raise
+
+    if _action(job) in ("pause", "stop", "switch_device"):
+        return False
+
+    # The upload records its intent before the first API call. A rejected
+    # request can leave that flag set without a dataset on Kaggle.
+    status = dataset_status() if state.get("dataset_requested") else None
+    if status is None:
         remote._progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
         remote._upload_kaggle_package(job, state)
     deadline = time.monotonic() + 1800
     while True:
         if _action(job) in ("pause", "stop", "switch_device"):
             return False
-        status = remote._poll_status("datasets", state["reference"])
+        if status is None:
+            status = dataset_status()
         if status in ("ready", "complete", "completed"):
             break
         if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
             raise KaggleSessionError("The private Kaggle dataset did not become ready.")
         time.sleep(8)
+        status = None
     with tempfile.TemporaryDirectory(dir=job / "remote") as directory:
         folder = Path(directory)
         notebook = dict(nbformat=4, nbformat_minor=5, metadata={

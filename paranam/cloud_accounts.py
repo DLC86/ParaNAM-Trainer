@@ -111,6 +111,29 @@ def diagnostic(error):
     return type(error).__name__ + suffix + (f" [{location}]" if location else "")
 
 
+def _kaggle_oauth_token_expired(credentials):
+    from datetime import datetime, timedelta, timezone
+
+    expires = credentials._access_token_expiration
+    return expires is None or expires <= datetime.now(timezone.utc) + timedelta(minutes=30)
+
+
+def authenticated_kaggle_api():
+    """Authenticate with the official client and refresh OAuth before it expires."""
+    from importlib.metadata import version
+
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk import KaggleCredentials
+
+    # SDK issue #74: these releases refresh 30 minutes after expiry.
+    # Limit the workaround to verified affected versions of the bundled SDK.
+    if version("kagglesdk") in {"0.1.38", "0.1.39"}:
+        KaggleCredentials.access_token_has_expired = _kaggle_oauth_token_expired
+    api = KaggleApi()
+    api.authenticate()
+    return api
+
+
 def _kaggle_command(api, args):
     """Use the pinned SDK directly, avoiding the CLI parser and its exit()
     handling in frozen no-console applications."""
@@ -190,10 +213,7 @@ def kaggle_cli_worker(path, args):
                 from importlib.metadata import version
                 value = "Kaggle CLI " + version("kaggle")
             else:
-                from kaggle.api.kaggle_api_extended import KaggleApi
-                api = KaggleApi()
-                api.authenticate()
-                value = _kaggle_command(api, args)
+                value = _kaggle_command(authenticated_kaggle_api(), args)
         # Some SDK methods print CSV output rather than returning it.
         data = {"ok": True, "output": str(value or output.getvalue())}
         code = 0
@@ -201,6 +221,8 @@ def kaggle_cli_worker(path, args):
         command = " ".join(args[:2]) if args and args[0] in ("datasets", "kernels") else "startup"
         status = http_status(error)
         data = {"ok": False, "error": f"Kaggle {command}: {diagnostic(error)}", "http_status": status}
+        if status == 401:
+            data["error"] += ". Open Kaggle sign-in in ParaNAM Trainer, sign in again, then retry."
         if status == 409 and command == "kernels push":
             data["error"] += ". " + kaggle_conflict_reason(error)
         code = 1
@@ -216,8 +238,7 @@ def kaggle_login_worker(path):
             from kaggle.api.kaggle_api_extended import KaggleApi
             api = KaggleApi()
             api.auth_login_cli(force=True)
-            api = KaggleApi()
-            api.authenticate()
+            api = authenticated_kaggle_api()
             username = api.get_config_value("username")
         if not username:
             raise ValueError("No account returned")
