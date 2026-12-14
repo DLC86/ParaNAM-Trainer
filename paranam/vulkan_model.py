@@ -57,6 +57,15 @@ def _library():
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
         lib.vk_mrstft_gpu_ms.argtypes = [handle]
         lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_create_on"):  # several devices (libraries built since the batch split)
+            lib.vk_a2_create_on.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+            lib.vk_a2_create_on.restype = handle
+            lib.vk_mrstft_create_on.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            lib.vk_mrstft_create_on.restype = handle
+            lib.vk_mrstft_partial_sizes.argtypes = [handle, np.ctypeslib.ndpointer(np.uintp)]
+            lib.vk_mrstft_partial_sizes.restype = None
+            lib.vk_mrstft_partials.argtypes = [handle, array, array, array]
+            lib.vk_mrstft_finish.argtypes = [handle, array, array]
         _lib = lib
     return _lib
 
@@ -64,10 +73,11 @@ def _library():
 class VulkanA2:
     """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
 
-    def __init__(self, channels, frames, batch, scale):
+    def __init__(self, channels, frames, batch, scale, device=None):
         self.lib = lib = _library()
         self.frames, self.batch = frames, batch
-        self.handle = lib.vk_a2_create(channels, frames, batch, scale)
+        self.handle = (lib.vk_a2_create(channels, frames, batch, scale) if device is None
+                       else _require_devices(lib).vk_a2_create_on(device, channels, frames, batch, scale))
         if not self.handle:
             raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
         self.count = lib.vk_a2_count(self.handle)
@@ -105,10 +115,14 @@ class VulkanSpectral:
     Fewer windows than the batch are not allowed: the spectral convergence norms span the whole batch.
     """
 
-    def __init__(self, samples, batch):
+    def __init__(self, samples, batch, total=None, device=None):
+        """total: windows of the whole batch when this is a share of it on one of several devices
+        (partials and finish); None for a whole batch on one device (gradient)."""
         self.lib = lib = _library()
-        self.samples, self.batch = samples, batch
-        self.handle = lib.vk_mrstft_create(samples, batch)
+        self.samples, self.batch, self.total = samples, batch, total or batch
+        self.handle = (lib.vk_mrstft_create(samples, batch) if total is None and device is None else
+                       _require_devices(lib).vk_mrstft_create_on(-1 if device is None else device, samples, batch,
+                                                                 self.total))
         if not self.handle:
             raise RuntimeError(f"Vulkan MRSTFT unavailable: {lib.vk_a2_error().decode(errors='replace')}")
 
@@ -129,6 +143,74 @@ class VulkanSpectral:
     def gpu_ms(self):
         return self.lib.vk_mrstft_gpu_ms(self.handle)
 
+    def partial_sizes(self):
+        """Floats per window of the partial sums of each resolution."""
+        out = np.zeros(3, np.uintp)
+        self.lib.vk_mrstft_partial_sizes(self.handle, out)
+        return [int(v) for v in out]
+
+    def partials(self, pred, target):
+        """A share's first step: per-frame partial sums of its windows, (resolution) -> (batch, size) arrays."""
+        pred = np.ascontiguousarray(pred, np.float32)
+        target = np.ascontiguousarray(target, np.float32)
+        if pred.shape != (self.batch, self.samples) or target.shape != pred.shape:
+            raise ValueError("Vulkan MRSTFT share shape mismatch")
+        sizes = self.partial_sizes()
+        out = np.empty(self.batch * sum(sizes), np.float32)
+        if self.lib.vk_mrstft_partials(self.handle, pred, target, out):
+            raise RuntimeError(f"Vulkan MRSTFT failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        bounds = np.cumsum([0] + [self.batch * n for n in sizes])
+        return [out[a:b].reshape(self.batch, n) for a, b, n in zip(bounds, bounds[1:], sizes)]
+
+    def finish(self, partials):
+        """Second step: partials of the whole batch, per resolution in window order -> this share's gradient."""
+        flat = np.ascontiguousarray(np.concatenate([np.asarray(p, np.float32).ravel() for p in partials]))
+        if flat.size != self.total * sum(self.partial_sizes()):
+            raise ValueError("Vulkan MRSTFT partials of the whole batch expected")
+        grad = np.empty((self.batch, self.samples), np.float32)
+        if self.lib.vk_mrstft_finish(self.handle, flat, grad):
+            raise RuntimeError(f"Vulkan MRSTFT failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return grad
+
+
+def _require_devices(lib):
+    if not hasattr(lib, "vk_a2_create_on"):
+        raise RuntimeError("this Vulkan A2 library cannot choose devices; rebuild it (packaging/build_vulkan_a2.py)")
+    return lib
+
+
+def shares(batch, devices):
+    """Windows of a batch per device, in order: as even as possible, the first devices taking one more."""
+    return [batch // devices + (i < batch % devices) for i in range(devices)]
+
+
+class SplitSpectral:
+    """The batch MRSTFT gradient with the windows split across devices, as VulkanSpectral.gradient on one device.
+
+    Each device computes the partial sums of its windows; they are joined in window order, so every device reduces
+    the same whole-batch partials to the same norms as one device would, then backpropagates its own windows.
+    """
+
+    def __init__(self, samples, batch, devices, pool):
+        self.samples, self.batch, self.pool = samples, batch, pool
+        sizes = shares(batch, len(devices))
+        self.bounds = np.cumsum([0, *sizes])
+        self.parts = [VulkanSpectral(samples, n, batch, d) for n, d in zip(sizes, devices)]
+
+    def gradient(self, pred, target):
+        pred = np.ascontiguousarray(pred, np.float32)
+        target = np.ascontiguousarray(target, np.float32)
+        if pred.shape != (self.batch, self.samples) or target.shape != pred.shape:
+            raise ValueError("Vulkan MRSTFT batch shape mismatch")
+        cuts = list(zip(self.bounds, self.bounds[1:]))
+        partials = list(self.pool.map(lambda i: self.parts[i].partials(pred[slice(*cuts[i])], target[slice(*cuts[i])]),
+                                      range(len(self.parts))))
+        whole = [np.concatenate([p[r] for p in partials]) for r in range(3)]
+        return np.concatenate(list(self.pool.map(lambda part: part.finish(whole), self.parts)))
+
+    def gpu_ms(self):
+        return max(p.gpu_ms() for p in self.parts)
+
 
 class VulkanPair:
     """Lite and Full engines for one batch size; both sides run concurrently on two threads.
@@ -136,19 +218,47 @@ class VulkanPair:
     Fewer windows than the batch are padded with silence and a zero error, which add nothing to the
     gradients. Windows shorter than `frames` (the end of a validation capture) are padded likewise:
     the network is causal, so the outputs of the real samples do not change.
+
+    With several `devices` (Vulkan device indices) each side's batch is split across them, a consecutive share
+    of the windows per device (shares()). Every window's output and gradient is computed as on one device and the
+    MRSTFT norms span the whole batch (SplitSpectral), so the results equal one device running the whole batch.
     """
 
-    def __init__(self, frames, batch, scales, active_sides=(0, 1)):
+    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None):
         self.frames, self.batch, self.active_sides = frames, batch, tuple(active_sides)
-        self.engines = [VulkanA2(c, frames, batch, s) if side in self.active_sides else None
-                        for side, (c, s) in enumerate(zip(CHANNELS, scales))]
-        self.device = next(e.device for e in self.engines if e is not None)
+        self.devices = list(devices) if devices is not None and len(devices) > 1 else None
+        if self.devices:
+            sizes = shares(batch, len(self.devices))
+            if min(sizes) < 1:
+                raise ValueError("More Vulkan devices than windows in the batch")
+            self.bounds = list(zip(np.cumsum([0, *sizes[:-1]]), np.cumsum(sizes)))
+            self.parts = [[VulkanA2(c, frames, n, s, d) for n, d in zip(sizes, self.devices)]
+                          if side in self.active_sides else None for side, (c, s) in enumerate(zip(CHANNELS, scales))]
+            self.engines = [p[0] if p else None for p in self.parts]  # count and device name
+            self._devices = ThreadPoolExecutor(2 * len(self.devices), thread_name_prefix="vulkan-device")
+            names = [e.device for e in next(p for p in self.parts if p)]
+            self.device = " + ".join(names) if len(set(names)) > 1 else f"{len(names)} x {names[0]}"
+        else:
+            device = devices[0] if devices else None
+            self.engines = [VulkanA2(c, frames, batch, s, device) if side in self.active_sides else None
+                            for side, (c, s) in enumerate(zip(CHANNELS, scales))]
+            self.device = next(e.device for e in self.engines if e is not None)
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
 
     def attach_spectral(self):
-        self.spectral = [VulkanSpectral(self.frames, self.batch) if side in self.active_sides else None
+        self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices) if self.devices
+                          else VulkanSpectral(self.frames, self.batch)) if side in self.active_sides else None
                          for side in range(2)]
+
+    def _run(self, side, method, *arrays):
+        """An engine call for a whole batch: one engine, or each device on its share at once, joined in order."""
+        if not self.devices:
+            return getattr(self.engines[side], method)(*arrays)
+        parts = self.parts[side]
+        return np.concatenate(list(self._devices.map(
+            lambda i: getattr(parts[i], method)(*(a[self.bounds[i][0]:self.bounds[i][1]] for a in arrays)),
+            range(len(parts)))))
 
     def _inputs(self, samples):
         if len(samples) > self.batch:
@@ -182,10 +292,10 @@ class VulkanPair:
         count = len(samples)
 
         def chain(side):
-            prediction = self.engines[side].forward(self._weights(side, weights, count), x)[:count]
+            prediction = self._run(side, "forward", self._weights(side, weights, count), x)[:count]
             e = np.zeros((self.batch, self.frames), np.float32)
             e[:count] = loss(side, prediction)
-            return self.engines[side].backward(e)[:count]
+            return self._run(side, "backward", e)[:count]
 
         sides = [s for s in (1, 0) if s in self.active_sides]  # Full first: the longer chain
         futures = [self._chains.submit(chain, s) for s in sides]
@@ -204,11 +314,10 @@ class VulkanPair:
         result = np.zeros((n, 2))
 
         def chain(side):
-            engine = self.engines[side]
             for start in range(0, n, self.batch):
                 stop = min(n, start + self.batch)
-                prediction = engine.forward(self._weights(side, {side: weights[side][start:stop]}, stop - start),
-                                            self._inputs(samples[start:stop]))
+                prediction = self._run(side, "forward", self._weights(side, {side: weights[side][start:stop]}, stop - start),
+                                       self._inputs(samples[start:stop]))
                 for i in range(stop - start):
                     target = targets[start + i]
                     diff = prediction[i, :len(target)] - target
@@ -225,12 +334,12 @@ class VulkanPair:
         """Predictions per side, each (batch, frames); None for an inactive side."""
         x = self._inputs(samples)
         count = len(samples)
-        return self._both(lambda side: self.engines[side].forward(self._weights(side, weights, count), x), pool)
+        return self._both(lambda side: self._run(side, "forward", self._weights(side, weights, count), x), pool)
 
     def backward(self, errors, pool=None):
         """errors[side]: (windows, frames). Per-window gradients per side, each (windows, count)."""
         def run(side):
             e = np.zeros((self.batch, self.frames), np.float32)
             e[:len(errors[side])] = errors[side]
-            return self.engines[side].backward(e)[:len(errors[side])]
+            return self._run(side, "backward", e)[:len(errors[side])]
         return self._both(run, pool)

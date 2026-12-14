@@ -99,6 +99,7 @@ struct Base {
     uint64_t arenaFloats = 0, stagingFloats = 0;
     VkPhysicalDeviceLimits limits{};
     int B = 1;
+    int deviceIndex = -1;  // Vulkan device to open; -1: PARANAM_VULKAN_DEVICE, else the first discrete GPU
 
     uint32_t alloc(uint64_t perWindow, Region& r) {
         r.base = uint32_t(arenaFloats); r.stride = uint32_t(perWindow);
@@ -119,8 +120,9 @@ struct Base {
         uint32_t nd = 0; vkEnumeratePhysicalDevices(inst, &nd, nullptr);
         std::vector<VkPhysicalDevice> devs(nd); vkEnumeratePhysicalDevices(inst, &nd, devs.data());
         if (!nd) throw std::runtime_error("no Vulkan device");
-        int want = std::getenv("PARANAM_VULKAN_DEVICE") ? std::atoi(std::getenv("PARANAM_VULKAN_DEVICE")) : -1;
-        if (want >= int(nd)) throw std::runtime_error("PARANAM_VULKAN_DEVICE is " + std::to_string(want) + " but there are " + std::to_string(nd) + " devices");
+        int want = deviceIndex >= 0 ? deviceIndex
+                 : std::getenv("PARANAM_VULKAN_DEVICE") ? std::atoi(std::getenv("PARANAM_VULKAN_DEVICE")) : -1;
+        if (want >= int(nd)) throw std::runtime_error("Vulkan device " + std::to_string(want) + " requested but there are " + std::to_string(nd) + " devices");
         phys = devs[want >= 0 ? want : 0];
         if (want < 0)
             for (uint32_t i = 0; i < nd; i++) {
@@ -386,10 +388,10 @@ struct Engine : Base {
         end();
     }
 
-    Engine(int channels, int frames, int batch, float headScale) : C(channels), N(frames), scale(headScale) {
+    Engine(int channels, int frames, int batch, float headScale, int device = -1) : C(channels), N(frames), scale(headScale) {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
-        B = batch;
+        B = batch; deviceIndex = device;
         openDevice("vk_a2");
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
         L0 = N + rf + 15; L[0] = L0;
@@ -420,14 +422,57 @@ struct Engine : Base {
 // Batch MRSTFT gradient (paranam/fast_cpu_loss.py: RESOLUTIONS, hann, spectral_gradient)
 constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}};
 
+// A device can also run a share of a larger batch (T windows over several devices). The spectral convergence norms
+// span the whole batch, so the gradient takes two submissions: `partials` runs this device's windows up to their
+// per-frame partial sums; the host gathers every device's sums in window order, and `finish` reduces them all with the
+// same shader and in the same order as one device running the whole batch, then backpropagates its own windows.
 struct Mrstft : Base {
-    uint32_t N;
+    uint32_t N, T;  // T: windows of the whole batch (B of them on this device)
     Region pred, tgt, grad;
-    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm; } res[3];
-    uint64_t sPred, sTgt, sGrad, sConst;
+    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all; } res[3];
+    uint64_t sPred, sTgt, sGrad, sConst, sPart = 0, sAll = 0;
     std::vector<float> constants;  // windows and twiddles, uploaded once
+    bool split() const { return T != uint32_t(B); }
+    uint64_t partialFloats() const { uint64_t n = 0; for (auto& r : res) n += uint64_t(r.count) * 2; return n; }  // per window
+
+    void recordSplit() {
+        begin(0);
+        copy(sPred, pred.base, uint64_t(B) * N, true);
+        copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        barrier(); stamp("upload");
+        for (auto& r : res) {
+            uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part};
+            dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
+        }
+        barrier(); stamp("spectra");
+        uint64_t o = sPart;
+        for (auto& r : res) { copy(r.part, o, uint64_t(B) * r.count * 2, false); o += uint64_t(B) * r.count * 2; }
+        end();
+        begin(2);
+        o = sAll;
+        for (auto& r : res) { copy(o, r.all, uint64_t(T) * r.count * 2, true); o += uint64_t(T) * r.count * 2; }
+        barrier(); stamp("partials");
+        for (auto& r : res) {
+            uint32_t pc[] = {r.all, T * r.count, r.norm};
+            dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
+        }
+        barrier(); stamp("norms");
+        for (auto& r : res) {
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T};
+            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+        }
+        barrier(); stamp("frame gradients");
+        for (int i = 0; i < 3; i++) {
+            auto& r = res[i];
+            uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
+            dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
+        }
+        copy(grad.base, sGrad, uint64_t(B) * N, false);
+        end();
+    }
 
     void record() {
+        if (split()) { recordSplit(); return; }
         begin(0);
         copy(sPred, pred.base, uint64_t(B) * N, true);
         copy(sTgt, tgt.base, uint64_t(B) * N, true);
@@ -456,9 +501,10 @@ struct Mrstft : Base {
         end();
     }
 
-    Mrstft(int samples, int batch) : N(samples) {
+    Mrstft(int samples, int batch, int total = 0, int device = -1) : N(samples), T(total > 0 ? total : batch) {
         if (samples <= 1024 || batch < 1 || batch > 4096) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
-        B = batch;
+        if (T < uint32_t(batch) || T > 4096) throw std::runtime_error("MRSTFT share larger than its whole batch");
+        B = batch; deviceIndex = device;
         openDevice("vk_mrstft");
         alloc(N, pred); alloc(N, tgt); alloc(N, grad);
         for (int i = 0; i < 3; i++) {
@@ -485,12 +531,17 @@ struct Mrstft : Base {
             r.win += constBase; r.tw += constBase;
             r.spec = allocOnce(uint64_t(B) * r.count * r.bins * 3);
             r.part = allocOnce(uint64_t(B) * r.count * 2);
+            r.all = split() ? uint32_t(allocOnce(uint64_t(T) * r.count * 2)) : r.part;
             r.frames = allocOnce(uint64_t(B) * r.count * r.fft);
             r.norm = allocOnce(2);
         }
         sPred = 0; sTgt = sPred + uint64_t(B) * N; sGrad = sTgt + uint64_t(B) * N; sConst = sGrad + uint64_t(B) * N;
         stagingFloats = sConst + constants.size();
-        openBuffers(2);
+        if (split()) {
+            sPart = stagingFloats; stagingFloats += uint64_t(B) * partialFloats();
+            sAll = stagingFloats; stagingFloats += uint64_t(T) * partialFloats();
+        }
+        openBuffers(3);
         // Upload the windows and twiddles once.
         std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
         begin(1);
@@ -507,6 +558,11 @@ PUBLIC const char* vk_a2_error() { return lastError.c_str(); }
 
 PUBLIC Engine* vk_a2_create(int channels, int frames, int batch, float scale) noexcept {
     try { lastError.clear(); return new Engine(channels, frames, batch, scale); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+// As vk_a2_create on Vulkan device `device` (index in the instance's device list; -1 as vk_a2_create)
+PUBLIC Engine* vk_a2_create_on(int device, int channels, int frames, int batch, float scale) noexcept {
+    try { lastError.clear(); return new Engine(channels, frames, batch, scale, device); }
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 PUBLIC const char* vk_a2_device_name(Engine* e) { return e->deviceName.c_str(); }
@@ -543,6 +599,14 @@ PUBLIC Mrstft* vk_mrstft_create(int samples, int batch) noexcept {
     try { lastError.clear(); return new Mrstft(samples, batch); }
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
+// A share of `batch` windows of a `total`-window batch on Vulkan device `device` (-1 as vk_mrstft_create);
+// total == batch is the whole batch, as vk_mrstft_create.
+PUBLIC Mrstft* vk_mrstft_create_on(int device, int samples, int batch, int total) noexcept {
+    try { lastError.clear(); return new Mrstft(samples, batch, total, device); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+// Partial sums per window and resolution: out[3] = floats per window of each resolution (layout of the partials below)
+PUBLIC void vk_mrstft_partial_sizes(Mrstft* m, size_t* out) { for (int i = 0; i < 3; i++) out[i] = size_t(m->res[i].count) * 2; }
 PUBLIC void vk_mrstft_destroy(Mrstft* m) { delete m; }
 
 // pred, target, grad: batch x samples. grad = gradient of the mean MRSTFT loss of the batch.
@@ -555,4 +619,30 @@ PUBLIC int vk_mrstft_gradient(Mrstft* m, const float* pred, const float* target,
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
-PUBLIC double vk_mrstft_gpu_ms(Mrstft* m) { return m->lastMs[0]; }
+PUBLIC double vk_mrstft_gpu_ms(Mrstft* m) { return m->lastMs[0] + (m->split() ? m->lastMs[2] : 0); }
+
+// Share of a split batch, step 1. pred, target: batch x samples. partials: per resolution, this device's windows in
+// order (batch x vk_mrstft_partial_sizes[r] floats), resolutions one after the other.
+PUBLIC int vk_mrstft_partials(Mrstft* m, const float* pred, const float* target, float* partials) noexcept {
+    try {
+        if (!m->split()) throw std::runtime_error("vk_mrstft_partials needs a share of a larger batch (vk_mrstft_create_on)");
+        std::memcpy(m->mapped + m->sPred, pred, size_t(m->B) * m->N * 4);
+        std::memcpy(m->mapped + m->sTgt, target, size_t(m->B) * m->N * 4);
+        m->run(0, "partials");
+        std::memcpy(partials, m->mapped + m->sPart, size_t(m->B) * m->partialFloats() * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+
+// Step 2. all: the partials of every window of the whole batch, per resolution in window order (total x sizes[r]
+// floats each), resolutions one after the other. grad: batch x samples, this device's windows of the gradient of
+// the mean MRSTFT loss of the whole batch.
+PUBLIC int vk_mrstft_finish(Mrstft* m, const float* all, float* grad) noexcept {
+    try {
+        if (!m->split()) throw std::runtime_error("vk_mrstft_finish needs a share of a larger batch (vk_mrstft_create_on)");
+        std::memcpy(m->mapped + m->sAll, all, size_t(m->T) * m->partialFloats() * 4);
+        m->run(2, "finish");
+        std::memcpy(grad, m->mapped + m->sGrad, size_t(m->B) * m->N * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}

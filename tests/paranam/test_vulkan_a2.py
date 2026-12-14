@@ -200,3 +200,61 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
         for key in ("full", "lite", "train_full", "train_lite"):
             assert b[key] == pytest.approx(a[key], rel=2e-3)
     np.testing.assert_allclose(gpu_export["weights"], cpu_export["weights"], rtol=1e-2, atol=1e-4)
+
+
+def _default_device_index():
+    """Index of the device the engines open by default, to split a batch across two engines on it."""
+    name = vulkan_model.VulkanA2(3, 64, 1, .01).device
+    for index in range(16):
+        try:
+            if vulkan_model.VulkanA2(3, 64, 1, .01, index).device == name:
+                return index
+        except RuntimeError:
+            break
+    pytest.skip("default Vulkan device not found by index")
+
+
+def test_split_batch_matches_one_device():
+    """A batch split across devices (two engines on one GPU here) gives one device's results bit for bit."""
+    batch, frames = 5, 4096  # uneven shares (3 + 2)
+    rng = np.random.default_rng(11)
+    x = rng.normal(0, .1, (batch, frames + vulkan_model.RECEPTIVE_FIELD)).astype("float32")
+    y = rng.normal(0, .1, (batch, frames)).astype("float32")
+    device = _default_device_index()
+    one = vulkan_model.VulkanPair(frames, batch, (.01, .02))
+    split = vulkan_model.VulkanPair(frames, batch, (.01, .02), devices=[device, device])
+    for pair in (one, split):
+        pair.attach_spectral()
+    assert vulkan_model.shares(batch, 2) == [3, 2]
+    weights = [rng.normal(0, .05, (batch, one.engines[side].count)).astype("float32") for side in range(2)]
+
+    def step(pair):
+        return pair.step(weights, list(x), lambda side, pred: pair.spectral[side].gradient(pred, y) + 1e-3*(pred - y))
+
+    for a, b in zip(step(one), step(split)):
+        np.testing.assert_array_equal(a, b)
+    short = [w[:4] for w in weights]  # a partial batch, padded
+    for a, b in zip(one.forward(short, list(x[:4])), split.forward(short, list(x[:4]))):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(one.errors(short, list(x[:4]), list(y[:4])), split.errors(short, list(x[:4]), list(y[:4])))
+
+
+def test_worker_split_across_devices_matches_one(tmp_path, monkeypatch):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
+    device = _default_device_index()
+    results = []
+    for name, devices in (("one", None), ("split", f"{device},{device}")):
+        if devices:
+            monkeypatch.setenv("PARANAM_VULKAN_DEVICES", devices)
+        job = _parametric_job(tmp_path / name, ny=2048, batch=3, epochs=2, vulkan=True)  # shares 2 + 1
+        run(job)
+        progress = read(job / "progress.json")
+        assert progress["status"] == "completed"
+        results.append((progress["esr_history"], read(Path(progress["export"]))["weights"]))
+    (one_history, one_weights), (split_history, split_weights) = results
+    assert [{k: r[k] for k in ("full", "lite", "train_full", "train_lite")} for r in one_history] == \
+           [{k: r[k] for k in ("full", "lite", "train_full", "train_lite")} for r in split_history]
+    assert one_weights == split_weights
