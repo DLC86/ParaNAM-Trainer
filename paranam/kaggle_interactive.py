@@ -41,9 +41,9 @@ def _action(job):
 
 
 def _sdk():
-    from kaggle.api.kaggle_api_extended import KaggleApi
-    api = KaggleApi()
-    api.authenticate()
+    from .cloud_accounts import authenticated_kaggle_api
+
+    api = authenticated_kaggle_api()
     return api.build_kaggle_client()
 
 
