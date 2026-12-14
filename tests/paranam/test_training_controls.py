@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -587,7 +588,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
     for key in FAST_CPU_DEFAULTS:
-        assert form.isRowVisible(fields[key])
+        assert form.isRowVisible(fields[key]) == (key != "fast_cpu_vulkan" or sys.platform != "darwin")
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
@@ -607,3 +608,16 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert fields["fast_cpu_threads"].value() == 12
     window.reset_advanced_options()
     assert all(workspace.training_options()[key] == value for key, value in FAST_CPU_DEFAULTS.items())
+
+
+def test_vulkan_option_is_hidden_on_macos(window, workspace, monkeypatch):
+    window._attach(workspace)
+    window.advanced_toggle.setChecked(True)
+    engine = window.accelerator
+    index = engine.findData("fast_cpu")
+    engine.model().item(index).setEnabled(True)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    engine.setCurrentIndex(index)
+    form = window.advanced_panel.layout()
+    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"])
+    assert not form.isRowVisible(window.advanced_fields["fast_cpu_vulkan"])

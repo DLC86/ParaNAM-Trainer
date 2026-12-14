@@ -2052,8 +2052,11 @@ class WizardWindow(
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan"):
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], device == "fast_cpu")
+        # No Vulkan engine on macOS (it would need MoltenVK); the option stays off there.
+        self.advanced_panel.layout().setRowVisible(
+            self.advanced_fields["fast_cpu_vulkan"], device == "fast_cpu" and sys.platform != "darwin")
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 

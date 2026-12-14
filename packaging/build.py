@@ -86,6 +86,10 @@ def main():
 
         build_playback()
         build_cpu_trainer()
+        from build_vulkan_a2 import build as build_vulkan_engine
+
+        # Optional Vulkan engine (Windows, Linux); release workflows set PARANAM_REQUIRE_VULKAN=1.
+        build_vulkan_engine(required=os.environ.get("PARANAM_REQUIRE_VULKAN") == "1")
         if sys.platform in ("win32", "linux"):
             import torch
 
@@ -156,6 +160,10 @@ def main():
             )
     if sys.platform == "darwin" and arch == "x86_64":
         run(sys.executable, "packaging/verify_monterey.py", executable.parents[2])
+    if os.environ.get("PARANAM_REQUIRE_VULKAN") == "1":
+        name = "paranam_vulkan_a2.dll" if sys.platform == "win32" else "libparanam_vulkan_a2.so"
+        if not any(bundle.rglob(name)):
+            raise RuntimeError(f"The Vulkan engine ({name}) is missing from the frozen bundle")
     # Test the frozen bundle, not the developer's Python environment.
     smoke = ROOT / "build" / "bundle-smoke.json"
     from validate_bundle import (
