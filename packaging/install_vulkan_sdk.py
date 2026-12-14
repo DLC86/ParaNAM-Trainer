@@ -45,9 +45,21 @@ def install(directory):
         download(f"https://sdk.lunarg.com/sdk/download/{VERSION}/{platform}/{name}", archive, sha256)
         if sys.platform == "win32":
             root = directory / VERSION
-            subprocess.run([str(archive), "--root", str(root), "--accept-licenses", "--default-answer",
-                            "--confirm-command", "install"], check=True)
+            # CI needs the SDK files only. Skip the runtime installer and system changes.
+            print(f"Copying Vulkan SDK {VERSION} files to {root}", flush=True)
+            try:
+                subprocess.run(
+                    [str(archive), "--root", str(root), "--accept-licenses", "--default-answer",
+                     "--confirm-command", "install", "copy_only=1"],
+                    check=True,
+                    timeout=300,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("Copying the Windows Vulkan SDK files timed out after 5 minutes") from exc
             tools = root / "Bin"
+            for sdk_file in (root / "Include" / "vulkan" / "vulkan.h", root / "Lib" / "vulkan-1.lib"):
+                if not sdk_file.is_file():
+                    raise RuntimeError(f"Vulkan SDK file missing: {sdk_file}")
         else:
             directory.mkdir(parents=True, exist_ok=True)
             with tarfile.open(archive) as tar:
