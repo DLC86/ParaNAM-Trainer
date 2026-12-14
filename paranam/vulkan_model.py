@@ -57,6 +57,9 @@ def _library():
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
         lib.vk_mrstft_gpu_ms.argtypes = [handle]
         lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_device_driver"):
+            lib.vk_a2_device_driver.argtypes = [handle]
+            lib.vk_a2_device_driver.restype = ctypes.c_char_p
         if hasattr(lib, "vk_a2_create_on"):  # several devices (libraries built since the batch split)
             lib.vk_a2_create_on.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
             lib.vk_a2_create_on.restype = handle
@@ -84,6 +87,8 @@ class VulkanA2:
         if lib.vk_a2_input_length(self.handle) != frames + RECEPTIVE_FIELD:
             raise RuntimeError("Vulkan A2 receptive field differs from the Fast CPU kernels")
         self.device = lib.vk_a2_device_name(self.handle).decode(errors="replace")
+        self.driver = (lib.vk_a2_device_driver(self.handle).decode(errors="replace")
+                       if hasattr(lib, "vk_a2_device_driver") else "")
 
     def __del__(self):
         if getattr(self, "handle", None):
@@ -243,6 +248,7 @@ class VulkanPair:
             self.engines = [VulkanA2(c, frames, batch, s, device) if side in self.active_sides else None
                             for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
+        self.driver = next(e.driver for e in self.engines if e is not None)
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
 

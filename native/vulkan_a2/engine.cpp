@@ -94,7 +94,7 @@ struct Base {
     std::vector<std::vector<std::string>> qnames;
     std::vector<double> lastMs;
     bool profile = false;
-    std::string deviceName, tag;
+    std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
     uint64_t arenaFloats = 0, stagingFloats = 0;
     VkPhysicalDeviceLimits limits{};
@@ -123,25 +123,34 @@ struct Base {
         int want = deviceIndex >= 0 ? deviceIndex
                  : std::getenv("PARANAM_VULKAN_DEVICE") ? std::atoi(std::getenv("PARANAM_VULKAN_DEVICE")) : -1;
         if (want >= int(nd)) throw std::runtime_error("Vulkan device " + std::to_string(want) + " requested but there are " + std::to_string(nd) + " devices");
-        phys = devs[want >= 0 ? want : 0];
-        if (want < 0)
+        if (want >= 0) phys = devs[want];
+        else {  // the first discrete GPU, else the first integrated or virtual one; never a software (CPU) device,
+                // which trains slower than the Fast CPU engine (ask for it by index, as the tests do on lavapipe)
+            phys = VK_NULL_HANDLE;
+            int best = 0;
             for (uint32_t i = 0; i < nd; i++) {
                 VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(devs[i], &pr);
-                if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { phys = devs[i]; break; }
+                int rank = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+                         : pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 2 : 0;
+                if (rank > best) { best = rank; phys = devs[i]; }
             }
-        VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            if (phys == VK_NULL_HANDLE) throw std::runtime_error("no Vulkan GPU (only software Vulkan devices)");
+        }
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}; sub.pNext = &drv;
         VkPhysicalDeviceProperties2 pr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2}; pr2.pNext = &sub;
         vkGetPhysicalDeviceProperties2(phys, &pr2);
         const VkPhysicalDeviceProperties& pr = pr2.properties;
         deviceName = pr.deviceName;
+        driver = std::string(drv.driverName) + (drv.driverInfo[0] ? std::string(" ") + drv.driverInfo : std::string());
         subgroupSize = sub.subgroupSize;
         limits = pr.limits;
         tsPeriod = pr.limits.timestampPeriod > 0 ? pr.limits.timestampPeriod : 1;
         if (VK_API_VERSION_MAJOR(pr.apiVersion) == 1 && VK_API_VERSION_MINOR(pr.apiVersion) < 2)
             throw std::runtime_error(deviceName + " supports Vulkan 1." + std::to_string(VK_API_VERSION_MINOR(pr.apiVersion)) + ", 1.2 is required");
         if (!(sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || !(sub.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
-            || sub.subgroupSize < 32 || sub.subgroupSize > 64)
-            throw std::runtime_error(deviceName + ": compute subgroups of 32 or 64 lanes with arithmetic are required");
+            || sub.subgroupSize < 4 || sub.subgroupSize > 64)
+            throw std::runtime_error(deviceName + ": compute subgroups of 4 to 64 lanes with arithmetic are required");
         if (limits.maxComputeSharedMemorySize < 32768 || limits.maxComputeWorkGroupSize[0] < 256 || limits.maxComputeWorkGroupInvocations < 256)
             throw std::runtime_error(deviceName + ": 32 KB of shared memory and 256-thread workgroups are required");
         uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
@@ -404,6 +413,7 @@ struct Engine : Base {
         // layer_wgrad 17 -> 10 ms); subgroupAdd elsewhere (RX 7600, and Lite everywhere). Overrides for tuning only.
         wgShared = subgroupSize < 64 && C >= 8;
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
+        if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
@@ -566,6 +576,7 @@ PUBLIC Engine* vk_a2_create_on(int device, int channels, int frames, int batch, 
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 PUBLIC const char* vk_a2_device_name(Engine* e) { return e->deviceName.c_str(); }
+PUBLIC const char* vk_a2_device_driver(Engine* e) { return e->driver.c_str(); }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }
 PUBLIC size_t vk_a2_input_length(Engine* e) { return e->L0; }

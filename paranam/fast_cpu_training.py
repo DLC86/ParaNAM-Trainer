@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -420,8 +421,9 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft):
     """Put the A2 (and the training MRSTFT) of this member on the Vulkan GPU; False, with a warning, if impossible."""
     from . import vulkan_model
     if not vulkan_model.available():
-        print("WARNING: Vulkan was requested but the Vulkan A2 library is not installed "
-              "(packaging/build_vulkan_a2.py); training on the CPU.", flush=True)
+        where = ("is not available on macOS" if sys.platform == "darwin"
+                 else "is not installed (packaging/build_vulkan_a2.py)")
+        print(f"WARNING: Vulkan was requested but the Vulkan A2 library {where}; training on the CPU.", flush=True)
         return False
     try:
         # PARANAM_VULKAN_DEVICES=0,1: one training's batch split across several GPUs (same results as one GPU)
@@ -435,7 +437,9 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft):
         audio.gpu = audio.gpu_spectral = None
         print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
-    print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device})", flush=True)
+    driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
+    print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device}{driver})",
+          flush=True)
     return True
 
 
