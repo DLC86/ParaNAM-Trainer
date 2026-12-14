@@ -32,12 +32,32 @@ Osservazioni:
   costano di più in `layer_dpre`.
 - La MRSTFT pesa più del previsto (14%), soprattutto la FFT in avanti.
 
+## Punto 1: dPre in shared memory dentro `layer_wgrad` (provato, scartato)
+
+Cache privata per corsia (`C*64*S` float in shared, niente barriere), risultati identici bit per bit in tutte le
+varianti. Diff conservato in `vstomp_lavoro/vulkan_a2/speed/idea1_dpre_cache.diff`. `layer_wgrad`, ms per passo
+(RX 7600, batch 16):
+
+| S | cache | Full | Lite |
+|---|---|---|---|
+| 16 | no (oggi) | **3,51** | 1,20 |
+| 16 | sì | 3,54 | 1,40 (backward +0,2) |
+| 8 | no | 4,00 | 1,19 |
+| 8 | sì | 5,54 | 1,02 |
+| 4 | no | 5,00 | 1,26 |
+| 4 | sì | 5,92 | **0,92** |
+
+Sulla RX 7600 le riletture di dPre arrivano già dalla cache della GPU, e i 32 KB per gruppo tolgono occupazione:
+nessun guadagno sul Full. Solo il Lite guadagna, con S=4 e cache, 0,28 ms (~2% del passo), ma cambia i bit del Lite.
+Da notare: S più piccolo (più riduzioni per campione) rallenta molto il Full, quindi a pesare sono le riduzioni con
+`subgroupAdd`, non le letture: è l'argomento dell'idea 2. Su T4 (L2 da 4 MB) la cache potrebbe rendere: non misurato.
+
 ## Lista (ordinata per guadagno atteso, da rivedere dopo ogni misura)
 
 | # | cosa | parte | guadagno stimato | bit identici |
 |---|---|---|---|---|
-| 1 | dPre del blocco in shared memory dentro `layer_wgrad` (oggi riletto a ogni tap) | wgrad, 4,7 ms | 10-15% | sì, a pari S |
-| 2 | `layer_wgrad` diviso per tap: più workgroup, meno riduzioni in serie | wgrad | 5-10% (di più su T4) | sì |
+| 1 | ~~dPre in shared memory dentro `layer_wgrad`~~ provato: nessun guadagno su RX 7600 (vedi sopra) | wgrad | 0% (Lite S=4: 2%) | sì |
+| 2 | `layer_wgrad` diviso per tap: più workgroup, meno riduzioni in serie (il punto 1 indica che le riduzioni pesano) | wgrad, 4,7 ms | 5-10% (di più su T4) | sì |
 | 3 | Fondere `layer_dpre` dello strato i nella coda di `layer_dx` dello strato i+1 | dpre, 2,05 ms | 10-15% | sì, se resta l'ordine |
 | 4 | Gradiente della loss sulla forma d'onda calcolato sulla GPU (oggi l'uscita torna alla CPU e poi risale) | buchi tra forward e backward, ~1 ms | 5-8% | no (cambia dove si somma) |
 | 5 | MRSTFT più veloce: FFT reale impacchettata o radix-4 | MRSTFT, 1,86 ms | 4-7% | no |
