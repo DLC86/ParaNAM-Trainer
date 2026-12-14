@@ -815,9 +815,15 @@ def _run(job, spec, project, reporter):
                                                 timing.iterations_per_second), end="", flush=True)
                         last_report = time.monotonic()
 
+                last_check = 0.
                 for done, windows in enumerate(batches, 1):
-                    if interrupted():
-                        return
+                    # interrupted() reads two request files (~0.1 ms, about 0.5% of a GPU step): at each epoch's
+                    # start, then at most four times a second.
+                    now = time.monotonic()
+                    if done == 1 or now-last_check >= .25:
+                        last_check = now
+                        if interrupted():
+                            return
                     batch_started = time.monotonic()
                     index = windows[0][0]
                     x, y, p = train[index]
