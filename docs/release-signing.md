@@ -22,6 +22,17 @@ versions without signature verification cannot be retroactively protected; users
 must obtain the first trusted build manually. Key rotation requires a separate
 trusted application release or a carefully designed authenticated transition.
 
+## Pinned publisher key (0.9.7)
+
+SHA-256 fingerprint of the 32 raw Ed25519 public key bytes:
+
+```
+3149447057dd6718ff6fee054ffb8e2e471cf5da29e8da09c86917144eb19e27
+```
+
+Compare the public key printed by the offline signing script with the pinned
+key in `paranam/release_auth.py` before uploading a manifest.
+
 ## Apple Developer ID (separate from Ed25519)
 
 Create a Developer ID Application certificate through Apple's developer portal

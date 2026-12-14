@@ -10,7 +10,7 @@ REPOSITORY = "DLC86/ParaNAM-Trainer"
 MANIFEST_NAME = "release-manifest.json"
 # Configure with the independently generated publisher's raw Ed25519 public key
 # (base64, 32 bytes). Empty means automatic installation is disabled.
-PUBLIC_KEY = ""
+PUBLIC_KEY = "fxuYJMKgK4mfDhS6bz5bPEU1R88rJWV6Rs/vZfkGqc4="
 
 
 def verify_asset(envelope, version, name, size, digest):
