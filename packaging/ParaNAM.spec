@@ -80,6 +80,8 @@ pyz = PYZ(analysis.pure)
 exe_name = "ParaNAM Trainer Core" if sys.platform == "win32" else "ParaNAM Trainer"
 exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name=exe_name,
           debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False,
+          codesign_identity=os.environ.get("PARANAM_CODESIGN_IDENTITY") or None,
+          entitlements_file=str(root / "packaging" / "macos-entitlements.plist") if os.environ.get("PARANAM_CODESIGN_IDENTITY") else None,
           icon=str(root / "packaging" / "icon.ico") if sys.platform == "win32" and (root / "packaging" / "icon.ico").exists() else None)
 bundle = COLLECT(exe, analysis.binaries, analysis.datas, strip=False, upx=False, name="ParaNAM Trainer")
 if sys.platform == "darwin":

@@ -16,9 +16,11 @@ When damaged JSON is encountered, ParaNAM tries a validated backup. Project
 registration and passive metadata reads do not load checkpoints. When training
 progress needs checkpoint recovery, use Review recovery and explicitly retry.
 A running worker can recover its own progress while holding its lock.
-Checkpoint inspection uses restricted loading on PyTorch 2.10 or newer, without
-an unrestricted fallback. Older runtimes must use a valid JSON backup or recover
-on a supported runtime. Only use checkpoint files from sources you trust.
+New checkpoints use JSON and safetensors within the existing ZIP container and
+can be read even on older Torch runtimes. Legacy PyTorch checkpoints require
+restricted loading on PyTorch 2.10 or newer, without an unrestricted fallback.
+Older runtimes must migrate legacy checkpoints on a supported runtime or restore
+a valid JSON backup. Only use checkpoint files from sources you trust.
 Recovery reconstructs epoch count, best ESR, Train/Validation ESR history
 and resume information from a complete checkpoint loaded on CPU. It never takes
 an optimizer step during recovery. A damaged latest checkpoint can fall back to

@@ -162,6 +162,23 @@ def replace_bundle(staged, target):
         raise
 
 
+def verify_macos_publisher(source, target):
+    """If the installed app is Developer ID signed, require the same publisher."""
+    import re
+    if not target.is_dir():
+        return  # The independently signed manifest remains mandatory.
+    result = subprocess.run(["codesign", "-dv", "--verbose=4", str(target)],
+                            capture_output=True, text=True, check=False)
+    team = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", result.stderr, re.MULTILINE)
+    if team:
+        requirement = ('anchor apple generic and identifier "com.dlc86.paranamtrainer" '
+                       'and certificate leaf[subject.OU] = "' + team.group(1) + '" '
+                       'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", "-R=" + requirement,
+                        str(source)], check=True)
+        subprocess.run(["spctl", "--assess", "--type", "execute", str(source)], check=True)
+
+
 def apply_update(manifest):
     """macOS/Linux helper entry point; never initializes Qt, audio or training."""
     import psutil
@@ -216,6 +233,7 @@ def apply_update(manifest):
                 source = mount / "ParaNAM Trainer.app"
                 if not source.is_dir() or target.suffix != ".app":
                     raise ValueError("Application bundle missing from installer")
+                verify_macos_publisher(source, target)
                 staged = target.with_name(
                     target.name + ".update-" + uuid.uuid4().hex[:8]
                 )

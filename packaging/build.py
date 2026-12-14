@@ -143,6 +143,8 @@ def main():
     else:
         executable = bundle / "ParaNAM Trainer"
     if sys.platform == "darwin":
+        if os.environ.get("PARANAM_CODESIGN_IDENTITY"):
+            run("codesign", "--verify", "--deep", "--strict", "--verbose=2", executable.parents[2])
         with (executable.parents[1] / "Info.plist").open("rb") as stream:
             metadata = plistlib.load(stream)
         if any(
@@ -234,6 +236,15 @@ def main():
                     flush=True,
                 )
                 time.sleep(delay)
+        if os.environ.get("PARANAM_CODESIGN_IDENTITY"):
+            run("codesign", "--sign", os.environ["PARANAM_CODESIGN_IDENTITY"], "--timestamp", dmg)
+            profile = os.environ.get("PARANAM_NOTARY_PROFILE")
+            if not profile:
+                raise RuntimeError("Signed release requires configured notarization")
+            run("xcrun", "notarytool", "submit", dmg, "--keychain-profile", profile,
+                "--keychain", os.environ["PARANAM_NOTARY_KEYCHAIN"], "--wait")
+            run("xcrun", "stapler", "staple", dmg)
+            run("xcrun", "stapler", "validate", dmg)
         # Exercise the app inside the actual read-only image sent to users.
         with TemporaryDirectory(prefix="verify-dmg-", dir=ROOT / "build") as temporary:
             temp = Path(temporary)
