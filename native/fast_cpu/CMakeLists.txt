@@ -4,7 +4,7 @@ set(MIKE_TRAINER "" CACHE PATH "Recursive checkout of mikeoliphant/nam-cpu-train
 set(grad "${MIKE_TRAINER}/deps/cpugrad")
 set(audio "${grad}/deps/NeuralAudio")
 # AudioFFT (Ooura, double) and PFFFT (float32) provide the real FFT for the MRSTFT gradient.
-add_library(paranam_fast_cpu SHARED engine.cpp "${MIKE_TRAINER}/deps/cpugrad/deps/AudioFFT/AudioFFT.cpp"
+add_library(paranam_fast_cpu SHARED engine.cpp adam.cpp "${MIKE_TRAINER}/deps/cpugrad/deps/AudioFFT/AudioFFT.cpp"
             "${MIKE_TRAINER}/deps/cpugrad/deps/pffft/pffft.c")
 # The final layer's audio conditioning reaches further back than its layer input.
 # Match the conditioning slice used in ForwardNoLayerOutput().
@@ -28,5 +28,12 @@ if(MSVC)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   # Same baseline as /arch:AVX2 on Windows. Without it Clang targets plain x86-64 and Eigen falls back to SSE2.
   target_compile_options(paranam_fast_cpu PRIVATE -mavx2 -mfma)
+endif()
+# adam.cpp repeats NumPy's float32 operations exactly: no FMA contraction, and no errno from sqrt (its argument is
+# never negative), which otherwise keeps the loop scalar.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set_source_files_properties(adam.cpp PROPERTIES COMPILE_OPTIONS "/clang:-fno-math-errno;/clang:-ffp-contract=off")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  set_source_files_properties(adam.cpp PROPERTIES COMPILE_OPTIONS "-fno-math-errno;-ffp-contract=off")
 endif()
 install(TARGETS paranam_fast_cpu RUNTIME DESTINATION . LIBRARY DESTINATION .)
