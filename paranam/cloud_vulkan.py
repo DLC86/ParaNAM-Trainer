@@ -73,7 +73,8 @@ def runtime_environment(job):
         raise RuntimeError(f"No physical Vulkan GPU detected: {(probe.stderr or probe.stdout)[-1500:]}")
     print("Cloud Vulkan GPU: " + ", ".join(names), flush=True)
     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8"))["preferences"]
-    if (preferences.get("device") == "kaggle" and len(names) == 2
+    if (preferences.get("device") == "kaggle" and preferences.get("batch_size", 1) >= 2
+            and len(names) == 2
             and all(re.search(r"\bT4\b", name) for name in names)
             and not environment.get("PARANAM_VULKAN_DEVICE")):
         environment.setdefault("PARANAM_VULKAN_DEVICES", "0,1")

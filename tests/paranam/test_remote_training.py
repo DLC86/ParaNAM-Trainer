@@ -811,18 +811,19 @@ def test_vulkan_remote_bundle_includes_native_template_and_linux_libraries(works
                 assert all(f"paranam/{name}" in source.namelist() for name in cloud_vulkan.LIBRARIES)
 
 
-@pytest.mark.parametrize("provider,names,devices", [
-    ("kaggle", ("Tesla T4", "Tesla T4"), "0,1"),
-    ("colab_auto", ("NVIDIA L4",), None),
+@pytest.mark.parametrize("provider,names,batch,devices", [
+    ("kaggle", ("Tesla T4", "Tesla T4"), 16, "0,1"),
+    ("kaggle", ("Tesla T4", "Tesla T4"), 1, None),
+    ("colab_auto", ("NVIDIA L4",), 16, None),
 ])
-def test_cloud_vulkan_registers_nvidia_icd(tmp_path, monkeypatch, provider, names, devices):
+def test_cloud_vulkan_registers_nvidia_icd(tmp_path, monkeypatch, provider, names, batch, devices):
     import os
     from types import SimpleNamespace
     from paranam import cloud_vulkan
 
     driver = tmp_path / "libEGL_nvidia.so.0"
     driver.touch()
-    (tmp_path / "spec.json").write_text(json.dumps({"preferences": {"device": provider}}), encoding="utf-8")
+    (tmp_path / "spec.json").write_text(json.dumps({"preferences": {"device": provider, "batch_size": batch}}), encoding="utf-8")
     monkeypatch.setattr(cloud_vulkan, "NVIDIA_LIBRARIES", (tmp_path,))
     monkeypatch.setattr(cloud_vulkan.shutil, "which", lambda _: "/usr/bin/vulkaninfo")
     monkeypatch.setattr(cloud_vulkan.ctypes.util, "find_library", lambda _: "libvulkan.so.1")
