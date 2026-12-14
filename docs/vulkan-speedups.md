@@ -143,3 +143,30 @@ dell'epoca 69,2 → 64,9 s (−6%).
 Ogni passo: misura con `layer_profile.py` prima e dopo, impronte dei gradienti (`tests/paranam/test_vulkan_a2.py`) e
 un'epoca di addestramento per il passo reale. Analisi di partenza del backward (idee 1-3 e 9):
 `vstomp_lavoro/vulkan_a2/idee/backward_full.md`.
+
+## Fase 2 (idee, non provate): usare più calcolo per byte
+
+I kernel usano ~11% della potenza di calcolo della RX 7600: il modello è piccolo (8 canali, 6 tap) e fa poche
+decine di operazioni per byte letto, contro le ~75 che servirebbero per essere limitati dai calcoli. Per accorciare
+il passo bisogna leggere meno byte o fare più calcoli per byte letto. Il punto 8 (train evaluation, ~7% dell'epoca,
+~2 minuti su 40 epoche) e il 7 (forward del Full, 2-3% incerto) restano in lista con priorità bassa.
+
+1. **Memoria a 16 bit, calcoli a 32** (sottoinsieme della mixed precision di PyTorch): attivazioni in fp16;
+   gradienti intermedi del backward in bf16, o fp16 con un fattore di scala come il GradScaler (sono piccoli,
+   l'fp16 va a zero sotto ~6e-8); somme dei gradienti dei pesi, pesi e Adam in fp32. Traffico dimezzato:
+   kernel fino a 1,5-2× più veloci. Rischio: qualità, mai verificata su NAM/ParaNAM (oggi `precision: 32-true`).
+   Da provare con un addestramento intero: ESR finale, stabilità, ascolto. Prima candidata.
+2. **Più strati per dispatch**: un workgroup porta un pezzo di segnale attraverso più strati tenendo gli intermedi
+   in shared memory. Fattibile per le dilatazioni piccole (1, 3, 7, 17), non per 101 e 239. Complesso, bit identico.
+3. **Ricalcolare invece di salvare**: alcune attivazioni del forward ricalcolate nel backward invece di essere
+   scritte e rilette. Più calcoli (avanzano), meno memoria. Guadagno incerto, può restare bit identico.
+
+### Prova veloce fp16 (solo velocità, 2026-12-14)
+
+Diff in `vstomp_lavoro/vulkan_a2/speed/idea_fp16.diff` (interruttore `PARANAM_VULKAN_FP16=1`, spec constant H16):
+x, act, dPre e dX in fp16 nel buffer, calcoli in fp32, niente fattore di scala. Passo vero 13,37 → 11,2 ms
+(75 → 89 it/s, −16%). Il guadagno viene da `layer_dpre` (Full 1,67 → 0,81 ms, Lite 0,49 → 0,26) e dal backward
+del Lite; `layer_fwd`, `layer_dx` Full e `layer_wgrad` Full restano uguali. Errori con fp16 acceso: uscite ~4e-4
+relativo (arrotondamento), gradienti 4-6% relativo senza scala: per la versione vera servono bf16 o fp16 scalato
+per i gradienti, e un addestramento completo per giudicare la qualità. Da sistemare: le capability fp16 sono
+dichiarate negli shader anche dove il device non le supporta.
