@@ -845,3 +845,34 @@ def test_cloud_vulkan_registers_nvidia_icd(tmp_path, monkeypatch, provider, name
     assert env["LD_LIBRARY_PATH"].split(os.pathsep)[0] == str(tmp_path)
     icd = json.loads(Path(env["VK_DRIVER_FILES"]).read_text(encoding="utf-8"))
     assert icd["ICD"]["library_path"] == str(driver)
+
+
+def test_kaggle_oauth_refreshes_expiring_tokens_before_the_first_request(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    kaggle_api = pytest.importorskip("kaggle.api.kaggle_api_extended")
+    sdk = pytest.importorskip("kagglesdk")
+    from paranam.cloud_accounts import authenticated_kaggle_api
+
+    original = sdk.KaggleCredentials.access_token_has_expired
+    monkeypatch.setattr(sdk.KaggleCredentials, "access_token_has_expired", original)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.1.39")
+
+    now = datetime.now(timezone.utc)
+    refreshed = []
+    for minutes in (-5, 5, 60):
+        credentials = sdk.KaggleCredentials(
+            client=None, refresh_token="test-refresh", access_token="test-access",
+            access_token_expiration=now + timedelta(minutes=minutes),
+        )
+
+        def refresh():
+            refreshed.append(minutes)
+            credentials._access_token = "test-refreshed"
+
+        monkeypatch.setattr(credentials, "refresh_access_token", refresh)
+        monkeypatch.setattr(kaggle_api.KaggleApi, "authenticate",
+                            lambda api: credentials.get_access_token())
+        assert isinstance(authenticated_kaggle_api(), kaggle_api.KaggleApi)
+
+    assert refreshed == [-5, 5]
