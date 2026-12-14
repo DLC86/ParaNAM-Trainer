@@ -33,6 +33,52 @@ SHA-256 fingerprint of the 32 raw Ed25519 public key bytes:
 Compare the public key printed by the offline signing script with the pinned
 key in `paranam/release_auth.py` before uploading a manifest.
 
+## One-command local signing on Windows
+
+Install GitHub CLI and Python 3.11 or later, then authenticate GitHub CLI with
+a GitHub account allowed to manage this repository's draft release assets.
+Install the local Python cryptography package:
+
+```powershell
+winget install --id GitHub.cli
+gh auth login --hostname github.com
+py -3 -m pip install cryptography
+```
+
+Use a trusted, clean local Git checkout of the exact commit used to build the
+draft (review the source and build before signing). After the full test and
+draft-release workflows are green, run from the repository root:
+
+```powershell
+.\packaging\sign_draft_release.ps1
+```
+
+The default is the highest-version stable draft and the encrypted private key
+at `$HOME\.paranam-signing\private_key.pem`. Optional parameters are
+`-Tag v0.9.7`, `-KeyPath C:\secure\private_key.pem`, `-Workflow release-v097-draft.yml`
+(if the workflow naming changes), and `-VerifyOnly` (download and check
+without signing/uploading). If the execution policy blocks the reviewed
+script, use a process-only policy override, not a global policy change:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\sign_draft_release.ps1
+```
+
+The script requires all five installers, verifies sizes and SHA-256 digests,
+checks GitHub build attestations against the expected repository/workflow,
+exact local source commit and source branch, requires successful exact-source
+CI, prompts for the private-key password locally, verifies that the private key
+matches the pinned public key, and uploads/read-verifies only
+`release-manifest.json`. It will not publish a release or install anything.
+A previously valid matching manifest is reused without asking for the password.
+If replacing a stale manifest, only that manifest may be overwritten; an
+interrupted upload can be retried. Installer assets are never overwritten by
+this script. It refuses to sign a draft with an older source, a partial asset
+replacement, missing attestations or changing assets. This intentionally
+requires exact-source builds even if CI allowed a documentation-only advance;
+rebuild the current commit in that case. Do not edit the draft or run builds
+concurrently with signing and publishing; re-run signing if anything changes.
+
 ## Apple Developer ID (separate from Ed25519)
 
 Create a Developer ID Application certificate through Apple's developer portal

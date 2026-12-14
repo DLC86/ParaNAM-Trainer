@@ -338,6 +338,23 @@ jobs:
             done
             exit 1
           fi
+          # A new installer invalidates the signed manifest. Do not carry an
+          # obsolete signature over to rebuilt assets. The local signer must
+          # sign the final draft again. Inventory-only changes do not affect it.
+          for package in "${packages[@]}"; do
+            name="${package##*/}"
+            case "$name" in
+              *.exe|*.dmg|*.deb|*.tar.gz)
+                if [[ -n "${staged[$name]:-}" ]]; then
+                  manifest_id=$(gh api "$endpoint/assets?per_page=100" --jq '.[] | select(.name == "release-manifest.json") | .id')
+                  if [[ -n "$manifest_id" ]]; then
+                    gh api --method DELETE "$asset_api/$manifest_id" --silent
+                  fi
+                  break
+                fi
+                ;;
+            esac
+          done
           # Keep the existing downloads available until all replacements are uploaded and verified.
           for package in "${packages[@]}"; do
             name="${package##*/}"
@@ -361,7 +378,7 @@ jobs:
           jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
             '{tag_name:"v0.9.7",target_commitish:$sha,draft:true,body:$notes}' \
             | gh api --method PATCH "$endpoint" --input - > verified.json
-          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.7" and (.assets | length == 9)' verified.json
+          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.7" and (.assets | map(select(.name != "release-manifest.json")) | length == 9)' verified.json
           for package in "${packages[@]}"; do
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
             jq -e --arg name "${package##*/}" --arg digest "$digest" '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' verified.json
