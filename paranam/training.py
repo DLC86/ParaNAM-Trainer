@@ -100,7 +100,7 @@ def legacy_checkpoint(job, member):
         return None
     if key in _legacy_checkpoint_cache:
         return _legacy_checkpoint_cache[key]
-    import torch
+    from .recovery import load_recovery_checkpoint
     import zipfile
 
     candidates = []
@@ -109,7 +109,7 @@ def legacy_checkpoint(job, member):
             with zipfile.ZipFile(path) as archive:
                 if archive.testzip() is not None:
                     continue
-            state = torch.load(path, map_location="cpu", weights_only=False)
+            state = load_recovery_checkpoint(path)
             epoch = int(state["epoch"])
             processed = state["loops"]["fit_loop"]["epoch_progress"]["current"][
                 "processed"
@@ -338,7 +338,7 @@ def job_can_resume(workspace, job):
     return (
         (Path(job) / f"resume-{member}.ckpt").is_file()
         or member >= spec.get("members", 1)
-        or legacy_checkpoint(job, member) is not None
+        or any((Path(job) / f"member-{member}" / "checkpoints").glob("*.ckpt"))
     )
 
 

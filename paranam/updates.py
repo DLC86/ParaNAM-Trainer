@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
-from . import __version__
+from . import __version__, release_auth
 
 REPOSITORY = "DLC86/ParaNAM-Trainer"
 API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
@@ -271,6 +271,21 @@ class UpdateWorker(QThread):
                     raise ValueError("Release metadata is too large")
                 info = release_info(json.loads(payload))
                 if version_number(info["version"]) > version_number(__version__):
+                    asset = info["asset"]
+                    if release_auth.PUBLIC_KEY and asset:
+                        try:
+                            manifest_url = (
+                                f"https://github.com/{REPOSITORY}/releases/download/"
+                                f"{urllib.parse.quote(info['tag'], safe='')}/{release_auth.MANIFEST_NAME}"
+                            )
+                            with open_url(manifest_url) as response:
+                                signed = response.read(65537).decode("utf-8")
+                            release_auth.verify_asset(signed, info["version"], asset["name"],
+                                                      asset["size"], asset["digest"])
+                            info["signed_manifest"] = signed
+                        except Exception:
+                            # Keep notifications and release notes; no unsigned install.
+                            pass
                     info["notes"] = fetch_cumulative_release_notes(info, self.cancelled)
                 if not self.cancelled.is_set():
                     self.checked.emit(info)
@@ -409,7 +424,8 @@ class UpdateActions:
         if self._update_dialog is not None:
             self._update_notes.setMarkdown(info["notes"])
             self._update_install_button.setEnabled(
-                info["asset"] is not None and self.update_download_worker is None
+                info["asset"] is not None and bool(info.get("signed_manifest"))
+                and self.update_download_worker is None
             )
         if self.settings.value("dismissed_update_tag", "") != info["tag"]:
             self.show_update_notice()
@@ -435,7 +451,7 @@ class UpdateActions:
         dialog.setMinimumWidth(560)
         layout = QVBoxLayout(dialog)
         text = QLabel(
-            f"ParaNAM Trainer {self.update_info['version']} is available.\nInstalled version: {__version__}\n\nDownload and install closes the app safely first, pausing any training.\nDismiss hides this notification for this release; the version LED remains active."
+            f"ParaNAM Trainer {self.update_info['version']} is available.\nInstalled version: {__version__}\n\nAutomatic installation requires a verified publisher signature. If unavailable, open the release page and install manually.\nDismiss hides this notification for this release; the version LED remains active."
         )
         text.setWordWrap(True)
         text.setTextFormat(Qt.TextFormat.PlainText)
@@ -470,7 +486,7 @@ class UpdateActions:
             if getattr(sys, "frozen", False)
             else "Download installer"
         )
-        install.setEnabled(self.update_info["asset"] is not None)
+        install.setEnabled(self.update_info["asset"] is not None and bool(self.update_info.get("signed_manifest")))
         install.clicked.connect(self.download_update)
         self._update_install_button = install
         row.addWidget(install)
@@ -491,6 +507,8 @@ class UpdateActions:
 
     def download_update(self):
         if self.update_download_worker is not None:
+            return
+        if not self.update_info.get("signed_manifest"):
             return
         worker = UpdateWorker(self.update_info, update_download_root(), self)
         self.update_download_worker = worker

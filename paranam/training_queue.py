@@ -621,7 +621,7 @@ class TrainingQueue:
                 continue
             progress = training.job_progress(job)
             state = progress.get("status", "interrupted")
-            if state in ACTIVE:
+            if state not in FINISHED:
                 state = "interrupted"
             spec = read_json(specfile, {}, tolerate_corrupt=True)
             manifest = read_json(job / "instance.json", {})

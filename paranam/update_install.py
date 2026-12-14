@@ -11,8 +11,12 @@ import sys
 import tempfile
 import uuid
 
+from . import release_auth
+
 
 def installation_manifest(asset, info, workers=()):
+    release_auth.verify_asset(info.get("signed_manifest"), info["version"],
+                              asset.name, info["asset"]["size"], info["asset"]["digest"])
     if not getattr(sys, "frozen", False):
         return None
     import psutil
@@ -54,6 +58,7 @@ def installation_manifest(asset, info, workers=()):
         digest=info["asset"]["digest"],
         size=info["asset"]["size"],
         version=info["version"],
+        signed_manifest=info["signed_manifest"],
         workers=list(workers),
         launcher_pid=launcher_pid,
     )
@@ -112,6 +117,8 @@ Start-Process -FilePath {ps_literal(data['executable'])}
 def launch_pending_update(manifest):
     manifest = Path(manifest)
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    release_auth.verify_asset(data.get("signed_manifest"), data.get("version"),
+                              Path(data["asset"]).name, data["size"], data["digest"])
     if data["system"] == "Windows":
         script = manifest.with_name("install-update.ps1")
         script.write_text(
@@ -166,6 +173,8 @@ def apply_update(manifest):
     result = dict(ok=False)
     restart_command = [data["executable"]]
     try:
+        release_auth.verify_asset(data.get("signed_manifest"), data.get("version"),
+                                  asset.name, data["size"], data["digest"])
         if asset.parent != manifest.parent or not asset.is_file():
             raise ValueError("Installer path mismatch")
         if asset.stat().st_size != data["size"]:

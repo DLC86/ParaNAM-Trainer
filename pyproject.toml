@@ -28,6 +28,7 @@ dependencies = [
     # enough so I'm adding it.
     "PySide6>=6.8,<7",
     "filelock",
+    "cryptography>=41",
     "psutil",
     "tqdm",
     "wavio>=0.0.5",

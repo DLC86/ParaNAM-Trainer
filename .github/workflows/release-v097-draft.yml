@@ -89,6 +89,10 @@ jobs:
     # Keep the existing dependency constraints key, but use the stable VS 2022 image.
     runs-on: ${{ matrix.id == 'windows' && 'windows-2022' || matrix.os }}
     timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     env:
       QT_QPA_PLATFORM: offscreen
       MPLBACKEND: Agg
@@ -209,6 +213,12 @@ jobs:
           tests/paranam/test_remote_training.py tests/paranam/test_colab_backend.py
           tests/paranam/test_backend_migration.py tests/paranam/test_native_scheduler.py tests/paranam/test_native_checkpoint_layout.py
           tests/paranam/test_rate_controls.py::test_decay_speed_changes_effective_gamma_but_keeps_both_clocks
+      - name: Record build environment inventory
+        run: python packaging/build_inventory.py installers/${{ matrix.id }}-build-inventory.cdx.json
+      - name: Attest installer and inventory provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: installers/*
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
@@ -267,6 +277,10 @@ jobs:
             installers/ParaNAM-Trainer-0.9.7-Linux-x86_64.tar.gz
             installers/ParaNAM-Trainer-0.9.7-macOS-arm64.dmg
             installers/ParaNAM-Trainer-0.9.7-macOS-x86_64.dmg
+            installers/windows-build-inventory.cdx.json
+            installers/linux-build-inventory.cdx.json
+            installers/macos-arm64-build-inventory.cdx.json
+            installers/macos-intel-build-inventory.cdx.json
           )
           for package in "${packages[@]}"; do test -s "$package"; done
           endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
@@ -330,7 +344,7 @@ jobs:
           jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
             '{tag_name:"v0.9.7",target_commitish:$sha,draft:true,body:$notes}' \
             | gh api --method PATCH "$endpoint" --input - > verified.json
-          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.7" and (.assets | length == 5)' verified.json
+          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.7" and (.assets | length == 9)' verified.json
           for package in "${packages[@]}"; do
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
             jq -e --arg name "${package##*/}" --arg digest "$digest" '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' verified.json
