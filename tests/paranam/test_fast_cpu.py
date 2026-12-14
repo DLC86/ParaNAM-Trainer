@@ -96,13 +96,16 @@ def test_parametric_lr_groups_advance_at_their_frozen_boundaries():
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
-@pytest.mark.parametrize("kind", ["HyperA2", "linear", "neural"])
+@pytest.mark.parametrize("kind", ["HyperA2", "HyperA2 LeakyReLU", "linear", "neural"])
 def test_native_conditioned_training(kind):
     config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01)
-    if kind != "HyperA2":
+    if not kind.startswith("HyperA2"):
         config["conditioning"] = kind
-    else:
+    elif kind == "HyperA2":
         config["hypernet"] = dict(hidden_sizes=[8], mode="low_rank", rank=2)
+    else:  # as imported capture projects declare it: two LeakyReLU hidden layers
+        config["hypernet"] = dict(hidden_sizes=[8, 8], activation="LeakyReLU", mode="low_rank", rank=2)
+        kind = "HyperA2"
     template = build_template(dict(net=dict(name=kind, config=config)), {}, 48000)
     native = Model(template)
     rng = np.random.default_rng(42)
@@ -456,6 +459,27 @@ def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
     assert effective_native_options(saved, 16, True) == ("numpy", 1, False)
 
 
+def test_hidden_activation_is_read_or_refused():
+    from paranam.fast_cpu_model import hidden_slope
+    assert hidden_slope(None) == hidden_slope("ReLU") == 0
+    assert hidden_slope("LeakyReLU") == .01
+    assert hidden_slope(dict(name="LeakyReLU", negative_slope=.2)) == .2
+    for unsupported in ("Tanh", dict(name="PReLU"), dict(type="LeakyReLU", negative_slope=.2)):
+        with pytest.raises(ValueError):
+            hidden_slope(unsupported)
+
+
+def test_switch_position_names_map_like_pytorch():
+    from paranam.fast_cpu_training import controls
+    options = [dict(name=n, value=v, index_sw=v) for v, n in enumerate(("1", "2", "3"))]
+    specs = [dict(name="Tone", type="switch", options=options), dict(name="Gain", min=0, max=10)]
+    by_name = controls(dict(params={"Tone": "3", "Gain": 5}), specs)
+    assert by_name.tolist() == controls(dict(params={"Tone": 2, "Gain": 5}), specs).tolist() == [0, 0, 1, 0]
+    assert controls(dict(params={"Tone": "b"}), [dict(name="Tone", type="switch", enum_names=["a", "b"])]).tolist() == [0, 1]
+    with pytest.raises(ValueError):
+        controls(dict(params={"Tone": "9", "Gain": 5}), specs)
+
+
 def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
     from types import SimpleNamespace
     from paranam import fast_cpu_training as native
@@ -466,3 +490,45 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
     assert native.Audio.spectral_states(audio, 2) == [(8192, True)] * 2
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="numpy")
     assert native.Audio.spectral_states(audio, 2) is None
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
+    import soundfile as sf
+    from pathlib import Path
+    from paranam.recipes import training_preset
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    (tmp_path / "training").mkdir()
+    rng = np.random.default_rng(128)
+    n = 6346+3*2048+57
+    x = rng.normal(0, .1, n).astype("float32")
+    sf.write(tmp_path / "x.wav", x, 48000, subtype="FLOAT")
+    sf.write(tmp_path / "y.wav", np.tanh(3*x)*.5, 48000, subtype="FLOAT")
+    # A near-silent target as the synthetic mute: its ESR would be enormous and swamp the mean, as PyTorch avoids.
+    sf.write(tmp_path / "mute.wav", np.full(n, 1e-7, "float32"), 48000, subtype="FLOAT")
+    config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01,
+                  hypernet=dict(hidden_sizes=[8], mode="low_rank", rank=2))
+    options = training_preset("HyperA2")
+    options["ny"] = 2048
+    model_config = dict(net=dict(name="HyperA2", config=config), optimizer={"class": "Adam"},
+                        loss=dict(mrstft_weight=.0005, training_recipe="a2"))
+    template = build_template(model_config, {}, 48000)
+    template["parametric_recipe_version"] = 1
+    template["native_recipe_version"] = 2
+    row = dict(x_path="x.wav", y_path="y.wav", params=dict(Drive=2.5))
+    mute = dict(x_path="x.wav", y_path="mute.wav", params=dict(Drive=7.5))
+    spec = dict(project=str(tmp_path), model=model_config,
+                learning=dict(waveform_loss="dual_file_esr", dual_pre_emphasis=options["dual_pre_emphasis"],
+                              trainer=dict(gradient_clip_val=1), synthetic_mute_train_indices=[1]),
+                data=dict(train=[row, mute], validation=[row], train_evaluation=[row, mute]),
+                preferences=dict(device="fast_cpu", batch_size=2, epochs=1, advanced_training=options))
+    job = tmp_path / "job"
+    save(job / "spec.json", spec)
+    save(job / "fast-cpu-template.json", template)
+    run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
+        assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]
