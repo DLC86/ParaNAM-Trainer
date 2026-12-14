@@ -69,13 +69,31 @@ varianti (SHARED 0/1, S 16/8). GPU per passo, 50 passi:
 Meno del previsto sul Full: le riduzioni restano le stesse, solo più in parallelo. Su T4 (occupazione bassa) potrebbe
 rendere di più: da misurare.
 
+## Punto 3: `layer_dpre` fuso nella coda di `layer_dx` (provato, scartato)
+
+`layer_dx` dello strato i calcola anche il dPre dello strato i-1 dal gradiente appena calcolato (dPre a doppio
+buffer, W1 in shared); `layer_dpre` resta solo per lo strato 22. Impronte identiche in tutte le varianti. Diff in
+`vstomp_lavoro/vulkan_a2/speed/idea3_fuse_dpre.diff`. GPU per passo (sopra il punto 2):
+
+| | separati | fusi |
+|---|---|---|
+| Full: `layer_dx` + `layer_dpre` | 1,69 + 1,63 | 3,83 + 0,03 |
+| Full: `layer_wgrad` | 3,37 | 3,92 |
+| Lite backward | 1,65 | 1,53 |
+| **totale** | **13,24** | **14,02** |
+
+Sul Full il kernel fuso costa più della somma dei due (strato 2: 0,079 + 0,099 → 0,196 ms), anche con i cicli
+srotolati: probabilmente meno onde in volo (più registri per `layer_dx`) e il secondo buffer di dPre (7,4 MB) che
+spinge fuori dalla Infinity Cache, come suggerisce `layer_wgrad` più lento. Sul Lite guadagna 0,12 ms (~1%): non
+vale la complessità.
+
 ## Lista (ordinata per guadagno atteso, da rivedere dopo ogni misura)
 
 | # | cosa | parte | guadagno stimato | bit identici |
 |---|---|---|---|---|
 | 1 | ~~dPre in shared memory dentro `layer_wgrad`~~ provato: nessun guadagno su RX 7600 (vedi sopra) | wgrad | 0% (Lite S=4: 2%) | sì |
 | 2 | ~~`layer_wgrad` diviso per tap~~ fatto (vedi sopra) | wgrad | 3,8% | sì |
-| 3 | Fondere `layer_dpre` dello strato i nella coda di `layer_dx` dello strato i+1 | dpre, 2,05 ms | 10-15% | sì, se resta l'ordine |
+| 3 | ~~Fondere `layer_dpre` nella coda di `layer_dx`~~ provato: peggiora il Full (vedi sopra) | dpre | −6% sul Full | sì |
 | 4 | Gradiente della loss sulla forma d'onda calcolato sulla GPU (oggi l'uscita torna alla CPU e poi risale) | buchi tra forward e backward, ~1 ms | 5-8% | no (cambia dove si somma) |
 | 5 | MRSTFT più veloce: FFT reale impacchettata o radix-4 | MRSTFT, 1,86 ms | 4-7% | no |
 | 6 | Somma delle 16 finestre sulla GPU (oggi np.sum sulla CPU, 777 KB scaricati a passo) | fine passo | 2-4% | sì, a pari ordine |
