@@ -1,6 +1,7 @@
 """Fast CPU training worker. Both audio branches and their controls train without torch."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import ctypes
 import json
 import os
 import sys
@@ -293,6 +294,32 @@ def active_adam_views(params, inactive_spans):
     return views
 
 
+_adam = None
+
+
+def native_adam():
+    """The Fast CPU library's single-pass Adam, or None (no library, an older one, or PARANAM_NATIVE_ADAM=0)."""
+    global _adam
+    if _adam is None:
+        _adam = False
+        from . import fast_cpu_model
+        if os.environ.get("PARANAM_NATIVE_ADAM", "1") != "0" and fast_cpu_model.available():
+            lib = ctypes.CDLL(str(fast_cpu_model.library_path().resolve()))
+            if hasattr(lib, "adam_update"):
+                # Raw pointers: optimize() checks dtype, shape and layout itself (ndpointer costs ~9 us a call).
+                lib.adam_update.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_size_t, ctypes.c_double,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
+                                            ctypes.c_float, ctypes.c_float]
+                lib.adam_update.restype = None
+                _adam = lib.adam_update
+    return _adam or None
+
+
+def _native_ready(w, g, m, v):
+    return all(a.dtype == np.float32 and a.flags.c_contiguous for a in (w, g, m, v)) and \
+        all(a.flags.writeable for a in (w, m, v)) and w.shape == g.shape == m.shape == v.shape
+
+
 def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None):
     if active_views is not None:
         # Basic slices are views, so optimizer writes update the checkpoint
@@ -305,10 +332,27 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
         )
     if validate and not all(np.isfinite(g).all() for g in gradients):
         raise ValueError("Nonfinite native training gradient")
+    factor = None
     if clip is not None:
         norm = np.sqrt(sum(np.sum(np.square(g, dtype=np.float64)) for g in gradients))
-        gradients = [g*min(1.0, clip/(norm+1e-6)) for g in gradients]
+        factor = min(1.0, clip/(norm+1e-6))
     decay = optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY)
+    adam = native_adam()
+    if adam is not None and all(_native_ready(w, g, m, v)
+                                for w, g, (m, v) in zip(params, gradients, moments)):
+        # Same float operations as below, in one pass per vector (bit for bit; NumPy 2 does the clipped
+        # gradient and the moment updates in float64, which the library reproduces).
+        wide = factor is not None and np.result_type(gradients[0], factor) == np.float64
+        adamw = optimizer.get("class") == "AdamW"
+        mode = 2 if adamw else 1 if decay else 0
+        bias2 = 1-0.999**step
+        for w, g, (m, v), lr in zip(params, gradients, moments, rates):
+            adam(w.ctypes.data, g.ctypes.data, m.ctypes.data, v.ctypes.data, w.size,
+                 1.0 if factor is None else float(factor), int(wide), mode,
+                 decay, 1-lr*decay, lr / (1-0.9**step), bias2)
+        return
+    if factor is not None:
+        gradients = [g*factor for g in gradients]
     for w, g, (m, v), lr in zip(params, gradients, moments, rates):
         if optimizer.get("class") == "AdamW":
             w *= 1-lr*decay

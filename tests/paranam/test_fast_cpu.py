@@ -351,6 +351,39 @@ def test_native_optimizer_matches_torch_with_decay_and_clipping(kind):
         np.testing.assert_allclose(weights, p.detach().numpy(), rtol=2e-6, atol=1e-8)
 
 
+@pytest.mark.parametrize("kind, decay, clip, scale", [
+    ("Adam", 3.17e-7, 1.0, 1.0),   # clipping active (NumPy 2: float64 gradient and moments)
+    ("Adam", 3.17e-7, 1.0, 1e-4),  # clipping inactive
+    ("Adam", 0.0, None, 1.0),      # no clipping, no decay
+    ("Adam", .03, .2, 1.0),
+    ("AdamW", .03, .2, 1.0),
+    ("AdamW", .03, 50.0, 1.0),
+])
+def test_native_adam_matches_numpy_bit_for_bit(monkeypatch, kind, decay, clip, scale):
+    from paranam import fast_cpu_training as native
+    monkeypatch.setattr(native, "_adam", None)
+    if native.native_adam() is None:
+        pytest.skip("Fast CPU library without adam_update")
+    rng = np.random.default_rng(7)
+    shapes = [(1001,), (37,), (4096,)]
+    initial = [rng.normal(0, .1, s).astype(np.float32) for s in shapes]
+    views = native.active_adam_views(initial, [[], [(5, 9)], [(0, 3), (100, 300)]])
+    runs = []
+    for use_native in (False, True):
+        monkeypatch.setattr(native, "_adam", None if use_native else False)
+        params = [p.copy() for p in initial]
+        moments = [(np.zeros_like(p), np.zeros_like(p)) for p in params]
+        grads = np.random.default_rng(11)
+        for step in range(1, 7):
+            gradients = [(grads.normal(0, 1, s) * scale * 10.0 ** grads.uniform(-6, 1, s)).astype(np.float32)
+                         for s in shapes]
+            native.optimize(params, gradients, moments, step, [.004, .001, .002],
+                            {"class": kind, "weight_decay": decay}, clip, active_views=views)
+        runs.append(params + [a for pair in moments for a in pair])
+    for reference, result in zip(*runs):
+        assert np.array_equal(reference.view(np.uint32), result.view(np.uint32))
+
+
 def test_native_atomic_retries_windows_sharing_violation(tmp_path, monkeypatch):
     from paranam import fast_cpu_training as native
     path = tmp_path / "progress.json"
