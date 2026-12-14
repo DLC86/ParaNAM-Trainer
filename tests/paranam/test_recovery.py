@@ -351,6 +351,47 @@ def test_all_checkpoint_saves_keep_previous_good_file_on_write_failure(tmp_path)
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@pytest.mark.parametrize("global_zero", [True, False])
+@pytest.mark.parametrize(
+    "args, kwargs, expected",
+    [
+        ((), {}, False),
+        ((), {"weights_only": None}, False),
+        ((None,), {}, False),
+        ((), {"weights_only": False}, False),
+        ((False,), {}, False),
+        ((), {"weights_only": True}, True),
+        ((True,), {}, True),
+    ],
+)
+def test_durable_checkpoint_save_explicitly_defaults_to_full_state(
+    tmp_path, global_zero, args, kwargs, expected
+):
+    from paranam.checkpoints import install_durable_checkpoint_io
+
+    calls = []
+
+    class Trainer:
+        is_global_zero = global_zero
+
+        def save_checkpoint(self, path, weights_only=None, storage_options=None):
+            calls.append((weights_only, storage_options))
+            if self.is_global_zero:
+                saved_checkpoint(path, completed=2)
+
+    trainer = Trainer()
+    install_durable_checkpoint_io(trainer)
+    target = tmp_path / "resume.ckpt"
+    storage_options = {"example": "forwarded"}
+    trainer.save_checkpoint(target, *args, **kwargs, storage_options=storage_options)
+    assert calls == [(expected, storage_options)]
+    assert target.exists() == global_zero
+    if global_zero:
+        checkpoint = load_checkpoint(target)
+        assert checkpoint["optimizer_states"]
+        assert checkpoint["global_step"] == 20
+
+
 def test_project_can_be_opened_to_rebuild_a_damaged_queue(window, workspace):
     ready(workspace)
     store = window.queue_controller.store

@@ -15,6 +15,14 @@ def install_durable_checkpoint_io(trainer):
 
     @functools.wraps(original)
     def save(path, *args, **kwargs):
+        # This is Lightning's SAVE flag: keep optimizer, scheduler, loop and
+        # callback state for resume. It does not control deserialization;
+        # SafeCheckpointIO still enforces the restricted loader.
+        if args:
+            if args[0] is None:
+                args = (False, *args[1:])
+        elif kwargs.get("weights_only") is None:
+            kwargs["weights_only"] = False
         if not getattr(trainer, "is_global_zero", True):
             return original(path, *args, **kwargs)
         path = Path(path)
