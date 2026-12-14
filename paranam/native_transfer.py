@@ -42,7 +42,8 @@ def _optimizers(module):
 
 def _load(path):
     try:
-        return torch.load(path, map_location="cpu", weights_only=True)
+        from .safe_checkpoint import load_checkpoint
+        return load_checkpoint(path)
     except Exception as error:
         raise ValueError(f"Cannot safely read PyTorch checkpoint {path.name}") from error
 
@@ -362,7 +363,8 @@ def _to_torch(job, stage, spec, member, path, template):
         relative = Path("transfer-selection") / f"epoch-{number:06d}.ckpt"
         target = staged / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(candidate, target)
+        from .safe_checkpoint import save_checkpoint
+        save_checkpoint(candidate, target)
         candidates[number] = row
         for items in frontier.values():
             for item in items:
@@ -418,7 +420,8 @@ def _to_torch(job, stage, spec, member, path, template):
     checkpoint.update(loops=_loops(epoch, global_step), callbacks=callbacks,
                       optimizer_states=[optimizer.state_dict()],
                       lr_schedulers=[s.state_dict() for s in schedulers])
-    torch.save(checkpoint, stage / path.name)
+    from .safe_checkpoint import save_checkpoint
+    save_checkpoint(checkpoint, stage / path.name)
     save(stage / f"resume-{member}.json", {**info, "completed_epoch": epoch,
         "restart_epoch": epoch+1, "global_step": global_step, "adam_step": step,
         "best_esr": best_full["full"] if best_full else None})

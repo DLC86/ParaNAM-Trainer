@@ -53,6 +53,9 @@ def current_job(directory):
     return Path(pointer["directory"]) if pointer.get("directory") else None
 
 
+from .safe_checkpoint import load_checkpoint, load_model
+
+
 def job_progress(job, *, worker_lock_held=False):
     if not job:
         return {}
@@ -968,7 +971,7 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
     # Constructors consume CPU RNG; exporting must not change the run.
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         if film:
-            checkpoint = torch.load(paths["full"], map_location="cpu", weights_only=False)
+            checkpoint = load_checkpoint(paths["full"], map_location="cpu", weights_only=True)
             checkpoints = dict.fromkeys(("full", "lite"), checkpoint)
             scores = {size: checkpoint.get(f"validation_esr_{size}")
                       for size in checkpoints}
@@ -976,7 +979,7 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
                 raise ValueError("The shared FiLMA2 checkpoint has no valid Full/Lite scores")
         else:
             checkpoints = {
-                size: torch.load(path, map_location="cpu", weights_only=False)
+                size: load_checkpoint(path, map_location="cpu", weights_only=True)
                 for size, path in paths.items()
             }
         models = {}
@@ -1115,7 +1118,7 @@ def export_saved_best(job, target):
         checkpoint = job / f"resume-{member}.ckpt"
         if not checkpoint.is_file():
             raise ValueError("No completed validation epoch is available to export yet")
-        saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        saved = load_checkpoint(checkpoint, map_location="cpu", weights_only=True)
         callbacks = {
             state.get("monitor"): state
             for state in saved.get("callbacks", {}).values()
@@ -1761,12 +1764,7 @@ def _propose_captures(workspace, job, spec, shared):
     )
     models = []
     for member in range(spec["members"]):
-        model = _ParametricLightningModule.load_from_checkpoint(
-            job / f"resume-{member}.ckpt",
-            map_location="cpu",
-            weights_only=False,
-            **_ParametricLightningModule.parse_config(spec["model"]),
-        )
+        model = load_model(_ParametricLightningModule, job / f"resume-{member}.ckpt", spec["model"])
         models.append(_get_parametric_net(model).eval())
     x, _ = wav_to_np(workspace.directory / workspace.project.train_input, info=True)
     x = np.asarray(x).squeeze()
@@ -1943,6 +1941,7 @@ def run_job(job):
                     learning["trainer_fit_kwargs"]["ckpt_path"] = str(checkpoint)
                 shared["elapsed"] = elapsed_base + time.monotonic() - clock_start
                 progress = build_progress_callback(job, spec, member, shared)
+                progress._paranam_safe_checkpoint = True
                 selector = None
                 if not spec.get("static_captures"):
                     from .checkpoint_selection import build_selector
@@ -1978,7 +1977,7 @@ def run_job(job):
                     if all(chosen.values()):
                         full, lite = chosen["full"], chosen["lite"]
                         if _is_film(spec):
-                            snapshot = torch.load(full["path"], map_location="cpu", weights_only=False)
+                            snapshot = load_checkpoint(full["path"], map_location="cpu", weights_only=True)
                             lite = dict(
                                 epoch=full["epoch"],
                                 val=snapshot["validation_esr_lite"],
@@ -2071,10 +2070,10 @@ def run_job(job):
             # Select the member with the lowest checkpoint ESR. All outputs are nested A2.
             quality = []
             for member in completed:
-                checkpoint = torch.load(
+                checkpoint = load_checkpoint(
                     job / f"resume-{member}.ckpt",
                     map_location="cpu",
-                    weights_only=False,
+                    weights_only=True,
                 )
                 from .checkpoint_selection import saved_selection, candidate_score
 

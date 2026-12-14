@@ -175,16 +175,11 @@ def restore_backup(path, source):
 
 def load_recovery_checkpoint(path):
     """Restricted checkpoint inspection; fail closed on legacy Torch runtimes."""
-    import re
-    import torch
-
-    version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\+[^ ]+)?", str(torch.__version__))
-    if version is None or tuple(map(int, version.groups())) < (2, 10, 0):
-        raise RecoveryRequired(
-            "Checkpoint metadata recovery requires PyTorch 2.10 or newer. "
-            "Restore a valid JSON backup or recover the job on a supported runtime."
-        )
-    return torch.load(path, map_location="cpu", weights_only=True)
+    from .safe_checkpoint import load_checkpoint
+    try:
+        return load_checkpoint(path)
+    except ValueError as error:
+        raise RecoveryRequired(str(error)) from error
 
 
 def checkpoint_progress(job, base=None, *, lock_held=False):

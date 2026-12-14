@@ -1301,6 +1301,7 @@ def _apply_packed_best_checkpoints(
     model: _PackedLightningModule,
     model_config: _Dict,
     checkpoint_paths: _Sequence[_Optional[str]],
+    *, safe_io=False,
 ) -> None:
     if not checkpoint_paths or not any(checkpoint_paths):
         return
@@ -1314,9 +1315,13 @@ def _apply_packed_best_checkpoints(
             )
             continue
         try:
-            source = _PackedLightningModule.load_from_checkpoint(
-                checkpoint_path, **_PackedLightningModule.parse_config(model_config)
-            )
+            if safe_io:
+                from paranam.safe_checkpoint import load_model
+                source = load_model(_PackedLightningModule, checkpoint_path, model_config)
+            else:
+                source = _PackedLightningModule.load_from_checkpoint(
+                    checkpoint_path, **_PackedLightningModule.parse_config(model_config)
+                )
             source.cpu()
             source.eval()
             if source.net.sample_rate is None:

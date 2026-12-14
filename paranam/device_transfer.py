@@ -284,7 +284,7 @@ def _rebase(value, old, new):
 
 
 def _rebase_files(root, old, new):
-    import torch
+    from .safe_checkpoint import load_checkpoint, save_checkpoint
     paths = list(root.glob("resume-*.json")) + list(root.glob("resume-*.ckpt"))
     paths += [p for folder in root.glob("member-*") for p in folder.rglob("*")
               if p.is_file() and p.suffix in (".json", ".ckpt")]
@@ -298,12 +298,12 @@ def _rebase_files(root, old, new):
             try:
                 if not zipfile.is_zipfile(path):
                     raise ValueError("Only modern PyTorch ZIP checkpoints are supported")
-                state = torch.load(path, map_location="cpu", weights_only=True)
+                state = load_checkpoint(path)
             except Exception as error:
                 raise ValueError(f"Checkpoint cannot be migrated safely: {path.name}. Resume on the original device.") from error
             temporary = path.with_suffix(".transfer.tmp")
             try:
-                torch.save(_rebase(state, old, new), temporary)
+                save_checkpoint(_rebase(state, old, new), temporary)
                 os.replace(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)

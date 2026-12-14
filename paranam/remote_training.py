@@ -347,6 +347,7 @@ def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=No
         "filelock": "filelock", "psutil": "psutil", "librosa": "librosa", "requests": "requests",
         "pydantic": "pydantic>=2.0.0", "matplotlib": "matplotlib",
         "soundfile": "soundfile", "scipy": "scipy", "numpy": "numpy",
+        "safetensors": "safetensors>=0.5",
     }
     missing = [requirement for module, requirement in dependencies.items()
                if importlib.util.find_spec(module) is None]

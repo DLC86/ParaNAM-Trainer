@@ -1862,7 +1862,11 @@ def main(
         learning_config, output_scale, user_metadata
     )
     callbacks.extend(extra_callbacks)
+    safe_io = any(getattr(cb, "_paranam_safe_checkpoint", False) for cb in extra_callbacks)
+    if safe_io:
+        from paranam.safe_checkpoint import checkpoint_io, load_model
     trainer = _pl.Trainer(
+        **({"plugins": [checkpoint_io()]} if safe_io else {}),
         callbacks=callbacks,
         default_root_dir=outdir,
         **learning_config["trainer"],
@@ -1904,10 +1908,9 @@ def main(
             )
         )
         if best_checkpoint != "":
-            model = _ParametricLightningModule.load_from_checkpoint(
-                best_checkpoint,
-                **_ParametricLightningModule.parse_config(model_config),
-            )
+            model = (load_model(_ParametricLightningModule, best_checkpoint, model_config)
+                     if safe_io else _ParametricLightningModule.load_from_checkpoint(
+                         best_checkpoint, **_ParametricLightningModule.parse_config(model_config)))
         net = _get_parametric_net(model)
         if isinstance(net, _HyperA2) and len(net.sizes) == 2 and learning_config.get(
             "separate_size_checkpoints"
@@ -1925,10 +1928,9 @@ def main(
                 )
             )
             if lite_checkpoint:
-                lite_model = _ParametricLightningModule.load_from_checkpoint(
-                    lite_checkpoint,
-                    **_ParametricLightningModule.parse_config(model_config),
-                )
+                lite_model = (load_model(_ParametricLightningModule, lite_checkpoint, model_config)
+                              if safe_io else _ParametricLightningModule.load_from_checkpoint(
+                                  lite_checkpoint, **_ParametricLightningModule.parse_config(model_config)))
                 net.branch("lite").load_state_dict(
                     lite_model.net.branch("lite").state_dict()
                 )
