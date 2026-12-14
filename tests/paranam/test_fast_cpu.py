@@ -11,7 +11,8 @@ from paranam.fast_cpu_loss import rates_for_update, spectral_gradient, waveform_
 
 
 @pytest.mark.parametrize("pre, floor", [(0., 40.), (.85, 30.)])
-def test_default_parametric_loss_gradient_matches_torch(pre, floor):
+@pytest.mark.parametrize("scale", [1., 0.007924466, 2.])
+def test_default_parametric_loss_gradient_matches_torch(pre, floor, scale):
     from nam.models.losses import dual_file_esr, multi_resolution_stft_loss
     rng = np.random.default_rng(128)
     target = rng.normal(0, .1, (2, 2048)).astype("float32")
@@ -19,11 +20,38 @@ def test_default_parametric_loss_gradient_matches_torch(pre, floor):
     ref = torch.tensor(pred, requires_grad=True)
     goal = torch.tensor(target)
     energies = (.01, .01*(1+pre**2))
-    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=pre, dual_floor_db=floor)
-    loss = dual_file_esr(ref, goal, energies, pre, 1.) + .0005*multi_resolution_stft_loss(ref, goal)
+    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=pre, dual_floor_db=floor,
+                    waveform_loss_scale=scale)
+    loss = scale*dual_file_esr(ref, goal, energies, pre, 1.) + .0005*multi_resolution_stft_loss(ref, goal)
     loss.backward()
     result = waveform_gradient(pred, target, settings, energies) + .0005*spectral_gradient(pred, target)
     np.testing.assert_allclose(result, ref.grad.numpy(), rtol=.0005, atol=1e-7)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "1", None, float("nan"), float("inf"), 101])
+def test_waveform_loss_scale_rejects_invalid_values(value):
+    from nam._training_defaults import waveform_loss_scale
+    with pytest.raises(ValueError, match="Waveform loss scale"):
+        waveform_loss_scale({"waveform_loss_scale": value})
+
+
+def test_waveform_loss_scale_leaves_mutes_and_auxiliary_level_term_unchanged():
+    from nam.models.losses import dual_file_esr, rms_level_loss
+    target = np.full((2, 8), .1, dtype=np.float32)
+    pred = target * 1.4
+    ref = torch.tensor(pred, requires_grad=True)
+    goal = torch.tensor(target)
+    scale = .007924466
+    settings = dict(waveform_loss="dual_file_esr_level", dual_pre_emphasis=0.,
+                    waveform_loss_scale=scale, rms_level_weight=.2,
+                    rms_level_min_rms_dbfs=-58.)
+    energies = (.01, .01)
+    loss = scale*dual_file_esr(ref, goal, energies, 0., 1.) + .2*rms_level_loss(ref, goal, 10**(-58/10))
+    loss.backward()
+    np.testing.assert_allclose(waveform_gradient(pred, target, settings, energies),
+                               ref.grad.numpy(), rtol=.0005, atol=1e-7)
+    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), settings, synthetic=True),
+                               2*pred/pred.size, rtol=1e-6)
 
 
 def _batch_spectral_gradient(pred, target):

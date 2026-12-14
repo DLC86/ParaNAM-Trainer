@@ -41,6 +41,7 @@ def requested_settings():
         "waveform_loss": "dual_file_esr",
         "dual_pre_emphasis": 0.0,
         "dual_raw_weight": 1.0,
+        "waveform_loss_scale": 1.0,
         "dual_floor_db": 80.0,
         "weight_decay": 0.000000317000,
         "rms_level_weight": 0.01,
@@ -77,6 +78,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     assert learning["dual_pre_emphasis"] == 0.0
     assert learning["dual_raw_weight"] == 1.0
     assert learning["dual_floor_db"] == 80.0
+    assert learning["waveform_loss_scale"] == 1.0
 
     from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset
     from paranam.recipes import normalize_training_architecture
@@ -87,7 +89,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace.save()
     assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
         legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
-        a2_flavor="packed",
+        a2_flavor="packed", waveform_loss_scale=1.0,
         fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_vulkan=False,
     ))
     workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2

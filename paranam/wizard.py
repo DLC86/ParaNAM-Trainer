@@ -62,7 +62,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+from nam._training_defaults import (
+    DEFAULT_WEIGHT_DECAY, DEFAULT_WAVEFORM_LOSS_SCALE, WAVEFORM_LOSS_SCALE_RANGE,
+)
 from nam.capture.audio import (
     AudioDeviceError, CoreAudioDevicePair, SounddeviceRecorder,
     VERIFIED_TIMESTAMP_NOTICE, device_indices, device_names, list_devices,
@@ -1548,6 +1550,20 @@ class WizardWindow(
             field.setFixedWidth(260)
             self.advanced_fields[key] = field
             advanced_form.addRow(caption, field)
+        waveform_scale = QDoubleSpinBox()
+        waveform_scale.setDecimals(9)
+        waveform_scale.setRange(*WAVEFORM_LOSS_SCALE_RANGE)
+        waveform_scale.setSingleStep(0.001)
+        waveform_scale.setValue(DEFAULT_WAVEFORM_LOSS_SCALE)
+        waveform_scale.setFixedWidth(260)
+        waveform_scale.setToolTip(
+            "Multiply the real-capture Dual File ESR term only. 1 = original objective. "
+            "0.007924466 approximately matches the old -18 dBFS RMS-normalized MSE "
+            "when pre-emphasis is 0, raw weight is 1 and neither energy floor is active. "
+            "Does not scale MRSTFT, RMS level loss, synthetic mutes or reported ESR."
+        )
+        self.advanced_fields["waveform_loss_scale"] = waveform_scale
+        advanced_form.addRow("Waveform Loss Scale", waveform_scale)
         level_weight = QDoubleSpinBox()
         level_weight.setDecimals(4)
         level_weight.setRange(*RMS_LEVEL_WEIGHT_RANGE)
@@ -2154,7 +2170,7 @@ class WizardWindow(
         dual = parametric and waveform_loss.currentData() in DUAL_FILE_ESR_MODES
         level = parametric and waveform_loss.currentData() == RMS_LEVEL_LOSS_MODE
         capture_rms = parametric and not (esr or dual)
-        for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db"):
+        for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db", "waveform_loss_scale"):
             field = self.advanced_fields[key]
             form.setRowVisible(field, dual)
             field.setEnabled(dual)

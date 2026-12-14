@@ -1,0 +1,28 @@
+name: Remove merged fast-cpu-native-adam branch
+on:
+  push:
+    branches: [feature/0.9.7-capture-recheck]
+    paths:
+      - '.github/workflows/cleanup-fast-cpu-native-adam.yml'
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Delete only the already-merged branch, with a lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=2f11c5feafb4745185c036f5374220c5acbe41a5
+          branch=refs/heads/fast-cpu-native-adam
+          tip=$(git ls-remote --heads origin "$branch" | cut -f1)
+          if [[ -z "$tip" ]]; then exit 0; fi
+          test "$tip" = "$expected"
+          git fetch --no-tags origin refs/heads/feature/0.9.7-capture-recheck
+          git merge-base --is-ancestor "$expected" FETCH_HEAD
+          git push --force-with-lease="$branch:$expected" origin ":$branch"
+          test -z "$(git ls-remote --heads origin "$branch")"

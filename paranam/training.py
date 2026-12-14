@@ -15,6 +15,7 @@ import traceback
 import uuid
 from pathlib import Path
 
+from nam._training_defaults import waveform_loss_scale
 from nam.capture.project import atomic_write_json, replace_file
 from nam.models.losses import (
     DUAL_FILE_ESR_MODES,
@@ -184,6 +185,8 @@ def job_can_resume(workspace, job):
             return False
         if waveform_loss[0] in DUAL_FILE_ESR_MODES:
             if dual_file_esr_settings(saved_learning) != dual_file_esr_settings(options):
+                return False
+            if waveform_loss_scale(saved_learning) != waveform_loss_scale(options):
                 return False
         if waveform_loss[0] == RMS_LEVEL_LOSS_MODE:
             if rms_level_loss_settings(saved_learning) != rms_level_loss_settings(options):
@@ -697,7 +700,8 @@ def make_job(workspace, resume=False, job_directory=None):
         if waveform_loss in DUAL_FILE_ESR_MODES and not is_static:
             pre, raw, floor = dual_file_esr_settings(options)
             learning.update(waveform_loss=waveform_loss, dual_pre_emphasis=pre,
-                            dual_raw_weight=raw, dual_floor_db=floor)
+                            dual_raw_weight=raw, dual_floor_db=floor,
+                            waveform_loss_scale=waveform_loss_scale(options))
             if waveform_loss == RMS_LEVEL_LOSS_MODE:
                 weight, min_rms = rms_level_loss_settings(options)
                 learning.update(rms_level_weight=weight, rms_level_min_rms_dbfs=min_rms)

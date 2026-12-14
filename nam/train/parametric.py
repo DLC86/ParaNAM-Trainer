@@ -22,6 +22,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint as _ModelCheckpoint
 from torch.utils.data import DataLoader as _DataLoader
 from torch.utils.data import Sampler as _Sampler
 
+from nam._training_defaults import waveform_loss_scale as _waveform_loss_scale
 from nam.capture.export import MUTE_ANCHOR_DEFAULTS as _MUTE_ANCHOR_DEFAULTS
 from nam.capture.export import mute_anchor_settings as _mute_anchor_settings
 from nam.data import ConcatDataset as _ConcatDataset
@@ -819,6 +820,7 @@ class _ParametricLightningModule(_LightningModule):
         self._segment_esr_min_power: _Optional[float] = None
         self._rms_level_settings: _Optional[tuple[float, float]] = None
         self._dual_settings = None
+        self._waveform_loss_scale = 1.0
         self._dual_energies = ()
         self._capture_mrstft_scales: tuple[float, ...] = ()
         self._synthetic_train_indices: frozenset[int] = frozenset()
@@ -1000,6 +1002,9 @@ class _ParametricLightningModule(_LightningModule):
     def set_waveform_loss(self, learning_config):
         mode, min_rms_dbfs = _waveform_loss_settings(learning_config)
         self._dual_settings = _dual_file_esr_settings(learning_config) if mode in _DUAL_FILE_ESR_MODES else None
+        self._waveform_loss_scale = (
+            _waveform_loss_scale(learning_config) if self._dual_settings is not None else 1.0
+        )
         self._rms_level_settings = None
         if mode == _RMS_LEVEL_LOSS_MODE:
             weight, threshold = _rms_level_loss_settings(learning_config)
@@ -1407,7 +1412,8 @@ class _ParametricLightningModule(_LightningModule):
                 if capture_index is None or not self._dual_energies:
                     raise RuntimeError("Dual file ESR requires capture-grouped training")
                 pre, raw_weight, _ = self._dual_settings
-                loss = mse_scale * _dual_file_esr(preds, targets, self._dual_energies[capture_index], pre, raw_weight)
+                loss = (mse_scale * self._waveform_loss_scale *
+                        _dual_file_esr(preds, targets, self._dual_energies[capture_index], pre, raw_weight))
                 if self._rms_level_settings is not None:
                     level_weight, min_power = self._rms_level_settings
                     loss = loss + level_weight * _rms_level_loss(preds, targets, min_power)

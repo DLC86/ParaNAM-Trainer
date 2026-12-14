@@ -656,6 +656,15 @@ def test_rms_level_loss_adds_to_dual_esr_and_preserves_synthetic_mute_loss():
     module.set_waveform_loss({"waveform_loss": "dual_file_esr_level", "rms_level_weight": 0.0})
     assert module.training_step(active, 0).item() == dual
 
+    scale = 0.007924466
+    module.set_waveform_loss({"waveform_loss": "dual_file_esr", "waveform_loss_scale": scale})
+    assert module.training_step(active, 0).item() == _pytest.approx(scale * dual)
+    assert module.training_step(muted, 1).item() == mute
+    module.set_waveform_loss({"waveform_loss": "dual_file_esr_level", "rms_level_weight": 0.2,
+                              "waveform_loss_scale": scale})
+    assert module.training_step(active, 0).item() == _pytest.approx(scale * dual + 0.2 * 0.5)
+    assert module.training_step(muted, 1).item() == mute
+
 
 def test_parametric_lightning_training_logs_seen_audio_seen_params_bucket(monkeypatch):
     module = _ParametricLightningModule(_MockBaseNet(1.0))

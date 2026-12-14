@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, DEFAULT_WAVEFORM_LOSS_SCALE
 from nam.capture.params import KnobSpec, SwitchSpec, validate_knobs
 from nam.capture.plan_rules import PlanRule
 from nam.capture.planner import CAPTURES_DIRNAME, rule_capture_limits
@@ -1301,6 +1301,7 @@ class Workspace:
             waveform_loss="mse",
             dual_pre_emphasis=0.85,
             dual_raw_weight=1.0,
+            waveform_loss_scale=DEFAULT_WAVEFORM_LOSS_SCALE,
             dual_floor_db=30.0,
             rms_level_weight=DEFAULT_RMS_LEVEL_WEIGHT,
             rms_level_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
@@ -1482,6 +1483,9 @@ class Workspace:
             if not dual:
                 for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db"):
                     options.pop(key, None)
+            # Omit the identity multiplier so existing job fingerprints stay valid.
+            if not dual or options.get("waveform_loss_scale") == DEFAULT_WAVEFORM_LOSS_SCALE:
+                options.pop("waveform_loss_scale", None)
             if segment_esr:
                 _, threshold = waveform_loss_settings(options)
                 options["segment_esr_min_rms_dbfs"] = threshold

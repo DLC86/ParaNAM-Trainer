@@ -1,3 +1,4 @@
+import json
 import pytest
 
 from paranam import training
@@ -445,6 +446,44 @@ def test_rms_level_loss_settings_persist_and_freeze_on_enqueue(window, workspace
     mode.setCurrentIndex(mode.findData("dual_file_esr"))
     assert not form.isRowVisible(weight)
     assert training.job_can_resume(Workspace(workspace.directory), dual_job)
+
+
+def test_waveform_loss_scale_persists_and_preserves_legacy_resume(window, workspace):
+    ready(workspace)
+    window._attach(workspace)
+    fields = window.advanced_fields
+    mode, scale = fields["waveform_loss"], fields["waveform_loss_scale"]
+    form = window.advanced_panel.layout()
+    mode.setCurrentIndex(mode.findData("dual_file_esr"))
+    assert form.isRowVisible(scale) and scale.isEnabled()
+    assert scale.value() == 1.0
+    old_fingerprint = workspace.fingerprint()
+    old_job = training.make_job(workspace)
+    (old_job / "resume-0.ckpt").touch()
+    spec = read_json(old_job / "spec.json")
+    spec["learning"].pop("waveform_loss_scale", None)
+    spec["preferences"]["advanced_training"].pop("waveform_loss_scale", None)
+    (old_job / "spec.json").write_text(json.dumps(spec))
+    assert training.job_can_resume(workspace, old_job)
+
+    scale.setValue(0.007924466)
+    reopened = Workspace(workspace.directory)
+    assert reopened.training_options()["waveform_loss_scale"] == pytest.approx(0.007924466)
+    assert reopened.fingerprint() != old_fingerprint
+    assert not training.job_can_resume(reopened, old_job)
+    new_job = training.make_job(reopened)
+    (new_job / "resume-0.ckpt").touch()
+    learning = read_json(new_job / "spec.json")["learning"]
+    assert learning["waveform_loss_scale"] == pytest.approx(0.007924466)
+    assert training.job_can_resume(reopened, new_job)
+    scale.setValue(1.0)
+    assert Workspace(workspace.directory).fingerprint() == old_fingerprint
+    assert training.job_can_resume(Workspace(workspace.directory), old_job)
+
+    mode.setCurrentIndex(mode.findData("mse"))
+    assert not form.isRowVisible(scale) and not scale.isEnabled()
+    mode.setCurrentIndex(mode.findData("dual_file_esr_level"))
+    assert form.isRowVisible(scale) and scale.isEnabled()
 
 
 def test_synthetic_mute_reference_is_only_visible_option(window, workspace):

@@ -3,7 +3,7 @@
 import math
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, DEFAULT_WAVEFORM_LOSS_SCALE
 from nam.models.losses import DEFAULT_RMS_LEVEL_WEIGHT, DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS
 from .fast_cpu_options import FAST_CPU_DEFAULTS
 
@@ -95,6 +95,7 @@ def training_preset(name):
         waveform_loss="dual_file_esr",
         dual_pre_emphasis=0.85 if film else 0.0,
         dual_raw_weight=1.0,
+        waveform_loss_scale=DEFAULT_WAVEFORM_LOSS_SCALE,
         dual_floor_db=30.0 if film else 80.0,
         rms_level_weight=DEFAULT_RMS_LEVEL_WEIGHT,
         rms_level_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,

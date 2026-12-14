@@ -19,3 +19,5 @@
 - HyperA2 training runs about 3x faster on an NVIDIA T4 and about 7x faster on an AMD RX 7600 than the Fast CPU library, and 2.5-6x faster than PyTorch on the same GPU.
 - Off by default. If the GPU or driver is not suitable, the training log says why and training continues on the CPU.
 - Kaggle and Colab also offer **Vulkan GPU** in the Training engine selector. The notebook verifies hardware Vulkan before training, and Kaggle T4 ×2 can split the batch between both GPUs. The default cloud engine remains PyTorch (CUDA).
+
+- Added **Waveform Loss Scale** for Dual File-normalized ESR, including the RMS-level variant. The default 1 preserves existing training; 0.007924466 approximately restores the old RMS-normalized MSE scale for pre-emphasis 0 and raw weight 1. Other loss terms, synthetic mute targets and reported ESR are unaffected. Supported by both PyTorch and Fast CPU, with settings frozen per job.
