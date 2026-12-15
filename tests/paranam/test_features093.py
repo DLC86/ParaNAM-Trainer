@@ -621,3 +621,49 @@ def test_recheck_backfills_missing_replicate_esr_in_capture_table(window, worksp
     saved = next(e for e in load_project(workspace.directory).entries if e.y_path == entry.y_path)
     assert saved.qa.replicate_esr == pytest.approx(.04, abs=1e-7)
     assert saved.status == "captured" and saved.delay == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_chunk_plan_survives_copy_with_changed_timestamp(workspace, tmp_path, legacy):
+    import os
+    import shutil
+    from paranam.chunk_signals import RATE, input_signature
+    from paranam.workspace import Workspace
+
+    source = workspace.directory / "custom.wav"
+    sf.write(source, np.linspace(-0.2, 0.2, 25 * RATE), RATE, subtype="FLOAT")
+    prefs = workspace.preferences
+    prefs.update(input_mode="custom", signal_strategy="chunks", custom_input="custom.wav",
+                 n_train=5)
+    if legacy:
+        signature = input_signature(workspace.directory, prefs)
+        signature.pop("source_sha256")
+        stat = source.stat()
+        signature["custom_input_stat"] = [stat.st_size, stat.st_mtime_ns]
+        prefs["chunk_applied_settings"] = signature
+    workspace.generate_plan()
+    if legacy:
+        # Simulate the timestamp-only signature written by older versions.
+        prefs["chunk_applied_settings"].pop("source_sha256")
+    before = workspace.project.train_input
+    rows = [e for e in workspace.project.entries if e.split == "train"]
+    for row in rows:
+        row.status = "captured"
+        row.delay = 0
+        wet = workspace.directory / row.y_path
+        wet.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(workspace.directory / row.input_path, wet)
+    workspace.save()
+
+    copied = tmp_path / "copied-project"
+    shutil.copytree(workspace.directory, copied)
+    copied_source = copied / "custom.wav"
+    stat = copied_source.stat()
+    os.utime(copied_source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+    reopened = Workspace(copied)
+    assert not reopened.plan_changed()
+    assert reopened.desired_train_input() == before
+    assert [e.input_path for e in reopened.project.entries if e.split == "train"] == [e.input_path for e in rows]
+    assert len(reopened.project.captured_entries()) == len(workspace.project.captured_entries())
+    sf.write(copied_source, np.full(25 * RATE, 0.3), RATE, subtype="FLOAT")
+    assert reopened.plan_changed()

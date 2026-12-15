@@ -4183,7 +4183,7 @@ class WizardWindow(
         self.signal_form.setRowVisible(self.chunk_seconds, chunked)
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
-    def apply_plan(self):
+    def apply_plan(self, *, for_capture=False):
         if not self.workspace or self.busy():
             return False
         self.save_preferences()
@@ -4191,7 +4191,10 @@ class WizardWindow(
             key: self.workspace.preferences.get(key)
             for key in ("capture_level_dbfs", "pending_calibration")
         }
-        self.prepare_capture_setup()
+        # Opening or training an existing dataset must not replace the physical
+        # references of its recordings with the current computer's audio setup.
+        if for_capture or not self.workspace.project.captured_entries():
+            self.prepare_capture_setup()
         try:
             if self.workspace.plan_changed():
                 if self.workspace.project.captured_entries():
@@ -4956,7 +4959,7 @@ class WizardWindow(
             self.workspace.project.output_level_dbu,
         )
         if references != historical:
-            if self.apply_plan():
+            if self.apply_plan(for_capture=True):
                 self.capture_status.setText(
                     "Capture settings updated. Confirm the rig before recording."
                 )

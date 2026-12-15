@@ -423,11 +423,17 @@ def test_callback_ir_is_stereo_and_does_not_filter_reamp_or_raw_input_meter(
     assert not errors
     gain = 10 ** (-6 / 20)
     assert outputs[0][-1, 0] == pytest.approx(0.2 * gain)
-    assert outputs[0][-1, 2] == pytest.approx(0.2 * gain * 0.5)
-    assert outputs[0][-1, 3] == pytest.approx(0.2 * gain * 0.25)
+    # DC is removed from the model only; the raw send and meter stay intact.
+    from scipy.signal import lfilter
+    pole = np.exp(-2 * np.pi * 5 / 48000)
+    hp = lfilter([(1 + pole) / 2, -(1 + pole) / 2], [1, -pole], outputs[0][:, 0])
+    ramp = 1 - np.exp(-np.arange(1, 4801) / (48000 * 0.005))
+    expected = hp * ramp
+    np.testing.assert_allclose(outputs[0][:, 2], expected * 0.5, atol=2e-6)
+    np.testing.assert_allclose(outputs[0][:, 3], expected * 0.25, atol=2e-6)
     assert meters[-1]["input_peak"] == pytest.approx(0.2)
     assert meters[-1]["output_peaks"] == pytest.approx(
-        [0.2 * gain * 0.5, 0.2 * gain * 0.25]
+        np.max(np.abs(outputs[0][:, 2:4]), axis=0)
     )
     assert not outputs[0][:, [1, 4, 5]].any()
 
