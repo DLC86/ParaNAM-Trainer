@@ -10,7 +10,6 @@ import uuid
 from pathlib import Path
 
 from nam._training_defaults import (
-    DEFAULT_PARAMETRIC_WEIGHT_DECAY,
     DEFAULT_WEIGHT_DECAY,
     DEFAULT_WAVEFORM_LOSS_SCALE,
 )
@@ -1312,9 +1311,6 @@ class Workspace:
             segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
-            weight_decay=(
-                DEFAULT_PARAMETRIC_WEIGHT_DECAY if kind == "parametric" else DEFAULT_WEIGHT_DECAY
-            ),
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
             check_nonfinite_gradients=(kind == "parametric"),
@@ -1323,6 +1319,12 @@ class Workspace:
             synthetic_mute_reference_rms=False,
         )
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
+        from .recipes import default_parametric_weight_decay, normalize_training_architecture
+
+        options.setdefault("weight_decay", (
+            default_parametric_weight_decay(options["waveform_loss"])
+            if kind == "parametric" else DEFAULT_WEIGHT_DECAY
+        ))
         if options["fast_cpu_mrstft"] not in FAST_CPU_MRSTFT_CHOICES:
             options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
         if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
@@ -1345,7 +1347,6 @@ class Workspace:
         options.setdefault("hypernetwork_learning_rate", options["learning_rate"] * 0.1)
         options.setdefault("hypernetwork_rate_preset", "follow")
         options.setdefault("hypernetwork_lr_decay", options["lr_decay"])
-        from .recipes import normalize_training_architecture
         options = normalize_training_architecture(options)
         hyper_a2 = options["hypernetwork_recipe"] == "HyperA2"
         options.setdefault("hypernetwork_mode", "full" if hyper_a2 else "low_rank")

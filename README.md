@@ -220,6 +220,8 @@ FiLMA2 jointly trains nested Full (8-channel) and Lite (3-channel) networks, wit
 
 New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and weight decay of 0.000040000000. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, weight decay of 0.000040000000 and traditional RMS/SNR weighting off.
 
+For parametric training, selecting either Dual File-normalized ESR loss sets Weight Decay to `0.000040000000`. Selecting MSE or ESR per segment sets it to `0.000000317000`. You can edit Weight Decay after selecting the loss.
+
 Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0 and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
 
 cuDNN Benchmark is enabled by default for static and parametric training and all three Submodel architecture recipes. Deterministic training forces it off. Existing projects and saved presets retain their explicit settings.

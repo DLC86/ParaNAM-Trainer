@@ -39,7 +39,7 @@ def test_defaults_match_reference_recipes(workspace, kind, lr):
     assert spec["model"]["optimizer"] == {
         "class": "Adam",
         "lr": lr,
-        "weight_decay": 0.000040000000 if kind == "parametric" else 3.17e-7,
+        "weight_decay": 3.17e-7,
     }
     assert spec["model"]["lr_scheduler"]["kwargs"]["gamma"] == 0.994
     assert spec["model"]["loss"]["mrstft_weight"] == 0.0005
@@ -379,7 +379,9 @@ def test_segment_esr_editor_freezes_objective_and_threshold_on_enqueue(window, w
     rms_options = (rms, exponent, mute_reference)
     mse_job = training.make_job(workspace)
     (mse_job / "resume-0.ckpt").touch()
-    assert "waveform_loss" not in read_json(mse_job / "spec.json")["learning"]
+    mse_spec = read_json(mse_job / "spec.json")
+    assert "waveform_loss" not in mse_spec["learning"]
+    assert mse_spec["model"]["optimizer"]["weight_decay"] == 0.000000317000
     assert training.job_can_resume(workspace, mse_job)
     assert rms.isChecked() and rms.isEnabled() and not threshold.isEnabled()
     assert all(form.isRowVisible(field) for field in rms_options)
@@ -396,6 +398,7 @@ def test_segment_esr_editor_freezes_objective_and_threshold_on_enqueue(window, w
     (esr_job / "resume-0.ckpt").touch()
     spec = read_json(esr_job / "spec.json")
     assert spec["learning"]["waveform_loss"] == "segment_esr"
+    assert spec["model"]["optimizer"]["weight_decay"] == 0.000000317000
     assert spec["learning"]["segment_esr_min_rms_dbfs"] == -60.5
     assert spec["learning"]["rms_loss_normalization"] is False
     assert spec["learning"]["synthetic_mute_reference_rms"] is True
@@ -422,7 +425,9 @@ def test_rms_level_loss_settings_persist_and_freeze_on_enqueue(window, workspace
     assert not form.isRowVisible(weight)
     dual_job = training.make_job(workspace)
     (dual_job / "resume-0.ckpt").touch()
-    assert "rms_level_weight" not in read_json(dual_job / "spec.json")["learning"]
+    dual_spec = read_json(dual_job / "spec.json")
+    assert "rms_level_weight" not in dual_spec["learning"]
+    assert dual_spec["model"]["optimizer"]["weight_decay"] == 0.000040000000
 
     mode.setCurrentIndex(mode.findData("dual_file_esr_level"))
     assert form.isRowVisible(weight) and form.isRowVisible(threshold)
@@ -434,7 +439,9 @@ def test_rms_level_loss_settings_persist_and_freeze_on_enqueue(window, workspace
     assert not training.job_can_resume(reopened, dual_job)
     level_job = training.make_job(reopened)
     (level_job / "resume-0.ckpt").touch()
-    learning = read_json(level_job / "spec.json")["learning"]
+    level_spec = read_json(level_job / "spec.json")
+    assert level_spec["model"]["optimizer"]["weight_decay"] == 0.000040000000
+    learning = level_spec["learning"]
     assert learning["waveform_loss"] == "dual_file_esr_level"
     assert learning["rms_level_weight"] == 0.02
     assert learning["rms_level_min_rms_dbfs"] == -60
@@ -446,6 +453,12 @@ def test_rms_level_loss_settings_persist_and_freeze_on_enqueue(window, workspace
     mode.setCurrentIndex(mode.findData("dual_file_esr"))
     assert not form.isRowVisible(weight)
     assert training.job_can_resume(Workspace(workspace.directory), dual_job)
+
+    fields["weight_decay"].setValue(0.00002)
+    assert Workspace(workspace.directory).training_options()["weight_decay"] == 0.00002
+    mode.setCurrentIndex(mode.findData("mse"))
+    assert fields["weight_decay"].value() == 0.000000317000
+    assert Workspace(workspace.directory).training_options()["weight_decay"] == 0.000000317000
 
 
 def test_waveform_loss_scale_persists_and_preserves_legacy_resume(window, workspace):

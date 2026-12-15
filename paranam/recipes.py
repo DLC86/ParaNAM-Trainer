@@ -3,8 +3,16 @@
 import math
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_PARAMETRIC_WEIGHT_DECAY, DEFAULT_WAVEFORM_LOSS_SCALE
-from nam.models.losses import DEFAULT_RMS_LEVEL_WEIGHT, DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS
+from nam._training_defaults import (
+    DEFAULT_PARAMETRIC_WEIGHT_DECAY,
+    DEFAULT_WAVEFORM_LOSS_SCALE,
+    DEFAULT_WEIGHT_DECAY,
+)
+from nam.models.losses import (
+    DEFAULT_RMS_LEVEL_WEIGHT,
+    DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
+    DUAL_FILE_ESR_MODES,
+)
 from .fast_cpu_options import FAST_CPU_DEFAULTS
 
 
@@ -61,6 +69,13 @@ def normalize_training_architecture(options):
         options["hypernetwork_recipe"] = "HyperA2"
     return options
 
+def default_parametric_weight_decay(waveform_loss):
+    return (
+        DEFAULT_PARAMETRIC_WEIGHT_DECAY if waveform_loss in DUAL_FILE_ESR_MODES
+        else DEFAULT_WEIGHT_DECAY
+    )
+
+
 def training_preset(name):
     if name not in ("HyperA2", *FILM_PRESETS):
         raise ValueError(f"Unknown training preset: {name}")
@@ -102,7 +117,7 @@ def training_preset(name):
         segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         snr_weighted_loss_normalization=False,
         mrstft_weight=0.0005,
-        weight_decay=DEFAULT_PARAMETRIC_WEIGHT_DECAY,
+        weight_decay=default_parametric_weight_decay("dual_file_esr"),
         gradient_clipping=True,
         gradient_clip_val=1.0,
         check_nonfinite_gradients=False,

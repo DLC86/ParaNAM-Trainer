@@ -63,7 +63,7 @@ from PySide6.QtWidgets import (
 )
 
 from nam._training_defaults import (
-    DEFAULT_PARAMETRIC_WEIGHT_DECAY, DEFAULT_WAVEFORM_LOSS_SCALE, WAVEFORM_LOSS_SCALE_RANGE,
+    DEFAULT_WEIGHT_DECAY, DEFAULT_WAVEFORM_LOSS_SCALE, WAVEFORM_LOSS_SCALE_RANGE,
 )
 from nam.capture.audio import (
     AudioDeviceError, CoreAudioDevicePair, SounddeviceRecorder,
@@ -1496,7 +1496,7 @@ class WizardWindow(
             ("hypernetwork_lr_decay", "Hypernetwork LR Decay", 0.994, 0, 1, 9),
             ("ny", "NY (samples)", 8192, 1, 1048576, 0),
             ("mrstft_weight", "MRSTFT Weight", 0.0005, 0, 10, 9),
-            ("weight_decay", "Weight Decay", DEFAULT_PARAMETRIC_WEIGHT_DECAY, 0, 10, 12),
+            ("weight_decay", "Weight Decay", DEFAULT_WEIGHT_DECAY, 0, 10, 12),
         ):
             field = QSpinBox() if key == "ny" else QDoubleSpinBox()
             if decimals:
@@ -1527,8 +1527,7 @@ class WizardWindow(
         )
         self.advanced_fields["waveform_loss"] = waveform_loss
         advanced_form.addRow("Waveform loss", waveform_loss)
-        waveform_loss.currentIndexChanged.connect(self.save_preferences)
-        waveform_loss.currentIndexChanged.connect(lambda _: self.refresh_loss_normalization_controls())
+        waveform_loss.currentIndexChanged.connect(self._waveform_loss_changed)
         threshold = QDoubleSpinBox()
         threshold.setRange(*SEGMENT_ESR_RMS_RANGE_DBFS)
         threshold.setDecimals(1)
@@ -2154,6 +2153,17 @@ class WizardWindow(
         self.refresh_checkpoint_controls()
         self.refresh_rate_preview(kind)
         self.refresh_training_presets(kind=kind)
+
+    def _waveform_loss_changed(self, *_):
+        from .recipes import default_parametric_weight_decay
+
+        if self.capture_kind.currentData() == "parametric":
+            mode = self.advanced_fields["waveform_loss"].currentData()
+            field = self.advanced_fields["weight_decay"]
+            with QSignalBlocker(field):
+                field.setValue(default_parametric_weight_decay(mode))
+        self.save_preferences()
+        self.refresh_loss_normalization_controls()
 
     def refresh_loss_normalization_controls(self, parametric=None):
         from nam.models.losses import DUAL_FILE_ESR_MODES, RMS_LEVEL_LOSS_MODE

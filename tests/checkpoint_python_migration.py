@@ -50,7 +50,7 @@ def resume(root):
     workspace = Workspace(Path(read_json(job / "spec.json")["project"]))
     legacy_decay = read_json(job / "spec.json")["model"]["optimizer"]["weight_decay"]
     assert legacy_decay == 0.000000317000
-    assert workspace.training_options()["weight_decay"] == 0.000040000000
+    assert workspace.training_options()["weight_decay"] == legacy_decay
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(
             workspace.preferences, "advanced_parametric",
@@ -62,7 +62,7 @@ def resume(root):
     spec = read_json(job / "spec.json")
     assert spec["model"]["optimizer"]["weight_decay"] == legacy_decay
     assert spec["preferences"]["advanced_training"]["weight_decay"] == legacy_decay
-    assert workspace.training_options()["weight_decay"] == 0.000040000000
+    assert workspace.training_options()["weight_decay"] == legacy_decay
     assert training.job_can_resume(workspace, job)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("nam.models.base._Base._metadata_loudness", lambda *a, **kw: -20.0)
