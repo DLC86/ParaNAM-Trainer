@@ -428,7 +428,8 @@ def test_callback_ir_is_stereo_and_does_not_filter_reamp_or_raw_input_meter(
     pole = np.exp(-2 * np.pi * 5 / 48000)
     hp = lfilter([(1 + pole) / 2, -(1 + pole) / 2], [1, -pole], outputs[0][:, 0])
     ramp = 1 - np.exp(-np.arange(1, 4801) / (48000 * 0.005))
-    expected = hp * ramp
+    from paranam.ir import HOP
+    expected = np.pad(hp, (HOP, 0))[:len(hp)] * ramp
     np.testing.assert_allclose(outputs[0][:, 2], expected * 0.5, atol=2e-6)
     np.testing.assert_allclose(outputs[0][:, 3], expected * 0.25, atol=2e-6)
     assert meters[-1]["input_peak"] == pytest.approx(0.2)

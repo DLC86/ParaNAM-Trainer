@@ -4193,8 +4193,10 @@ class WizardWindow(
         }
         # Opening or training an existing dataset must not replace the physical
         # references of its recordings with the current computer's audio setup.
-        if for_capture or not self.workspace.project.captured_entries():
+        use_current_calibration = for_capture or not self.workspace.project.captured_entries()
+        if use_current_calibration:
             self.prepare_capture_setup()
+        prior_chunk_signature = self.workspace.preferences.get("chunk_applied_settings")
         try:
             if self.workspace.plan_changed():
                 if self.workspace.project.captured_entries():
@@ -4221,7 +4223,11 @@ class WizardWindow(
                 workspace.project = pending.project
                 workspace.preferences = pending.preferences
                 workspace.draft_controls = pending.draft_controls
-                self.remember_capture_calibration()
+                if use_current_calibration:
+                    self.remember_capture_calibration()
+            elif prior_chunk_signature != self.workspace.preferences.get("chunk_applied_settings"):
+                # Save the verified content signature for a migrated legacy plan.
+                self.workspace.save()
             self.refresh_captures()
             return True
         except Exception as error:

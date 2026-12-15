@@ -318,12 +318,9 @@ def test_additional_returns_share_input_selector_and_single_apply_button(qapp):
 def test_existing_captures_keep_calibration_when_opened_on_another_computer(window, workspace, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
-    workspace.preferences["n_train"] = 2
-    workspace.generate_plan()
-    row = workspace.project.entries_for_split("train")[0]
-    row.status = "captured"
-    row.delay = 0
-    workspace.save()
+    from tests.paranam.test_queue import small_ready
+
+    small_ready(workspace)
     window._attach(workspace)
     window._set_capture_level(-12.0)
     window._apply_level_calibration(window.input_calibration, window.input_dbu, 6.123)

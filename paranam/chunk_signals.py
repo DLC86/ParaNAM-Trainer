@@ -61,8 +61,11 @@ def source_for_chunks(directory, preferences):
 @lru_cache(maxsize=32)
 def _source_digest(path, size, mtime_ns, ctime_ns):
     # File metadata is only an in-process cache key, never the signal identity.
+    digest = hashlib.sha256()
     with open(path, "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _manifest_config(signature):
