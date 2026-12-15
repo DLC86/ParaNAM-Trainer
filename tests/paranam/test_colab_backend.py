@@ -286,7 +286,8 @@ def test_colab_does_not_replace_a_runtime_after_a_missed_refresh(tmp_path, monke
 
     identifier = "a" * 32
     remote._write(tmp_path / "instance.json", {"id": identifier})
-    remote._write(tmp_path / "spec.json", {"preferences": {"colab_accelerator": "T4"}})
+    remote._write(tmp_path / "spec.json", {"preferences": {"device": "colab_auto", "cloud_training_engine": "vulkan",
+                                                        "colab_accelerator": "T4"}})
     remote._write(tmp_path / "colab.json", {"endpoint": "existing-runtime", "contents_prefix": "training"})
     proxy = SimpleNamespace(url="https://test.invalid", token="private",
                             expires_at=lambda: datetime.now(timezone.utc))
