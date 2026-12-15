@@ -411,6 +411,7 @@ def run_colab(job):
     from colab_cli.contents import ContentsClient
     from colab_cli.runtime import ColabRuntime
     from colab_cli.state import SessionState
+    from .fast_cpu_options import uses_cloud_vulkan
 
     job = Path(job)
     instance = _read(job / "instance.json")
@@ -418,6 +419,7 @@ def run_colab(job):
     if not re.fullmatch(r"[a-f0-9]{32}", identifier):
         raise ColabJobError("Invalid training instance identifier.")
     spec = _read(job / "spec.json")
+    live_backups = uses_cloud_vulkan(spec.get("preferences", {}))
     remote = job / "remote"
     remote.mkdir(exist_ok=True)
     metadata = job / "colab.json"
@@ -511,10 +513,8 @@ def run_colab(job):
         if not _get_json(contents, prefix + "/launched.json"):
             _check_stop(job)
             bundle = remote / INPUT
-            from .fast_cpu_options import uses_cloud_vulkan
-
             if (not bundle.is_file() or
-                    (uses_cloud_vulkan(spec.get("preferences", {})) and not _bundled_source_contains(
+                    (live_backups and not _bundled_source_contains(
                         bundle, "paranam/fast_cpu_training.py", b"PARANAM_COLAB_LIVE_CHECKPOINT"))):
                 bundle = prepare(job)
             _check_stop(job)
@@ -604,7 +604,7 @@ def run_colab(job):
                 report_remote_metrics(job, progress, "Colab")
                 epoch = progress.get("completed_epoch")
                 member = progress.get("member", 0)
-                if (ended is None and not _pause_requested(job) and progress.get("status") == "running"
+                if (live_backups and ended is None and not _pause_requested(job) and progress.get("status") == "running"
                         and type(epoch) is int and epoch > 0 and type(member) is int
                         and (member, epoch) != last_backup and time.monotonic() >= backup_retry_at):
                     try:
