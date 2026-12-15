@@ -122,7 +122,7 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         require_resolved(job / "progress.json")
         progress = training.job_progress(job, worker_lock_held=True)
         workspace = Workspace(Path(spec["project"]))
-        if workspace.fingerprint() != spec["fingerprint"]:
+        if training.job_fingerprint(workspace, spec) != spec["fingerprint"]:
             raise ValueError("The frozen training project does not match the saved job.")
         if old == "colab_auto":
             state = read_json(job / "colab.json", {})
@@ -230,7 +230,7 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         workspace.save()
         spec["preferences"]["device"] = device
         spec["preferences"]["cloud_training_engine"] = destination["cloud_training_engine"]
-        spec["fingerprint"] = workspace.fingerprint()
+        spec["fingerprint"] = training.job_fingerprint(workspace, spec)
         spec["learning"]["trainer"]["accelerator"] = "gpu" if device in ("colab_auto", "kaggle") else device
         # Fast CPU ignores cuDNN; preserve the saved user option when leaving it.
         options = spec["preferences"].get("advanced_training", {})

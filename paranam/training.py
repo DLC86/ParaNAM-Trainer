@@ -172,6 +172,10 @@ def _resume_workspace(workspace, spec):
     return resumed
 
 
+def job_fingerprint(workspace, spec):
+    return _resume_workspace(workspace, spec).fingerprint()
+
+
 def job_can_resume(workspace, job):
     if not job:
         return False
@@ -1891,9 +1895,10 @@ def run_job(job):
         elapsed_base = float(shared.get("elapsed", 0))
         clock_start = time.monotonic()
         requested_total_epochs(job, spec)
+        resume_settings = _resume_workspace(workspace, spec)
         if (
-            workspace.fingerprint() != spec["fingerprint"]
-            and not _matches_legacy_fingerprint(workspace, spec)
+            resume_settings.fingerprint() != spec["fingerprint"]
+            and not _matches_legacy_fingerprint(resume_settings, spec)
         ):
             raise ValueError("Project changed since this training job was prepared")
         os.chdir(workspace.directory)

@@ -921,7 +921,7 @@ class TrainingQueue:
                     workspace.save()
                     spec["preferences"]["epochs"] = epochs
                     spec["learning"]["trainer"]["max_epochs"] = epochs
-                    spec["fingerprint"] = workspace.fingerprint()
+                    spec["fingerprint"] = training.job_fingerprint(workspace, spec)
                     atomic_write_json(job / "spec.json", spec)
                     # Do not update progress.json here: the worker writes it
                     # frequently. It will acknowledge the target and refresh
@@ -964,7 +964,7 @@ class TrainingQueue:
                 workspace.save()
                 spec["preferences"]["epochs"] = epochs
                 spec["learning"]["trainer"]["max_epochs"] = epochs
-                spec["fingerprint"] = workspace.fingerprint()
+                spec["fingerprint"] = training.job_fingerprint(workspace, spec)
                 atomic_write_json(job / "spec.json", spec)
                 # Replace any live-worker override as well. Otherwise an
                 # earlier target could take precedence after pause/resume.
@@ -1068,7 +1068,7 @@ class TrainingQueue:
             workspace = snapshot_workspace(workspace, self.snapshot_root(workspace))
             spec.update(
                 project=str(workspace.directory),
-                fingerprint=workspace.fingerprint(),
+                fingerprint=training.job_fingerprint(workspace, spec),
                 original_project=entry["project"],
                 queue_snapshot=True,
             )
@@ -1125,7 +1125,7 @@ class TrainingQueue:
             spec["learning"]["trainer"]["accelerator"] = workspace.preferences["device"]
             spec["preferences"]["batch_size"] = workspace.training_batch_size()
             spec["preferences"]["device"] = workspace.preferences["device"]
-            spec["fingerprint"] = workspace.fingerprint()
+            spec["fingerprint"] = training.job_fingerprint(workspace, spec)
             atomic_write_json(job / "spec.json", spec)
         # A rejected Resume must not persist edits to the frozen capture plan.
         workspace.save()
