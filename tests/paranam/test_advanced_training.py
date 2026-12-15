@@ -39,7 +39,7 @@ def test_defaults_match_reference_recipes(workspace, kind, lr):
     assert spec["model"]["optimizer"] == {
         "class": "Adam",
         "lr": lr,
-        "weight_decay": 3.17e-7,
+        "weight_decay": 0.000040000000 if kind == "parametric" else 3.17e-7,
     }
     assert spec["model"]["lr_scheduler"]["kwargs"]["gamma"] == 0.994
     assert spec["model"]["loss"]["mrstft_weight"] == 0.0005

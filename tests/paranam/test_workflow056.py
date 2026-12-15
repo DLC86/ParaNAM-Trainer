@@ -463,7 +463,7 @@ def test_new_project_defaults_and_existing_saved_settings_are_preserved(
     assert options["dual_pre_emphasis"] == 0.0
     assert options["dual_raw_weight"] == 1.0
     assert options["dual_floor_db"] == 80.0
-    assert options["weight_decay"] == 0.000000317000
+    assert options["weight_decay"] == 0.000040000000
     window._attach(fresh)
     assert window.epochs.value() == 100
     assert window.advanced_fields["hypernetwork_recipe"].currentData() == "HyperA2"
@@ -478,7 +478,7 @@ def test_new_project_defaults_and_existing_saved_settings_are_preserved(
     assert window.advanced_fields["dual_pre_emphasis"].value() == 0.0
     assert window.advanced_fields["dual_raw_weight"].value() == 1.0
     assert window.advanced_fields["dual_floor_db"].value() == 80.0
-    assert window.advanced_fields["weight_decay"].value() == 0.000000317000
+    assert window.advanced_fields["weight_decay"].value() == 0.000040000000
     fresh.preferences.update(
         epochs=250,
         batch_size=16,
