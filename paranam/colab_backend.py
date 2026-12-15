@@ -192,13 +192,14 @@ def _submit_training(runtime, contents, prefix, job, code):
 
     def execute():
         try:
-            _execute(runtime, code, timeout=None)
+            try:
+                _execute(runtime, code, timeout=None)
+            finally:
+                runtime.stop(shutdown_kernel=False)
         except Exception as error:
             result.set_exception(error)
         else:
             result.set_result(None)
-        finally:
-            runtime.stop(shutdown_kernel=False)
 
     Thread(target=execute, daemon=True, name="colab-training-cell").start()
     deadline = time.monotonic() + 300
