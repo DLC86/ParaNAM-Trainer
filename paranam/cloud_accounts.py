@@ -162,11 +162,24 @@ def _kaggle_dataset_status(api, reference, output_format=None):
     try:
         with api.build_kaggle_client() as client:
             dataset = client.datasets.dataset_api_client.get_dataset(request)
+    except Exception as error:
+        if http_status(error) not in (403, 404):
+            raise
+        # The detail endpoint can conceal even the account's own dataset.
+        listed = api.dataset_list(mine=True, search=slug)
+        if listed is None:
+            raise RuntimeError("Kaggle did not return the account's dataset list") from error
+        dataset = next((item for item in listed if item is not None
+                        and item.ref.casefold() == reference.casefold()), None)
+        if dataset is None:
+            status = "not_found"
+
+    if dataset is not None:
         if dataset.ref.casefold() != reference.casefold() or dataset.is_private is not True:
             raise ValueError("Kaggle did not return the expected private dataset")
         current_version = dataset.current_version_number
         if current_version > 0:
-            current = next((item for item in dataset.versions or ()
+            current = next((item for item in getattr(dataset, "versions", None) or ()
                             if item is not None and item.version_number == current_version), None)
             version_status = current.status.casefold() if current and current.status else ""
             if version_status in {"error", "failed", "cancelled", "canceled"}:
@@ -176,17 +189,17 @@ def _kaggle_dataset_status(api, reference, output_format=None):
                     names = {item.name for item in files or () if item is not None}
                     return INPUT in names or {"spec.json", "instance-id.txt"} <= names
 
-                if has_package(dataset.files):
+                if has_package(getattr(dataset, "files", None)):
                     status = "ready"
                 else:
-                    listed = api.dataset_list_files(f"{reference}/{current_version}")
-                    if not listed.error_message and has_package(listed.dataset_files):
-                        status = "ready"
-    except Exception as error:
-        # A newly submitted dataset may not be visible yet. Do not treat
-        # this fallback's 404 as permission to upload the captures again.
-        if http_status(error) != 404:
-            raise
+                    try:
+                        files = api.dataset_list_files(f"{reference}/{current_version}")
+                    except Exception as error:
+                        if http_status(error) != 404:
+                            raise
+                    else:
+                        if not files.error_message and has_package(files.dataset_files):
+                            status = "ready"
 
     if output_format == "json":
         return json.dumps({"status": status, "current_version_number": current_version})

@@ -660,6 +660,8 @@ def _upload_kaggle_package(job, state, *, upgrade=False):
             state["dataset_layout"] = KAGGLE_DATASET_LAYOUT
             _write(state_path, state)
             _cli("datasets", "create", "-p", str(folder), "--keep-tabular", "--quiet", timeout=7200)
+            state["dataset_upload_accepted"] = True
+            _write(state_path, state)
 
 
 def _finish_dataset_upgrade(job, state):
@@ -767,10 +769,10 @@ def run_kaggle(job):
             except RuntimeError as error:
                 if not _missing_dataset(error):
                     raise
-        if status is None:
+        if status in (None, "not_found") and not state.get("dataset_upload_accepted"):
             _progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
             _upload_kaggle_package(job, state)
-            status = "pending"
+        status = status or "pending"
         deadline = time.monotonic() + 1800
         while status not in ("ready", "complete", "completed"):
             if _kaggle_stop_before_submit(job, state):

@@ -413,9 +413,10 @@ def _ensure_notebook(job, state):
     # The upload records its intent before the first API call. A rejected
     # request can leave that flag set without a dataset on Kaggle.
     status = dataset_status() if state.get("dataset_requested") else None
-    if status is None:
+    if status in (None, "not_found") and not state.get("dataset_upload_accepted"):
         remote._progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
         remote._upload_kaggle_package(job, state)
+        status = None
     deadline = time.monotonic() + 1800
     while True:
         if _action(job) in ("pause", "stop", "switch_device"):
@@ -425,7 +426,9 @@ def _ensure_notebook(job, state):
         if status in ("ready", "complete", "completed"):
             break
         if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
-            raise KaggleSessionError("The private Kaggle dataset did not become ready.")
+            raise KaggleSessionError(
+                f"The private Kaggle dataset did not become ready: {status or 'not visible'}."
+            )
         time.sleep(8)
         status = None
     with tempfile.TemporaryDirectory(dir=job / "remote") as directory:

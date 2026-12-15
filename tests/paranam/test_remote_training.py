@@ -878,28 +878,38 @@ def test_kaggle_oauth_refreshes_expiring_tokens_before_the_first_request(monkeyp
     assert refreshed == [-5, 5]
 
 
-@pytest.mark.parametrize("http_status", [401, 404])
-def test_interactive_kaggle_retry_reconciles_missing_dataset(monkeypatch, tmp_path, http_status):
+@pytest.mark.parametrize("status", [401, 404, "not_found"])
+@pytest.mark.parametrize("upload_accepted", [False, True])
+def test_interactive_kaggle_retry_reconciles_missing_dataset(monkeypatch, tmp_path, status, upload_accepted):
     from paranam import kaggle_interactive as interactive
 
-    state = {"dataset_requested": True, "reference": "test-user/paranam-test"}
+    state = {"dataset_requested": True, "dataset_upload_accepted": upload_accepted,
+             "reference": "test-user/paranam-test"}
     uploads = []
 
     def poll(noun, reference):
         assert noun == "datasets" and reference == state["reference"]
-        raise remote.KaggleRequestError("Kaggle dataset status failed", http_status)
+        if status == "not_found":
+            return status
+        raise remote.KaggleRequestError("Kaggle dataset status failed", status)
 
     monkeypatch.setattr(remote, "_poll_status", poll)
     monkeypatch.setattr(remote, "_progress", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(remote, "_upload_kaggle_package", lambda job, state: uploads.append(state["reference"]))
-    monkeypatch.setattr(interactive, "_action", lambda job: "stop" if uploads else None)
-    if http_status == 401:
+    def stop_after_polling(_):
+        actions.append(None)
+        return "stop" if uploads or len(actions) == 3 else None
+
+    actions = []
+    monkeypatch.setattr(interactive, "_action", stop_after_polling)
+    monkeypatch.setattr(interactive.time, "sleep", lambda _: None)
+    if status == 401:
         with pytest.raises(remote.KaggleRequestError):
             interactive._ensure_notebook(tmp_path, state)
         assert not uploads
     else:
         assert interactive._ensure_notebook(tmp_path, state) is False
-        assert uploads == [state["reference"]]
+        assert uploads == ([] if upload_accepted else [state["reference"]])
 
 
 @pytest.mark.parametrize(
@@ -907,7 +917,9 @@ def test_interactive_kaggle_retry_reconciles_missing_dataset(monkeypatch, tmp_pa
     [
         (403, True, True, True, "ready"),
         (403, True, True, False, "pending"),
-        (403, True, False, False, "pending"),
+        (403, True, 404, False, "not_found"),
+        (403, True, 403, False, "not_found"),
+        (403, True, 403, True, "ready"),
         (403, False, True, True, "reject"),
         (401, True, True, True, "unauthorized"),
     ],
@@ -945,10 +957,17 @@ def test_kaggle_private_status_fallback(status_error, private, visible, has_file
         def get_dataset(self, request):
             calls.append("view")
             assert (request.owner_slug, request.dataset_slug) == ("test-user", "paranam-dataset")
-            if not visible:
-                raise http_error(404)
+            if type(visible) is int:
+                raise http_error(visible)
             return SimpleNamespace(ref=reference, is_private=private, current_version_number=1,
                                    files=[], versions=[])
+
+        def dataset_list(self, *, mine, search):
+            assert mine and search == "paranam-dataset"
+            calls.append("list")
+            other = SimpleNamespace(ref="test-user/other-dataset", is_private=True)
+            match = SimpleNamespace(ref=reference, is_private=private, current_version_number=1)
+            return [other, match] if has_file else [other]
 
         def dataset_list_files(self, dataset):
             assert dataset == reference + "/1"
@@ -968,9 +987,12 @@ def test_kaggle_private_status_fallback(status_error, private, visible, has_file
         assert not calls
     else:
         assert json.loads(_kaggle_command(Api(), args)) == {
-            "status": expected, "current_version_number": int(visible),
+            "status": expected, "current_version_number": int(expected != "not_found"),
         }
-        assert calls == (["view", "files"] if visible else ["view"])
+        expected_calls = ["view"] if visible is True else ["view", "list"]
+        if expected != "not_found":
+            expected_calls.append("files")
+        assert calls == expected_calls
 
 
 def test_kaggle_uses_an_existing_dataset_before_creating_the_private_notebook(tmp_path, monkeypatch):
