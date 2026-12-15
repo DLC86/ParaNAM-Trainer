@@ -1046,6 +1046,14 @@ def _run(job, spec, project, reporter):
                                esr_history=history, esr_history_member=member, resume_available=True,
                                eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
                                message="Epoch completed")
+                if os.environ.get("PARANAM_COLAB_LIVE_CHECKPOINT") == "1":
+                    from .colab_backend import LIVE_CHECKPOINT
+                    from .device_transfer import write_local_checkpoint
+
+                    try:
+                        write_local_checkpoint(job, spec, job.parent / LIVE_CHECKPOINT)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        print("Colab checkpoint backup unavailable: " + type(error).__name__, flush=True)
                 print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
                                         timing.iterations_per_second)
                       + f" | Full={full:.6g} | Lite={lite:.6g} | Train ESR Full={tf:.6g} | Lite={tl:.6g}"

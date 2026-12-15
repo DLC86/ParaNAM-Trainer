@@ -97,6 +97,8 @@ def test_colab_automatic_full_workflow_through_official_client_interfaces(tmp_pa
             assert url == proxy.url and token == proxy.token
         def execute_code(self, code, timeout):
             compile(code, "<remote>", "exec")
+            if "process.wait()" in code:
+                assert timeout is None
             calls.append("execute")
             return []
         def stop(self, shutdown_kernel=False):
@@ -284,7 +286,8 @@ def test_colab_does_not_replace_a_runtime_after_a_missed_refresh(tmp_path, monke
 
     identifier = "a" * 32
     remote._write(tmp_path / "instance.json", {"id": identifier})
-    remote._write(tmp_path / "spec.json", {"preferences": {"colab_accelerator": "T4"}})
+    remote._write(tmp_path / "spec.json", {"preferences": {"device": "colab_auto", "cloud_training_engine": "vulkan",
+                                                        "colab_accelerator": "T4"}})
     remote._write(tmp_path / "colab.json", {"endpoint": "existing-runtime", "contents_prefix": "training"})
     proxy = SimpleNamespace(url="https://test.invalid", token="private",
                             expires_at=lambda: datetime.now(timezone.utc))
@@ -312,14 +315,23 @@ def test_colab_does_not_replace_a_runtime_after_a_missed_refresh(tmp_path, monke
             if ticks[0] == 1 and path.endswith("/launched.json"):
                 return {"content": {"pid": 100}}
             if proxy_alive and path.endswith("/progress.json"):
-                return {"content": {"epoch": 3, "epochs": 4}}
+                return {"content": {"status": "running", "epoch": 4, "epochs": 4,
+                                    "completed_epoch": 3}}
             if proxy_alive and ticks[0] > colab.RECONNECT_GRACE and path.endswith("/exit.json"):
                 return {"content": {"code": 0}}
             raise FileNotFoundError()
 
         def download(self, source, destination):
-            assert source.endswith(remote.RESULT)
-            Path(destination).write_bytes(b"result")
+            if source.endswith(colab.LIVE_CHECKPOINT):
+                import json
+                import zipfile
+                with zipfile.ZipFile(destination, "w") as archive:
+                    archive.writestr("instance-id.txt", identifier)
+                    archive.writestr("progress.json", json.dumps({"status": "paused", "completed_epoch": 3}))
+                    archive.writestr("resume-0.ckpt", b"checkpoint")
+            else:
+                assert source.endswith(remote.RESULT)
+                Path(destination).write_bytes(b"result")
 
     monkeypatch.setattr(colab, "_new_client", Client)
     monkeypatch.setattr(colab_cli.contents, "ContentsClient", Contents)
@@ -331,6 +343,9 @@ def test_colab_does_not_replace_a_runtime_after_a_missed_refresh(tmp_path, monke
     if proxy_alive:
         colab.run_colab(tmp_path)
         assert released == [assignment.endpoint]
+        import zipfile
+        with zipfile.ZipFile(tmp_path / "remote" / colab.CHECKPOINT) as archive:
+            assert archive.read("resume-0.ckpt") == b"checkpoint"
     else:
         with pytest.raises(colab._RuntimeExpired, match="training files are unreachable"):
             colab.run_colab(tmp_path)

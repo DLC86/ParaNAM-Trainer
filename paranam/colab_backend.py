@@ -6,12 +6,14 @@ Apache-2.0 distribution. No terminal, shell CLI or browser scraping is needed.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from concurrent.futures import Future
 import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 import tempfile
+from threading import Thread
 import zipfile
 import time
 import uuid
@@ -55,9 +57,9 @@ def _check_stop(job):
         raise _PauseRequested()
 
 
-def _execute(runtime, code):
+def _execute(runtime, code, timeout=300):
     """Execute a preparation cell with the official v0.8.0 runtime API."""
-    outputs = runtime.execute_code(code, timeout=300)
+    outputs = runtime.execute_code(code, timeout=timeout)
     for output in outputs:
         if output.get("output_type") == "error":
             name = output.get("ename", "")
@@ -123,6 +125,7 @@ def _launch_code(directory, names, expected):
 import json
 from pathlib import Path
 root = Path({directory!r})
+os.environ["PARANAM_COLAB_LIVE_CHECKPOINT"] = "1"
 try:
     run_paranam(root / {INPUT!r}, root / "work")
 except BaseException:
@@ -178,10 +181,44 @@ if not marker.exists():
             raise
         for name in names:
             (root / name).unlink(missing_ok=True)
+        # Keep the actual training execution in this notebook cell. The
+        # desktop continues polling the Contents API on its own connection.
+        process.wait()
 '''
 
 
+def _submit_training(runtime, contents, prefix, job, code):
+    result = Future()
+
+    def execute():
+        try:
+            try:
+                _execute(runtime, code, timeout=None)
+            finally:
+                runtime.stop(shutdown_kernel=False)
+        except Exception as error:
+            result.set_exception(error)
+        else:
+            result.set_result(None)
+
+    Thread(target=execute, daemon=True, name="colab-training-cell").start()
+    deadline = time.monotonic() + 300
+    while True:
+        if result.done():
+            # Propagate preparation errors if the cell failed before launch.
+            result.result()
+            return
+        _check_stop(job)
+        launched = _get_json(contents, prefix + "/launched.json")
+        if launched and launched.get("pid"):
+            return
+        if time.monotonic() >= deadline:
+            raise ColabJobError("Colab did not confirm the launch. Retry to reconnect to the saved runtime.")
+        time.sleep(0.5)
+
+
 CHECKPOINT = "colab-checkpoint.zip"
+LIVE_CHECKPOINT = "colab-live-checkpoint.zip"
 
 
 def _checkpoint_member(name):
@@ -271,20 +308,44 @@ temporary.replace(target)
 """
 
 
-def _download_checkpoint(runtime, contents, prefix, directory, remote, identifier):
-    _execute(runtime, _checkpoint_code(directory))
-    target = remote / CHECKPOINT
+def _receive_checkpoint(contents, source, target, identifier, *, minimum_boundary=None):
     partial = target.with_suffix(".partial")
     try:
-        contents.download(prefix + "/" + CHECKPOINT, str(partial))
+        contents.download(source, str(partial))
         with zipfile.ZipFile(partial) as saved:
             _checkpoint_entries(saved, identifier)
+            if minimum_boundary is not None:
+                progress = json.loads(saved.read("progress.json"))
+                member, epoch = progress.get("member", 0), progress.get("completed_epoch")
+                if type(member) is not int or type(epoch) is not int or (member, epoch) < minimum_boundary:
+                    raise ColabJobError("Colab has not published the current epoch checkpoint yet.")
             if saved.testzip() is not None:
                 raise ColabJobError("Colab checkpoint transfer is corrupt.")
         partial.replace(target)
     finally:
         partial.unlink(missing_ok=True)
     return target
+
+
+def _download_checkpoint(runtime, contents, prefix, directory, remote, identifier):
+    _execute(runtime, _checkpoint_code(directory))
+    return _receive_checkpoint(contents, prefix + "/" + CHECKPOINT, remote / CHECKPOINT, identifier)
+
+
+def _bundled_source_contains(bundle, path, marker=None):
+    def contains(archive, member):
+        return member in archive.namelist() and (marker is None or marker in archive.read(member))
+
+    try:
+        with zipfile.ZipFile(bundle) as archive:
+            if "source.zip" not in archive.namelist():
+                return contains(archive, "source/" + path)
+            from io import BytesIO
+
+            with zipfile.ZipFile(BytesIO(archive.read("source.zip"))) as source:
+                return contains(source, path)
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def _new_client():
@@ -350,6 +411,7 @@ def run_colab(job):
     from colab_cli.contents import ContentsClient
     from colab_cli.runtime import ColabRuntime
     from colab_cli.state import SessionState
+    from .fast_cpu_options import uses_cloud_vulkan
 
     job = Path(job)
     instance = _read(job / "instance.json")
@@ -357,6 +419,7 @@ def run_colab(job):
     if not re.fullmatch(r"[a-f0-9]{32}", identifier):
         raise ColabJobError("Invalid training instance identifier.")
     spec = _read(job / "spec.json")
+    live_backups = uses_cloud_vulkan(spec.get("preferences", {}))
     remote = job / "remote"
     remote.mkdir(exist_ok=True)
     metadata = job / "colab.json"
@@ -450,7 +513,9 @@ def run_colab(job):
         if not _get_json(contents, prefix + "/launched.json"):
             _check_stop(job)
             bundle = remote / INPUT
-            if not bundle.is_file():
+            if (not bundle.is_file() or
+                    (live_backups and not _bundled_source_contains(
+                        bundle, "paranam/fast_cpu_training.py", b"PARANAM_COLAB_LIVE_CHECKPOINT"))):
                 bundle = prepare(job)
             _check_stop(job)
             if runtime is None:
@@ -465,25 +530,10 @@ def run_colab(job):
             else:
                 names, expected = _upload_chunks(contents, bundle, prefix, job)
             _check_stop(job)
-            _execute(runtime, _launch_code(directory, names, expected))
-            # The bundle is generated by this installed trainer. If it is
-            # a legacy retained bundle, detect the missing switch worker.
-            try:
-                with zipfile.ZipFile(bundle) as archive:
-                    if "source/paranam/device_transfer.py" in archive.namelist():
-                        supported = True
-                    elif "source.zip" in archive.namelist():
-                        import io
-                        with zipfile.ZipFile(io.BytesIO(archive.read("source.zip"))) as code:
-                            supported = "paranam/device_transfer.py" in code.namelist()
-                    else:
-                        supported = False
-            except (OSError, zipfile.BadZipFile):
-                supported = False
-            state["supports_device_switch"] = supported
+            training_runtime, runtime = runtime, None
+            _submit_training(training_runtime, contents, prefix, job, _launch_code(directory, names, expected))
+            state["supports_device_switch"] = _bundled_source_contains(bundle, "paranam/device_transfer.py")
             _write(metadata, state)
-            runtime.stop(shutdown_kernel=False)
-            runtime = None
         if runtime is not None:
             runtime.stop(shutdown_kernel=False)
             runtime = None
@@ -505,6 +555,8 @@ def run_colab(job):
                 # Log polling must not interrupt GPU training.
                 pass
         pause_sent = False
+        last_backup = None
+        backup_retry_at = 0.
         while True:
             if _stop_requested(job):
                 raise _StopRequested()
@@ -550,6 +602,19 @@ def run_colab(job):
                 log_at = time.monotonic() + 12
             if progress:
                 report_remote_metrics(job, progress, "Colab")
+                epoch = progress.get("completed_epoch")
+                member = progress.get("member", 0)
+                if (live_backups and ended is None and not _pause_requested(job) and progress.get("status") == "running"
+                        and type(epoch) is int and epoch > 0 and type(member) is int
+                        and (member, epoch) != last_backup and time.monotonic() >= backup_retry_at):
+                    try:
+                        _receive_checkpoint(contents, prefix + "/" + LIVE_CHECKPOINT,
+                                            remote / CHECKPOINT, identifier, minimum_boundary=(member, epoch))
+                    except (OSError, ValueError, zipfile.BadZipFile, ColabJobError):
+                        backup_retry_at = time.monotonic() + 12
+                    else:
+                        last_backup = (member, epoch)
+                        _progress(job, resume_available=True)
             if ended is not None:
                 if progress and progress.get("status") == "paused":
                     fetch_log()
