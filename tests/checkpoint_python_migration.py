@@ -48,8 +48,22 @@ def resume(root):
     receipt = read_json(root / "instance.json")
     job = Path(receipt["job"])
     workspace = Workspace(Path(read_json(job / "spec.json")["project"]))
+    legacy_decay = read_json(job / "spec.json")["model"]["optimizer"]["weight_decay"]
+    assert legacy_decay == 0.000000317000
+    assert workspace.training_options()["weight_decay"] == 0.000040000000
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(
+            workspace.preferences, "advanced_parametric",
+            {**workspace.preferences.get("advanced_parametric", {}), "weight_decay": 0.000040000000},
+        )
+        assert not training.job_can_resume(workspace, job)
     assert training.job_can_resume(workspace, job)
     assert training.make_job(workspace, resume=True) == job
+    spec = read_json(job / "spec.json")
+    assert spec["model"]["optimizer"]["weight_decay"] == legacy_decay
+    assert spec["preferences"]["advanced_training"]["weight_decay"] == legacy_decay
+    assert workspace.training_options()["weight_decay"] == 0.000040000000
+    assert training.job_can_resume(workspace, job)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("nam.models.base._Base._metadata_loudness", lambda *a, **kw: -20.0)
         patch.setattr("nam.models.base._Base._metadata_gain", lambda *a, **kw: 0.5)
@@ -60,6 +74,11 @@ def resume(root):
     checkpoint = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert checkpoint["global_step"] > receipt["step"]
     assert checkpoint["optimizer_states"] and checkpoint["lr_schedulers"]
+    assert all(
+        group["weight_decay"] == legacy_decay
+        for optimizer in checkpoint["optimizer_states"]
+        for group in optimizer["param_groups"]
+    )
     assert Path(progress["export"]).is_file()
     print("Real Python 3.11 → Python 3.12 checkpoint resume verified")
 

@@ -13,9 +13,10 @@ import shutil
 import time
 import traceback
 import uuid
+from copy import copy
 from pathlib import Path
 
-from nam._training_defaults import waveform_loss_scale
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, waveform_loss_scale
 from nam.capture.project import atomic_write_json, replace_file
 from nam.models.losses import (
     DUAL_FILE_ESR_MODES,
@@ -153,6 +154,24 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
     )
 
 
+def _resume_workspace(workspace, spec):
+    """Preserve the previous implicit parametric default for frozen jobs."""
+    if workspace.project.capture_type != "parametric":
+        return workspace
+    advanced = workspace.preferences.get("advanced_parametric", {})
+    decay = spec.get("model", {}).get("optimizer", {}).get("weight_decay")
+    if "weight_decay" in advanced or decay != DEFAULT_WEIGHT_DECAY:
+        return workspace
+    # Compare every other setting normally and leave the project's new-job
+    # defaults alone. Use the same effective settings when saving the resume.
+    resumed = copy(workspace)
+    resumed.preferences = {
+        **workspace.preferences,
+        "advanced_parametric": {**advanced, "weight_decay": decay},
+    }
+    return resumed
+
+
 def job_can_resume(workspace, job):
     if not job:
         return False
@@ -170,6 +189,7 @@ def job_can_resume(workspace, job):
         or is_blocked(Path(job) / "spec.json")
     ):
         return False
+    workspace = _resume_workspace(workspace, spec)
     saved_options = spec.get("preferences", {}).get("advanced_training")
     safety_keys = (
         "gradient_clipping",
@@ -387,10 +407,10 @@ def make_job(workspace, resume=False, job_directory=None):
                     "The saved checkpoint does not match this project's current captures/settings."
                 )
             spec = read_json(job / "spec.json")
-            spec["model"]["optimizer"]["class"] = workspace.training_options()[
-                "optimizer"
-            ]
-            spec["preferences"]["advanced_training"] = workspace.training_options()
+            resumed = _resume_workspace(workspace, spec)
+            options = resumed.training_options()
+            spec["model"]["optimizer"]["class"] = options["optimizer"]
+            spec["preferences"]["advanced_training"] = options
             spec["learning"]["checkpoint_metric"] = "ESR_full"
             member = job_progress(job).get("member", 0)
             target = job / f"resume-{member}.ckpt"
@@ -418,7 +438,7 @@ def make_job(workspace, resume=False, job_directory=None):
             spec["preferences"]["batch_size"] = workspace.training_batch_size()
             spec["preferences"]["device"] = workspace.preferences["device"]
             spec["learning"]["trainer"]["accelerator"] = workspace.preferences["device"]
-            spec["fingerprint"] = workspace.fingerprint()
+            spec["fingerprint"] = resumed.fingerprint()
             atomic_write_json(job / "spec.json", spec)
             atomic_write_json(job / "command.json", {})
             return job
