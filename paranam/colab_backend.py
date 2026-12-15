@@ -308,12 +308,17 @@ temporary.replace(target)
 """
 
 
-def _receive_checkpoint(contents, source, target, identifier):
+def _receive_checkpoint(contents, source, target, identifier, *, minimum_boundary=None):
     partial = target.with_suffix(".partial")
     try:
         contents.download(source, str(partial))
         with zipfile.ZipFile(partial) as saved:
             _checkpoint_entries(saved, identifier)
+            if minimum_boundary is not None:
+                progress = json.loads(saved.read("progress.json"))
+                member, epoch = progress.get("member", 0), progress.get("completed_epoch")
+                if type(member) is not int or type(epoch) is not int or (member, epoch) < minimum_boundary:
+                    raise ColabJobError("Colab has not published the current epoch checkpoint yet.")
             if saved.testzip() is not None:
                 raise ColabJobError("Colab checkpoint transfer is corrupt.")
         partial.replace(target)
@@ -597,7 +602,8 @@ def run_colab(job):
                         and type(epoch) is int and epoch > 0 and type(member) is int
                         and (member, epoch) != last_backup and time.monotonic() >= backup_retry_at):
                     try:
-                        _receive_checkpoint(contents, prefix + "/" + LIVE_CHECKPOINT, remote / CHECKPOINT, identifier)
+                        _receive_checkpoint(contents, prefix + "/" + LIVE_CHECKPOINT,
+                                            remote / CHECKPOINT, identifier, minimum_boundary=(member, epoch))
                     except (OSError, ValueError, zipfile.BadZipFile, ColabJobError):
                         backup_retry_at = time.monotonic() + 12
                     else:
