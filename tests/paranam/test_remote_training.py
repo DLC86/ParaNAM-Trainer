@@ -900,3 +900,98 @@ def test_interactive_kaggle_retry_reconciles_missing_dataset(monkeypatch, tmp_pa
     else:
         assert interactive._ensure_notebook(tmp_path, state) is False
         assert uploads == [state["reference"]]
+
+
+@pytest.mark.parametrize(
+    "status_error, private, visible, has_file, expected",
+    [
+        (403, True, True, True, "ready"),
+        (403, True, True, False, "pending"),
+        (403, True, False, False, "pending"),
+        (403, False, True, True, "reject"),
+        (401, True, True, True, "unauthorized"),
+    ],
+)
+def test_kaggle_private_status_fallback(status_error, private, visible, has_file, expected):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from requests import HTTPError, Response
+    from paranam.cloud_accounts import _kaggle_command
+
+    pytest.importorskip("kagglesdk")
+    reference = "test-user/paranam-dataset"
+    calls = []
+
+    def http_error(status):
+        response = Response()
+        response.status_code = status
+        return HTTPError(response=response)
+
+    class Api:
+        def dataset_status(self, dataset, format=None):
+            assert dataset == reference
+            raise http_error(status_error)
+
+        def split_dataset_string(self, dataset):
+            return (*dataset.split("/"), None)
+
+        def get_config_value(self, key):
+            assert key == "username"
+            return "test-user"
+
+        def build_kaggle_client(self):
+            return nullcontext(SimpleNamespace(datasets=SimpleNamespace(dataset_api_client=self)))
+
+        def get_dataset(self, request):
+            calls.append("view")
+            assert (request.owner_slug, request.dataset_slug) == ("test-user", "paranam-dataset")
+            if not visible:
+                raise http_error(404)
+            return SimpleNamespace(ref=reference, is_private=private, current_version_number=1,
+                                   files=[], versions=[])
+
+        def dataset_list_files(self, dataset):
+            assert dataset == reference + "/1"
+            calls.append("files")
+            files = [SimpleNamespace(name=remote.INPUT)] if has_file else []
+            return SimpleNamespace(error_message="", dataset_files=files)
+
+    args = ["datasets", "status", reference, "--format", "json"]
+    if expected == "reject":
+        with pytest.raises(ValueError, match="expected private dataset"):
+            _kaggle_command(Api(), args)
+        assert calls == ["view"]
+    elif expected == "unauthorized":
+        with pytest.raises(HTTPError) as error:
+            _kaggle_command(Api(), args)
+        assert error.value.response.status_code == 401
+        assert not calls
+    else:
+        assert json.loads(_kaggle_command(Api(), args)) == {
+            "status": expected, "current_version_number": int(visible),
+        }
+        assert calls == (["view", "files"] if visible else ["view"])
+
+
+def test_kaggle_uses_an_existing_dataset_before_creating_the_private_notebook(tmp_path, monkeypatch):
+    from paranam import kaggle_interactive as interactive
+
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    state = {"dataset_requested": True, "reference": "test-user/paranam-dataset",
+             "kernel_reference": "test-user/paranam-train-job", "kernel_title": "paranam-train-job"}
+    monkeypatch.setattr(remote, "_poll_status", lambda *_: "ready")
+    monkeypatch.setattr(remote, "_upload_kaggle_package", lambda *_: pytest.fail("Dataset already exists"))
+    pushes = []
+
+    def cli(*args):
+        assert args[:2] == ("kernels", "push")
+        metadata = remote._read(Path(args[3]) / "kernel-metadata.json")
+        assert metadata["dataset_sources"] == [state["reference"]]
+        assert metadata["is_private"] is True
+        pushes.append(metadata["id"])
+
+    monkeypatch.setattr(remote, "_cli", cli)
+    assert interactive._ensure_notebook(tmp_path, state)
+    assert pushes == [state["kernel_reference"]]
+    assert state["notebook_saved"] is True
