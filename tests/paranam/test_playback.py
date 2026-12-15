@@ -352,7 +352,7 @@ def test_play_callback_routes_only_send_and_stereo_monitors(qapp, monkeypatch):
             self.callback = kwargs["callback"]
 
         def __enter__(self):
-            incoming = np.zeros((4800, 4), dtype=np.float32)
+            incoming = np.zeros((48000, 4), dtype=np.float32)
             incoming[:, 2] = 0.1
             incoming[:, 0] = 0.2
             for source in ("model", "gear"):
@@ -372,7 +372,8 @@ def test_play_callback_routes_only_send_and_stereo_monitors(qapp, monkeypatch):
     worker.run()
     assert not errors
     np.testing.assert_allclose(outputs[0][-1, 0], 0.1, atol=1e-6)
-    np.testing.assert_allclose(outputs[0][-1, 2:4], 0.3, atol=1e-6)
+    assert np.max(outputs[0][:, 2]) > 0.05  # Model signal reached the monitor.
+    np.testing.assert_allclose(outputs[0][-1, 2:4], 0, atol=1e-6)  # Its DC decayed.
     assert outputs[1][-1, 2] == pytest.approx(0.2)
     for output in outputs:
         assert not output[:, [1, 4, 5]].any()
