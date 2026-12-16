@@ -1789,7 +1789,15 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+        half = QCheckBox("16-bit GPU memory (experimental)")
+        half.setToolTip(
+            "Vulkan only. Keeps activations and layer gradients in 16 bits: faster training steps, with slightly "
+            "different results. Off by default."
+        )
+        self.advanced_fields["fast_cpu_vulkan_16bit"] = half
+        advanced_form.addRow(half)
+        half.toggled.connect(self.save_preferences)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -2083,6 +2091,8 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
+        vulkan = device == "vulkan" or (cloud and self.cloud_training_engine.currentData() == "vulkan")
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_vulkan_16bit"], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 

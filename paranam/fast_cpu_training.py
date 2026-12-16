@@ -1,5 +1,6 @@
 """Fast CPU training worker. Both audio branches and their controls train without torch."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import copy
 import ctypes
 import json
@@ -462,7 +463,20 @@ def effective_engine(options, device=None):
     return engine
 
 
-def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False):
+@contextmanager
+def _engine_storage(half):
+    """The engine reads PARANAM_VULKAN_FP16 when it is created; a value already set by a developer wins."""
+    if not half or "PARANAM_VULKAN_FP16" in os.environ:
+        yield
+        return
+    os.environ["PARANAM_VULKAN_FP16"] = "1"
+    try:
+        yield
+    finally:
+        os.environ.pop("PARANAM_VULKAN_FP16", None)
+
+
+def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False, half=False):
     """Put the A2 (and the training MRSTFT) of this member on the Vulkan GPU; False, with a warning, if impossible."""
     from . import vulkan_model
     if not vulkan_model.available():
@@ -477,7 +491,17 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
         # PARANAM_VULKAN_DEVICES=0,1: one training's batch split across several GPUs (same results as one GPU)
         devices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
         devices = [int(d) for d in devices.split(",")] if devices else None
-        audio.gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices)
+        def pair():
+            return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices)
+        try:
+            with _engine_storage(half):
+                audio.gpu = pair()
+        except RuntimeError as error:
+            if not half or "16-bit storage" not in str(error):
+                raise
+            print(f"WARNING: {error}; using 32-bit GPU memory.", flush=True)
+            half = False
+            audio.gpu = pair()
         if spectral_weight and frames > 1024 and gpu_mrstft:
             audio.gpu.attach_spectral()
             audio.gpu_spectral = audio.gpu.spectral
@@ -488,6 +512,8 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
         print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
     driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
+    if os.environ.get("PARANAM_VULKAN_FP16", "1" if half else "0") not in ("", "0"):
+        driver += ", 16-bit memory"
     print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device}{driver})",
           flush=True)
     return True
@@ -648,7 +674,8 @@ def _run(job, spec, project, reporter):
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
         if engine == "vulkan":
-            if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan):
+            if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan,
+                             half=options.get("fast_cpu_vulkan_16bit") is True):
                 progress_write(device="vulkan", device_name=f"Vulkan GPU ({audio.gpu.device})")
             else:
                 progress_write(device="cpu", device_name="Fast CPU (Vulkan GPU fallback)")

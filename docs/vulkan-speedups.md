@@ -173,7 +173,7 @@ dichiarate negli shader anche dove il device non le supporta.
 
 ## Memoria a 16 bit (branch `vulkan-fp16`)
 
-`PARANAM_VULKAN_FP16=1`: attivazioni (x, act) in fp16, gradienti di strato (dPre, dX) in bf16, calcoli, somme dei pesi
+Opzione dell'app «16-bit GPU memory (experimental)», spenta di default (o `PARANAM_VULKAN_FP16=1`): attivazioni (x, act) in fp16, gradienti di strato (dPre, dX) in bf16, calcoli, somme dei pesi
 e Adam in fp32. Sono le varianti `*_h16` dei sei kernel che toccano quei buffer; serve solo
 `storageBuffer16BitAccess`. Senza la variabile i risultati sono identici bit per bit a prima.
 

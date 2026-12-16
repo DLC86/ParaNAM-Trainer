@@ -463,7 +463,7 @@ struct Engine : Base {
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
         // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
         if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
-        if (h16 && !half16) throw std::runtime_error(deviceName + ": PARANAM_VULKAN_FP16 needs 16-bit storage buffer access");
+        if (h16 && !half16) throw std::runtime_error(deviceName + ": 16-bit memory needs 16-bit storage buffer access");
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);

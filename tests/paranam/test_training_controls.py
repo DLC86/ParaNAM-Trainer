@@ -583,12 +583,13 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
-    keys = FAST_CPU_DEFAULTS.keys() & fields.keys()
+    keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit"}  # Vulkan only, tested there
     for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
     for key in keys:
         assert form.isRowVisible(fields[key])
+    assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
@@ -624,6 +625,12 @@ def test_vulkan_training_device_persists_and_uses_native_options(window, workspa
     assert window.advanced_panel.layout().isRowVisible(window.advanced_fields["fast_cpu_profile"])
     assert Workspace(workspace.directory).preferences["device"] == "vulkan"
     assert window.queue_controller._local_slot({"device": "vulkan"}) == "gpu"
+    half = window.advanced_fields["fast_cpu_vulkan_16bit"]
+    assert window.advanced_panel.layout().isRowVisible(half) and not half.isChecked()
+    half.setChecked(True)
+    assert Workspace(workspace.directory).training_options()["fast_cpu_vulkan_16bit"] is True
+    window.reset_advanced_options()
+    assert workspace.training_options()["fast_cpu_vulkan_16bit"] is False
 
     window._attach(Workspace(workspace.directory))
     assert engine.currentData() == "vulkan"

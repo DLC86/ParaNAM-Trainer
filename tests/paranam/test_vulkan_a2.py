@@ -1,5 +1,6 @@
 """The experimental Vulkan A2 engine against the Fast CPU library it replaces."""
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -315,3 +316,20 @@ def test_16_bit_storage_stays_close_to_fast_cpu(channels, monkeypatch):
             assert np.linalg.norm(g[b][index]-expected[index]) <= .3*np.linalg.norm(expected[index]), name
         exact = exact and np.linalg.norm(y[b]-output) <= 1e-5*np.linalg.norm(output)
     assert not exact  # the 16-bit kernels really ran
+
+
+def test_16_bit_memory_is_an_option_that_is_off_by_default():
+    from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
+    from paranam.fast_cpu_training import _engine_storage
+
+    assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is False
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("PARANAM_VULKAN_FP16", raising=False)
+        for half, expected in ((False, None), (True, "1")):
+            with _engine_storage(half):
+                assert os.environ.get("PARANAM_VULKAN_FP16") == expected
+            assert "PARANAM_VULKAN_FP16" not in os.environ
+        patch.setenv("PARANAM_VULKAN_FP16", "0")  # a developer override wins and stays
+        with _engine_storage(True):
+            assert os.environ["PARANAM_VULKAN_FP16"] == "0"
+        assert os.environ["PARANAM_VULKAN_FP16"] == "0"
