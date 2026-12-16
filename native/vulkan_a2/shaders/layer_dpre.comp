@@ -14,7 +14,7 @@ void main() {
     for (int j = 0; j < C; j++) s[j] = 0.0;
     if (p.last == 0)
         for (int c = 0; c < C; c++) {
-            float d = m[p.dOB + b * p.dOS + c * p.n + t];
+            float d = ldG(p.dOB + b * p.dOS, c * p.n + t);
             for (int j = 0; j < C; j++) s[j] += w[c * C + j] * d;
         }
     if (t + p.Hn >= p.n) {
@@ -22,5 +22,5 @@ void main() {
         for (int j = 0; j < C; j++) s[j] += m[p.dhB + b * p.dhS + j * p.Hn + h];
     }
     uint ab = p.actB + b * p.actS, db = p.dpB + b * p.dpS;
-    for (int j = 0; j < C; j++) m[db + j * p.n + t] = m[ab + j * p.n + t] < 0.0 ? 0.01 * s[j] : s[j];
+    for (int j = 0; j < C; j++) stG(db, j * p.n + t, ldA(ab, j * p.n + t) < 0.0 ? 0.01 * s[j] : s[j]);
 }

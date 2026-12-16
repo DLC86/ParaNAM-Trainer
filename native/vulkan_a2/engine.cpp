@@ -69,11 +69,31 @@ SHADER(mr_bwd)
 SHADER(mr_ola)
 #include "mr_ola.inc"
 ;
+SHADER(rechannel_h16)
+#include "rechannel_h16.inc"
+;
+SHADER(layer_fwd_h16)
+#include "layer_fwd_h16.inc"
+;
+SHADER(layer_dpre_h16)
+#include "layer_dpre_h16.inc"
+;
+SHADER(layer_dx_h16)
+#include "layer_dx_h16.inc"
+;
+SHADER(layer_wgrad_h16)
+#include "layer_wgrad_h16.inc"
+;
+SHADER(rech_wgrad_h16)
+#include "rech_wgrad_h16.inc"
+;
 #define ENTRY(name) {#name, kSpv_##name, sizeof kSpv_##name}
 struct Spirv { const char* name; const uint32_t* code; size_t bytes; };
 const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), ENTRY(head_bwd), ENTRY(layer_dpre),
                           ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce),
-                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola)};
+                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola),
+                          ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
+                          ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16)};
 
 thread_local std::string lastError;  // per thread: Full and Lite run on two threads
 
@@ -100,6 +120,7 @@ struct Base {
     int layerTag = -1;  // layer index appended to dispatch names while profiling layers
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
+    bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
     uint64_t arenaFloats = 0, stagingFloats = 0;
     VkPhysicalDeviceLimits limits{};
     int B = 1;
@@ -165,7 +186,14 @@ struct Base {
         if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
         float prio = 1;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+        VkPhysicalDevice16BitStorageFeatures s16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; features.pNext = &s16;
+        vkGetPhysicalDeviceFeatures2(phys, &features);
+        half16 = s16.storageBuffer16BitAccess;
+        VkPhysicalDevice16BitStorageFeatures on16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        on16.storageBuffer16BitAccess = s16.storageBuffer16BitAccess;
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        dci.pNext = &on16;
         CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
         vkGetDeviceQueue(dev, family, 0, &queue);
     }
@@ -347,12 +375,14 @@ constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 struct Engine : Base {
-    int C, S = 16, wgShared = 0, wgSplit = 1; uint32_t N, L0, Hn, count, NCH; float scale;
+    int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
     uint64_t sW, sIn, sOut, sE, sG;
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
+    // The 16-bit build of a kernel that touches activations or layer gradients, when asked for.
+    const char* kernel(const char* plain, const char* half) const { return h16 ? half : plain; }
 
     void recordForward() {
         begin(0);
@@ -360,14 +390,14 @@ struct Engine : Base {
         copy(sIn, in.base, uint64_t(B) * L0, true);
         barrier(); stamp("upload");
         { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0};
-          dispatch("rechannel", spec(6), pc, groups(L0), B); }
+          dispatch(kernel("rechannel", "rechannel_h16"), spec(6), pc, groups(L0), B); }
         for (int i = 0; i < 23; i++) {
             bool last = i == 22;
             uint32_t pc[] = {x[i].base, x[i].stride, L[i], act[i].base, act[i].stride, n[i],
                              last ? 0u : x[i + 1].base, last ? 0u : x[i + 1].stride, in.base, in.stride, L0,
                              W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u};
             layerTag = i;
-            dispatch("layer_fwd", spec(kK[i]), pc, groups(n[i]), B);
+            dispatch(kernel("layer_fwd", "layer_fwd_h16"), spec(kK[i]), pc, groups(n[i]), B);
         }
         layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
@@ -392,20 +422,20 @@ struct Engine : Base {
             Region dOut = dX[1 - cur_dx], dIn = dX[cur_dx];
             { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
                                W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride};
-              dispatch("layer_dpre", spec(kK[i]), pc, groups(n[i]), B); }
+              dispatch(kernel("layer_dpre", "layer_dpre_h16"), spec(kK[i]), pc, groups(n[i]), B); }
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u};
-              dispatch("layer_dx", spec(kK[i]), pc, groups(L[i]), B, false); }
+              dispatch(kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, false); }
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
-              dispatch("layer_wgrad", {C, kK[i], S, wgShared, wgSplit}, pc, wgSplit ? NCH * (kK[i] + 1) : NCH, B); }
+              dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], S, wgShared, wgSplit}, pc, wgSplit ? NCH * (kK[i] + 1) : NCH, B); }
             cur_dx = 1 - cur_dx;
         }
         layerTag = -1;
         Region dX0 = dX[1 - cur_dx];
         { uint32_t pc[] = {dX0.base, dX0.stride, L0, in.base, in.stride, part.base, count, NCH};
-          dispatch("rech_wgrad", spec(6), pc, NCH, B); }
+          dispatch(kernel("rech_wgrad", "rech_wgrad_h16"), spec(6), pc, NCH, B); }
         { uint32_t pc[] = {part.base, count, NCH, G.base};
           dispatch("reduce", spec(6), pc, groups(count), B); }
         copy(G.base, sG, uint64_t(B) * count, false);
@@ -431,6 +461,9 @@ struct Engine : Base {
         if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
+        // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
+        if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
+        if (h16 && !half16) throw std::runtime_error(deviceName + ": PARANAM_VULKAN_FP16 needs 16-bit storage buffer access");
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);

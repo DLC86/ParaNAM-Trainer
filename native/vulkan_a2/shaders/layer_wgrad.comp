@@ -47,12 +47,12 @@ void main() {
             uint t = t0 + uint(i) * 64 + lane;
             if (t < p.n) {
                 float inv = m[ib + t];
-                [[unroll]] for (int c = 0; c < C; c++) { float d = m[dpb + c * p.n + t]; sb[c] += d; sc[c] += d * inv; }
+                [[unroll]] for (int c = 0; c < C; c++) { float d = ldG(dpb, c * p.n + t); sb[c] += d; sc[c] += d * inv; }
                 if (p.last == 0) {
                     float dO[C];
-                    [[unroll]] for (int c = 0; c < C; c++) { dO[c] = m[dob + c * p.n + t]; sb1[c] += dO[c]; }
+                    [[unroll]] for (int c = 0; c < C; c++) { dO[c] = ldG(dob, c * p.n + t); sb1[c] += dO[c]; }
                     [[unroll]] for (int j = 0; j < C; j++) {
-                        float a = m[ab + j * p.n + t];
+                        float a = ldA(ab, j * p.n + t);
                         [[unroll]] for (int c = 0; c < C; c++) sw1[c * C + j] += dO[c] * a;
                     }
                 }
@@ -86,9 +86,9 @@ void main() {
             uint t = t0 + uint(i) * 64 + lane;
             if (t < p.n) {
                 float xv[C];
-                [[unroll]] for (int j = 0; j < C; j++) xv[j] = m[xb + j * p.Lin + t + p.D * k];
+                [[unroll]] for (int j = 0; j < C; j++) xv[j] = ldA(xb, j * p.Lin + t + p.D * k);
                 [[unroll]] for (int c = 0; c < C; c++) {
-                    float d = m[dpb + c * p.n + t];
+                    float d = ldG(dpb, c * p.n + t);
                     [[unroll]] for (int j = 0; j < C; j++) acc[c * C + j] += d * xv[j];
                 }
             }

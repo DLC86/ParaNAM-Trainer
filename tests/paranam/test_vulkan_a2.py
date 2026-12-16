@@ -278,3 +278,40 @@ def test_remote_vulkan_worker_resumes_a_native_checkpoint(tmp_path, monkeypatch,
     assert progress["completed_epoch"] == 2
     assert progress["device"] == "vulkan"
     assert (job / "paranam-result.zip").is_file()
+
+
+@pytest.mark.parametrize("channels", [3, 8])
+def test_16_bit_storage_stays_close_to_fast_cpu(channels, monkeypatch):
+    """PARANAM_VULKAN_FP16=1: rounded, not wrong. Each parameter group is checked alone, so a misaddressed
+    buffer in one small group (the rechannel) cannot hide inside the norm of all the weights."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
+    rng = np.random.default_rng(5)
+    frames, batch = 3000, 3
+    try:
+        engine = vulkan_model.VulkanA2(channels, frames, batch, .01)
+    except RuntimeError as error:
+        pytest.skip(str(error))  # no 16-bit storage buffer access on this device
+    cpu = Kernel(channels, frames, .01)
+    w = np.stack([_weights(cpu.count, channels, rng) for _ in range(batch)])
+    x = (.3*rng.standard_normal((batch, frames+6346))).astype(np.float32)
+    err = rng.standard_normal((batch, frames)).astype(np.float32)
+    y = engine.forward(w, x)
+    g = engine.backward(err)
+    c, offset = channels, channels
+    groups = {"rechannel": list(range(c))}
+    for k in [6]*14 + [15, 15] + [6]*7:
+        for name, size in (("conv", c*c*k), ("bias", c), ("conditioning", c), ("1x1", c*c), ("1x1 bias", c)):
+            groups.setdefault(name, []).extend(range(offset, offset+size))
+            offset += size
+    groups["head"] = list(range(offset, cpu.count))
+    exact = True
+    for b in range(batch):
+        output = cpu.forward(w[b], x[b])
+        expected = cpu.backward(err[b].copy())
+        assert np.linalg.norm(y[b]-output) <= 2e-2*np.linalg.norm(output)
+        for name, index in groups.items():
+            # Loose: with random signals the rechannel's sum nearly cancels, which magnifies the rounding
+            # (about 13% here, 0.1% on real weights and audio). A wrong buffer is off by 100% or more.
+            assert np.linalg.norm(g[b][index]-expected[index]) <= .3*np.linalg.norm(expected[index]), name
+        exact = exact and np.linalg.norm(y[b]-output) <= 1e-5*np.linalg.norm(output)
+    assert not exact  # the 16-bit kernels really ran

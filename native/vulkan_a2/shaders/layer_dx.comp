@@ -12,15 +12,15 @@ void main() {
     uint rf = p.Lin - p.n;
     float acc[C];
     for (int j = 0; j < C; j++)
-        acc[j] = (p.last == 0 && u >= rf) ? m[p.dOB + b * p.dOS + j * p.n + u - rf] : 0.0;
+        acc[j] = (p.last == 0 && u >= rf) ? ldG(p.dOB + b * p.dOS, j * p.n + u - rf) : 0.0;
     uint db = p.dpB + b * p.dpS;
     for (int k = 0; k < K; k++) {
         int t = int(u) - int(p.D) * k;
         if (t < 0 || t >= int(p.n)) continue;
         for (int c = 0; c < C; c++) {
-            float v = m[db + c * p.n + uint(t)];
+            float v = ldG(db, c * p.n + uint(t));
             for (int j = 0; j < C; j++) acc[j] += w[(c * C + j) * K + k] * v;
         }
     }
-    for (int j = 0; j < C; j++) m[p.dxB + b * p.dxS + j * p.Lin + u] = acc[j];
+    for (int j = 0; j < C; j++) stG(p.dxB + b * p.dxS, j * p.Lin + u, acc[j]);
 }

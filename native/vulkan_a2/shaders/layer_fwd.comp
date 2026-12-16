@@ -17,11 +17,11 @@ void main() {
     uint xb = p.xB + b * p.xS;
     for (int j = 0; j < C; j++)
         for (int k = 0; k < K; k++) {
-            float v = m[xb + j * p.Lin + t + p.D * k];
+            float v = ldA(xb, j * p.Lin + t + p.D * k);
             for (int c = 0; c < C; c++) pre[c] += w[(c * C + j) * K + k] * v;
         }
     uint ab = p.actB + b * p.actS;
-    for (int c = 0; c < C; c++) { pre[c] = leaky(pre[c]); m[ab + c * p.n + t] = pre[c]; }
+    for (int c = 0; c < C; c++) { pre[c] = leaky(pre[c]); stA(ab, c * p.n + t, pre[c]); }
     if (t + p.Hn >= p.n) {
         uint s = t - (p.n - p.Hn), hb = p.hB + b * p.hS;
         for (int c = 0; c < C; c++)
@@ -30,9 +30,9 @@ void main() {
     if (p.last == 0) {
         uint rf = p.Lin - p.n, ob = p.oB + b * p.oS;
         for (int c = 0; c < C; c++) {
-            float o = w[B1 + c] + m[xb + c * p.Lin + t + rf];
+            float o = w[B1 + c] + ldA(xb, c * p.Lin + t + rf);
             for (int j = 0; j < C; j++) o += w[W1 + c * C + j] * pre[j];
-            m[ob + c * p.n + t] = o;
+            stA(ob, c * p.n + t, o);
         }
     }
 }
