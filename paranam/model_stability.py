@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import random
+import time
 
 import numpy as np
 from scipy.stats import qmc
@@ -243,51 +244,60 @@ def _weight_stats(document, label, points, controls):
         indexes = [next(i for i, v in enumerate(controls) if v["name"] == p["name"]) for p in params]
         ps = np.asarray([[2*(row[j]-p["min"])/(p["max"]-p["min"])-1
                           for j,p in zip(indexes,params)] for row in points], np.float32)
-        z = ps @ w1.T + b1
         act = h.get("activation")
         if isinstance(act, dict):
             slope = float(act.get("negative_slope", .01))
             act = act.get("name", act.get("type"))
         else:
             slope = .01
-        if act == "LeakyReLU":
-            z = np.maximum(z, z*slope)
-        elif act == "ReLU":
-            z = np.maximum(z, 0)
-        elif act == "Tanh":
-            z = np.tanh(z)
-        else:
+        if act not in ("LeakyReLU", "ReLU", "Tanh"):
             return result
-        flat = z @ w2.T + b2
-        delta = np.zeros((len(points), n), np.float32)
-        k = 0
-        for t in mapping:
-            numel, off = int(t["numel"]), int(t["export_offset"])
-            if off < 0 or off+numel > n:
-                return result
-            if t["mode"] == "full":
-                value = flat[:, k:k+numel]
-                k += numel
-            elif t["mode"] == "low_rank":
-                rank, o, r = (int(t[key]) for key in ("rank","out_features","rest_features"))
-                u, v = o*rank, rank*r
-                U = (flat[:, k:k+u]+anchor[k:k+u]).reshape(-1,o,rank)
-                k += u
-                V = (flat[:, k:k+v]+anchor[k:k+v]).reshape(-1,rank,r)
-                k += v
-                value = (U @ V).reshape(-1,numel)
+        # Bound temporary matrices independently of the number of control
+        # points. Diagnostics must not exhaust memory after the audio tests.
+        batch = max(1, min(16, 2000000 // max(1, n + width)))
+        max_delta_rms = max_effective_weight = 0.0
+        for start in range(0, len(ps), batch):
+            z = ps[start:start+batch] @ w1.T + b1
+            if act == "LeakyReLU":
+                z = np.maximum(z, z*slope)
+            elif act == "ReLU":
+                z = np.maximum(z, 0)
             else:
+                z = np.tanh(z)
+            flat = z @ w2.T + b2
+            delta = np.zeros((len(z), n), np.float32)
+            k = 0
+            for t in mapping:
+                numel, off = int(t["numel"]), int(t["export_offset"])
+                if off < 0 or off+numel > n:
+                    return result
+                if t["mode"] == "full":
+                    value = flat[:, k:k+numel]
+                    k += numel
+                elif t["mode"] == "low_rank":
+                    rank, o, r = (int(t[key]) for key in ("rank","out_features","rest_features"))
+                    u, v = o*rank, rank*r
+                    U = (flat[:, k:k+u]+anchor[k:k+u]).reshape(-1,o,rank)
+                    k += u
+                    V = (flat[:, k:k+v]+anchor[k:k+v]).reshape(-1,rank,r)
+                    k += v
+                    value = (U @ V).reshape(-1,numel)
+                else:
+                    return result
+                delta[:,off:off+numel] = value
+            if k != width or not np.isfinite(delta).all():
                 return result
-            delta[:,off:off+numel] = value
-        if k != width or not np.isfinite(delta).all():
-            return result
+            delta64 = delta.astype(np.float64)
+            max_delta_rms = max(max_delta_rms, float(np.sqrt(np.mean(delta64**2,axis=1)).max()))
+            max_effective_weight = max(max_effective_weight, float(np.abs(delta64+base).max()))
         result.update(base_weight_rms=float(np.sqrt(np.mean(base.astype(np.float64)**2))),
                       base_weight_max=float(np.max(np.abs(base))),
                       hypernetwork_state_rms=float(np.sqrt(np.mean(tail.astype(np.float64)**2))),
-                      max_delta_rms=float(np.sqrt(np.mean(delta.astype(np.float64)**2,axis=1)).max()),
-                      max_effective_weight=float(np.abs(delta+base).max()))
+                      max_delta_rms=max_delta_rms,
+                      max_effective_weight=max_effective_weight)
         return result
-    except (KeyError, ValueError, TypeError, IndexError, StopIteration, OverflowError):
+    except (KeyError, ValueError, TypeError, IndexError, StopIteration,
+            ArithmeticError, MemoryError):
         return {}
 
 
@@ -327,8 +337,15 @@ def run_stability(path, mode="Standard", warning=6., severe=20., progress=lambda
                          "Only sampled conditions are tested; a pass is not a guarantee of stability.",
                          "Internal layer activations are not exposed by the native runtime."],
                   branches=[])
-    for lite in ([False, True] if size_selection else [False]):
+    branches = [False, True] if size_selection else [False]
+    for branch_index, lite in enumerate(branches):
         label = "Lite" if lite else "Full" if size_selection else "Model"
+        def report_progress(done, total, phase="testing"):
+            # Equal progress ranges for Full/Lite, with the final 1% reserved
+            # for statistics, teardown, and durable report delivery.
+            fraction = (branch_index + done / max(1, total)) / len(branches)
+            progress(f"{label} — {phase}", min(99, int(99*fraction)), 100)
+        report_progress(0, 1, "loading")
         model = factory(path, sample_rate=rate, block_size=2048, lite=lite)
         try:
             controls = model.info["controls"]
@@ -363,9 +380,9 @@ def run_stability(path, mode="Standard", warning=6., severe=20., progress=lambda
                     worst.append(record)
                     worst.sort(key=_severity, reverse=True)
                     del worst[5:]
-                if counts["tests"] % 10 == 0 or counts["tests"] == total:
-                    progress(label, counts["tests"], total)
-            progress(label, 0, total)
+                report_progress(counts["tests"], total,
+                                f'{counts["tests"]:,} / {total:,} tests')
+            report_progress(0, total, "starting tests")
             for point in points:
                 for spec, x in zip(specs, signals):
                     test(point, spec, x)
@@ -393,12 +410,13 @@ def run_stability(path, mode="Standard", warning=6., severe=20., progress=lambda
                 total += len(extra)
                 for p,s in extra:
                     test(p,s,make_signal(s,rate,history))
-            progress(label, counts["tests"], total)
+            report_progress(counts["tests"], total, "calculating statistics")
             status = ("Numerical failure" if counts["numerical_failures"] else
                       "Severe instability" if counts["above_severe"] else
                       "Potential instability" if counts["above_warning"] else
                       "Passed (high output)" if counts["above_zero"] else "Passed")
             stats = _weight_stats(document, label, points, controls)
+            stats = {k: v for k, v in stats.items() if math.isfinite(v)}
             report["branches"].append(dict(name=label,status=status,control_points=len(points),
                 corner_space=corner_count, counts=counts, worst=worst,
                 by_signal=list(by_signal.values()), weight_statistics=stats))
@@ -410,16 +428,43 @@ def run_stability(path, mode="Standard", warning=6., severe=20., progress=lambda
 def _write_json(path, value):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(value, allow_nan=False), encoding="utf-8")
-    temp.replace(path)
+    # Windows readers/antivirus can briefly deny replacement of progress.json.
+    # Retry the sharing violation instead of aborting the entire model check.
+    for attempt in range(30):
+        try:
+            temp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 29:
+                raise
+            time.sleep(.025)
 
 
 def worker(request, folder):
     try:
         options = json.loads(request.read_text(encoding="utf-8"))
+        last_write = 0.0
+        last_phase = ""
+        last_done = 0
         def progress(branch, done, total):
-            _write_json(folder/"progress.json", dict(branch=branch, done=done, total=total))
+            nonlocal last_write, last_phase, last_done
+            now = time.monotonic()
+            # Throttle disk I/O, but always deliver transitions and avoid a
+            # backwards jump when Thorough adds refinement cases.
+            phase = branch.split(" — ", 1)[-1]
+            important = "tests" not in phase or phase == "starting tests"
+            if important or now-last_write >= .25:
+                last_done = max(last_done, done)
+                try:
+                    _write_json(folder/"progress.json", dict(branch=branch, done=last_done, total=total))
+                except OSError:
+                    # Progress is advisory; the final report is authoritative.
+                    pass
+                last_write = now
+                last_phase = branch
         report = run_stability(options["path"], options["mode"], options["warning"],
                                options["severe"], progress)
+        progress("Writing report", 99, 100)
         _write_json(folder/"report.json", report)
         return 0
     except Exception as error:

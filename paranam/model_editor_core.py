@@ -20,7 +20,7 @@ from nam.models.metadata import UserMetadata
 from nam.models.exportable import _compact_model_weights
 
 USER_FIELDS = (
-    "modeled_by", "gear_make", "gear_model", "gear_type", "tone_type",
+    "name", "modeled_by", "gear_make", "gear_model", "gear_type", "tone_type",
     "input_level_dbu", "output_level_dbu", "input_z", "notes",
 )
 PARAMETRIC_ARCHITECTURES = {

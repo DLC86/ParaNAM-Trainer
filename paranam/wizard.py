@@ -1703,7 +1703,9 @@ class WizardWindow(
             pair_layout.setContentsMargins(0, 0, 0, 0)
             pair_layout.setSpacing(10)
             factor = QComboBox()
-            factor.setFixedWidth(96)
+            factor.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+            factor.setMinimumContentsLength(6)
+            factor.setMinimumWidth(120)
             factor.setToolTip(
                 "Decay speed. The learning-rate multiplier is the decay value raised to this power."
             )

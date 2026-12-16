@@ -103,6 +103,7 @@ def test_editor_sidebar_metadata_and_parametric_index_edits(window, tmp_path, qa
     assert "Gain" in window.editor_control_list.item(1).text()
     assert window.editor_metadata.fields["modeled_by"].text() == "Old author"
 
+    window.editor_metadata.fields["name"].setText("Edited model name")
     window.editor_metadata.fields["modeled_by"].setText("Edited author")
     gear = window.editor_metadata.fields["gear_type"]
     gear.setCurrentIndex(gear.findData("amp"))
@@ -166,6 +167,7 @@ def test_editor_sidebar_metadata_and_parametric_index_edits(window, tmp_path, qa
     assert json.loads(source.read_text()) == original
     exported = json.loads(destination.read_text())
     assert exported["weights"] == original["weights"]
+    assert exported["metadata"]["name"] == "Edited model name"
     assert exported["metadata"]["modeled_by"] == "Edited author"
     assert exported["metadata"]["input_level_dbu"] == 12.25
     assert exported["config"]["params"][0]["name"] == "Drive"

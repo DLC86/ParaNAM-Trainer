@@ -175,7 +175,7 @@ class StabilityDialog(QDialog):
             return
         self.progress.setRange(0,p["total"])
         self.progress.setValue(p["done"])
-        self.status.setText(f'{p["branch"]}: {p["done"]:,} / {p["total"]:,} tests')
+        self.status.setText(p["branch"])
 
     def process_error(self,error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -187,13 +187,24 @@ class StabilityDialog(QDialog):
             if self.cancelled:
                 self.status.setText("Check cancelled. No complete result.")
             else:
-                report = json.loads((Path(self.folder.name)/"report.json").read_text(encoding="utf-8"))
-                if not report.get("ok") or code != 0:
-                    raise RuntimeError(report.get("error","Worker did not complete"))
+                if self.folder is None:
+                    raise RuntimeError("Worker output directory is unavailable")
+                report_path = Path(self.folder.name)/"report.json"
+                if not report_path.is_file():
+                    diagnostic = bytes(self.process.readAllStandardError()).decode("utf-8", "replace").strip() if self.process else ""
+                    raise RuntimeError(f"Worker exited with code {code} ({exit_status.name}). "
+                                       + (diagnostic[-1500:] or "No report was written"))
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                if not report.get("ok") or code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
+                    raise RuntimeError(report.get("error", f"Worker exited with code {code}"))
                 self.report = report
                 self.show_report()
-        except (OSError,ValueError,TypeError,RuntimeError) as error:
-            self.status.setText(f"Check failed or worker stopped: {error}. No stability pass was issued.")
+        except Exception as error:
+            self.report = None
+            self.export_button.setEnabled(False)
+            message = f"Check failed or worker stopped: {error}. No stability pass was issued."
+            self.status.setText(message)
+            self.details.setPlainText(message)
         finally:
             self.start_button.setEnabled(True)
             self.stop_button.setEnabled(False)
@@ -215,7 +226,8 @@ class StabilityDialog(QDialog):
                       f'>warning: {c["above_warning"]}; >severe: {c["above_severe"]}',
                       f'Non-finite samples: {c["nonfinite_samples"]:,}; numerical failures: {c["numerical_failures"]}']
             for name,value in branch["weight_statistics"].items():
-                lines.append(f'{name.replace("_"," ")}: {value:.6g}')
+                if isinstance(value, (int, float)):
+                    lines.append(f'{name.replace("_"," ")}: {value:.6g}')
             for case in branch["by_signal"]:
                 s = case["signal"]
                 freq = f' {s["frequency_hz"]:g} Hz' if s["frequency_hz"] is not None else ""

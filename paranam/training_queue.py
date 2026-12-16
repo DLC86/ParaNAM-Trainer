@@ -99,11 +99,25 @@ def _snapshot_workspace(workspace, root, *, editable):
     from .chunk_signals import chunks_enabled, input_signature, source_for_chunks
     chunked = chunks_enabled(preferences)
     chunk_source = source_for_chunks(workspace.directory, preferences) if chunked else None
+    # input_signature can migrate a legacy signature in place.
+    signature = input_signature(workspace.directory, preferences) if chunked else None
     applied_signature = preferences.get("chunk_applied_settings") if chunked else None
-    current_chunk_plan = (
-        applied_signature is not None
-        and applied_signature == input_signature(workspace.directory, preferences)
-    )
+    current_chunk_plan = applied_signature is not None and applied_signature == signature
+    if editable and chunked and not current_chunk_plan and applied_signature:
+        # Frozen legacy jobs have content-addressed WAVs but no chunk manifest.
+        # A filesystem copy can change the old mtime without changing the audio.
+        cache_manifest = read_json(workspace.directory / ".audio-cache.json", {})
+        old_stat = applied_signature.get("custom_input_stat")
+        ignored = {"custom_input_stat", "source_sha256", "strategy_version"}
+        same_config = all(applied_signature.get(k) == v for k, v in signature.items()
+                          if k not in ignored)
+        current_chunk_plan = bool(
+            old_stat and "source_sha256" not in applied_signature
+            and same_config
+            and applied_signature.get("strategy_version") in (4, 5, signature["strategy_version"])
+            and old_stat[0] == (workspace.directory / chunk_source).stat().st_size
+            and signature["source_sha256"] + ".wav" in cache_manifest.get("wavs", [])
+        )
     if preferences["input_mode"] == "chunks":
         preferences.update(input_mode="custom", parametric_input_mode="custom", signal_strategy="chunks")
     project.train_input = freeze(project.train_input, "signals/anchor-chunks.wav" if chunked else {
@@ -526,7 +540,14 @@ class TrainingQueue:
         spec = read_json(Path(entry["job"]) / "spec.json")
         if not spec or not Path(spec.get("project", "")).is_dir():
             raise ValueError("The original training snapshot is unavailable.")
-        snapshot = Workspace(Path(spec["project"]))
+        source_directory = Path(spec["project"])
+        original = load_project(source_directory)
+        missing = [e.y_path for e in original.entries
+                   if e.status == "captured" and not (source_directory / e.y_path).is_file()]
+        if missing:
+            raise ValueError(f"Original training recording is missing: {missing[0]}. "
+                             "Restore the training snapshot before retraining.")
+        snapshot = Workspace(source_directory)
         # A later active-learning round may have appended *pending* proposals
         # to the same frozen project. They were not part of this job's training
         # dataset and must never be imported into Retrain.
@@ -537,10 +558,24 @@ class TrainingQueue:
         workspace = snapshot_workspace(
             snapshot, self.snapshot_root(snapshot), editable=True
         )
-        source_input = workspace.preferences.get("custom_input", "")
         saved = copy.deepcopy(spec.get("preferences", {}))
-        for key in ("rate_schedule", "_queue_source_project"):
-            saved.pop(key, None)
+        # Capture settings and relocated input references belong to the editable
+        # snapshot, never to the historical job's preferences. Only restore
+        # training choices from spec.json, not stale plan or signal settings.
+        capture_keys = {
+            "capture_type", "capture_level_dbfs", "pending_calibration",
+            "input_mode", "parametric_input_mode", "static_input_mode",
+            "custom_input", "faverooo_input", "signal_strategy",
+            "anchor_seconds", "chunk_seconds", "chunk_anchor",
+            "static_captures", "n_train", "n_validation", "seed", "lhs_method",
+            "validation_method", "corners", "include_default_as_additional_capture",
+            "_include_default_capture_touched", "draft_controls", "draft_plan_rules",
+            "repeat_capture_reference", "capture_order", "capture_passes",
+        }
+        for key in tuple(saved):
+            if (key in capture_keys or key.startswith("chunk_")
+                    or key in ("rate_schedule", "_queue_source_project")):
+                saved.pop(key)
         effective = saved.pop("advanced_training", None)
         if isinstance(effective, dict):
             saved["advanced_" + saved.get("capture_type", entry["kind"])] = (
@@ -549,9 +584,6 @@ class TrainingQueue:
         workspace.preferences.update(saved)
         # The source project's plan may have been changed after this job was
         # queued; never import that plan or its current recording paths.
-        workspace.preferences["custom_input"] = source_input
-        if workspace.preferences["input_mode"] == "faverooo":
-            workspace.preferences["faverooo_input"] = source_input
         workspace.preferences["_queue_source_project"] = entry["project"]
         workspace.preferences["_retrain_source_job"] = str(Path(entry["job"]).resolve())
         # Start the editor from the plan that supplied the frozen recordings.

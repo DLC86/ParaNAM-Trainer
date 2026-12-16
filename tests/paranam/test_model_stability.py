@@ -88,3 +88,35 @@ def test_native_stability_linear(tmp_path):
     assert branch["status"] == "Severe instability"
     assert branch["counts"]["tests"] == 7
     assert branch["worst"][0]["peak_dbfs"] == pytest.approx(20*np.log10(32),abs=.01)
+
+
+def test_progress_reserves_completion_until_report_written(tmp_path, monkeypatch):
+    from paranam import model_stability as stability
+    path = tmp_path / "test.pnam"
+    path.write_text(json.dumps(dict(architecture="Test", config=dict(receptive_field=1), weights=[1])))
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(dict(path=str(path), mode="Quick", warning=6, severe=20)))
+    real_run = stability.run_stability
+    monkeypatch.setattr(stability, "run_stability", lambda *args: real_run(*args, factory=FakeModel))
+    assert stability.worker(request, tmp_path) == 0
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["ok"] and len(report["branches"]) == 2
+    progress = json.loads((tmp_path / "progress.json").read_text())
+    assert progress["done"] == 99 and progress["total"] == 100
+
+
+def test_progress_write_retries_windows_sharing_violation(tmp_path, monkeypatch):
+    from pathlib import Path
+    from paranam.model_stability import _write_json
+    original = Path.replace
+    calls = []
+    def replace(path, target):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError("sharing violation")
+        return original(path, target)
+    monkeypatch.setattr(Path, "replace", replace)
+    target = tmp_path / "progress.json"
+    _write_json(target, {"done": 1})
+    assert json.loads(target.read_text()) == {"done": 1}
+    assert len(calls) == 2

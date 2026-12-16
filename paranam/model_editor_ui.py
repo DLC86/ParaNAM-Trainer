@@ -120,7 +120,7 @@ class EditorActions:
         metadata_heading = QLabel("MODEL METADATA")
         metadata_heading.setObjectName("eyebrow")
         metadata_layout.addWidget(metadata_heading)
-        self.editor_metadata = MetadataEditor(include_name=False)
+        self.editor_metadata = MetadataEditor(include_name=True)
         self.editor_metadata.changed.connect(self._editor_metadata_changed)
         metadata_layout.addWidget(self.editor_metadata)
         layout.addWidget(metadata_card)
