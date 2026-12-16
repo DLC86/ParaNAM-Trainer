@@ -1541,7 +1541,8 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
 
         def on_train_epoch_start(self, trainer, module):
             self.epoch_started = time.monotonic()
-            self.batch_started = self.epoch_started
+            # perf_counter for batches: monotonic() is too coarse on Windows for fast ones (see fast_cpu_training).
+            self.batch_started = time.perf_counter()
             self.batch_done = 0
             self.write(
                 epoch=trainer.current_epoch + 1,
@@ -1552,9 +1553,10 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
 
         def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx):
             now = time.monotonic()
+            finished = time.perf_counter()
             if self.batch_started is not None:
-                self.timing.record(now - self.batch_started)
-            self.batch_started = now
+                self.timing.record(finished - self.batch_started)
+            self.batch_started = finished
             self.batch_done = batch_idx + 1
             self.check_action()
             # Throttle disk/GUI updates on short CPU batches.

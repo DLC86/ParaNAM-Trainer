@@ -802,8 +802,10 @@ def _run(job, spec, project, reporter):
 
                 def report_batch(done, started):
                     nonlocal last_report
+                    # perf_counter: on Windows monotonic() moves in 15.6 ms steps, longer than a GPU batch, and the
+                    # zero durations BatchTiming drops held the reported rate at about 64 it/s.
+                    timing.record(time.perf_counter()-started)
                     now = time.monotonic()
-                    timing.record(now-started)
                     if now-last_report >= .5 or done == total:
                         fraction = done / total
                         remaining = total-done + max(0, epoch_limit()-epoch-1)*total
@@ -824,7 +826,7 @@ def _run(job, spec, project, reporter):
                         last_check = now
                         if interrupted():
                             return
-                    batch_started = time.monotonic()
+                    batch_started = time.perf_counter()
                     index = windows[0][0]
                     x, y, p = train[index]
                     with timer("conditioner forward"):
