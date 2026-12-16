@@ -638,3 +638,21 @@ def test_cloud_training_engine_is_visible_only_for_notebooks(window, workspace):
     window.cloud_training_engine.model().item(vulkan).setEnabled(True)
     window.cloud_training_engine.setCurrentIndex(vulkan)
     assert Workspace(workspace.directory).preferences["cloud_training_engine"] == "vulkan"
+
+
+def test_decay_factor_selectors_fit_longest_current_value(window):
+    from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
+    for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
+        combo = window.advanced_fields[key]
+        combo.ensurePolished()
+        combo.resize(combo.sizeHint())
+        option = QStyleOptionComboBox()
+        combo.initStyleOption(option)
+        rect = combo.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option,
+            QStyle.SubControl.SC_ComboBoxEditField, combo,
+        )
+        assert rect.width() >= max(
+            combo.fontMetrics().horizontalAdvance(combo.itemText(i))
+            for i in range(combo.count())
+        )

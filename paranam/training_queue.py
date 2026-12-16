@@ -541,6 +541,7 @@ class TrainingQueue:
         if not spec or not Path(spec.get("project", "")).is_dir():
             raise ValueError("The original training snapshot is unavailable.")
         source_directory = Path(spec["project"])
+        read_json(source_directory / "capture_project.json")
         original = load_project(source_directory)
         missing = [e.y_path for e in original.entries
                    if e.status == "captured" and not (source_directory / e.y_path).is_file()]

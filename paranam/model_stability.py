@@ -444,10 +444,9 @@ def worker(request, folder):
     try:
         options = json.loads(request.read_text(encoding="utf-8"))
         last_write = 0.0
-        last_phase = ""
         last_done = 0
         def progress(branch, done, total):
-            nonlocal last_write, last_phase, last_done
+            nonlocal last_write, last_done
             now = time.monotonic()
             # Throttle disk I/O, but always deliver transitions and avoid a
             # backwards jump when Thorough adds refinement cases.
@@ -461,7 +460,6 @@ def worker(request, folder):
                     # Progress is advisory; the final report is authoritative.
                     pass
                 last_write = now
-                last_phase = branch
         report = run_stability(options["path"], options["mode"], options["warning"],
                                options["severe"], progress)
         progress("Writing report", 99, 100)

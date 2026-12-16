@@ -1308,7 +1308,6 @@ def test_local_process_signals_are_routed_to_the_correct_slot(qapp, tmp_path, mo
 
 @pytest.mark.parametrize("legacy_timestamp", [False, True])
 def test_retrain_chunk_snapshot_preserves_relocated_input_references(workspace, tmp_path, legacy_timestamp):
-    import os
     from paranam.chunk_signals import input_signature
     small_ready(workspace)
     source = workspace.directory / "custom-chunks.wav"

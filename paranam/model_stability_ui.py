@@ -4,6 +4,7 @@ import json
 import shutil
 import sys
 import tempfile
+import time
 
 from PySide6.QtCore import QProcess, QTimer, QPointF, Qt
 from PySide6.QtGui import QPainter, QPainterPath, QPen
@@ -57,6 +58,10 @@ class Waveforms(QWidget):
 
 
 class StabilityDialog(QDialog):
+    # A native hang must not leave the modal dialog waiting indefinitely.
+    # Active workers publish progress at most every 250 ms, after each test.
+    STALL_TIMEOUT_SECONDS = 300
+
     def __init__(self, path, parent=None):
         super().__init__(parent)
         self.path = Path(path)
@@ -67,6 +72,9 @@ class StabilityDialog(QDialog):
         self.report = None
         self.records = []
         self.cancelled = False
+        self.last_progress_at = 0.
+        self.last_progress_stamp = None
+        self.stall_message = None
         layout = QVBoxLayout(self)
         intro = QLabel(f"{self.path.name}\nOffline test of the saved model. No signal is sent to audio outputs.")
         intro.setWordWrap(True)
@@ -130,6 +138,9 @@ class StabilityDialog(QDialog):
             return
         self.cleanup()
         self.cancelled = False
+        self.last_progress_at = time.monotonic()
+        self.last_progress_stamp = None
+        self.stall_message = None
         self.report = None
         self.records = []
         self.cases.clear()
@@ -170,12 +181,24 @@ class StabilityDialog(QDialog):
         if self.folder is None:
             return
         try:
-            p = json.loads((Path(self.folder.name)/"progress.json").read_text(encoding="utf-8"))
-        except (OSError,ValueError):
-            return
-        self.progress.setRange(0,p["total"])
-        self.progress.setValue(p["done"])
-        self.status.setText(p["branch"])
+            path = Path(self.folder.name)/"progress.json"
+            stamp = path.stat().st_mtime_ns
+            p = json.loads(path.read_text(encoding="utf-8"))
+            if stamp != self.last_progress_stamp:
+                self.last_progress_stamp = stamp
+                self.last_progress_at = time.monotonic()
+            self.progress.setRange(0,p["total"])
+            self.progress.setValue(p["done"])
+            self.status.setText(p["branch"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if (self.process is not None
+                and self.process.state() != QProcess.ProcessState.NotRunning
+                and not self.cancelled and self.stall_message is None
+                and time.monotonic()-self.last_progress_at > self.STALL_TIMEOUT_SECONDS):
+            self.stall_message = ("The native stability worker stopped reporting progress "
+                                  f"for five minutes. Last stage: {self.status.text()}")
+            self.process.kill()
 
     def process_error(self,error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -187,6 +210,8 @@ class StabilityDialog(QDialog):
             if self.cancelled:
                 self.status.setText("Check cancelled. No complete result.")
             else:
+                if self.stall_message:
+                    raise RuntimeError(self.stall_message)
                 if self.folder is None:
                     raise RuntimeError("Worker output directory is unavailable")
                 report_path = Path(self.folder.name)/"report.json"

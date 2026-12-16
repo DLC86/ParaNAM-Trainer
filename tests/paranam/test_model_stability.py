@@ -120,3 +120,43 @@ def test_progress_write_retries_windows_sharing_violation(tmp_path, monkeypatch)
     _write_json(target, {"done": 1})
     assert json.loads(target.read_text()) == {"done": 1}
     assert len(calls) == 2
+
+
+def test_dialog_displays_completed_worker_report_and_enables_export(qapp, tmp_path):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from PySide6.QtCore import QProcess
+    from paranam.model_stability_ui import StabilityDialog
+    path = tmp_path / "test.pnam"
+    path.write_text(json.dumps(dict(architecture="Test", config=dict(receptive_field=1), weights=[1])))
+    result = run_stability(path, "Quick", factory=FakeModel)
+    dialog = StabilityDialog(path)
+    try:
+        dialog.folder = TemporaryDirectory()
+        (Path(dialog.folder.name) / "report.json").write_text(json.dumps(result, allow_nan=False))
+        dialog.finished(0, QProcess.ExitStatus.NormalExit)
+        assert dialog.report == result
+        assert dialog.status.text().startswith("Check complete")
+        assert "Full: Severe instability" in dialog.details.toPlainText()
+        assert "Lite: Passed" in dialog.details.toPlainText()
+        assert dialog.cases.count() > 0
+        assert dialog.export_button.isEnabled()
+        assert dialog.progress.value() == dialog.progress.maximum()
+    finally:
+        dialog.cleanup()
+
+
+def test_dialog_missing_report_is_explicit_failure(qapp, tmp_path):
+    from tempfile import TemporaryDirectory
+    from PySide6.QtCore import QProcess
+    from paranam.model_stability_ui import StabilityDialog
+    dialog = StabilityDialog(tmp_path / "test.nam")
+    try:
+        dialog.folder = TemporaryDirectory()
+        dialog.finished(1, QProcess.ExitStatus.CrashExit)
+        assert dialog.report is None
+        assert not dialog.export_button.isEnabled()
+        assert "No report was written" in dialog.details.toPlainText()
+        assert dialog.progress.value() == 0
+    finally:
+        dialog.cleanup()
