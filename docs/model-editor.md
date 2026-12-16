@@ -28,3 +28,25 @@ If a model's branches have incompatible parameter descriptions or validation fai
 ## Compare layout
 
 On the **Compare** page, Play & Compare, the explanatory text, Playback buffer, Model size and Output mode now share one left column. Instrument and Monitor L/R meters occupy a separate aligned column to the right of this entire block.
+
+## Check model stability
+
+Load a NAM or PNAM and choose **Check model stability**. The saved model is copied
+to an isolated offline worker: it uses the Compare native runtime at the model
+sample rate, with fixed controls, a DSP reset and preroll for each test. No audio
+device is opened and the original model is not modified.
+
+Quick uses a small deterministic test set; Standard tests corners, defaults,
+centre, Sobol points and 25 signals; Thorough adds more points, levels, multitone,
+negative impulses, DC and a local search around the worst observed case. Large
+corner grids are sampled rather than expanded without bound. Full and Lite are
+tested separately when supported by the runtime. Linear Volume is held at maximum
+for corner/interior sampling to avoid hiding instability, with defaults also tested.
+
+The report includes counts above 0 dBFS and the editable warning/severe thresholds
+(default +6/+20 dBFS), non-finite samples, worst peaks and RMS, control positions,
+waveforms of the five worst cases per size, and compatible exported weight
+statistics. Export the report as JSON. Internal activation statistics are not
+available from this native API. Unknown/recurrent receptive fields use one second
+of preroll. A pass means no instability was observed in the sampled conditions,
+not a mathematical guarantee. Cancel stops the isolated worker.

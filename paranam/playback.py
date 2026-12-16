@@ -70,6 +70,7 @@ class NativeModel:
             function = getattr(dll, name)
             function.restype, function.argtypes = result, args
         self.block_size = block_size
+        self.sample_rate = sample_rate
         self.handle = dll.pn_load(
             str(Path(path).resolve()).encode("utf-8"),
             sample_rate,
@@ -113,6 +114,14 @@ class NativeModel:
                 / 20
             ),
         )
+
+    def reset(self):
+        """Reset the native DSP at its current rate and fixed control positions."""
+        function = self.library.pn_reset
+        function.restype = ctypes.c_int
+        function.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_int]
+        if not function(self.handle, self.sample_rate, self.block_size):
+            raise RuntimeError(self.library.pn_error().decode("utf-8", errors="replace"))
 
     def process(self, samples):
         samples = np.ascontiguousarray(samples, dtype=np.float32)

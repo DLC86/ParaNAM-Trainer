@@ -189,6 +189,10 @@ def main():
         )
         Path(args[2]).write_text(json.dumps(result), encoding="utf-8")
         return 0 if result["ok"] else 1
+    if args and args[0] == "--model-stability":
+        from .model_stability import worker
+
+        return worker(Path(args[1]), Path(args[2]))
     if args and args[0] == "--playback-check":
         import json
         import numpy as np

@@ -1,5 +1,11 @@
 # ParaNAM Trainer 0.9.7
 
+## Model stability check
+
+- Added **Check model stability** to the Editor for NAM/PNAM files, including Full/Lite.
+- Quick, Standard and Thorough offline stress tests use the native Compare engine at the model sample rate, with deterministic control sampling, noise, tones, impulses and silence.
+- Report output peaks/RMS, non-finite values, worst control combinations and waveforms, compatible weight statistics and exportable JSON. Cancel stops the isolated worker; models and training are unchanged.
+
 ## Re-check all captures
 
 - Added a **Re-check all captures** button on the Capture page for static and parametric projects.

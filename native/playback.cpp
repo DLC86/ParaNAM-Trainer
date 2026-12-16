@@ -55,6 +55,13 @@ API double pn_output_mode_gain_db(void* ptr, double level, int calibrated, int m
       mode == 1 && calibrated ? OutputMode::Calibrated : OutputMode::Raw;
   return static_cast<Playback*>(ptr)->engine.GetOutputCalibrationGainDb(level, outputMode);
 }
+// Offline stability checks reset state after setting each fixed control vector.
+API int pn_reset(void* ptr, double sampleRate, int blockSize) {
+  try {
+    static_cast<Playback*>(ptr)->engine.Reset(sampleRate, blockSize);
+    return 1;
+  } catch (const std::exception& e) { error = e.what(); return 0; }
+}
 API int pn_process(void* ptr, float* input, float* output, int frames) {
   try {
     static_cast<Playback*>(ptr)->engine.Process(input, output, frames);

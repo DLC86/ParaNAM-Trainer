@@ -1,0 +1,90 @@
+import json
+import numpy as np
+import pytest
+
+from paranam.model_stability import control_points, make_signal, measure, run_stability, signal_specs
+
+
+def test_corner_and_switch_sampling_is_deterministic():
+    controls = [dict(name=f"K{i}", min=0, max=10, default=5) for i in range(6)]
+    points,count = control_points(controls,"Standard")
+    assert count == 64 and len(points) == 81
+    assert (0,)*6 in points and (10,)*6 in points and (5,)*6 in points
+    assert points == control_points(controls,"Standard")[0]
+    controls.append(dict(name="Mode",min=0,max=2,default=1,positions=["A","B","C"],position_values=[0,1,2]))
+    controls.append(dict(name="Volume",min=0,max=10,default=0))
+    points,count = control_points(controls,"Quick","Volume")
+    assert count == 192 and len(points) < 25
+    assert {p[-2] for p in points} == {0,1,2}
+    assert (5,5,5,5,5,5,1,0) in points
+
+
+def test_signal_and_classification():
+    specs = signal_specs(48000,"Standard")
+    assert len(specs) == 25
+    for spec in specs:
+        signal = make_signal(spec,48000,7000)
+        assert signal.shape == (11096,) and signal.dtype == np.float32
+        assert np.isfinite(signal).all() and np.abs(signal).max() <= 1
+    assert measure([1.1])["status"] == "High output level"
+    assert measure([3])["status"] == "Potential instability"
+    assert measure([12])["status"] == "Severe instability"
+    assert measure([float("nan"),1])["status"] == "Numerical failure"
+
+
+class FakeModel:
+    instances = []
+    def __init__(self,path,sample_rate,block_size,lite=False):
+        self.lite = lite
+        self.info = dict(size_selection=True,sample_rate=48000,controls=[
+            dict(name="Gain",min=0,max=10,default=5)])
+        self.reset_count = 0
+        self.closed = False
+        self.instances.append(self)
+
+    def parameters(self,values):
+        self.values = values
+
+    def reset(self):
+        self.reset_count += 1
+
+    def process(self,x):
+        return x * (1 if self.lite else 30 if self.values[0]==10 else .5)
+
+    def close(self):
+        self.closed = True
+
+
+def test_offline_stress_reports_both_sizes_and_preserves_source(tmp_path):
+    path = tmp_path/"test.pnam"
+    original = json.dumps(dict(architecture="Test",config=dict(receptive_field=6347),weights=[1]))
+    path.write_text(original)
+    FakeModel.instances.clear()
+    result = run_stability(path,"Quick",factory=FakeModel)
+    full,lite = result["branches"]
+    assert full["status"] == "Severe instability"
+    assert full["counts"]["above_severe"] > 0
+    assert lite["status"] == "Passed"
+    assert full["worst"][0]["controls"][0]["value"] == 10
+    assert len(full["worst"][0]["output_waveform"]) == 4096
+    assert result["preroll_samples"] >= 6346
+    assert all(m.closed for m in FakeModel.instances)
+    assert FakeModel.instances[1].reset_count == full["counts"]["tests"]
+    assert path.read_text() == original
+    json.dumps(result,allow_nan=False)
+
+
+def test_native_stability_linear(tmp_path):
+    from paranam.playback import runtime_path
+    try:
+        runtime_path()
+    except RuntimeError:
+        pytest.skip("Build the native playback engine first")
+    path = tmp_path/"linear.nam"
+    path.write_text(json.dumps(dict(version="0.5.4",architecture="Linear",sample_rate=48000,
+                                    config=dict(receptive_field=1,bias=False),weights=[32.])))
+    result = run_stability(path,"Quick")
+    branch = result["branches"][0]
+    assert branch["status"] == "Severe instability"
+    assert branch["counts"]["tests"] == 7
+    assert branch["worst"][0]["peak_dbfs"] == pytest.approx(20*np.log10(32),abs=.01)

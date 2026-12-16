@@ -90,11 +90,13 @@ def test_editor_sidebar_metadata_and_parametric_index_edits(window, tmp_path, qa
     assert window.editor_button.icon().isNull() is False
     assert window.settings_button.isChecked() is False
     assert not window.editor_save_button.isEnabled()
+    assert not window.editor_stability_button.isEnabled()
 
     window.resize(1260, 840)
     window.show()
     window.editor_open_file(path=source)
     qapp.processEvents()
+    assert window.editor_stability_button.isEnabled()
     assert not window.editor_controls_card.isHidden()
     assert window.editor_controls_card.height() > 190
     assert window.editor_control_list.count() == 3
