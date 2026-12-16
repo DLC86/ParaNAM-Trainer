@@ -85,4 +85,19 @@ I gradienti di strato sono in bf16, su cui non c'è aritmetica: per il packed ma
 sotto 6e-5 perde precisione e sotto 6e-8 va a zero, e i gradienti sono circa 1e-6. Serve un fattore di scala (passato
 al kernel dall'host), da provare prima di scrivere il kernel.
 
-Il passo per ora si accorcia del 7% rispetto a `vulkan-fp16`: sotto il 10% richiesto per l'addestramento intero.
+### Fase 2 con la scala (passata)
+Ogni finestra ha una scala, potenza di 2, che l'host calcola dall'errore in uscita: max|errore| portato a ~2^-4. Il
+kernel moltiplica dPre, somma in fp16 i K tap di ogni canale e divide prima della somma fp32. Con i pesi finali del
+DC30 l'errore è piatto da 2^-12 a 2^6; sotto si azzera, da 2^8 va in overflow (NaN). Con pesi iniziali e con un altro
+modello 2^-4 resta nella zona piatta. `PARANAM_VULKAN_DX_SCALE` serve solo a tarare.
+
+| RX 7600, batch 16 | 16 bit | + packed `layer_fwd` | + packed `layer_dx` |
+|---|---|---|---|
+| passo (`step_real.py`, 4 giri alternati) | 11,16 ms | 10,57 ms | 10,11 ms |
+
+`layer_dx` Full 1,61 -> 1,21 ms (-25%). Il passo si accorcia in tutto del 9,4% rispetto a `vulkan-fp16` (la soglia
+per l'addestramento intero era il 10%). Errore da fp32 invariato rispetto al solo forward packed: `layer_dx` non ne
+aggiunge di visibile.
+
+Rischio da tenere d'occhio: un overflow darebbe gradienti NaN, che il worker salta senza fermarsi
+(`check_nonfinite_gradients`); in un addestramento intero va controllato il conteggio dei batch saltati.

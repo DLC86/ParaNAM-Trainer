@@ -72,6 +72,9 @@ SHADER(mr_ola)
 SHADER(layer_fwd_p16)
 #include "layer_fwd_p16.inc"
 ;
+SHADER(layer_dx_p16)
+#include "layer_dx_p16.inc"
+;
 SHADER(rechannel_h16)
 #include "rechannel_h16.inc"
 ;
@@ -94,7 +97,7 @@ SHADER(rech_wgrad_h16)
 struct Spirv { const char* name; const uint32_t* code; size_t bytes; };
 const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), ENTRY(head_bwd), ENTRY(layer_dpre),
                           ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce),
-                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16),
+                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16), ENTRY(layer_dx_p16),
                           ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
                           ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16)};
 
@@ -387,8 +390,9 @@ uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size;
 struct Engine : Base {
     int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
-    Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
-    uint64_t sW, sIn, sOut, sE, sG;
+    Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
+    uint64_t sW, sIn, sOut, sE, sG, sSc;
+    int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
     // The 16-bit build of a kernel that touches activations or layer gradients, when asked for.
@@ -420,6 +424,7 @@ struct Engine : Base {
     void recordBackward() {
         begin(1);
         copy(sE, e.base, uint64_t(B) * N, true);
+        if (packed) copy(sSc, dsc.base, uint64_t(B), true);
         barrier(); stamp("upload");
         { uint32_t pc[] = {e.base, e.stride, N, dHead.base, dHead.stride, Hn, W.base + headOff, W.stride};
           dispatch("head_bwd", spec(6), pc, groups(Hn), B, false); }
@@ -434,8 +439,8 @@ struct Engine : Base {
                                W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride};
               dispatch(kernel("layer_dpre", "layer_dpre_h16"), spec(kK[i]), pc, groups(n[i]), B); }
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
-                               uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u};
-              dispatch(kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, false); }
+                               uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
+              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, false); }
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
@@ -474,7 +479,8 @@ struct Engine : Base {
         // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
         if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
         if (h16 && !half16) throw std::runtime_error(deviceName + ": 16-bit memory needs 16-bit storage buffer access");
-        // Trial: the Full width's forward conv in packed fp16; needs 16-bit memory.
+        // Trial: the Full width's forward conv and input gradient in packed fp16; needs 16-bit memory.
+        if (const char* v = std::getenv("PARANAM_VULKAN_DX_SCALE")) dxTarget = std::atoi(v);  // tuning only
         if (const char* v = std::getenv("PARANAM_VULKAN_PACKED")) packed = h16 && C == 8 && std::atoi(v) != 0;
         if (packed && !float16) throw std::runtime_error(deviceName + ": PARANAM_VULKAN_PACKED needs fp16 arithmetic");
         NCH = (L0 + 64 * S - 1) / (64 * S);
@@ -483,9 +489,9 @@ struct Engine : Base {
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], act[i]);
         alloc(uint64_t(C) * Hn, head); alloc(N, out); alloc(N, e); alloc(uint64_t(C) * Hn, dHead);
         alloc(uint64_t(C) * L0, dPre); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
-        alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G);
+        alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
         sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
-        sG = sE + uint64_t(B) * N; stagingFloats = sG + uint64_t(B) * count;
+        sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;
         openBuffers(2);
         recordForward(); recordBackward();
     }
@@ -659,6 +665,12 @@ PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept
     try {
         float* dst = e->mapped + e->sE;
         for (size_t i = 0, n = size_t(e->B) * e->N; i < n; i++) dst[i] = error[i] * e->scale;
+        for (int b = 0; e->packed && b < e->B; b++) {  // a power of two, so scaling and back are exact
+            float peak = 0;
+            for (uint32_t i = 0; i < e->N; i++) peak = std::max(peak, std::fabs(error[size_t(b) * e->N + i] * e->scale));
+            int exponent = peak > 0 && std::isfinite(peak) ? std::max(-100, std::min(100, e->dxTarget - std::ilogb(peak) - 1)) : 0;
+            e->mapped[e->sSc + b] = std::ldexp(1.f, exponent);
+        }
         e->run(1, "backward");
         std::memcpy(result, e->mapped + e->sG, size_t(e->B) * e->count * 4);
         return 0;
