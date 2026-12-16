@@ -404,12 +404,13 @@ def apply_model_display_indices(
 def _calibration_metadata(project: CaptureProject) -> dict[str, _Any]:
     from .input_calibration import common_reference
     metadata = {
-        **project.user_metadata,
+        # Physical calibration is the fallback; explicit Train metadata wins.
         **{
             key: value
             for key in ("input_level_dbu", "output_level_dbu")
             if (value := (common_reference(project) if key == "output_level_dbu" else getattr(project, key))) is not None
         },
+        **project.user_metadata,
     }
     return {"metadata": metadata} if metadata else {}
 

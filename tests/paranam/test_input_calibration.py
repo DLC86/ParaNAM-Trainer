@@ -141,3 +141,55 @@ def test_test_connection_shows_only_configured_input_peaks(window, monkeypatch, 
     assert window._extra_input_meters[4][1].text() == "-6.0 dBFS"
     window._stop_settings_audio()
     assert window._extra_input_meters[4][1].text() == "−∞ dBFS"
+
+
+@pytest.mark.parametrize("override", [
+    {"input_level_dbu": -4.5, "output_level_dbu": 2.75},
+    {"input_level_dbu": 0.0, "output_level_dbu": 0.0},
+    {"output_level_dbu": -8.0},
+    {},
+])
+def test_parametric_train_metadata_overrides_export_only(override):
+    project = calibrated_project()
+    project.input_level_dbu = 10
+    original = build_data_config(project)
+    project.user_metadata = {"name": "Explicit calibration", **override}
+    metadata = build_hyper_a2_model_config(project)["metadata"]
+    assert metadata == {
+        "name": "Explicit calibration",
+        "input_level_dbu": 10,
+        "output_level_dbu": 17,
+        **override,
+    }
+    assert build_data_config(project) == original
+    assert project.input_level_dbu == 10
+    assert project.output_level_dbu == 15
+    assert common_reference(project) == 17
+
+
+def test_parametric_switch_template_preserves_frozen_metadata(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from paranam.fast_cpu_prepare import prepare_switch_template
+
+    project = calibrated_project()
+    project.input_level_dbu = 10
+    project.sample_rate = 48000
+    project.user_metadata = {"input_level_dbu": -4.5, "output_level_dbu": 2.75}
+    model = build_hyper_a2_model_config(project)
+    spec = {
+        "model": model,
+        "preferences": {"advanced_training": {"ny": 8192}, "mode": "normal"},
+        "learning": {},
+        "static_captures": None,
+    }
+    project.user_metadata = {"input_level_dbu": 20, "output_level_dbu": 30}
+    project.input_level_dbu = 40
+    observed = {}
+    def fake_template(model, metadata, sample_rate, seed):
+        observed.update(metadata)
+        return {"model": {}}
+    monkeypatch.setattr("paranam.fast_cpu_prepare.build_template", fake_template)
+    monkeypatch.setattr("nam.capture.export.apply_model_display_indices", lambda *a, **k: None)
+    prepare_switch_template(tmp_path, spec, SimpleNamespace(project=project),
+                            require_local_engine=False)
+    assert observed == {"input_level_dbu": -4.5, "output_level_dbu": 2.75}

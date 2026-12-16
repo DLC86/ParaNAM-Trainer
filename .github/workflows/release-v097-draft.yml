@@ -2,12 +2,12 @@ name: ParaNAM 0.9.7 draft release
 on:
   workflow_dispatch:
   push:
-    branches: [feature/0.9.7-capture-recheck]
+    branches: [vulkan-speed]
     paths-ignore: ['docs/**']
 permissions:
   contents: read
 concurrency:
-  group: paranam-v097-draft-release-${{ github.ref }}
+  group: paranam-v097-draft-release-vulkan-speed
   cancel-in-progress: false
 jobs:
   prepare-draft:
@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/feature/0.9.7-capture-recheck ]]
+          [[ "$GITHUB_REF" = refs/heads/vulkan-speed ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
@@ -147,7 +147,7 @@ jobs:
       - name: Verify native A2 SIMD kernels
         run: |
           cmake --build build/playback --config Release --target compare_a2_simd_parity
-          ctest --test-dir build/playback -C Release --output-on-failure -R "^compare_a2_simd_parity$"
+          ctest --test-dir build/playback -C Release --output-on-failure -R "^compare_a2_(simd|planar)_parity$"
       - name: Verify AMD-only training dispatch and native Compare
         run: python -m pytest tests/test_nam/test_models/test_fast_conv1d.py tests/paranam/test_playback.py -q -o addopts= --basetemp .test-temp
       - name: Verify custom-input validation behavior
@@ -280,7 +280,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/feature/0.9.7-capture-recheck ]]
+          [[ "$GITHUB_REF" = refs/heads/vulkan-speed ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")

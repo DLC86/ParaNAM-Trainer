@@ -2624,14 +2624,24 @@ class WizardWindow(
                 if author:
                     metadata["modeled_by"] = author
                     workspace.project.user_metadata = metadata
-            # Seed metadata with the current global Settings only if the model
-            # has no explicit value. Editing these fields never writes Settings
-            # or the capture-calibration snapshot.
+            # Existing projects use their historical dataset calibration, not
+            # the currently connected interface. Settings are defaults only
+            # for projects without a capture history/calibration.
+            calibration = workspace.capture_calibration()
+            historical = bool(workspace.project.captured_entries()
+                              or prefs.get("capture_calibration")
+                              or any(calibration.get(key) is not None for key in
+                                     ("input_level_dbu", "output_level_dbu")))
             for key, check, spin in (
                 ("input_level_dbu", self.input_calibration, self.input_dbu),
                 ("output_level_dbu", self.output_calibration, self.output_dbu),
             ):
-                if key not in metadata and check.isChecked():
+                if key in metadata:
+                    continue
+                value = calibration.get(key)
+                if value is not None:
+                    metadata[key] = value
+                elif not historical and check.isChecked():
                     metadata[key] = spin.value()
             workspace.project.user_metadata = dict(metadata)
             self.metadata_editor.set_metadata(metadata)

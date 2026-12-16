@@ -65,11 +65,15 @@ def prepare_switch_template(job, spec, workspace, *, require_local_engine=True):
         raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
     if spec["preferences"].get("mode") == "active_learning":
         raise ValueError("Fast CPU requires Normal capture planning")
-    metadata = dict(workspace.project.user_metadata)
-    for key in ("input_level_dbu", "output_level_dbu"):
-        value = getattr(workspace.project, key, None)
-        if value is not None:
-            metadata.setdefault(key, value)
+    if spec.get("static_captures") is not None:
+        metadata = dict(workspace.project.user_metadata)
+        for key in ("input_level_dbu", "output_level_dbu"):
+            value = getattr(workspace.project, key, None)
+            if value is not None:
+                metadata.setdefault(key, value)
+    else:
+        # Keep the export metadata frozen when the parametric job was queued.
+        metadata = dict(spec["model"].get("metadata", {}))
     template = build_template(spec["model"], metadata, workspace.project.sample_rate,
                               seed=spec["learning"].get("seed", 938))
     template["native_recipe_version"] = 2
