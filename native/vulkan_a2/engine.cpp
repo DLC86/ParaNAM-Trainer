@@ -94,6 +94,10 @@ struct Base {
     std::vector<std::vector<std::string>> qnames;
     std::vector<double> lastMs;
     bool profile = false;
+    // PARANAM_VULKAN_PROFILE=layers: a barrier after every dispatch and one timestamp per kernel and layer, so each
+    // dispatch is timed alone (overlapping dispatches such as layer_dx and layer_wgrad then run in turn).
+    bool profileLayers = false;
+    int layerTag = -1;  // layer index appended to dispatch names while profiling layers
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
     uint64_t arenaFloats = 0, stagingFloats = 0;
@@ -112,6 +116,7 @@ struct Base {
     void openDevice(const char* name) {
         tag = name;
         profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
+        profileLayers = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers";
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "paranam_vulkan_a2";
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
         const char* layer = "VK_LAYER_KHRONOS_validation";
@@ -267,7 +272,7 @@ struct Base {
 
     // Recording helpers
     VkCommandBuffer cur{}; int curIdx = 0;
-    void stamp(const char* name) {
+    void stamp(const std::string& name) {
         if (!profile) return;
         auto& names = qnames[curIdx];
         if (names.size() + 2 > kQueries) return;
@@ -287,8 +292,14 @@ struct Base {
         vkCmdBindPipeline(cur, VK_PIPELINE_BIND_POINT_COMPUTE, pipe(name, spec));
         vkCmdPushConstants(cur, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, S * 4, pc);
         vkCmdDispatch(cur, gx, gy, 1);
-        if (bar) barrier();
-        stamp(name);
+        if (bar || profileLayers) barrier();
+        if (profileLayers && layerTag >= 0) {
+            char tagged[64];
+            std::snprintf(tagged, sizeof tagged, "%s.%02d", name, layerTag);
+            stamp(tagged);
+        } else {
+            stamp(name);
+        }
     }
     void copy(uint64_t src, uint64_t dst, uint64_t floats, bool toArena) {
         VkBufferCopy r{src * 4, dst * 4, floats * 4};
@@ -336,7 +347,7 @@ constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 struct Engine : Base {
-    int C, S = 16, wgShared = 0; uint32_t N, L0, Hn, count, NCH; float scale;
+    int C, S = 16, wgShared = 0, wgSplit = 1; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
     uint64_t sW, sIn, sOut, sE, sG;
@@ -355,8 +366,10 @@ struct Engine : Base {
             uint32_t pc[] = {x[i].base, x[i].stride, L[i], act[i].base, act[i].stride, n[i],
                              last ? 0u : x[i + 1].base, last ? 0u : x[i + 1].stride, in.base, in.stride, L0,
                              W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u};
+            layerTag = i;
             dispatch("layer_fwd", spec(kK[i]), pc, groups(n[i]), B);
         }
+        layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
         { uint32_t pc[] = {head.base, head.stride, Hn, out.base, out.stride, N, W.base + headOff, W.stride, sc};
           dispatch("head_fwd", spec(6), pc, groups(N), B); }
@@ -375,6 +388,7 @@ struct Engine : Base {
         int cur_dx = 0;  // dX[cur_dx] receives this layer's input gradient; the other holds dOut
         for (int i = 22; i >= 0; i--) {
             bool last = i == 22;
+            layerTag = i;
             Region dOut = dX[1 - cur_dx], dIn = dX[cur_dx];
             { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
                                W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride};
@@ -385,9 +399,10 @@ struct Engine : Base {
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
-              dispatch("layer_wgrad", {C, kK[i], S, wgShared}, pc, NCH, B); }
+              dispatch("layer_wgrad", {C, kK[i], S, wgShared, wgSplit}, pc, wgSplit ? NCH * (kK[i] + 1) : NCH, B); }
             cur_dx = 1 - cur_dx;
         }
+        layerTag = -1;
         Region dX0 = dX[1 - cur_dx];
         { uint32_t pc[] = {dX0.base, dX0.stride, L0, in.base, in.stride, part.base, count, NCH};
           dispatch("rech_wgrad", spec(6), pc, NCH, B); }
@@ -401,7 +416,7 @@ struct Engine : Base {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
         B = batch; deviceIndex = device;
-        openDevice("vk_a2");
+        openDevice(C == 8 ? "vk_a2 full" : "vk_a2 lite");
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
         L0 = N + rf + 15; L[0] = L0;
         for (int i = 0; i < 23; i++) { n[i] = L[i] - (kK[i] - 1) * kD[i]; L[i + 1] = n[i]; }
@@ -415,6 +430,7 @@ struct Engine : Base {
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
         if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
@@ -469,7 +485,7 @@ struct Mrstft : Base {
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
         for (int i = 0; i < 3; i++) {
@@ -499,7 +515,7 @@ struct Mrstft : Base {
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B)};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
         for (int i = 0; i < 3; i++) {

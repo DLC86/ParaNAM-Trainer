@@ -13,25 +13,25 @@ void main() {
     const uint bins = uint(NF) / 2 + 1;
     load_twiddles(p.twB);
     uint sb = p.specB + (b * p.count + f) * bins * 3;
-    for (int pass = 0; pass < 2; pass++) {
-        uint src = (pass == 0 ? p.tgtB : p.predB) + b * p.N;
-        barrier();
-        for (uint j = lid; j < uint(NF); j += 256) buf[j] = vec2(padded(src, int(f * p.hop + j)) * m[p.winB + j], 0.0);
-        fft();
-        if (pass == 0) {
-            for (uint k = lid; k < bins; k += 256) m[sb + 3 * k + 2] = max(length(buf[k]), 1e-4);
-        } else {
-            vec2 acc = vec2(0.0);
-            for (uint k = lid; k < bins; k += 256) {
-                vec2 c = buf[k];
-                float goal = m[sb + 3 * k + 2];
-                float mag = sqrt(max(c.x * c.x + c.y * c.y, 1e-8));
-                float d = mag - goal;
-                acc += vec2(d * d, goal * goal);
-                m[sb + 3 * k] = c.x; m[sb + 3 * k + 1] = c.y;
-            }
-            acc = reduce2(acc);
-            if (lid == 0) { m[p.partB + 2 * (b * p.count + f)] = acc.x; m[p.partB + 2 * (b * p.count + f) + 1] = acc.y; }
-        }
+    // Both real signals in one complex FFT, target as the real part and prediction as the imaginary part, then
+    // split by Hermitian symmetry: T[k] = (Z[k] + conj Z[NF-k]) / 2, P[k] = (Z[k] - conj Z[NF-k]) / 2i.
+    uint tsrc = p.tgtB + b * p.N, psrc = p.predB + b * p.N;
+    for (uint j = lid; j < uint(NF); j += 256) {
+        float w = m[p.winB + j];
+        int q = int(f * p.hop + j);
+        buf[j] = vec2(padded(tsrc, q) * w, padded(psrc, q) * w);
     }
+    fft();
+    vec2 acc = vec2(0.0);
+    for (uint k = lid; k < bins; k += 256) {
+        vec2 z = buf[k], y = buf[(uint(NF) - k) & uint(NF - 1)];
+        vec2 t = 0.5 * vec2(z.x + y.x, z.y - y.y), c = 0.5 * vec2(z.y + y.y, y.x - z.x);
+        float goal = max(length(t), 1e-4);
+        float mag = sqrt(max(c.x * c.x + c.y * c.y, 1e-8));
+        float d = mag - goal;
+        acc += vec2(d * d, goal * goal);
+        m[sb + 3 * k] = c.x; m[sb + 3 * k + 1] = c.y; m[sb + 3 * k + 2] = goal;
+    }
+    acc = reduce2(acc);
+    if (lid == 0) { m[p.partB + 2 * (b * p.count + f)] = acc.x; m[p.partB + 2 * (b * p.count + f) + 1] = acc.y; }
 }

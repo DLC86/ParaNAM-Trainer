@@ -1,7 +1,7 @@
 name: ParaNAM tests
 on:
   push:
-    branches: [main, release/0.9.2-cloud, feature/0.9.3-training-capture, release/0.9.4-anchor, feature/0.9.7-capture-recheck]
+    branches: [main, release/0.9.2-cloud, feature/0.9.3-training-capture, release/0.9.4-anchor, feature/0.9.7-capture-recheck, vulkan-speed]
     # Pure packaging/installer workflow fixes do not change application
     # behavior. Do not repeat the full ~816-test suite for those commits.
     paths-ignore:
@@ -75,7 +75,7 @@ jobs:
       - name: Verify stationary and moving A2 SIMD kernel parity
         run: |
           cmake --build build/playback --config Release --target compare_a2_simd_parity
-          ctest --test-dir build/playback -C Release --output-on-failure -R '^compare_a2_simd_parity$'
+          ctest --test-dir build/playback -C Release --output-on-failure -R '^compare_a2_(simd|planar)_parity$'
       - name: Verify native Compare with SIMD disabled
         env:
           NAM_DISABLE_A2_TURBO: '1'

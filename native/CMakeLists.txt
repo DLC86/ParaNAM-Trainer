@@ -12,12 +12,13 @@ set(AUDIO "${RUNTIME}/external/AudioDSPTools")
 # The playback runtime pins the shared parametric core, which already includes
 # native A2 SIMD, FiLMA2 and single-network, sample-accurate weight smoothing.
 # Reject a stale checkout instead of trying to apply the obsolete patches.
-foreach(header NAM/wavenet/a2_simd.h NAM/wavenet/film_a2.h NAM/kernel_weight_smoothing.h)
+foreach(header NAM/wavenet/a2_simd.h NAM/wavenet/a2_planar.h NAM/wavenet/film_a2.h NAM/kernel_weight_smoothing.h)
   if(NOT EXISTS "${CORE}/${header}")
     message(FATAL_ERROR "Shared playback core missing ${header}; update submodules")
   endif()
 endforeach()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+find_package(Threads REQUIRED)
 # Preserve the 100/100 ms single-network smoothing; accelerate only the
 # conditioned delta convolution using the 0.5.2 plugin's preallocated GEMM.
 execute_process(
@@ -34,6 +35,7 @@ file(READ "${RUNTIME}/Source/DSP/NamModelEngine.cpp" ENGINE_SOURCE)
 string(REPLACE "std::filesystem::path(modelPath)" "std::filesystem::u8path(modelPath)" ENGINE_SOURCE "${ENGINE_SOURCE}")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/NamModelEngine.cpp" CONTENT "${ENGINE_SOURCE}" @ONLY)
 add_library(paranam_playback SHARED playback.cpp "${CMAKE_CURRENT_BINARY_DIR}/NamModelEngine.cpp" ${CORE_SOURCES})
+target_link_libraries(paranam_playback PRIVATE Threads::Threads)
 target_include_directories(paranam_playback PRIVATE "${RUNTIME}/Source")
 target_include_directories(paranam_playback SYSTEM PRIVATE "${CORE}" "${CORE}/NAM"
   "${CORE}/Dependencies/eigen" "${CORE}/Dependencies/nlohmann" "${AUDIO}")
@@ -52,7 +54,15 @@ if(MSVC)
 else()
   target_compile_options(compare_a2_simd_parity PRIVATE -O2)
 endif()
+add_executable(compare_a2_planar_parity EXCLUDE_FROM_ALL "${CORE}/tools/test/test_a2_planar.cpp")
+if(MSVC)
+  target_compile_options(compare_a2_planar_parity PRIVATE /O2)
+else()
+  target_compile_options(compare_a2_planar_parity PRIVATE -O2)
+endif()
+add_dependencies(compare_a2_simd_parity compare_a2_planar_parity)
 enable_testing()
 add_test(NAME compare_a2_simd_parity COMMAND compare_a2_simd_parity)
+add_test(NAME compare_a2_planar_parity COMMAND compare_a2_planar_parity)
 add_library(paranam_capture SHARED capture.cpp)
 install(TARGETS paranam_capture RUNTIME DESTINATION . LIBRARY DESTINATION .)

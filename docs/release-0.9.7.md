@@ -21,3 +21,13 @@
 - Kaggle and Colab also offer **Vulkan GPU** in the Training engine selector. The notebook verifies hardware Vulkan before training, and Kaggle T4 ×2 can split the batch between both GPUs. The default cloud engine remains PyTorch (CUDA).
 
 - Added **Waveform Loss Scale** for Dual File-normalized ESR, including the RMS-level variant. The default 1 preserves existing training; 0.007924466 approximately restores the old RMS-normalized MSE scale for pre-emphasis 0 and raw weight 1. Other loss terms, synthetic mute targets and reported ESR are unaffected. Supported by both PyTorch and Fast CPU, with settings frozen per job.
+
+## Calibration and Compare playback
+
+- Explicit Input/Output dBu values in Train metadata now take priority in exported parametric models. Historical capture calibration remains the fallback and continues to determine dataset gain compensation. Current Settings are used only to initialize projects without a capture history or calibration.
+- Use the same frozen export metadata for PyTorch and Fast CPU/Vulkan, including device switches. Previously queued jobs retain their stored configuration.
+- Compare now uses the PNAM Player 0.6.0 playback runtime and shared NeuralAmpModelerCore planar A2 backend (AVX2/FMA, AVX, SSE2, NEON, Cortex-A72/A76), including incremental ring mirror updates. The existing Compare-only DC filter remains enabled. Thanks to TONE3000 for the planar SIMD kernel and register tiling work in [nam-a2-engine](https://github.com/tone-3000/nam-a2-engine).
+
+## Vulkan performance
+
+- Profile per-layer dispatches, split weight-gradient workgroups by convolution tap and reduce MRSTFT backward FFT work. See [Vulkan speedup notes](vulkan-speedups.md) for experiments and measurements; experimental 16-bit storage is not enabled.

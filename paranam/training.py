@@ -800,11 +800,16 @@ def make_job(workspace, resume=False, job_directory=None):
                     raise ValueError("This installation does not include the Linux Vulkan training libraries.")
             elif not available():
                 raise ValueError("The Fast CPU native engine is unavailable on this computer")
-            metadata = dict(workspace.project.user_metadata)
-            for key in ("input_level_dbu", "output_level_dbu"):
-                value = getattr(workspace.project, key, None)
-                if value is not None:
-                    metadata.setdefault(key, value)
+            if is_static:
+                metadata = dict(workspace.project.user_metadata)
+                for key in ("input_level_dbu", "output_level_dbu"):
+                    value = getattr(workspace.project, key, None)
+                    if value is not None:
+                        metadata.setdefault(key, value)
+            else:
+                # Match PyTorch, including explicit Train overrides and the
+                # common historical reference for a multi-input dataset.
+                metadata = dict(model.get("metadata", {}))
             # New native recipes use the same frozen loss/optimizer/selection
             # settings as PyTorch. Old templates keep their original semantics.
             template = build_template(model, metadata, workspace.project.sample_rate,
