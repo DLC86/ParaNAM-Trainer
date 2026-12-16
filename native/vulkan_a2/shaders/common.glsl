@@ -3,6 +3,9 @@
 #ifdef H16
 #extension GL_EXT_shader_16bit_storage : require
 #endif
+#ifdef PACKED
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
 layout(constant_id = 0) const int C = 8;

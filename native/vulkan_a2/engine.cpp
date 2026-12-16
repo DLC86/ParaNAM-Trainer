@@ -69,6 +69,9 @@ SHADER(mr_bwd)
 SHADER(mr_ola)
 #include "mr_ola.inc"
 ;
+SHADER(layer_fwd_p16)
+#include "layer_fwd_p16.inc"
+;
 SHADER(rechannel_h16)
 #include "rechannel_h16.inc"
 ;
@@ -91,7 +94,7 @@ SHADER(rech_wgrad_h16)
 struct Spirv { const char* name; const uint32_t* code; size_t bytes; };
 const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), ENTRY(head_bwd), ENTRY(layer_dpre),
                           ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce),
-                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola),
+                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16),
                           ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
                           ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16)};
 
@@ -121,6 +124,7 @@ struct Base {
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
     bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
+    bool float16 = false;  // fp16 arithmetic, likewise
     uint64_t arenaFloats = 0, stagingFloats = 0;
     VkPhysicalDeviceLimits limits{};
     int B = 1;
@@ -186,12 +190,18 @@ struct Base {
         if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
         float prio = 1;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceShaderFloat16Int8Features f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
         VkPhysicalDevice16BitStorageFeatures s16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        s16.pNext = &f16;
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; features.pNext = &s16;
         vkGetPhysicalDeviceFeatures2(phys, &features);
         half16 = s16.storageBuffer16BitAccess;
+        float16 = f16.shaderFloat16;
         VkPhysicalDevice16BitStorageFeatures on16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
         on16.storageBuffer16BitAccess = s16.storageBuffer16BitAccess;
+        VkPhysicalDeviceShaderFloat16Int8Features onF16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        onF16.shaderFloat16 = f16.shaderFloat16;
+        on16.pNext = &onF16;
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
         dci.pNext = &on16;
         CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
@@ -375,7 +385,7 @@ constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 struct Engine : Base {
-    int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0; uint32_t N, L0, Hn, count, NCH; float scale;
+    int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
     uint64_t sW, sIn, sOut, sE, sG;
@@ -397,7 +407,7 @@ struct Engine : Base {
                              last ? 0u : x[i + 1].base, last ? 0u : x[i + 1].stride, in.base, in.stride, L0,
                              W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u};
             layerTag = i;
-            dispatch(kernel("layer_fwd", "layer_fwd_h16"), spec(kK[i]), pc, groups(n[i]), B);
+            dispatch(packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"), spec(kK[i]), pc, groups(n[i]), B);
         }
         layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
@@ -464,6 +474,9 @@ struct Engine : Base {
         // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
         if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
         if (h16 && !half16) throw std::runtime_error(deviceName + ": 16-bit memory needs 16-bit storage buffer access");
+        // Trial: the Full width's forward conv in packed fp16; needs 16-bit memory.
+        if (const char* v = std::getenv("PARANAM_VULKAN_PACKED")) packed = h16 && C == 8 && std::atoi(v) != 0;
+        if (packed && !float16) throw std::runtime_error(deviceName + ": PARANAM_VULKAN_PACKED needs fp16 arithmetic");
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);

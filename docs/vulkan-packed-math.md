@@ -64,3 +64,25 @@ due corse già fatte (32 bit e 16 bit).
 
 In `tests/paranam/test_vulkan_a2.py`: gradiente per gruppo di parametri contro la Fast CPU (come il test a 16 bit),
 e senza l'opzione risultati identici bit per bit.
+
+## Risultati
+
+### Fase 0 (memoria a 16 bit, RX 7600, batch 16)
+`layer_fwd` 1,87 ms (Full) e 0,41 ms (Lite) su ~10,4 ms di GPU per passo.
+
+### Fase 1 (passata)
+| `layer_fwd`, ms | senza | somma fp16 | somma fp32 per canale d'ingresso |
+|---|---|---|---|
+| Full | 1,87 | 1,77 | 1,35 (-28%) |
+| Lite | 0,41 | 0,41 | 0,46 |
+
+Resta solo la somma fp32, e solo per il Full (`PARANAM_VULKAN_PACKED=1`). Passo vero (`step_real.py`, 4 giri
+alternati): 11,48 -> 10,68 ms (-7%). Errore da fp32 sul Full: uscite 1,5-6e-3 (soglia 1e-2), gradiente dei pesi
+0,9-1,8% (con la sola memoria a 16 bit era 0,3-0,5%).
+
+### Fase 2 (`layer_dx`): ostacolo
+I gradienti di strato sono in bf16, su cui non c'è aritmetica: per il packed math andrebbero convertiti in fp16, che
+sotto 6e-5 perde precisione e sotto 6e-8 va a zero, e i gradienti sono circa 1e-6. Serve un fattore di scala (passato
+al kernel dall'host), da provare prima di scrivere il kernel.
+
+Il passo per ora si accorcia del 7% rispetto a `vulkan-fp16`: sotto il 10% richiesto per l'addestramento intero.

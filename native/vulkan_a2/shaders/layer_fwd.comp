@@ -5,9 +5,23 @@ layout(push_constant) uniform P {
 } p;
 const int CB = C * C * K, CC = CB + C, W1 = CB + 2 * C, B1 = W1 + C * C, NW = B1 + C;
 shared float w[NW];
+#ifdef PACKED
+// PACKED (needs H16): the dilated conv in packed fp16, two output channels per instruction. Each input channel's K
+// taps accumulate in fp16, then join the float32 sum; bias, conditioning, 1x1 and residual stay float32. Only used
+// for the Full width: on the RX 7600 it is slower on Lite, and one fp16 sum over all taps gained little.
+const int PAIRS = (C + 1) / 2;
+shared f16vec2 wp[PAIRS * C * K];  // [pair][input channel][tap]
+#endif
 void main() {
     uint b = gl_WorkGroupID.y;
     for (uint i = gl_LocalInvocationID.x; i < NW; i += 64) w[i] = m[p.wB + b * p.wS + i];
+#ifdef PACKED
+    for (uint i = gl_LocalInvocationID.x; i < PAIRS * C * K; i += 64) {
+        uint c = 2 * (i / (C * K)), at = p.wB + b * p.wS + (c * C) * K + i % (C * K);
+        float second = c + 1 < C ? m[at + C * K] : 0.0;
+        wp[i] = f16vec2(float16_t(m[at]), float16_t(second));
+    }
+#endif
     barrier();
     uint t = gl_GlobalInvocationID.x;
     if (t >= p.n) return;
@@ -15,11 +29,23 @@ void main() {
     float cond = m[p.inB + b * p.inS + p.L0 - p.n + t];
     for (int c = 0; c < C; c++) pre[c] = w[CB + c] + w[CC + c] * cond;
     uint xb = p.xB + b * p.xS;
+#ifdef PACKED
+    for (int j = 0; j < C; j++) {
+        f16vec2 acc[PAIRS];
+        for (int q = 0; q < PAIRS; q++) acc[q] = f16vec2(0.0);
+        for (int k = 0; k < K; k++) {
+            f16vec2 v = f16vec2(hf[2 * xb + j * p.Lin + t + p.D * k]);
+            for (int q = 0; q < PAIRS; q++) acc[q] += wp[(q * C + j) * K + k] * v;
+        }
+        for (int c = 0; c < C; c++) pre[c] += float(acc[c / 2][c % 2]);
+    }
+#else
     for (int j = 0; j < C; j++)
         for (int k = 0; k < K; k++) {
             float v = ldA(xb, j * p.Lin + t + p.D * k);
             for (int c = 0; c < C; c++) pre[c] += w[(c * C + j) * K + k] * v;
         }
+#endif
     uint ab = p.actB + b * p.actS;
     for (int c = 0; c < C; c++) { pre[c] = leaky(pre[c]); stA(ab, c * p.n + t, pre[c]); }
     if (t + p.Hn >= p.n) {

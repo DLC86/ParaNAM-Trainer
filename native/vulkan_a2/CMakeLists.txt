@@ -25,6 +25,15 @@ foreach(shader IN ITEMS rechannel layer_fwd layer_dpre layer_dx layer_wgrad rech
     VERBATIM)
   list(APPEND generated "${out}")
 endforeach()
+# Packed fp16 arithmetic trial (PARANAM_VULKAN_PACKED=1, with 16-bit storage).
+set(out "${CMAKE_CURRENT_BINARY_DIR}/layer_fwd_p16.inc")
+add_custom_command(
+  OUTPUT "${out}"
+  COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -mfmt=c -DH16 -DPACKED -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+          -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/layer_fwd.comp"
+  DEPENDS "shaders/layer_fwd.comp" "shaders/common.glsl"
+  VERBATIM)
+list(APPEND generated "${out}")
 add_library(paranam_vulkan_a2 SHARED engine.cpp ${generated})
 target_include_directories(paranam_vulkan_a2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(paranam_vulkan_a2 PRIVATE cxx_std_17)

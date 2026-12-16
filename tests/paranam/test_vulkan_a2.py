@@ -281,11 +281,13 @@ def test_remote_vulkan_worker_resumes_a_native_checkpoint(tmp_path, monkeypatch,
     assert (job / "paranam-result.zip").is_file()
 
 
+@pytest.mark.parametrize("packed", ["0", "1"])
 @pytest.mark.parametrize("channels", [3, 8])
-def test_16_bit_storage_stays_close_to_fast_cpu(channels, monkeypatch):
+def test_16_bit_storage_stays_close_to_fast_cpu(channels, packed, monkeypatch):
     """PARANAM_VULKAN_FP16=1: rounded, not wrong. Each parameter group is checked alone, so a misaddressed
     buffer in one small group (the rechannel) cannot hide inside the norm of all the weights."""
     monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", packed)  # packed fp16 forward conv (Full width only)
     rng = np.random.default_rng(5)
     frames, batch = 3000, 3
     try:
