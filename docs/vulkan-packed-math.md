@@ -1,0 +1,66 @@
+# Packed math (FP16 a coppie) nel motore Vulkan: piano
+
+Branch `vulkan-packed`, da `vulkan-fp16`. Obiettivo: fare due operazioni a 16 bit per istruzione (`f16vec2`) nei
+kernel dove pesa il calcolo, e tenerlo solo se accorcia davvero il passo senza peggiorare il modello.
+
+## Punto di partenza
+
+- `vulkan-fp16` salva in 16 bit attivazioni (fp16) e gradienti di strato (bf16); **i calcoli sono tutti a 32 bit**.
+  Passo sulla RX 7600, batch 16: ~11,4 ms (banco `step_real.py`: 11,0 ms a scheda fredda).
+- La scheda supporta `shaderFloat16`, `shaderInt16`, `shaderSubgroupExtendedTypes` (RX 7600).
+- I kernel usano circa l'11% della potenza di calcolo della scheda (`docs/vulkan-speedups.md`, fase 2): il limite
+  è soprattutto la memoria. **Il guadagno atteso è piccolo e incerto**; per questo si parte da un solo kernel.
+
+Profilo di riferimento (32 bit, ms di GPU per passo, da `vulkan-speedups.md`):
+
+| kernel | Full | Lite | calcolo o memoria |
+|---|---|---|---|
+| `layer_wgrad` | 3,4 | ~1,0 | calcolo + riduzioni fra thread |
+| `layer_fwd` | 2,0 | ~0,6 | calcolo (C×C×K moltiplicazioni per campione, pesi in shared) |
+| `layer_dx` | 1,7 | 0,4 | calcolo |
+| `layer_dpre` | 1,6 (0,8 a 16 bit) | 0,5 (0,3) | memoria |
+
+## Regole
+
+- Opzione separata, spenta di default: `PARANAM_VULKAN_PACKED=1`, valida solo con la memoria a 16 bit.
+  Varianti di shader a parte, come `*_h16`: senza l'opzione il codice compilato non cambia.
+- Serve `shaderFloat16`; se manca, si va con i calcoli a 32 bit e un avviso.
+- Le somme dei gradienti dei pesi, i pesi e Adam restano a 32 bit.
+
+## Fasi
+
+### 0. Misura di base
+Profilo per kernel (`PARANAM_VULKAN_PROFILE=layers`, `full/layer_profile.py`) con `PARANAM_VULKAN_FP16=1`, a scheda
+fredda. Sostituisce la tabella sopra, che è a 32 bit.
+
+### 1. Prova su `layer_fwd` (l'unica decisa)
+- I canali di uscita a coppie: `pre` diventa 4 `f16vec2` (Full, C=8), pesi in shared come `f16vec2` (metà spazio),
+  l'ingresso scalare replicato nelle due corsie. Il Lite (C=3) ha un canale spaiato: coppia con uno zero.
+- Due versioni da confrontare:
+  a. accumulo in fp16 (il massimo di velocità);
+  b. prodotti in fp16 e somma in fp32 a gruppi di tap (meno errore, meno guadagno).
+- Misure: tempo di `layer_fwd`, passo vero (`step_real.py`), errore di uscite e gradienti rispetto a fp32 su pesi e
+  audio veri (`fp16/error.py`), per blocco di parametri (`fp16/probe.py`).
+
+**Si scarta se** `layer_fwd` Full guadagna meno del 15% (meno di ~3% del passo), **oppure** l'errore relativo delle
+uscite supera 1e-2 (con la sola memoria a 16 bit è 1-6e-3).
+
+### 2. `layer_dx`
+Solo se la fase 1 passa. Stessa tecnica e stesse soglie. Qui l'errore finisce nei gradienti: guardare il blocco
+`conv` e il rechannel.
+
+### 3. `layer_wgrad` (probabilmente no)
+Migliaia di addendi che quasi si annullano: l'accumulo resta a 32 bit, quindi il packed math toglie poco. Si
+valuta solo se le fasi 1-2 mostrano un guadagno molto più alto del previsto.
+
+`layer_dpre` si salta: è limitato dalla memoria.
+
+### 4. Qualità
+Solo se il passo si accorcia di almeno il 10% rispetto a `vulkan-fp16`: addestramento intero DC30 (ricetta B +
+wd 4e-5, 100 epoche, circa 2 ore di GPU), ESR dei modelli esportati valutata in fp32 cattura per cattura contro le
+due corse già fatte (32 bit e 16 bit).
+
+## Test
+
+In `tests/paranam/test_vulkan_a2.py`: gradiente per gruppo di parametri contro la Fast CPU (come il test a 16 bit),
+e senza l'opzione risultati identici bit per bit.
