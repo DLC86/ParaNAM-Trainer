@@ -16,7 +16,7 @@ This release includes the changes since the public 0.9.6 release. The intervenin
 ## Vulkan GPU and native training
 
 - **Automatic now prioritizes Vulkan GPU → PyTorch GPU → Fast CPU → PyTorch CPU.** Vulkan GPU and PyTorch GPU are also independently selectable in Training device, alongside Fast CPU and CPU. Explicit GPU selections require the selected backend; Automatic provides the ordered fallbacks. Unsupported hardware, recipes or compatible-checkpoint conversion limitations are handled without silently discarding training state.
-- Vulkan runs native A2 forward/backward and the MRSTFT gradient on supported hardware (Windows and Linux). The conditioner, remaining losses, optimizer, checkpoints and export retain native training semantics. Software-only Vulkan devices are not selected.
+- Vulkan runs native A2 forward/backward and the MRSTFT gradient on supported hardware (Windows, Linux and macOS). The conditioner, remaining losses, optimizer, checkpoints and export retain native training semantics. Software-only Vulkan devices are not selected.
 - **Vulkan GPU is the default remote Training engine** for Kaggle and Colab when the Linux native runtime is bundled; PyTorch (CUDA) remains selectable. NVIDIA Vulkan loader/ICD setup and forward/backward probing are performed in the notebook.
 - Kaggle T4 ×2 can split batches across both GPUs; single-window workloads stay on one GPU.
 - Faster native Adam updates, vectorized HyperA2 conditioner targets, less frequent command polling, overlapped CPU loss work and GPU execution, improved validation and Vulkan weight-gradient dispatch, including optimizations for narrow GPU subgroups and convolution-tap workgroups.
@@ -64,6 +64,9 @@ This release includes the changes since the public 0.9.6 release. The intervenin
 
 The draft build produces Windows x64, Linux amd64 DEB and x86_64 tar.gz, macOS Apple Silicon and Intel installers, plus four per-platform build inventories. The release remains a draft pending verification and signing.
 
-## Experimental macOS branch only
+## Vulkan on macOS and GPU diagnostics
 
-The vulkan-macos branch includes the optional Vulkan-on-Metal runtime (KosmicKrisp on eligible Apple Silicon/macOS 26 or later, MoltenVK fallback). Automatic prefers Vulkan over PyTorch Metal when the native Vulkan library is installed. The branch's test DMG is uploaded to GitHub Actions artifacts only, never to the public release or draft. Physical-Mac verification remains required.
+- macOS installers include the Vulkan loader and MoltenVK; Apple Silicon installers also include KosmicKrisp for compatible macOS 26 or later systems. Automatic prioritizes Vulkan (KosmicKrisp when available, then MoltenVK) over PyTorch Metal, Fast CPU and CPU. Explicit **KosmicKrisp GPU** and **MoltenVK GPU** selections do not switch drivers automatically.
+- The Queue Device column identifies the Vulkan driver in actual use on macOS. Vulkan remains experimental on macOS; CI on Apple Paravirtual hardware is not a substitute for testing physical Macs. The Intel installer retains the Monterey deployment-target verification.
+- Log actual GPU precision and hardware feature support separately for A2 Lite and Full. Unsupported 16-bit storage retries in FP32; unsupported FP16 arithmetic retains 16-bit storage with FP32 arithmetic. Enable profiling to record mean GPU forward, backward and MRSTFT submission times per epoch. Mixed precision stays off by default.
+- All five installers and four inventories are rebuilt from the same commit, with the exact Apple Silicon DMG driver smoke test and exact-source regression checks required before draft asset replacement.

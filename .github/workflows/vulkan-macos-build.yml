@@ -1,8 +1,7 @@
 name: Vulkan macOS test build (artifact only)
 on:
   workflow_dispatch:
-  push:
-    branches: [vulkan-macos]
+  # Manual artifact-only smoke build; the complete draft workflow now handles pushes.
 permissions:
   contents: read
 env:
