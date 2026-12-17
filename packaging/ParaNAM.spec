@@ -58,6 +58,22 @@ if sys.platform.startswith("linux"):
         data += collect_data_files("nvidia", includes=["**/LICENSE*", "**/license*"])
     except Exception:
         pass
+if sys.platform == "darwin" and os.environ.get("VULKAN_SDK") and \
+        (root / "paranam" / "libparanam_vulkan_a2.dylib").is_file():
+    # The optional Vulkan engine needs the SDK's loader and Vulkan-on-Metal drivers (paranam/vulkan_driver.py).
+    import json
+    sdk = Path(os.environ["VULKAN_SDK"])
+    binaries.append((str(sdk / "lib" / "libvulkan.1.dylib"), "."))
+    drivers = 0
+    for manifest in (sdk / "share/vulkan/icd.d").glob("*.json"):
+        if not any(name in manifest.name.lower() for name in ("moltenvk", "kosmickrisp")):
+            continue
+        library = json.loads(manifest.read_text())["ICD"]["library_path"]
+        binaries.append((os.path.normpath(manifest.parent / library), "vulkan"))
+        data.append((str(manifest), "vulkan/icd.d"))
+        drivers += 1
+    if drivers != 2:
+        raise RuntimeError(f"Expected MoltenVK and KosmicKrisp in the Vulkan SDK, found {drivers} driver(s)")
 hidden = collect_submodules("nam.models") + collect_submodules("paranam")
 # Include official cloud clients, resources, license/entry-point metadata
 # and platform keyring backends in the desktop installer.

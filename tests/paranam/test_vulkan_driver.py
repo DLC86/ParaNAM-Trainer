@@ -1,4 +1,5 @@
 """The choice of Vulkan driver on macOS (no GPU or Mac needed)."""
+import json
 import os
 
 import pytest
@@ -65,3 +66,15 @@ def test_leaves_the_loader_alone(mac, case):
         mac.setattr(vulkan_driver.sys, "platform", "linux")
     assert vulkan_driver.select(lambda: True) is None
     assert os.environ["VK_DRIVER_FILES"] == "mine.json"
+
+
+def test_packaged_drivers_point_inside_the_application(mac, tmp_path):
+    base = tmp_path / "app"
+    (base / "vulkan/icd.d").mkdir(parents=True)
+    (base / "vulkan/libMoltenVK.dylib").write_text("")
+    (base / "vulkan/icd.d/MoltenVK_icd.json").write_text(
+        '{"ICD": {"library_path": "../../../lib/libMoltenVK.dylib", "api_version": "1.3.0"}}')
+    mac.setattr(vulkan_driver.sys, "_MEIPASS", str(base), raising=False)
+    mac.setattr(vulkan_driver, "_bundled", None)
+    path = vulkan_driver.manifests()["moltenvk"]  # wins over the SDK's
+    assert json.loads(path.read_text())["ICD"]["library_path"] == str(base / "vulkan/libMoltenVK.dylib")

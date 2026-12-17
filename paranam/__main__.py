@@ -56,6 +56,10 @@ def main():
             args[args.index("--cancel-file") + 1] if "--cancel-file" in args else None
         )
         return configure("--with-nvidia" in args, cancel)
+    if args and args[0] == "--vulkan-check":
+        from .vulkan_driver import main as vulkan_check
+
+        return vulkan_check(args[1:])
     if args and args[0] == "--kaggle-cli":
         from .cloud_accounts import kaggle_cli_worker
 

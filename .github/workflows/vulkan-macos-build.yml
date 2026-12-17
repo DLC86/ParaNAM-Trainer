@@ -1,0 +1,66 @@
+name: Vulkan macOS test build (artifact only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [vulkan-macos]
+permissions:
+  contents: read
+env:
+  QT_QPA_PLATFORM: offscreen
+  MPLBACKEND: Agg
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  VULKAN_SDK_VERSION: 1.4.370.0
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the Vulkan SDK with KosmicKrisp
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/sdk.zip" "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/mac/vulkan-sdk.zip"
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP/sdk"
+          installer=$(ls -d "$RUNNER_TEMP"/sdk/*.app/Contents/MacOS/* | head -1)
+          # KosmicKrisp may be an optional component: ask the installer for its ID.
+          "$installer" search kosmic | tee "$RUNNER_TEMP/components.txt" || true
+          component=$(sed -n 's/.* name="\([^"]*\)".*/\1/p' "$RUNNER_TEMP/components.txt" | head -1)
+          "$installer" --root "$HOME/VulkanSDK" --accept-licenses --default-answer --confirm-command install $component
+          echo "VULKAN_SDK=$HOME/VulkanSDK/macOS" >> "$GITHUB_ENV"
+          ls "$HOME/VulkanSDK/macOS/lib" "$HOME/VulkanSDK/macOS/share/vulkan/icd.d"
+      - name: Install bundled training engine
+        run: python -m pip install --no-cache-dir "torch==2.10.0" --index-url "https://pypi.org/simple"
+      - name: Install application and build dependencies
+        run: python -m pip install --no-cache-dir -c packaging/constraints-macos-15.txt "numpy>=1.26,<3" "pytorch-lightning==2.6.1" "PySide6==6.12.1" "pyinstaller>=6.13,<7" "pytest" "pytest-mock" "Pillow" -e ".[cloud]"
+      - name: Build the Vulkan engine
+        run: |
+          export PATH="$VULKAN_SDK/bin:$PATH"
+          python packaging/build_vulkan_a2.py
+      - name: Driver choice tests
+        run: python -m pytest tests/paranam/test_vulkan_driver.py -q -o addopts= --basetemp .test-temp
+      - name: Freeze application and package DMG
+        run: python packaging/build.py --flavor Metal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ParaNAM-vulkan-macos-arm64
+          path: installers/*.dmg
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+  # Informative only: the runner's GPU is virtual, so a driver may fail here and work on a real Mac.
+  check-macos-26:
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ParaNAM-vulkan-macos-arm64
+      - name: Run both Vulkan drivers inside the packaged application
+        run: |
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/volume" ./*.dmg
+          "$RUNNER_TEMP/volume/ParaNAM Trainer.app/Contents/MacOS/ParaNAM Trainer" --vulkan-check

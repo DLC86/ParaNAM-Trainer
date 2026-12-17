@@ -13,9 +13,12 @@ Elsewhere than macOS nothing changes.
 
 `python -m paranam.vulkan_driver` runs the engine once on each driver found and compares their results.
 """
+import atexit
+import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,9 +39,36 @@ def manifest_folders():
     return folders
 
 
+_bundled = None
+
+
+def bundled_manifests():
+    """The drivers inside the packaged application (packaging/ParaNAM.spec), with manifests written for where
+    the application is now: the SDK's own manifests point to the SDK's folders."""
+    global _bundled
+    base = getattr(sys, "_MEIPASS", None)
+    if base is None:
+        return {}
+    if _bundled is None:
+        _bundled = {}
+        for source in sorted((Path(base) / "vulkan/icd.d").glob("*.json")):
+            data = json.loads(source.read_text(encoding="utf-8"))
+            library = Path(base) / "vulkan" / Path(data["ICD"]["library_path"]).name
+            names = [name for name in NAMES if name in source.name.lower()]
+            if not names or not library.is_file():
+                continue
+            folder = Path(tempfile.mkdtemp(prefix="paranam-vulkan-"))
+            atexit.register(shutil.rmtree, folder, ignore_errors=True)
+            data["ICD"]["library_path"] = str(library)
+            (folder / source.name).write_text(json.dumps(data), encoding="utf-8")
+            _bundled[names[0]] = folder / source.name
+    return _bundled
+
+
 def manifests():
-    """Driver name -> its ICD manifest (libkosmickrisp_icd.json, MoltenVK_icd.json), the first folder winning."""
-    found = {}
+    """Driver name -> its ICD manifest (libkosmickrisp_icd.json, MoltenVK_icd.json): the packaged one, else
+    the first folder's."""
+    found = dict(bundled_manifests())
     for folder in manifest_folders():
         for path in sorted(folder.glob("*.json")):
             for name in NAMES:
@@ -143,14 +173,17 @@ def _difference(a, b):
     return float(np.linalg.norm(a - b)/max(np.linalg.norm(b), 1e-30))
 
 
-def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--run":
-        _run(sys.argv[2])
+def main(args=None):
+    args = sys.argv[1:] if args is None else args
+    if len(args) == 2 and args[0] == "--run":
+        _run(args[1])
         return 0
     if sys.platform != "darwin":
         print("This check compares the two macOS Vulkan drivers; there is nothing to compare here.")
         return 0
     found = manifests()
+    worker = ([sys.executable, "--vulkan-check"] if getattr(sys, "frozen", False)
+              else [sys.executable, "-m", "paranam.vulkan_driver"])
     results, failed = {}, False
     with tempfile.TemporaryDirectory() as folder:
         for name, label in NAMES.items():
@@ -161,7 +194,7 @@ def main():
                 continue
             output = Path(folder) / f"{name}.npz"
             # One process per driver: the loader reads the environment when the engine is created.
-            code = subprocess.run([sys.executable, "-m", "paranam.vulkan_driver", "--run", str(output)],
+            code = subprocess.run([*worker, "--run", str(output)],
                                   env={**os.environ, "PARANAM_VULKAN_DRIVER": name}).returncode
             if code:
                 print(f"  FAILED (exit code {code})")
