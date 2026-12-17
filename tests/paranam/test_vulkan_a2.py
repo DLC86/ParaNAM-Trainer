@@ -293,7 +293,12 @@ def test_16_bit_storage_stays_close_to_fast_cpu(channels, packed, monkeypatch):
     try:
         engine = vulkan_model.VulkanA2(channels, frames, batch, .01)
     except RuntimeError as error:
-        pytest.skip(str(error))  # no 16-bit storage buffer access on this device
+        if "16-bit storage buffer access" in str(error):
+            pytest.skip(str(error))
+        raise
+    assert engine.precision_flags is not None, "Rebuild the Vulkan library for precision reporting"
+    assert engine.precision_flags & 4, "16-bit storage was not activated"
+    assert bool(engine.precision_flags & 8) == (channels == 8 and packed == "1" and bool(engine.precision_flags & 2))
     cpu = Kernel(channels, frames, .01)
     w = np.stack([_weights(cpu.count, channels, rng) for _ in range(batch)])
     x = (.3*rng.standard_normal((batch, frames+6346))).astype(np.float32)
@@ -337,3 +342,11 @@ def test_16_bit_memory_is_an_option_that_is_off_by_default():
         with _engine_storage(True):
             assert [os.environ.get(name) for name in names] == ["1", "0"]
         assert [os.environ.get(name) for name in names] == [None, "0"]
+
+
+def test_native_fp32_reports_no_active_half_precision(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "0")
+    engine = vulkan_model.VulkanA2(8, 64, 1, .01)
+    assert engine.precision_flags is not None
+    assert not engine.precision_flags & 12

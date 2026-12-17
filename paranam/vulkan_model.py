@@ -83,6 +83,9 @@ def _library():
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
         lib.vk_mrstft_gpu_ms.argtypes = [handle]
         lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_precision_flags"):
+            lib.vk_a2_precision_flags.argtypes = [handle]
+            lib.vk_a2_precision_flags.restype = ctypes.c_uint32
         if hasattr(lib, "vk_a2_device_driver"):
             lib.vk_a2_device_driver.argtypes = [handle]
             lib.vk_a2_device_driver.restype = ctypes.c_char_p
@@ -131,6 +134,8 @@ class VulkanA2:
                        else _require_devices(lib).vk_a2_create_on(device, channels, frames, batch, scale))
         if not self.handle:
             raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
+        self.precision_flags = (lib.vk_a2_precision_flags(self.handle)
+                                if hasattr(lib, "vk_a2_precision_flags") else None)
         self.count = lib.vk_a2_count(self.handle)
         if lib.vk_a2_input_length(self.handle) != frames + RECEPTIVE_FIELD:
             raise RuntimeError("Vulkan A2 receptive field differs from the Fast CPU kernels")
@@ -301,6 +306,35 @@ class VulkanPair:
         self.driver = next(e.driver for e in self.engines if e is not None)
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
+
+    def _side_engines(self, side):
+        return self.parts[side] if self.devices else [self.engines[side]]
+
+    def precision_report(self):
+        """One record per active width/device, obtained from the native engine."""
+        records = []
+        for side in self.active_sides:
+            for engine in self._side_engines(side):
+                flags = engine.precision_flags
+                records.append(dict(width=("Lite", "Full")[side], device=engine.device,
+                                    storage16_supported=None if flags is None else bool(flags & 1),
+                                    float16_supported=None if flags is None else bool(flags & 2),
+                                    storage16=None if flags is None else bool(flags & 4),
+                                    packed16=None if flags is None else bool(flags & 8)))
+        return records
+
+    def batch_gpu_timings(self, *, spectral=False):
+        """Latest training submissions in ms. A split side uses the slowest
+        device for each phase; concurrent side timings are not additive."""
+        timings = {}
+        for side in self.active_sides:
+            label = ("Lite", "Full")[side]
+            values = np.max([engine.gpu_ms() for engine in self._side_engines(side)], axis=0)
+            timings[f"{label} forward"] = float(values[0])
+            timings[f"{label} backward"] = float(values[1])
+            if spectral and self.spectral[side] is not None:
+                timings[f"{label} MRSTFT"] = float(self.spectral[side].gpu_ms())
+        return timings
 
     def attach_spectral(self):
         self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices) if self.devices

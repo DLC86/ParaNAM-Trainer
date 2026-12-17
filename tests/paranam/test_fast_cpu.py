@@ -564,8 +564,7 @@ def test_missing_vulkan_falls_back_to_the_cpu(monkeypatch, capsys):
     message = capsys.readouterr().out
     assert audio.gpu is None
     assert "training on the CPU" in message
-    expected = "not available on macOS" if native.sys.platform == "darwin" else "not installed"
-    assert expected in message
+    assert "not installed" in message
 
     def no_device(*args):
         raise RuntimeError("no Vulkan device")
@@ -628,3 +627,48 @@ def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
     assert progress["status"] == "completed"
     for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
         assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]
+
+
+def test_vulkan_storage_fallback_really_retries_in_fp32(monkeypatch, capsys):
+    import os
+    from types import SimpleNamespace
+    from paranam import fast_cpu_training as native, vulkan_model
+    audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
+    monkeypatch.setattr(vulkan_model, "available", lambda: True)
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "1")
+    attempts = []
+
+    def pair(*args):
+        mode = tuple(os.environ[key] for key in ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED"))
+        attempts.append(mode)
+        if mode == ("1", "1"):
+            raise RuntimeError("16-bit memory needs 16-bit storage buffer access")
+        return SimpleNamespace(driver="MoltenVK", device="test GPU",
+            precision_report=lambda: [dict(width="Full", device="test GPU", storage16=False,
+                                           packed16=False, storage16_supported=False, float16_supported=True)])
+
+    monkeypatch.setattr(vulkan_model, "VulkanPair", pair)
+    assert native.attach_vulkan(audio, 8192, 16, 0., False, required=True, half=True)
+    assert attempts == [("1", "1"), ("0", "0")]
+    assert os.environ["PARANAM_VULKAN_FP16"] == os.environ["PARANAM_VULKAN_PACKED"] == "1"
+    log = capsys.readouterr().out
+    assert "checkbox ON" in log and "FP32 storage and arithmetic" in log
+    assert "not confirmed" in log
+
+
+def test_vulkan_precision_report_and_timings_are_native_state(monkeypatch):
+    from types import SimpleNamespace
+    from paranam.vulkan_model import VulkanPair
+    pair = VulkanPair.__new__(VulkanPair)
+    pair.active_sides, pair.devices = (0, 1), None
+    pair.engines = [SimpleNamespace(device="GPU", precision_flags=7, gpu_ms=lambda: [1., 2.]),
+                    SimpleNamespace(device="GPU", precision_flags=15, gpu_ms=lambda: [3., 4.])]
+    pair.spectral = [None, SimpleNamespace(gpu_ms=lambda: 5.)]
+    lite, full = pair.precision_report()
+    assert lite["storage16"] and not lite["packed16"]
+    assert full["storage16"] and full["packed16"]
+    assert pair.batch_gpu_timings(spectral=True) == {
+        "Lite forward": 1., "Lite backward": 2., "Full forward": 3., "Full backward": 4., "Full MRSTFT": 5.}
+    pair.engines[1].precision_flags = None
+    assert pair.precision_report()[1]["storage16"] is None

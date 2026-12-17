@@ -671,6 +671,12 @@ PUBLIC Engine* vk_a2_create_on(int device, int channels, int frames, int batch, 
 }
 PUBLIC const char* vk_a2_device_name(Engine* e) { return e->deviceName.c_str(); }
 PUBLIC const char* vk_a2_device_driver(Engine* e) { return e->driver.c_str(); }
+// Report what the created engine actually uses, not the requested environment flags.
+// Bits: device supports 16-bit storage / FP16 arithmetic; active storage / active packed arithmetic.
+PUBLIC uint32_t vk_a2_precision_flags(Engine* e) {
+    return (e->half16 ? 1u : 0u) | (e->float16 ? 2u : 0u) |
+           (e->h16 ? 4u : 0u) | (e->packed ? 8u : 0u);
+}
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }
 PUBLIC size_t vk_a2_input_length(Engine* e) { return e->L0; }

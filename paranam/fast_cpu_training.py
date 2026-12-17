@@ -488,15 +488,23 @@ def _requested_mac_driver(device):
 
 
 @contextmanager
-def _engine_storage(half):
-    """16-bit memory and packed fp16 math. The engine reads both when created; a developer's own value wins."""
-    names = [name for name in ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED") if half and name not in os.environ]
-    os.environ.update(dict.fromkeys(names, "1"))
+def _engine_storage(half, *, force_fp32=False):
+    """Preserve developer overrides except when explicitly retrying without unsupported storage."""
+    keys = ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED")
+    previous = {key: os.environ.get(key) for key in keys}
+    if force_fp32:
+        os.environ.update(dict.fromkeys(keys, "0"))
+    elif half:
+        for key in keys:
+            os.environ.setdefault(key, "1")
     try:
         yield
     finally:
-        for name in names:
-            os.environ.pop(name, None)
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False, half=False):
@@ -522,8 +530,8 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
             if not half or "16-bit storage" not in str(error):
                 raise
             print(f"WARNING: {error}; using 32-bit GPU memory.", flush=True)
-            half = False
-            audio.gpu = pair()
+            with _engine_storage(False, force_fp32=True):
+                audio.gpu = pair()
         if spectral_weight and frames > 1024 and gpu_mrstft:
             audio.gpu.attach_spectral()
             audio.gpu_spectral = audio.gpu.spectral
@@ -534,10 +542,23 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
         print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
     driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
-    if os.environ.get("PARANAM_VULKAN_FP16", "1" if half else "0") not in ("", "0"):
-        driver += ", 16-bit memory"
     print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device}{driver})",
           flush=True)
+    report = audio.gpu.precision_report()
+    print(f"Vulkan precision: 16-bit checkbox {'ON' if half else 'OFF'}; "
+          f"environment overrides FP16={os.environ.get('PARANAM_VULKAN_FP16', 'unset')}, "
+          f"PACKED={os.environ.get('PARANAM_VULKAN_PACKED', 'unset')}", flush=True)
+    for record in report:
+        storage, packed = record["storage16"], record["packed16"]
+        mode = ("unknown (native library lacks precision reporting)" if storage is None else
+                "FP16 activations / BF16 layer gradients, packed FP16 convolution" if packed else
+                "FP16 activations / BF16 layer gradients, FP32 arithmetic" if storage else
+                "FP32 storage and arithmetic")
+        print(f"  {record['width']} on {record['device']}: {mode}; "
+              f"storageBuffer16BitAccess={record['storage16_supported']}, "
+              f"shaderFloat16={record['float16_supported']}", flush=True)
+    if half and any(r["storage16"] is not True for r in report):
+        print("WARNING: 16-bit storage was requested but is not confirmed on every active engine.", flush=True)
     return True
 
 
@@ -848,6 +869,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 rng.shuffle(batches)
                 total = len(batches)
                 skipped = 0
+                gpu_ms_total, gpu_ms_count = {}, {}
                 last_report = 0.
                 progress_write(status="running", member=member, epoch=epoch+1, completed_epoch=epoch,
                                epochs=epoch_limit(), train_batches=total, batch_fraction=0,
@@ -913,6 +935,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             else:
                                 grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
                                 acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                    if profile and audio.gpu is not None:
+                        # Read the native timestamps before validation overwrites them.
+                        # These are per-submission GPU elapsed times, not additive
+                        # wall-clock times (Lite/Full can overlap).
+                        spectral_used = bool(use_recipe and spectral_weight and index not in synthetic_indices
+                                             and len(windows) == batch and audio.gpu_spectral is not None)
+                        for phase, ms in audio.gpu.batch_gpu_timings(spectral=spectral_used).items():
+                            gpu_ms_total[phase] = gpu_ms_total.get(phase, 0.) + ms
+                            gpu_ms_count[phase] = gpu_ms_count.get(phase, 0) + 1
                     with timer("conditioner backward"):
                         gradients = model.backward(acoustic)
                     if model_config.get("check_nonfinite_gradients") and not all(
@@ -933,6 +964,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         optimize(model.params, gradients, moments, step, rates, optimizer, clip,
                                  validate=not modern, active_views=active_views)
                     report_batch(done, batch_started)
+                if gpu_ms_count:
+                    averages = {phase: gpu_ms_total[phase] / count for phase, count in gpu_ms_count.items()}
+                    print(f"\nVulkan GPU profile epoch {epoch+1} (mean ms/submission, overlapping phases): "
+                          + " | ".join(f"{phase} {ms:.3f}" for phase, ms in averages.items()), flush=True)
+                    with (job / "vulkan-gpu-profile.jsonl").open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(dict(epoch=epoch+1, member=member, mean_ms=averages,
+                                                     counts=gpu_ms_count, precision=audio.gpu.precision_report())) + "\n")
                 metrics = {}
                 validation_started = time.monotonic()
                 for split in ("validation", "train_evaluation"):
