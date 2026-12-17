@@ -247,9 +247,29 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         atomic_write_json(job / "progress.json", progress)
         return store.update(identifier, device=device, state=state, pid=None, pid_started=None,
                             local_slot=None, switch_device=None, switch_colab_accelerator=None,
-                            switch_kaggle_username=None, automatic_gpu_unavailable=False, error=None)
+                            switch_kaggle_username=None, automatic_gpu_unavailable=False,
+                            automatic_vulkan_selected=False, automatic_vulkan_unavailable=False, error=None)
 
 
+
+
+def automatic_vulkan_fallback(store, entry):
+    """Try the native Vulkan backend without losing a frozen optimizer state."""
+    if entry.get("device") != "auto" or entry.get("state") != "queued":
+        return entry
+    job = Path(entry["job"])
+    from .vulkan_model import training_device_available
+    if not training_device_available() or "vulkan" not in switch_options(entry):
+        return store.update(entry["id"], automatic_vulkan_unavailable=True)
+    try:
+        updated = store.switch_device(entry["id"], "vulkan")
+    except (ValueError, NotImplementedError) as error:
+        with (job / "worker.log").open("a", encoding="utf-8") as log:
+            log.write("Automatic: Vulkan unavailable for this recipe: " + str(error) + "\n")
+        return store.update(entry["id"], automatic_vulkan_unavailable=True)
+    with (job / "worker.log").open("a", encoding="utf-8") as log:
+        log.write("Automatic: trying Vulkan GPU first.\n")
+    return store.update(updated["id"], automatic_vulkan_selected=True)
 
 
 def automatic_cpu_fallback(store, entry):

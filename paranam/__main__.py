@@ -114,8 +114,17 @@ def main():
                     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
                     from .fast_cpu_options import NATIVE_TRAINING_DEVICES
                     if preferences.get("device") in NATIVE_TRAINING_DEVICES:
-                        from .fast_cpu_training import run
-                        run(job)
+                        from .fast_cpu_training import run, VulkanUnavailable
+                        try:
+                            if "--automatic-vulkan" in args:
+                                run(job, require_vulkan=True)
+                            else:
+                                run(job)
+                        except VulkanUnavailable as error:
+                            if "--automatic-vulkan" in args:
+                                print(f"Automatic: {error}; returning to queue for fallback.", flush=True)
+                                return 76
+                            raise
                         return 0
                     from .training_environment import prepare_worker_environment
 

@@ -118,13 +118,22 @@ class QueueController(QObject):
         import torch
         return bool(torch.cuda.is_available() or torch.backends.mps.is_available())
 
+    @staticmethod
+    def _auto_can_try_vulkan(entry):
+        from .vulkan_model import training_device_available
+        return (entry.get("device") == "auto"
+                and not entry.get("automatic_vulkan_unavailable")
+                and not entry.get("automatic_gpu_unavailable")
+                and training_device_available())
+
     def _local_slot(self, entry):
         device = entry.get("device", "auto")
         if device in ("cpu", "fast_cpu"):
             return "cpu"
         if device in ("gpu", "cuda", "mps", "vulkan"):
             return "gpu"
-        return "gpu" if not entry.get("automatic_gpu_unavailable") and self._auto_has_gpu() else "cpu"
+        return "gpu" if (self._auto_can_try_vulkan(entry)
+                         or (not entry.get("automatic_gpu_unavailable") and self._auto_has_gpu())) else "cpu"
 
     def reconcile_interrupted(self):
         from .recovery import RecoveryRequired
@@ -245,6 +254,19 @@ class QueueController(QObject):
         except Timeout:
             return
         identifier = entry["id"]
+        if slot == "gpu" and self._auto_can_try_vulkan(entry):
+            try:
+                from .device_transfer import automatic_vulkan_fallback
+                entry = automatic_vulkan_fallback(self.store, entry)
+            except Exception as error:
+                guard.release()
+                self.store.update(identifier, state="failed", error=str(error))
+                self.changed.emit()
+                return
+            if entry.get("device") == "auto" and not self._auto_has_gpu():
+                # No compatible GPU: let the next tick acquire the CPU slot.
+                guard.release()
+                return
         if slot == "cpu" and entry.get("device") == "auto":
             try:
                 from .device_transfer import automatic_cpu_fallback
@@ -309,6 +331,8 @@ class QueueController(QObject):
         args = ["--train-worker", str(job)]
         from . import gpu_runtime
 
+        if entry.get("automatic_vulkan_selected") and spec["preferences"]["device"] == "vulkan":
+            args.append("--automatic-vulkan")
         if slot == "gpu" and spec["preferences"]["device"] != "vulkan":
             args.append("--require-gpu")
             if spec["preferences"]["device"] in ("auto", "gpu") and gpu_runtime.ready():
@@ -474,10 +498,18 @@ class QueueController(QObject):
         if not current or (identifier is not None and identifier != current):
             return
         entry = self.store.get(current)
+        retry_vulkan = False
         if entry:
             progress = training.job_progress(entry["job"])
             state = progress.get("status")
-            if (slot == "gpu" and code == 75 and entry.get("device") == "auto"
+            if (slot == "gpu" and code == 76 and entry.get("automatic_vulkan_selected")
+                    and entry.get("device") == "vulkan" and not entry.get("switch_device")):
+                retry_vulkan = True
+                state = ("stopped" if entry["state"] == "stopping" else
+                         "paused" if entry["state"] == "pausing" or not self.enabled else "queued")
+                progress.update(status=state, message="Vulkan unavailable; trying the next Automatic backend")
+                atomic_write_json(Path(entry["job"]) / "progress.json", progress)
+            elif (slot == "gpu" and code == 75 and entry.get("device") == "auto"
                     and entry["state"] not in ("pausing", "stopping")
                     and not entry.get("switch_device")):
                 # The worker exits before entering the training loop when its
@@ -508,6 +540,21 @@ class QueueController(QObject):
         guard = self.local_guards[slot]
         if guard.is_locked:
             guard.release()
+        if retry_vulkan:
+            try:
+                self.store.switch_device(current, "auto")
+                self.store.update(current, automatic_vulkan_unavailable=True,
+                                  automatic_vulkan_selected=False)
+                progress = training.job_progress(entry["job"])
+                progress["message"] = "Vulkan unavailable; Automatic will try PyTorch GPU, Fast CPU, then CPU"
+                atomic_write_json(Path(entry["job"]) / "progress.json", progress)
+            except Exception as error:
+                # A conversion which cannot preserve a checkpoint must never
+                # silently restart training or delete the original state.
+                self.store.update(current, state="failed", error=str(error))
+                progress = training.job_progress(entry["job"])
+                progress.update(status="failed", message=str(error))
+                atomic_write_json(Path(entry["job"]) / "progress.json", progress)
         self._complete_device_switch(current)
         self.changed.emit()
 

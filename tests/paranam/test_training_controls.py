@@ -607,26 +607,33 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert all(workspace.training_options()[key] == value for key, value in FAST_CPU_DEFAULTS.items())
 
 
-def test_vulkan_training_device_persists_and_uses_native_options(window, workspace):
-    from paranam.vulkan_model import training_device_supported
-
+def test_legacy_vulkan_device_maps_to_automatic_and_native_options(window, workspace, monkeypatch):
+    from paranam import fast_cpu_model, vulkan_model
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    workspace.preferences["device"] = "vulkan"
+    workspace.save()
     window._attach(workspace)
     engine = window.accelerator
-    index = engine.findData("vulkan")
-    if not training_device_supported():
-        assert index == -1
-        return
-
-    assert engine.itemText(index) == "Vulkan GPU"
-    engine.model().item(index).setEnabled(True)
-    engine.setCurrentIndex(index)
+    assert engine.findData("vulkan") == -1
+    assert engine.currentData() == "auto"
     window.advanced_toggle.setChecked(True)
     assert window.advanced_panel.layout().isRowVisible(window.advanced_fields["fast_cpu_profile"])
-    assert Workspace(workspace.directory).preferences["device"] == "vulkan"
-    assert window.queue_controller._local_slot({"device": "vulkan"}) == "gpu"
+    assert Workspace(workspace.directory).preferences["device"] == "auto"
+    assert window.queue_controller._local_slot({"device": "auto"}) == "gpu"
 
-    window._attach(Workspace(workspace.directory))
-    assert engine.currentData() == "vulkan"
+
+def test_cloud_vulkan_default_on_new_projects_and_explicit_choice_preserved(window, tmp_path, monkeypatch):
+    from paranam import cloud_vulkan
+    monkeypatch.setattr(cloud_vulkan, "available", lambda: True)
+    fresh = Workspace.create(tmp_path / "Cloud defaults", "Cloud defaults")
+    assert fresh.preferences["cloud_training_engine"] == "vulkan"
+    window._attach(fresh)
+    window.accelerator.setCurrentIndex(window.accelerator.findData("kaggle"))
+    assert window.cloud_training_engine.currentData() == "vulkan"
+    window.cloud_training_engine.setCurrentIndex(window.cloud_training_engine.findData("pytorch"))
+    window._attach(Workspace(fresh.directory))
+    assert window.cloud_training_engine.currentData() == "pytorch"
 
 
 def test_cloud_training_engine_is_visible_only_for_notebooks(window, workspace):

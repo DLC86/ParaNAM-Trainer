@@ -357,7 +357,9 @@ class Workspace:
         )
         batch_size, advanced_parametric = new_project_training_defaults("parametric")
         static_batch_size, advanced_static = new_project_training_defaults("static")
+        from .cloud_vulkan import available as cloud_vulkan_available
         workspace.preferences.update(
+            cloud_training_engine="vulkan" if cloud_vulkan_available() else "pytorch",
             n_train=suggested_train,
             n_validation=suggested_val,
             lhs_method="sobol",

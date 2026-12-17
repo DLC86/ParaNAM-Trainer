@@ -356,3 +356,51 @@ def test_queue_state_colors_match_batch_and_parent(window):
                 "failed": "#ff0000", "stopped": "#ffa500", "completed": "#00ffff"}
     for state, color in expected.items():
         assert window._queue_state_color(state).name() == color
+
+
+
+def test_automatic_vulkan_is_first_and_falls_back_to_pytorch_gpu(workspace, tmp_path, monkeypatch):
+    from paranam import fast_cpu_model, fast_cpu_prepare, vulkan_model
+    from paranam.device_transfer import automatic_vulkan_fallback
+    small_ready(workspace)
+    workspace.preferences["device"] = "auto"
+    workspace.save()
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    identifier = entry["id"]
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    assert controller._local_slot(entry) == "gpu"
+    selected = automatic_vulkan_fallback(controller.store, entry)
+    assert selected["device"] == "vulkan" and selected["automatic_vulkan_selected"]
+    controller.store.update(identifier, state="starting")
+    controller.local_ids["gpu"] = identifier
+    controller.enabled = True
+    controller._finish_local("gpu", 76, identifier)
+    updated = controller.store.get(identifier)
+    assert updated["device"] == "auto" and updated["state"] == "queued"
+    assert updated["automatic_vulkan_unavailable"] and not updated["automatic_vulkan_selected"]
+    assert controller._local_slot(updated) == "gpu"
+    assert not controller._auto_can_try_vulkan(updated)
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    assert controller._local_slot(updated) == "cpu"
+    assert workspace.preferences["device"] == "auto"
+
+
+def test_automatic_vulkan_skips_incompatible_checkpoint(workspace, tmp_path, monkeypatch):
+    from paranam import fast_cpu_model, fast_cpu_prepare, vulkan_model
+    from paranam.device_transfer import automatic_vulkan_fallback
+    small_ready(workspace)
+    workspace.preferences["device"] = "auto"
+    workspace.save()
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    def incompatible(*args):
+        raise ValueError("Incompatible checkpoint")
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", incompatible)
+    selected = automatic_vulkan_fallback(controller.store, entry)
+    assert selected["device"] == "auto" and selected["automatic_vulkan_unavailable"]

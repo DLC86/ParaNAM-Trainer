@@ -1424,8 +1424,11 @@ class WizardWindow(
         )
         self.accelerator = QComboBox()
         self.accelerator.addItem(
-            "Automatic — use a supported GPU when available", "auto"
+            "Automatic — Vulkan / GPU / Fast CPU / CPU", "auto"
         )
+        self.accelerator.setItemData(0, "Priority: Vulkan GPU, PyTorch GPU (CUDA or Metal), Fast CPU, then PyTorch CPU. "
+                                     "Only compatible engines are selected; existing checkpoints are preserved.",
+                                     Qt.ItemDataRole.ToolTipRole)
         self.accelerator.addItem("CPU — works on every supported computer", "cpu")
         from .fast_cpu_model import available
         self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
@@ -1433,15 +1436,6 @@ class WizardWindow(
         native_item.setEnabled(available())
         if not native_item.isEnabled():
             native_item.setToolTip("Native Fast CPU engine unavailable on this installation or processor")
-        from . import vulkan_model
-        if vulkan_model.training_device_supported():
-            self.accelerator.addItem("Vulkan GPU", "vulkan")
-            vulkan_item = self.accelerator.model().item(self.accelerator.count() - 1)
-            vulkan_item.setEnabled(native_item.isEnabled() and vulkan_model.available())
-            vulkan_item.setToolTip(
-                "Accelerates A2 and MRSTFT on a Vulkan GPU, with Fast CPU fallback."
-                if vulkan_item.isEnabled() else "The native Vulkan training engine is unavailable."
-            )
         self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
         self.accelerator.setItemData(
             self.accelerator.count() - 1, "Uploads training captures to a private Kaggle dataset.",
@@ -1453,9 +1447,10 @@ class WizardWindow(
         form.addRow("Training device", self.accelerator)
         from .cloud_vulkan import available as cloud_vulkan_available
         self.cloud_training_engine = QComboBox()
-        self.cloud_training_engine.addItem("PyTorch (CUDA)", "pytorch")
         self.cloud_training_engine.addItem("Vulkan GPU", "vulkan")
-        self.cloud_training_engine.model().item(1).setEnabled(cloud_vulkan_available())
+        self.cloud_training_engine.addItem("PyTorch (CUDA)", "pytorch")
+        self.cloud_training_engine.model().item(0).setEnabled(cloud_vulkan_available())
+        self.cloud_training_engine.setCurrentIndex(0 if cloud_vulkan_available() else 1)
         self.cloud_training_engine.setToolTip("Vulkan uses the native training engine on the remote NVIDIA GPU.")
         self.cloud_engine_form = form
         form.addRow("Training engine", self.cloud_training_engine)
@@ -2005,7 +2000,9 @@ class WizardWindow(
         self.resume_device.addItem("CPU", "cpu")
         self.resume_device.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
         self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
-        if self.accelerator.findData("vulkan") >= 0:
+        # Keep legacy frozen Vulkan jobs recognizable in the read-only resume UI.
+        from .vulkan_model import training_device_supported
+        if training_device_supported():
             self.resume_device.addItem("Vulkan GPU", "vulkan")
             self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
         resume_options.addWidget(label("Resume batch size"))
@@ -2077,7 +2074,10 @@ class WizardWindow(
     def _refresh_engine_settings(self, *_):
         device = self.accelerator.currentData()
         cloud = device in CLOUD_TRAINING_DEVICES
-        native = device in NATIVE_TRAINING_DEVICES or (cloud and self.cloud_training_engine.currentData() == "vulkan")
+        from .fast_cpu_model import available as native_available
+        native = (device in NATIVE_TRAINING_DEVICES
+                  or (device == "auto" and native_available())
+                  or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
         self.cloud_engine_form.setRowVisible(self.cloud_training_engine, cloud)
         self.kaggle_account_button.setVisible(device == "kaggle")
         self.colab_account_button.setVisible(device == "colab_auto")
@@ -2701,15 +2701,18 @@ class WizardWindow(
             self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
+            from .cloud_vulkan import available as cloud_vulkan_available
+            cloud_engine = prefs.get("cloud_training_engine", "vulkan" if cloud_vulkan_available() else "pytorch")
+            if cloud_engine == "vulkan" and not cloud_vulkan_available():
+                cloud_engine = "pytorch"
             self.cloud_training_engine.setCurrentIndex(
-                max(0, self.cloud_training_engine.findData(prefs.get("cloud_training_engine")))
+                max(0, self.cloud_training_engine.findData(cloud_engine))
             )
             device = prefs["device"]
-            vulkan_index = self.accelerator.findData("vulkan")
-            if device == "fast_cpu" and vulkan_index >= 0 and workspace.training_options()["fast_cpu_vulkan"]:
-                device = "vulkan"
-            elif device == "vulkan" and vulkan_index < 0:
-                device = "fast_cpu"
+            if device == "vulkan" or (device == "fast_cpu" and workspace.training_options()["fast_cpu_vulkan"]):
+                # Old editable projects now request Automatic; frozen jobs
+                # continue to use their explicitly recorded backend.
+                device = "auto"
             self.accelerator.setCurrentIndex(max(0, self.accelerator.findData(device)))
         finally:
             self._loading = False

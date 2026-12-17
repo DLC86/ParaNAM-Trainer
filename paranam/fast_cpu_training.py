@@ -462,6 +462,10 @@ def effective_engine(options, device=None):
     return engine
 
 
+class VulkanUnavailable(RuntimeError):
+    """A Vulkan device or its buffers could not be initialized."""
+
+
 def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False):
     """Put the A2 (and the training MRSTFT) of this member on the Vulkan GPU; False, with a warning, if impossible."""
     from . import vulkan_model
@@ -470,7 +474,7 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
                  else "is not installed (packaging/build_vulkan_a2.py)")
         message = f"Vulkan was requested but the Vulkan A2 library {where}"
         if required:
-            raise RuntimeError(message)
+            raise VulkanUnavailable(message)
         print(f"WARNING: {message}; training on the CPU.", flush=True)
         return False
     try:
@@ -484,7 +488,7 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
     except (OSError, RuntimeError, ValueError) as error:
         audio.gpu = audio.gpu_spectral = None
         if required:
-            raise RuntimeError(f"Vulkan GPU unavailable ({error})") from error
+            raise VulkanUnavailable(f"Vulkan GPU unavailable ({error})") from error
         print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
     driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
@@ -493,7 +497,7 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
     return True
 
 
-def run(job):
+def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
@@ -503,7 +507,7 @@ def run(job):
         with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
             reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
                            device_name="Fast CPU (Mike Oliphant)")
-            return _run(job, spec, project, reporter)
+            return _run(job, spec, project, reporter, require_vulkan=require_vulkan)
 
 
 def _noise_power(project, row, settings, rate, synthetic):
@@ -561,7 +565,7 @@ def _selected_payload(directory, frontier, method, alpha, shared):
     return payload
 
 
-def _run(job, spec, project, reporter):
+def _run(job, spec, project, reporter, *, require_vulkan=False):
     template = read(job / "fast-cpu-template.json")
     progress = reporter.data
     progress_write = reporter.write
@@ -613,7 +617,7 @@ def _run(job, spec, project, reporter):
     backend, workers, profile = effective_native_options(options, batch, deterministic)
     from .fast_cpu_options import uses_cloud_vulkan
     cloud_vulkan = uses_cloud_vulkan(prefs)
-    engine = "vulkan" if cloud_vulkan else effective_engine(options, prefs.get("device"))
+    engine = "vulkan" if cloud_vulkan or require_vulkan else effective_engine(options, prefs.get("device"))
     gpu_mrstft = os.environ.get("PARANAM_VULKAN_MRSTFT", "gpu").lower()
     if gpu_mrstft not in ("gpu", "cpu"):
         raise ValueError("PARANAM_VULKAN_MRSTFT must be gpu or cpu")
@@ -648,7 +652,7 @@ def _run(job, spec, project, reporter):
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
         if engine == "vulkan":
-            if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan):
+            if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan or require_vulkan):
                 progress_write(device="vulkan", device_name=f"Vulkan GPU ({audio.gpu.device})")
             else:
                 progress_write(device="cpu", device_name="Fast CPU (Vulkan GPU fallback)")
