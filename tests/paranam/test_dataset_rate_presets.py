@@ -121,10 +121,10 @@ def test_new_choices_and_restored_presets_preserve_old_project(window, workspace
     for key in ("rate_preset", "hypernetwork_rate_preset"):
         selector = window.advanced_fields[key]
         assert [selector.itemData(i) for i in range(selector.count())] == [
+            "a2_dataset_sqrt",
             "manual",
             "a2_updates",
             "fixed_1000",
-            "a2_dataset_sqrt",
         ]
     assert window.advanced_fields["rate_preset"].currentData() == "manual"
     assert (

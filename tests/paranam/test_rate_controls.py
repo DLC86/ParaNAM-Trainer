@@ -193,7 +193,7 @@ def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(decay_locale,
     from paranam.recipes import LR_DECAY_FACTORS, training_preset
 
     ready_audio(workspace)
-    workspace.preferences["advanced_parametric"] = training_preset("HyperA2")
+    workspace.preferences["advanced_parametric"] = dict(training_preset("HyperA2"), rate_preset="manual", lr_decay_factor=4)
     window._attach(workspace)
     fields = window.advanced_fields
     fields["hypernetwork_rate_preset"].setCurrentIndex(
@@ -238,12 +238,12 @@ def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(decay_locale,
     }
     assert "0.996995486" in window.rate_preview.text()
     window.reset_advanced_options()
-    assert fields["lr_decay_factor"].currentData() == 4
+    assert fields["lr_decay_factor"].currentData() == 1
     assert fields["hypernetwork_lr_decay_factor"].currentData() == 1
-    assert fields["lr_decay"].suffix() == "⁴"
+    assert fields["lr_decay"].suffix() == ""
     assert fields["hypernetwork_lr_decay"].suffix() == ""
-    assert fields["rate_preset"].currentData() == "manual"
-    assert fields["hypernetwork_rate_preset"].currentData() == "manual"
+    assert fields["rate_preset"].currentData() == "a2_dataset_sqrt"
+    assert fields["hypernetwork_rate_preset"].currentData() == "a2_dataset_sqrt"
 
 
 @pytest.mark.parametrize("old_presets", [False, True])

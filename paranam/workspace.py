@@ -66,7 +66,7 @@ DEFAULTS = {
 
 def recommended_epochs(kind: str, input_mode: str) -> int:
     """Suggested budget for a fresh run, not a mandatory training limit."""
-    return 100
+    return 100 if kind == "static" else 200
 
 
 def new_project_training_defaults(kind):
@@ -361,8 +361,8 @@ class Workspace:
             n_train=suggested_train,
             n_validation=suggested_val,
             lhs_method="sobol",
-            epochs=100,
-            parametric_epochs=100,
+            epochs=recommended_epochs("parametric", "trunc"),
+            parametric_epochs=recommended_epochs("parametric", "trunc"),
             static_epochs=recommended_epochs("static", "standard"),
             batch_size=batch_size,
             static_batch_size=static_batch_size,

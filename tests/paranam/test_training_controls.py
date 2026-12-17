@@ -104,10 +104,10 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     assert window.advanced_fields["learning_rate"].value() == 0.004
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
     assert window.advanced_fields["optimizer"].currentData() == "Adam"
-    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 1
     assert window.advanced_fields["hypernetwork_lr_decay_factor"].currentData() == 1
-    assert window.advanced_fields["rate_preset"].currentData() == "manual"
-    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "manual"
+    assert window.advanced_fields["rate_preset"].currentData() == "a2_dataset_sqrt"
+    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "a2_dataset_sqrt"
     assert window.advanced_fields["dual_floor_db"].value() == 80.0
     assert window.advanced_fields["hypernetwork_rank"].value() == 4
     window.advanced_fields["hypernetwork_learning_rate"].setValue(0.0013)
@@ -127,7 +127,7 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     optimizers, schedules = configured
     assert optimizers[0].param_groups[-1]["lr"] == pytest.approx(0.0013)
     assert len(schedules) == 2
-    assert all(schedule["interval"] == "epoch" for schedule in schedules)
+    assert all(schedule["interval"] == "step" for schedule in schedules)
     selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
     assert window.batch_size.value() == 16
@@ -136,13 +136,13 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     window.batch_size.setValue(8)
     window.advanced_fields["learning_rate"].setValue(0.01)
     window.advanced_fields["lr_decay_factor"].setCurrentIndex(
-        window.advanced_fields["lr_decay_factor"].findData(1))
+        window.advanced_fields["lr_decay_factor"].findData(4))
     window.advanced_fields["hypernetwork_rank"].setValue(2)
     window.advanced_fields["dual_floor_db"].setValue(40)
     window.reset_advanced_options()
     assert window.batch_size.value() == 16
     assert workspace.training_options() == preset_options
-    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 1
     assert window.advanced_fields["hypernetwork_rank"].value() == 4
     assert window.advanced_fields["dual_floor_db"].value() == 80.0
 
@@ -461,7 +461,7 @@ def test_reset_advanced_settings_matches_a_new_project(window, workspace, tmp_pa
     assert restored.training_options(other) == previous_other
     batch_key = "static_batch_size" if kind == "static" else "batch_size"
     assert restored.preferences[batch_key] == window.batch_size.value() == fresh.preferences[batch_key]
-    assert window.epochs.value() == restored.preferences["epochs"] == 42
+    assert window.epochs.value() == restored.preferences["epochs"] == (200 if kind == "parametric" else 42)
     assert window.advanced_fields["ny"].value() == 8192
 
 

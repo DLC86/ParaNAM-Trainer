@@ -1675,10 +1675,10 @@ class WizardWindow(
         rate_preset = QComboBox()
         hyper_rate_preset = QComboBox()
         for field in (rate_preset, hyper_rate_preset):
+            field.addItem("Dataset-adaptive (√)", "a2_dataset_sqrt")
             field.addItem("per epoch", "manual")
             field.addItem("per 62 optimizer updates (A2 cadence)", "a2_updates")
             field.addItem("per 1,000 optimizer updates (Faverooo)", "fixed_1000")
-            field.addItem("Dataset-adaptive (√)", "a2_dataset_sqrt")
             adaptive_tooltip = (
                 "Decay every √(62 × optimizer updates per epoch) optimizer updates. "
                 "The cadence is calculated from complete training batches and fixed for the job."
@@ -2414,7 +2414,7 @@ class WizardWindow(
     def reset_advanced_options(self):
         if not self.workspace or self.busy():
             return
-        from .workspace import new_project_training_defaults
+        from .workspace import new_project_training_defaults, recommended_epochs
 
         prefs = self.workspace.preferences
         kind = prefs["capture_type"]
@@ -2423,6 +2423,11 @@ class WizardWindow(
         prefs["static_batch_size" if kind == "static" else "batch_size"] = batch_size
         with QSignalBlocker(self.batch_size):
             self.batch_size.setValue(batch_size)
+        if kind == "parametric":
+            epochs = recommended_epochs(kind, prefs["input_mode"])
+            prefs["epochs"] = prefs["parametric_epochs"] = epochs
+            with QSignalBlocker(self.epochs):
+                self.epochs.setValue(epochs)
         self.load_advanced_options(kind)
         self.workspace.save()
         self.refresh_training_presets()

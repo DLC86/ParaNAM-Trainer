@@ -83,11 +83,11 @@ def training_preset(name):
     film = name in FILM_PRESETS
     return dict(
         a2_flavor="packed",
-        rate_preset="fixed_1000" if film else "manual",
+        rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         cudnn_benchmark=True,
         deterministic_training=False,
         **FAST_CPU_DEFAULTS,
-        hypernetwork_rate_preset="fixed_1000" if film else "manual",
+        hypernetwork_rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         hypernetwork_lr_decay=0.95 if film else 0.994,
         hypernetwork_recipe=name,
         hypernetwork_mode="low_rank",
@@ -102,7 +102,6 @@ def training_preset(name):
         learning_rate=0.004 if not film else 0.002,
         hypernetwork_learning_rate=0.001 if not film else 0.002,
         lr_decay=0.95 if film else 0.994,
-        **({} if film else {"lr_decay_factor": 4}),
         ny=48000 if film else 8192,
         fit_mrstft=True,
         rms_loss_normalization=not film,

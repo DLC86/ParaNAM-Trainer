@@ -464,6 +464,9 @@ def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeyp
     field = window.saved_training_preset
     window.reset_advanced_options()
     assert field.currentText() == "Default"
+    for button in (window.save_training_preset_button, window.delete_training_preset_button):
+        assert button.minimumSize() == button.maximumSize()
+        assert button.width() <= 105
     form = window.advanced_panel.layout()
     assert form.itemAt(0, form.ItemRole.LabelRole).widget().text() == "Training preset"
     assert form.labelForField(window.advanced_fields["a2_flavor"]).text() == "Model size"
@@ -486,7 +489,7 @@ def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeyp
     assert workspace.training_batch_size() == new_project_training_defaults("parametric")[0]
     assert window.advanced_fields["weight_decay"].value() == 0.000040000000
     assert workspace.training_options()["weight_decay"] == 0.000040000000
-    assert workspace.preferences["epochs"] == 87
+    assert workspace.preferences["epochs"] == 200
     assert workspace.preferences["device"] == "cpu"
     field.setCurrentIndex(field.findText("Small batch"))
     window.load_saved_training_preset()

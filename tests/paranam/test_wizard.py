@@ -53,22 +53,22 @@ def test_input_mode_changes_preserve_epoch_defaults_and_custom_values(window, tm
 
     ws = Workspace.create(tmp_path / "Input defaults", "Input defaults")
     assert ws.preferences["input_mode"] == "trunc"
-    assert ws.preferences["epochs"] == 100
+    assert ws.preferences["epochs"] == 200
     assert ws.project.train_input == "input_trunc.wav"
     assert (ws.directory / "input_trunc.wav").exists()
-    assert recommended_epochs("parametric", "standard") == 100
-    assert recommended_epochs("parametric", "tts") == 100
-    assert recommended_epochs("parametric", "trunc") == 100
+    assert recommended_epochs("parametric", "standard") == 200
+    assert recommended_epochs("parametric", "tts") == 200
+    assert recommended_epochs("parametric", "trunc") == 200
     window._attach(ws)
     assert window.signal_mode.currentData() == "trunc"
-    assert window.epochs.value() == 100
+    assert window.epochs.value() == 200
 
     window.signal_mode.setCurrentIndex(window.signal_mode.findData("standard"))
-    assert window.epochs.value() == 100
+    assert window.epochs.value() == 200
     window.signal_mode.setCurrentIndex(window.signal_mode.findData("tts"))
-    assert window.epochs.value() == 100
+    assert window.epochs.value() == 200
     window.signal_mode.setCurrentIndex(window.signal_mode.findData("trunc"))
-    assert window.epochs.value() == 100
+    assert window.epochs.value() == 200
 
     window.epochs.setValue(123)
     window.signal_mode.setCurrentIndex(window.signal_mode.findData("standard"))
