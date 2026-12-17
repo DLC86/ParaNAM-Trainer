@@ -11,7 +11,8 @@ from paranam.fast_cpu_loss import rates_for_update, spectral_gradient, waveform_
 
 
 @pytest.mark.parametrize("pre, floor", [(0., 40.), (.85, 30.)])
-def test_default_parametric_loss_gradient_matches_torch(pre, floor):
+@pytest.mark.parametrize("scale", [1., 0.007924466, 2.])
+def test_default_parametric_loss_gradient_matches_torch(pre, floor, scale):
     from nam.models.losses import dual_file_esr, multi_resolution_stft_loss
     rng = np.random.default_rng(128)
     target = rng.normal(0, .1, (2, 2048)).astype("float32")
@@ -19,11 +20,38 @@ def test_default_parametric_loss_gradient_matches_torch(pre, floor):
     ref = torch.tensor(pred, requires_grad=True)
     goal = torch.tensor(target)
     energies = (.01, .01*(1+pre**2))
-    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=pre, dual_floor_db=floor)
-    loss = dual_file_esr(ref, goal, energies, pre, 1.) + .0005*multi_resolution_stft_loss(ref, goal)
+    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=pre, dual_floor_db=floor,
+                    waveform_loss_scale=scale)
+    loss = scale*dual_file_esr(ref, goal, energies, pre, 1.) + .0005*multi_resolution_stft_loss(ref, goal)
     loss.backward()
     result = waveform_gradient(pred, target, settings, energies) + .0005*spectral_gradient(pred, target)
     np.testing.assert_allclose(result, ref.grad.numpy(), rtol=.0005, atol=1e-7)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "1", None, float("nan"), float("inf"), 101])
+def test_waveform_loss_scale_rejects_invalid_values(value):
+    from nam._training_defaults import waveform_loss_scale
+    with pytest.raises(ValueError, match="Waveform loss scale"):
+        waveform_loss_scale({"waveform_loss_scale": value})
+
+
+def test_waveform_loss_scale_leaves_mutes_and_auxiliary_level_term_unchanged():
+    from nam.models.losses import dual_file_esr, rms_level_loss
+    target = np.full((2, 8), .1, dtype=np.float32)
+    pred = target * 1.4
+    ref = torch.tensor(pred, requires_grad=True)
+    goal = torch.tensor(target)
+    scale = .007924466
+    settings = dict(waveform_loss="dual_file_esr_level", dual_pre_emphasis=0.,
+                    waveform_loss_scale=scale, rms_level_weight=.2,
+                    rms_level_min_rms_dbfs=-58.)
+    energies = (.01, .01)
+    loss = scale*dual_file_esr(ref, goal, energies, 0., 1.) + .2*rms_level_loss(ref, goal, 10**(-58/10))
+    loss.backward()
+    np.testing.assert_allclose(waveform_gradient(pred, target, settings, energies),
+                               ref.grad.numpy(), rtol=.0005, atol=1e-7)
+    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), settings, synthetic=True),
+                               2*pred/pred.size, rtol=1e-6)
 
 
 def _batch_spectral_gradient(pred, target):
@@ -351,6 +379,39 @@ def test_native_optimizer_matches_torch_with_decay_and_clipping(kind):
         np.testing.assert_allclose(weights, p.detach().numpy(), rtol=2e-6, atol=1e-8)
 
 
+@pytest.mark.parametrize("kind, decay, clip, scale", [
+    ("Adam", 3.17e-7, 1.0, 1.0),   # clipping active (NumPy 2: float64 gradient and moments)
+    ("Adam", 3.17e-7, 1.0, 1e-4),  # clipping inactive
+    ("Adam", 0.0, None, 1.0),      # no clipping, no decay
+    ("Adam", .03, .2, 1.0),
+    ("AdamW", .03, .2, 1.0),
+    ("AdamW", .03, 50.0, 1.0),
+])
+def test_native_adam_matches_numpy_bit_for_bit(monkeypatch, kind, decay, clip, scale):
+    from paranam import fast_cpu_training as native
+    monkeypatch.setattr(native, "_adam", None)
+    if native.native_adam() is None:
+        pytest.skip("Fast CPU library without adam_update")
+    rng = np.random.default_rng(7)
+    shapes = [(1001,), (37,), (4096,)]
+    initial = [rng.normal(0, .1, s).astype(np.float32) for s in shapes]
+    views = native.active_adam_views(initial, [[], [(5, 9)], [(0, 3), (100, 300)]])
+    runs = []
+    for use_native in (False, True):
+        monkeypatch.setattr(native, "_adam", None if use_native else False)
+        params = [p.copy() for p in initial]
+        moments = [(np.zeros_like(p), np.zeros_like(p)) for p in params]
+        grads = np.random.default_rng(11)
+        for step in range(1, 7):
+            gradients = [(grads.normal(0, 1, s) * scale * 10.0 ** grads.uniform(-6, 1, s)).astype(np.float32)
+                         for s in shapes]
+            native.optimize(params, gradients, moments, step, [.004, .001, .002],
+                            {"class": kind, "weight_decay": decay}, clip, active_views=views)
+        runs.append(params + [a for pair in moments for a in pair])
+    for reference, result in zip(*runs):
+        assert np.array_equal(reference.view(np.uint32), result.view(np.uint32))
+
+
 def test_native_atomic_retries_windows_sharing_violation(tmp_path, monkeypatch):
     from paranam import fast_cpu_training as native
     path = tmp_path / "progress.json"
@@ -484,6 +545,7 @@ def test_vulkan_engine_is_opt_in_per_job_with_developer_override(monkeypatch):
     from paranam.fast_cpu_training import effective_engine
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     assert effective_engine({}) == "cpu"
+    assert effective_engine({}, "vulkan") == "vulkan"
     assert effective_engine(dict(fast_cpu_vulkan=False)) == "cpu"
     assert effective_engine(dict(fast_cpu_vulkan=True)) == "vulkan"
     monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", "cpu")
@@ -499,7 +561,11 @@ def test_missing_vulkan_falls_back_to_the_cpu(monkeypatch, capsys):
     audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
     monkeypatch.setattr(vulkan_model, "available", lambda: False)
     assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
-    assert audio.gpu is None and "not installed" in capsys.readouterr().out
+    message = capsys.readouterr().out
+    assert audio.gpu is None
+    assert "training on the CPU" in message
+    expected = "not available on macOS" if native.sys.platform == "darwin" else "not installed"
+    assert expected in message
 
     def no_device(*args):
         raise RuntimeError("no Vulkan device")
@@ -520,3 +586,45 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
     assert native.Audio.spectral_states(audio, 2) == [(8192, True)] * 2
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="numpy")
     assert native.Audio.spectral_states(audio, 2) is None
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
+    import soundfile as sf
+    from pathlib import Path
+    from paranam.recipes import training_preset
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    (tmp_path / "training").mkdir()
+    rng = np.random.default_rng(128)
+    n = 6346+3*2048+57
+    x = rng.normal(0, .1, n).astype("float32")
+    sf.write(tmp_path / "x.wav", x, 48000, subtype="FLOAT")
+    sf.write(tmp_path / "y.wav", np.tanh(3*x)*.5, 48000, subtype="FLOAT")
+    # A near-silent target as the synthetic mute: its ESR would be enormous and swamp the mean, as PyTorch avoids.
+    sf.write(tmp_path / "mute.wav", np.full(n, 1e-7, "float32"), 48000, subtype="FLOAT")
+    config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01,
+                  hypernet=dict(hidden_sizes=[8], mode="low_rank", rank=2))
+    options = training_preset("HyperA2")
+    options["ny"] = 2048
+    model_config = dict(net=dict(name="HyperA2", config=config), optimizer={"class": "Adam"},
+                        loss=dict(mrstft_weight=.0005, training_recipe="a2"))
+    template = build_template(model_config, {}, 48000)
+    template["parametric_recipe_version"] = 1
+    template["native_recipe_version"] = 2
+    row = dict(x_path="x.wav", y_path="y.wav", params=dict(Drive=2.5))
+    mute = dict(x_path="x.wav", y_path="mute.wav", params=dict(Drive=7.5))
+    spec = dict(project=str(tmp_path), model=model_config,
+                learning=dict(waveform_loss="dual_file_esr", dual_pre_emphasis=options["dual_pre_emphasis"],
+                              trainer=dict(gradient_clip_val=1), synthetic_mute_train_indices=[1]),
+                data=dict(train=[row, mute], validation=[row], train_evaluation=[row, mute]),
+                preferences=dict(device="fast_cpu", batch_size=2, epochs=1, advanced_training=options))
+    job = tmp_path / "job"
+    save(job / "spec.json", spec)
+    save(job / "fast-cpu-template.json", template)
+    run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
+        assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]

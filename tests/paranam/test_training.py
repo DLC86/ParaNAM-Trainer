@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint
 
 from nam.capture.params import KnobSpec, SwitchSpec
 from nam.capture.project import atomic_write_json
@@ -193,8 +194,8 @@ def test_pause_resume_real_training_preserves_optimizer_and_exports_both_sizes(
     assert progress["status"] == "paused"
     assert progress["completed_epoch"] == 0
     assert progress["restart_epoch"] == 1
-    checkpoint = torch.load(
-        job / "resume-0.ckpt", map_location="cpu", weights_only=False
+    checkpoint = load_checkpoint(
+        job / "resume-0.ckpt", map_location="cpu", weights_only=True
     )
     assert checkpoint["optimizer_states"] and checkpoint["lr_schedulers"]
     assert checkpoint["optimizer_class"] == optimizer
@@ -240,7 +241,7 @@ def test_pause_resume_real_training_preserves_optimizer_and_exports_both_sizes(
     assert (
         "Epoch" in captured.out + captured.err and "100%" in captured.out + captured.err
     )
-    resumed = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    resumed = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert resumed["best_train_esr_full"] == progress["best_train_esr"]
     assert resumed["global_step"] >= checkpoint["global_step"]
     if epochs > 1:
@@ -284,14 +285,15 @@ def test_resume_legacy_adamw_checkpoint_starts_full_ranking(workspace, monkeypat
         training.run_job(job)
     assert training.job_progress(job)["status"] == "paused"
     checkpoint_path = job / "resume-0.ckpt"
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    checkpoint = load_checkpoint(checkpoint_path, map_location="cpu", weights_only=True)
     checkpoint.pop("optimizer_class")
     for state in checkpoint["callbacks"].values():
         if "best_esr" in state:
             state.pop("validation_reference", None)
             state.pop("best_validation", None)
             state.pop("last_validation", None)
-    torch.save(checkpoint, checkpoint_path)
+    from paranam.safe_checkpoint import save_checkpoint
+    save_checkpoint(checkpoint, checkpoint_path)
     spec["model"]["optimizer"].pop("class")
     spec["preferences"]["advanced_training"].pop("optimizer")
     spec["fingerprint"] = workspace.fingerprint(include_optimizer=False)
@@ -334,7 +336,8 @@ def test_completed_parametric_member_exports_pnam_without_losing_metadata(
     }
     original = member / f"model_parametric{extension}"
     atomic_write_json(original, model)
-    torch.save({"callbacks": {"quality": {"best_esr": 0.01}}}, job / "resume-0.ckpt")
+    from paranam.safe_checkpoint import save_checkpoint
+    save_checkpoint({"callbacks": {"quality": {"best_esr": 0.01}}}, job / "resume-0.ckpt")
     progress = training.job_progress(job)
     progress["completed_members"] = [0]
     atomic_write_json(job / "progress.json", progress)
@@ -387,8 +390,8 @@ def test_live_epoch_target_changes_lightning_fit_without_resetting_optimizer(
     assert progress["status"] == "completed"
     assert progress["epochs"] == target
     assert progress["completed_epoch"] == target
-    checkpoint = torch.load(
-        job / "resume-0.ckpt", map_location="cpu", weights_only=False
+    checkpoint = load_checkpoint(
+        job / "resume-0.ckpt", map_location="cpu", weights_only=True
     )
     assert checkpoint["global_step"] == target
     assert checkpoint["lr_schedulers"][0]["last_epoch"] == target
@@ -416,8 +419,8 @@ def test_mid_epoch_pause_restarts_only_the_incomplete_epoch(
     training.run_job(job)
     assert training.job_progress(job)["status"] == "paused"
     assert training.job_progress(job)["completed_epoch"] == 1
-    checkpoint = torch.load(
-        job / "resume-0.ckpt", map_location="cpu", weights_only=False
+    checkpoint = load_checkpoint(
+        job / "resume-0.ckpt", map_location="cpu", weights_only=True
     )
     assert checkpoint["global_step"] == 1
     if not legacy:
@@ -441,7 +444,7 @@ def test_mid_epoch_pause_restarts_only_the_incomplete_epoch(
     training.run_job(job)
     assert calls[before:] == [(1, 0)]
     assert training.job_progress(job)["status"] == "completed"
-    final = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    final = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert final["global_step"] == 2
     assert final["lr_schedulers"][0]["last_epoch"] == 2
 
@@ -565,11 +568,11 @@ def test_active_learning_excludes_validation_and_all_existing_settings(
             vectors.append(raw.tolist())
             return signal * (1 + self.factor * (raw[0] + raw[1] * 2 + raw[2] * 3))
 
-    def load(path, **kwargs):
+    def load(cls, path, config):
         return Member(1 + int("resume-1" in str(path)))
 
     monkeypatch.setattr(
-        "nam.train.parametric._ParametricLightningModule.load_from_checkpoint", load
+        "paranam.training.load_model", load
     )
     monkeypatch.setattr("nam.train.parametric._get_parametric_net", lambda model: model)
     entries = training._propose_captures(workspace, job, spec, {"elapsed": 0})

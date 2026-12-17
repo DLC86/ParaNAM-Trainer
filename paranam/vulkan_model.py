@@ -12,8 +12,6 @@ import sys
 
 import numpy as np
 
-from . import vulkan_driver
-
 RECEPTIVE_FIELD = 6346
 CHANNELS = (3, 8)  # Lite, Full (same order as the Fast CPU kernels)
 
@@ -25,12 +23,22 @@ def library_path():
     return Path(override) if override else Path(__file__).with_name(filename)
 
 
+def training_device_supported():
+    return sys.platform in ("win32", "darwin") or sys.platform.startswith("linux")
+
+
+def training_device_available():
+    from .fast_cpu_model import available as native_available
+
+    return training_device_supported() and available() and native_available()
+
+
 def available():
     return library_path().is_file()
 
 
 _lib = None
-_driver = None  # macOS: display name of the chosen driver (vulkan_driver.select)
+_driver = None  # Selected macOS ICD, also used when native driver information is absent.
 
 
 def _library():
@@ -60,6 +68,9 @@ def _library():
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
         lib.vk_mrstft_gpu_ms.argtypes = [handle]
         lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_device_driver"):
+            lib.vk_a2_device_driver.argtypes = [handle]
+            lib.vk_a2_device_driver.restype = ctypes.c_char_p
         if hasattr(lib, "vk_a2_create_on"):  # several devices (libraries built since the batch split)
             lib.vk_a2_create_on.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
             lib.vk_a2_create_on.restype = handle
@@ -69,14 +80,28 @@ def _library():
             lib.vk_mrstft_partial_sizes.restype = None
             lib.vk_mrstft_partials.argtypes = [handle, array, array, array]
             lib.vk_mrstft_finish.argtypes = [handle, array, array]
+        if sys.platform == "darwin":
+            from . import vulkan_driver
 
-        def starts():
-            engine = lib.vk_a2_create(CHANNELS[0], 64, 1, .01)
-            if engine:
-                lib.vk_a2_destroy(engine)
-            return bool(engine)
+            def starts():
+                # Driver selection must not fail just because optional 16-bit
+                # storage is unavailable. Test the default FP32 engine first.
+                keys = ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED")
+                previous = {key: os.environ.get(key) for key in keys}
+                try:
+                    os.environ.update(dict.fromkeys(keys, "0"))
+                    engine = lib.vk_a2_create(CHANNELS[0], 64, 1, .01)
+                    if engine:
+                        lib.vk_a2_destroy(engine)
+                    return bool(engine)
+                finally:
+                    for key, value in previous.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
 
-        _driver = vulkan_driver.select(starts)
+            _driver = vulkan_driver.select(starts)
         _lib = lib
     return _lib
 
@@ -95,8 +120,10 @@ class VulkanA2:
         if lib.vk_a2_input_length(self.handle) != frames + RECEPTIVE_FIELD:
             raise RuntimeError("Vulkan A2 receptive field differs from the Fast CPU kernels")
         self.device = lib.vk_a2_device_name(self.handle).decode(errors="replace")
-        if _driver:
-            self.device += f", {_driver}"
+        self.driver = (lib.vk_a2_device_driver(self.handle).decode(errors="replace")
+                       if hasattr(lib, "vk_a2_device_driver") else "")
+        if _driver and _driver.lower() not in self.driver.lower():
+            self.driver = f"{_driver}: {self.driver}" if self.driver else _driver
 
     def __del__(self):
         if getattr(self, "handle", None):
@@ -256,6 +283,7 @@ class VulkanPair:
             self.engines = [VulkanA2(c, frames, batch, s, device) if side in self.active_sides else None
                             for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
+        self.driver = next(e.driver for e in self.engines if e is not None)
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
 

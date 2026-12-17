@@ -128,8 +128,11 @@ def test_train_joint_mute_and_resume(tmp_path):
     loader = DataLoader(TensorDataset(audio, settings, target), batch_size=1)
     initial = next(module.net._template.parameters()).detach().clone()
 
+    from paranam.safe_checkpoint import checkpoint_io, load_checkpoint, save_checkpoint
+
     def fit(net, epochs, resume=None):
         trainer = Trainer(max_epochs=epochs, accelerator="cpu", logger=False,
+                          plugins=[checkpoint_io()],
                           enable_checkpointing=False, enable_progress_bar=False,
                           enable_model_summary=False, num_sanity_val_steps=0)
         trainer.fit(net, loader, loader, ckpt_path=resume)
@@ -155,9 +158,9 @@ def test_train_joint_mute_and_resume(tmp_path):
 
     from paranam.training import export_best_model
 
-    saved = torch.load(checkpoint, weights_only=False)
+    saved = load_checkpoint(checkpoint)
     saved.update(validation_esr_full=1.0, validation_esr_lite=1.1, output_scale=2.0)
-    torch.save(saved, checkpoint)
+    save_checkpoint(saved, checkpoint)
     spec = {"project": str(tmp_path), "model": model_config}
     path = export_best_model(
         None, spec, 0, tmp_path / "best.pnam",
@@ -229,7 +232,7 @@ def test_colab_recipe(name):
     assert options["lr_decay"] == options["hypernetwork_lr_decay"] == 0.95
     assert options["rate_preset"] == options["hypernetwork_rate_preset"] == "fixed_1000"
     assert options["ny"] == 48000 and preset_batch_size(name) == 12
-    assert options["weight_decay"] == 0.000000317000 and not options["rms_loss_normalization"]
+    assert options["weight_decay"] == 0.000040000000 and not options["rms_loss_normalization"]
 
 
 def test_faverooo_exact_scheduler_clock():

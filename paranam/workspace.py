@@ -9,7 +9,10 @@ import time
 import uuid
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+from nam._training_defaults import (
+    DEFAULT_WEIGHT_DECAY,
+    DEFAULT_WAVEFORM_LOSS_SCALE,
+)
 from nam.capture.params import KnobSpec, SwitchSpec, validate_knobs
 from nam.capture.plan_rules import PlanRule
 from nam.capture.planner import CAPTURES_DIRNAME, rule_capture_limits
@@ -63,7 +66,7 @@ DEFAULTS = {
 
 def recommended_epochs(kind: str, input_mode: str) -> int:
     """Suggested budget for a fresh run, not a mandatory training limit."""
-    return 100
+    return 100 if kind == "static" else 200
 
 
 def new_project_training_defaults(kind):
@@ -88,7 +91,8 @@ def read_json(path: Path, default=None, *, tolerate_corrupt=False, worker_lock_h
             has_backup = path.with_name(path.name + ".bak").is_file()
             has_checkpoint = (
                 path.name == "progress.json"
-                and (path.parent / "resume-0.ckpt").is_file()
+                and (any(path.parent.glob("resume-*.ckpt*"))
+                     or any(path.parent.glob("member-*/checkpoints/*.ckpt")))
             )
             if has_backup or has_checkpoint:
                 from .recovery import recover_json
@@ -353,12 +357,14 @@ class Workspace:
         )
         batch_size, advanced_parametric = new_project_training_defaults("parametric")
         static_batch_size, advanced_static = new_project_training_defaults("static")
+        from .cloud_vulkan import available as cloud_vulkan_available
         workspace.preferences.update(
+            cloud_training_engine="vulkan" if cloud_vulkan_available() else "pytorch",
             n_train=suggested_train,
             n_validation=suggested_val,
             lhs_method="sobol",
-            epochs=100,
-            parametric_epochs=100,
+            epochs=recommended_epochs("parametric", "trunc"),
+            parametric_epochs=recommended_epochs("parametric", "trunc"),
             static_epochs=recommended_epochs("static", "standard"),
             batch_size=batch_size,
             static_batch_size=static_batch_size,
@@ -1300,13 +1306,13 @@ class Workspace:
             waveform_loss="mse",
             dual_pre_emphasis=0.85,
             dual_raw_weight=1.0,
+            waveform_loss_scale=DEFAULT_WAVEFORM_LOSS_SCALE,
             dual_floor_db=30.0,
             rms_level_weight=DEFAULT_RMS_LEVEL_WEIGHT,
             rms_level_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
-            weight_decay=DEFAULT_WEIGHT_DECAY,
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
             check_nonfinite_gradients=(kind == "parametric"),
@@ -1315,6 +1321,12 @@ class Workspace:
             synthetic_mute_reference_rms=False,
         )
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
+        from .recipes import default_parametric_weight_decay, normalize_training_architecture
+
+        options.setdefault("weight_decay", (
+            default_parametric_weight_decay(options["waveform_loss"])
+            if kind == "parametric" else DEFAULT_WEIGHT_DECAY
+        ))
         if options["fast_cpu_mrstft"] not in FAST_CPU_MRSTFT_CHOICES:
             options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
         if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
@@ -1323,6 +1335,8 @@ class Workspace:
             options["fast_cpu_profile"] = False
         if type(options["fast_cpu_vulkan"]) is not bool:
             options["fast_cpu_vulkan"] = False
+        if type(options["fast_cpu_vulkan_16bit"]) is not bool:
+            options["fast_cpu_vulkan_16bit"] = False
         # Retire the old beta mute objectives without breaking older projects.
         options.pop("mute_training_mode", None)
         for legacy_key in ("mute_anchor_interval", "mute_anchor_batch_size", "mute_anchor_ny"):
@@ -1337,7 +1351,6 @@ class Workspace:
         options.setdefault("hypernetwork_learning_rate", options["learning_rate"] * 0.1)
         options.setdefault("hypernetwork_rate_preset", "follow")
         options.setdefault("hypernetwork_lr_decay", options["lr_decay"])
-        from .recipes import normalize_training_architecture
         options = normalize_training_architecture(options)
         hyper_a2 = options["hypernetwork_recipe"] == "HyperA2"
         options.setdefault("hypernetwork_mode", "full" if hyper_a2 else "low_rank")
@@ -1452,11 +1465,11 @@ class Workspace:
             options = self.training_options()
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
-            from .fast_cpu_options import FAST_CPU_DEFAULTS
+            from .fast_cpu_options import FAST_CPU_DEFAULTS, uses_native_training
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.
             for key, default in FAST_CPU_DEFAULTS.items():
-                if self.preferences.get("device") != "fast_cpu" or options[key] == default:
+                if not uses_native_training(self.preferences) or options[key] == default:
                     options.pop(key, None)
             for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
                 if options.get(key, 1) == 1:
@@ -1481,6 +1494,9 @@ class Workspace:
             if not dual:
                 for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db"):
                     options.pop(key, None)
+            # Omit the identity multiplier so existing job fingerprints stay valid.
+            if not dual or options.get("waveform_loss_scale") == DEFAULT_WAVEFORM_LOSS_SCALE:
+                options.pop("waveform_loss_scale", None)
             if segment_esr:
                 _, threshold = waveform_loss_settings(options)
                 options["segment_esr_min_rms_dbfs"] = threshold

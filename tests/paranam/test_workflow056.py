@@ -423,11 +423,18 @@ def test_callback_ir_is_stereo_and_does_not_filter_reamp_or_raw_input_meter(
     assert not errors
     gain = 10 ** (-6 / 20)
     assert outputs[0][-1, 0] == pytest.approx(0.2 * gain)
-    assert outputs[0][-1, 2] == pytest.approx(0.2 * gain * 0.5)
-    assert outputs[0][-1, 3] == pytest.approx(0.2 * gain * 0.25)
+    # DC is removed from the model only; the raw send and meter stay intact.
+    from scipy.signal import lfilter
+    pole = np.exp(-2 * np.pi * 5 / 48000)
+    hp = lfilter([(1 + pole) / 2, -(1 + pole) / 2], [1, -pole], outputs[0][:, 0])
+    ramp = 1 - np.exp(-np.arange(1, 4801) / (48000 * 0.005))
+    from paranam.ir import HOP
+    expected = np.pad(hp, (HOP, 0))[:len(hp)] * ramp
+    np.testing.assert_allclose(outputs[0][:, 2], expected * 0.5, atol=2e-6)
+    np.testing.assert_allclose(outputs[0][:, 3], expected * 0.25, atol=2e-6)
     assert meters[-1]["input_peak"] == pytest.approx(0.2)
     assert meters[-1]["output_peaks"] == pytest.approx(
-        [0.2 * gain * 0.5, 0.2 * gain * 0.25]
+        np.max(np.abs(outputs[0][:, 2:4]), axis=0)
     )
     assert not outputs[0][:, [1, 4, 5]].any()
 
@@ -437,13 +444,13 @@ def test_new_project_defaults_and_existing_saved_settings_are_preserved(
 ):
     fresh = Workspace.create(tmp_path / "Fresh", "Fresh")
     options = fresh.training_options()
-    assert fresh.preferences["epochs"] == 100
+    assert fresh.preferences["epochs"] == 200
     assert fresh.preferences["input_mode"] == "trunc"
     assert fresh.project.train_input == "input_trunc.wav"
     assert fresh.training_batch_size() == 16
     assert options["hypernetwork_recipe"] == "HyperA2"
-    assert options["rate_preset"] == options["hypernetwork_rate_preset"] == "manual"
-    assert options["lr_decay"] == 0.994 and options["lr_decay_factor"] == 4
+    assert options["rate_preset"] == options["hypernetwork_rate_preset"] == "a2_dataset_sqrt"
+    assert options["lr_decay"] == 0.994 and options.get("lr_decay_factor", 1) == 1
     assert options.get("hypernetwork_lr_decay_factor", 1) == 1
     assert options["hypernetwork_rank"] == 4
     assert options["optimizer"] == "Adam"
@@ -456,13 +463,13 @@ def test_new_project_defaults_and_existing_saved_settings_are_preserved(
     assert options["dual_pre_emphasis"] == 0.0
     assert options["dual_raw_weight"] == 1.0
     assert options["dual_floor_db"] == 80.0
-    assert options["weight_decay"] == 0.000000317000
+    assert options["weight_decay"] == 0.000040000000
     window._attach(fresh)
-    assert window.epochs.value() == 100
+    assert window.epochs.value() == 200
     assert window.advanced_fields["hypernetwork_recipe"].currentData() == "HyperA2"
-    assert window.advanced_fields["rate_preset"].currentData() == "manual"
-    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "manual"
-    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["rate_preset"].currentData() == "a2_dataset_sqrt"
+    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "a2_dataset_sqrt"
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 1
     assert window.advanced_fields["hypernetwork_lr_decay_factor"].currentData() == 1
     assert window.advanced_fields["hypernetwork_rank"].value() == 4
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
@@ -471,7 +478,7 @@ def test_new_project_defaults_and_existing_saved_settings_are_preserved(
     assert window.advanced_fields["dual_pre_emphasis"].value() == 0.0
     assert window.advanced_fields["dual_raw_weight"].value() == 1.0
     assert window.advanced_fields["dual_floor_db"].value() == 80.0
-    assert window.advanced_fields["weight_decay"].value() == 0.000000317000
+    assert window.advanced_fields["weight_decay"].value() == 0.000040000000
     fresh.preferences.update(
         epochs=250,
         batch_size=16,

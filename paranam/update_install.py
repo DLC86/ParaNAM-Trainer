@@ -11,8 +11,12 @@ import sys
 import tempfile
 import uuid
 
+from . import release_auth
+
 
 def installation_manifest(asset, info, workers=()):
+    release_auth.verify_asset(info.get("signed_manifest"), info["version"],
+                              asset.name, info["asset"]["size"], info["asset"]["digest"])
     if not getattr(sys, "frozen", False):
         return None
     import psutil
@@ -54,6 +58,7 @@ def installation_manifest(asset, info, workers=()):
         digest=info["asset"]["digest"],
         size=info["asset"]["size"],
         version=info["version"],
+        signed_manifest=info["signed_manifest"],
         workers=list(workers),
         launcher_pid=launcher_pid,
     )
@@ -112,6 +117,8 @@ Start-Process -FilePath {ps_literal(data['executable'])}
 def launch_pending_update(manifest):
     manifest = Path(manifest)
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    release_auth.verify_asset(data.get("signed_manifest"), data.get("version"),
+                              Path(data["asset"]).name, data["size"], data["digest"])
     if data["system"] == "Windows":
         script = manifest.with_name("install-update.ps1")
         script.write_text(
@@ -155,6 +162,23 @@ def replace_bundle(staged, target):
         raise
 
 
+def verify_macos_publisher(source, target):
+    """If the installed app is Developer ID signed, require the same publisher."""
+    import re
+    if not target.is_dir():
+        return  # The independently signed manifest remains mandatory.
+    result = subprocess.run(["codesign", "-dv", "--verbose=4", str(target)],
+                            capture_output=True, text=True, check=False)
+    team = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", result.stderr, re.MULTILINE)
+    if team:
+        requirement = ('anchor apple generic and identifier "com.dlc86.paranamtrainer" '
+                       'and certificate leaf[subject.OU] = "' + team.group(1) + '" '
+                       'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", "-R=" + requirement,
+                        str(source)], check=True)
+        subprocess.run(["spctl", "--assess", "--type", "execute", str(source)], check=True)
+
+
 def apply_update(manifest):
     """macOS/Linux helper entry point; never initializes Qt, audio or training."""
     import psutil
@@ -166,6 +190,8 @@ def apply_update(manifest):
     result = dict(ok=False)
     restart_command = [data["executable"]]
     try:
+        release_auth.verify_asset(data.get("signed_manifest"), data.get("version"),
+                                  asset.name, data["size"], data["digest"])
         if asset.parent != manifest.parent or not asset.is_file():
             raise ValueError("Installer path mismatch")
         if asset.stat().st_size != data["size"]:
@@ -207,6 +233,7 @@ def apply_update(manifest):
                 source = mount / "ParaNAM Trainer.app"
                 if not source.is_dir() or target.suffix != ".app":
                     raise ValueError("Application bundle missing from installer")
+                verify_macos_publisher(source, target)
                 staged = target.with_name(
                     target.name + ".update-" + uuid.uuid4().hex[:8]
                 )

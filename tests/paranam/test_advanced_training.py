@@ -1,3 +1,4 @@
+import json
 import pytest
 
 from paranam import training
@@ -378,7 +379,9 @@ def test_segment_esr_editor_freezes_objective_and_threshold_on_enqueue(window, w
     rms_options = (rms, exponent, mute_reference)
     mse_job = training.make_job(workspace)
     (mse_job / "resume-0.ckpt").touch()
-    assert "waveform_loss" not in read_json(mse_job / "spec.json")["learning"]
+    mse_spec = read_json(mse_job / "spec.json")
+    assert "waveform_loss" not in mse_spec["learning"]
+    assert mse_spec["model"]["optimizer"]["weight_decay"] == 0.000000317000
     assert training.job_can_resume(workspace, mse_job)
     assert rms.isChecked() and rms.isEnabled() and not threshold.isEnabled()
     assert all(form.isRowVisible(field) for field in rms_options)
@@ -395,6 +398,7 @@ def test_segment_esr_editor_freezes_objective_and_threshold_on_enqueue(window, w
     (esr_job / "resume-0.ckpt").touch()
     spec = read_json(esr_job / "spec.json")
     assert spec["learning"]["waveform_loss"] == "segment_esr"
+    assert spec["model"]["optimizer"]["weight_decay"] == 0.000000317000
     assert spec["learning"]["segment_esr_min_rms_dbfs"] == -60.5
     assert spec["learning"]["rms_loss_normalization"] is False
     assert spec["learning"]["synthetic_mute_reference_rms"] is True
@@ -421,7 +425,9 @@ def test_rms_level_loss_settings_persist_and_freeze_on_enqueue(window, workspace
     assert not form.isRowVisible(weight)
     dual_job = training.make_job(workspace)
     (dual_job / "resume-0.ckpt").touch()
-    assert "rms_level_weight" not in read_json(dual_job / "spec.json")["learning"]
+    dual_spec = read_json(dual_job / "spec.json")
+    assert "rms_level_weight" not in dual_spec["learning"]
+    assert dual_spec["model"]["optimizer"]["weight_decay"] == 0.000040000000
 
     mode.setCurrentIndex(mode.findData("dual_file_esr_level"))
     assert form.isRowVisible(weight) and form.isRowVisible(threshold)
@@ -433,7 +439,9 @@ def test_rms_level_loss_settings_persist_and_freeze_on_enqueue(window, workspace
     assert not training.job_can_resume(reopened, dual_job)
     level_job = training.make_job(reopened)
     (level_job / "resume-0.ckpt").touch()
-    learning = read_json(level_job / "spec.json")["learning"]
+    level_spec = read_json(level_job / "spec.json")
+    assert level_spec["model"]["optimizer"]["weight_decay"] == 0.000040000000
+    learning = level_spec["learning"]
     assert learning["waveform_loss"] == "dual_file_esr_level"
     assert learning["rms_level_weight"] == 0.02
     assert learning["rms_level_min_rms_dbfs"] == -60
@@ -445,6 +453,50 @@ def test_rms_level_loss_settings_persist_and_freeze_on_enqueue(window, workspace
     mode.setCurrentIndex(mode.findData("dual_file_esr"))
     assert not form.isRowVisible(weight)
     assert training.job_can_resume(Workspace(workspace.directory), dual_job)
+
+    fields["weight_decay"].setValue(0.00002)
+    assert Workspace(workspace.directory).training_options()["weight_decay"] == 0.00002
+    mode.setCurrentIndex(mode.findData("mse"))
+    assert fields["weight_decay"].value() == 0.000000317000
+    assert Workspace(workspace.directory).training_options()["weight_decay"] == 0.000000317000
+
+
+def test_waveform_loss_scale_persists_and_preserves_legacy_resume(window, workspace):
+    ready(workspace)
+    window._attach(workspace)
+    fields = window.advanced_fields
+    mode, scale = fields["waveform_loss"], fields["waveform_loss_scale"]
+    form = window.advanced_panel.layout()
+    mode.setCurrentIndex(mode.findData("dual_file_esr"))
+    assert form.isRowVisible(scale) and scale.isEnabled()
+    assert scale.value() == 1.0
+    old_fingerprint = workspace.fingerprint()
+    old_job = training.make_job(workspace)
+    (old_job / "resume-0.ckpt").touch()
+    spec = read_json(old_job / "spec.json")
+    spec["learning"].pop("waveform_loss_scale", None)
+    spec["preferences"]["advanced_training"].pop("waveform_loss_scale", None)
+    (old_job / "spec.json").write_text(json.dumps(spec))
+    assert training.job_can_resume(workspace, old_job)
+
+    scale.setValue(0.007924466)
+    reopened = Workspace(workspace.directory)
+    assert reopened.training_options()["waveform_loss_scale"] == pytest.approx(0.007924466)
+    assert reopened.fingerprint() != old_fingerprint
+    assert not training.job_can_resume(reopened, old_job)
+    new_job = training.make_job(reopened)
+    (new_job / "resume-0.ckpt").touch()
+    learning = read_json(new_job / "spec.json")["learning"]
+    assert learning["waveform_loss_scale"] == pytest.approx(0.007924466)
+    assert training.job_can_resume(reopened, new_job)
+    scale.setValue(1.0)
+    assert Workspace(workspace.directory).fingerprint() == old_fingerprint
+    assert training.job_can_resume(Workspace(workspace.directory), old_job)
+
+    mode.setCurrentIndex(mode.findData("mse"))
+    assert not form.isRowVisible(scale) and not scale.isEnabled()
+    mode.setCurrentIndex(mode.findData("dual_file_esr_level"))
+    assert form.isRowVisible(scale) and scale.isEnabled()
 
 
 def test_synthetic_mute_reference_is_only_visible_option(window, workspace):

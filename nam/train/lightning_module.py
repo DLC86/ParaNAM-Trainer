@@ -226,12 +226,10 @@ class LightningModule(_pl.LightningModule, _InitializableFromConfig):
     @classmethod
     def init_from_config(cls, config):
         checkpoint_path = config.get("checkpoint_path")
-        config = cls.parse_config(config)
-        return (
-            cls(**config)
-            if checkpoint_path is None
-            else cls.load_from_checkpoint(checkpoint_path, **config)
-        )
+        if checkpoint_path is not None:
+            from paranam.safe_checkpoint import load_model
+            return load_model(cls, checkpoint_path, config)
+        return cls(**cls.parse_config(config))
 
     @classmethod
     def parse_config(cls, config):

@@ -336,6 +336,7 @@ def test_portable_update_replaces_only_app_and_keeps_previous(tmp_path, monkeypa
         "Popen",
         lambda command, **kwargs: commands.append(command),
     )
+    monkeypatch.setattr(update_install.release_auth, "verify_asset", lambda *a: None)
     assert update_install.apply_update(manifest) == 0
     assert (target / "ParaNAM Trainer").read_bytes() == b"new application"
     previous = next(target.parent.glob("ParaNAM Trainer.previous-*"))
@@ -409,11 +410,34 @@ def test_check_worker_uses_paginated_history_but_only_latest_verified_installer(
     previous = published_release("99.0.0")
     previous["body"] = "First notes"
     seen = []
+    import base64
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    # Exercise the actual publisher authentication path regardless of the
+    # production key configured in this checkout. Only a test key signs fixtures.
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    monkeypatch.setattr(updates.release_auth, "PUBLIC_KEY", base64.b64encode(public).decode())
+    latest = updates.release_info(newest)
+    asset = latest["asset"]
+    manifest_url = (
+        f"https://github.com/{updates.REPOSITORY}/releases/download/"
+        f"{newest['tag_name']}/{updates.release_auth.MANIFEST_NAME}"
+    )
+    payload = json.dumps({
+        "schema": 1, "repository": updates.REPOSITORY, "version": latest["version"],
+        "assets": {asset["name"]: {"size": asset["size"], "digest": asset["digest"]}},
+    }).encode()
+    envelope = json.dumps({"payload": base64.b64encode(payload).decode(),
+                           "signature": base64.b64encode(key.sign(payload)).decode()})
 
     def fake_open(url):
         seen.append(url)
         if url == updates.API_URL:
             payload = newest
+        elif url == manifest_url:
+            return io.BytesIO(envelope.encode("utf-8"))
         elif url.endswith("page=1"):
             payload = [newest, earlier]
         elif url.endswith("page=2"):
@@ -433,7 +457,12 @@ def test_check_worker_uses_paginated_history_but_only_latest_verified_installer(
     assert info["tag"] == newest["tag_name"]
     assert info["asset"]["name"] == newest["assets"][0]["name"]
     assert all(key in info["notes"] for key in ("Newest notes", "Earlier notes", "First notes"))
-    assert len(seen) == 3
+    assert info["signed_manifest"] == envelope
+    assert seen == [
+        updates.API_URL, manifest_url,
+        f"{updates.API_RELEASES_URL}?per_page=2&page=1",
+        f"{updates.API_RELEASES_URL}?per_page=2&page=2",
+    ]
 
 
 def test_missing_history_shows_latest_notes_and_clearly_marks_missing_versions(
@@ -442,6 +471,13 @@ def test_missing_history_shows_latest_notes_and_clearly_marks_missing_versions(
     newest = published_release("99.3.0")
     newest["body"] = "Most recent release fixes"
     attempts = []
+    # A configured key must not turn a missing manifest into a failed update
+    # notification. Automatic installation must remain unavailable.
+    monkeypatch.setattr(updates.release_auth, "PUBLIC_KEY", "configured-test-key")
+    manifest_url = (
+        f"https://github.com/{updates.REPOSITORY}/releases/download/"
+        f"{newest['tag_name']}/{updates.release_auth.MANIFEST_NAME}"
+    )
 
     def fake_open(url):
         attempts.append(url)
@@ -459,7 +495,11 @@ def test_missing_history_shows_latest_notes_and_clearly_marks_missing_versions(
     assert reported[0]["asset"]["name"] == newest["assets"][0]["name"]
     assert "Most recent release fixes" in reported[0]["notes"]
     assert "full release history could not be loaded" in reported[0]["notes"]
-    assert attempts == [updates.API_URL, f"{updates.API_RELEASES_URL}?per_page=100&page=1"]
+    assert not reported[0].get("signed_manifest")
+    assert attempts == [
+        updates.API_URL, manifest_url,
+        f"{updates.API_RELEASES_URL}?per_page=100&page=1",
+    ]
 
 
 def test_update_notes_render_each_version_in_single_scrollable_browser(window, qapp):
@@ -476,3 +516,42 @@ def test_update_notes_render_each_version_in_single_scrollable_browser(window, q
     assert "Latest" in text and "Older" in text
     assert window._update_notes.verticalScrollBar() is not None
     window._update_dialog.reject()
+
+
+def test_independent_release_signature_binds_asset_and_version(monkeypatch):
+    import base64
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from paranam import release_auth
+
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    monkeypatch.setattr(release_auth, "PUBLIC_KEY", base64.b64encode(public).decode())
+    entry = {"size": 123, "digest": "sha256:" + "a" * 64}
+    name = "installer.dmg"
+    payload = json.dumps({"schema": 1, "repository": release_auth.REPOSITORY,
+                          "version": "1.0.0", "assets": {name: entry}}).encode()
+    envelope = json.dumps({"payload": base64.b64encode(payload).decode(),
+                           "signature": base64.b64encode(key.sign(payload)).decode()})
+    release_auth.verify_asset(envelope, "1.0.0", name, entry["size"], entry["digest"])
+    with pytest.raises(ValueError):
+        release_auth.verify_asset(envelope, "1.0.1", name, entry["size"], entry["digest"])
+    with pytest.raises(ValueError):
+        release_auth.verify_asset(envelope, "1.0.0", name, entry["size"], "sha256:" + "b" * 64)
+    with pytest.raises(ValueError):
+        release_auth.verify_asset(None, "1.0.0", name, entry["size"], entry["digest"])
+
+
+def test_unsigned_update_helper_never_runs_installer(tmp_path, monkeypatch):
+    from paranam import update_install
+    monkeypatch.setattr(update_install.release_auth, "PUBLIC_KEY", "")
+    manifest = tmp_path / "install.json"
+    asset = tmp_path / "installer.dmg"
+    asset.write_bytes(b"unsigned")
+    manifest.write_text(json.dumps({"asset": str(asset), "target": str(tmp_path / "app"),
+                                    "executable": "app", "system": "Darwin",
+                                    "size": asset.stat().st_size,
+                                    "digest": "sha256:" + hashlib.sha256(asset.read_bytes()).hexdigest()}))
+    monkeypatch.setattr(update_install.subprocess, "run", lambda *a, **k: pytest.fail("installer ran"))
+    monkeypatch.setattr(update_install.subprocess, "Popen", lambda *a, **k: pytest.fail("installer ran"))
+    assert update_install.apply_update(manifest) != 0

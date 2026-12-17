@@ -1,3 +1,4 @@
+from paranam.safe_checkpoint import load_checkpoint
 """Both non-default checkpoint criteria select Full/Lite independently."""
 
 from pathlib import Path
@@ -53,7 +54,7 @@ def test_selector_saves_only_useful_snapshots_and_resumes(tmp_path, method):
         sanity_checking = False
         current_epoch = 0
 
-        def save_checkpoint(self, path, weights_only=False):
+        def save_checkpoint(self, path, weights_only=True):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_bytes(b"fake checkpoint")
 
@@ -108,7 +109,7 @@ def test_real_training_exports_selected_full_and_lite_checkpoints(
     training.run_job(job)
     status = training.job_progress(job)
     assert status["status"] == "completed", status
-    checkpoint = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    checkpoint = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     chosen = saved_selection(checkpoint, method, 0.75)
     assert chosen and chosen["full"] and chosen["lite"]
     for size in ("full", "lite"):

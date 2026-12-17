@@ -86,6 +86,10 @@ def main():
 
         build_playback()
         build_cpu_trainer()
+        from build_vulkan_a2 import build as build_vulkan_engine
+
+        # Optional Vulkan engine; SDK-enabled builds can require it on all platforms.
+        build_vulkan_engine(required=os.environ.get("PARANAM_REQUIRE_VULKAN") == "1")
         if sys.platform in ("win32", "linux"):
             import torch
 
@@ -143,6 +147,8 @@ def main():
     else:
         executable = bundle / "ParaNAM Trainer"
     if sys.platform == "darwin":
+        if os.environ.get("PARANAM_CODESIGN_IDENTITY"):
+            run("codesign", "--verify", "--deep", "--strict", "--verbose=2", executable.parents[2])
         with (executable.parents[1] / "Info.plist").open("rb") as stream:
             metadata = plistlib.load(stream)
         if any(
@@ -154,6 +160,11 @@ def main():
             )
     if sys.platform == "darwin" and arch == "x86_64":
         run(sys.executable, "packaging/verify_monterey.py", executable.parents[2])
+    if os.environ.get("PARANAM_REQUIRE_VULKAN") == "1":
+        name = {"win32": "paranam_vulkan_a2.dll", "darwin": "libparanam_vulkan_a2.dylib"}.get(
+            sys.platform, "libparanam_vulkan_a2.so")
+        if not any(bundle.rglob(name)):
+            raise RuntimeError(f"The Vulkan engine ({name}) is missing from the frozen bundle")
     # Test the frozen bundle, not the developer's Python environment.
     smoke = ROOT / "build" / "bundle-smoke.json"
     from validate_bundle import (
@@ -234,6 +245,15 @@ def main():
                     flush=True,
                 )
                 time.sleep(delay)
+        if os.environ.get("PARANAM_CODESIGN_IDENTITY"):
+            run("codesign", "--sign", os.environ["PARANAM_CODESIGN_IDENTITY"], "--timestamp", dmg)
+            profile = os.environ.get("PARANAM_NOTARY_PROFILE")
+            if not profile:
+                raise RuntimeError("Signed release requires configured notarization")
+            run("xcrun", "notarytool", "submit", dmg, "--keychain-profile", profile,
+                "--keychain", os.environ["PARANAM_NOTARY_KEYCHAIN"], "--wait")
+            run("xcrun", "stapler", "staple", dmg)
+            run("xcrun", "stapler", "validate", dmg)
         # Exercise the app inside the actual read-only image sent to users.
         with TemporaryDirectory(prefix="verify-dmg-", dir=ROOT / "build") as temporary:
             temp = Path(temporary)

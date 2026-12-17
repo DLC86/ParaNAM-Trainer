@@ -2124,7 +2124,9 @@ class CaptureSession:
         # between recordings is compensated individually, not a QA failure.
         delay_disagreement = None
 
-        if peak < 1e-4:
+        from .output_gain import is_volume_calibration_minimum
+
+        if peak < 1e-4 and not is_volume_calibration_minimum(self.project, entry):
             messages.append(
                 f"Capture is near-silent (peak {peak_dbfs:.1f} dBFS). Is the return "
                 "input connected and the device under test on?"

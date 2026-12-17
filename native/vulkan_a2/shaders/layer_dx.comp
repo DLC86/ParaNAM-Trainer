@@ -1,26 +1,59 @@
 #version 450
 #include "common.glsl"
 // Gradient at the layer input: transposed dilated conv of dPre, plus the residual path.
+#ifdef PACKED
+// PACKED (needs H16): the conv in packed fp16, two input-gradient channels per instruction. Layer gradients are
+// about 1e-6, below fp16's range, so each window's dPre is first multiplied by a power of two chosen by the host
+// from that window's output error (m[scB + window]); each output channel's K taps accumulate in fp16, then join
+// the float32 sum, divided back.
+layout(push_constant) uniform P { uint dpB, dpS, n, dOB, dOS, dxB, dxS, Lin, D, wB, wS, last, scB; } p;
+const int PAIRS = (C + 1) / 2;
+shared f16vec2 wp[C * PAIRS * K];  // [dPre channel][output pair][tap]
+#else
 layout(push_constant) uniform P { uint dpB, dpS, n, dOB, dOS, dxB, dxS, Lin, D, wB, wS, last; } p;
 shared float w[C * C * K];
+#endif
 void main() {
     uint b = gl_WorkGroupID.y;
+#ifdef PACKED
+    for (uint i = gl_LocalInvocationID.x; i < C * PAIRS * K; i += 64) {
+        uint c = i / (PAIRS * K), j = 2 * (i % (PAIRS * K) / K), at = p.wB + b * p.wS + (c * C) * K + i % K;
+        float second = j + 1 < C ? m[at + (j + 1) * K] : 0.0;
+        wp[i] = f16vec2(float16_t(m[at + j * K]), float16_t(second));
+    }
+#else
     for (uint i = gl_LocalInvocationID.x; i < C * C * K; i += 64) w[i] = m[p.wB + b * p.wS + i];
+#endif
     barrier();
     uint u = gl_GlobalInvocationID.x;
     if (u >= p.Lin) return;
     uint rf = p.Lin - p.n;
     float acc[C];
     for (int j = 0; j < C; j++)
-        acc[j] = (p.last == 0 && u >= rf) ? m[p.dOB + b * p.dOS + j * p.n + u - rf] : 0.0;
+        acc[j] = (p.last == 0 && u >= rf) ? ldG(p.dOB + b * p.dOS, j * p.n + u - rf) : 0.0;
     uint db = p.dpB + b * p.dpS;
+#ifdef PACKED
+    float scale = m[p.scB + b], back = 1.0 / scale;
+    for (int c = 0; c < C; c++) {
+        f16vec2 sum[PAIRS];
+        for (int q = 0; q < PAIRS; q++) sum[q] = f16vec2(0.0);
+        for (int k = 0; k < K; k++) {
+            int t = int(u) - int(p.D) * k;
+            if (t < 0 || t >= int(p.n)) continue;
+            f16vec2 v = f16vec2(float16_t(ldG(db, c * p.n + uint(t)) * scale));
+            for (int q = 0; q < PAIRS; q++) sum[q] += wp[(c * PAIRS + q) * K + k] * v;
+        }
+        for (int j = 0; j < C; j++) acc[j] += float(sum[j / 2][j % 2]) * back;
+    }
+#else
     for (int k = 0; k < K; k++) {
         int t = int(u) - int(p.D) * k;
         if (t < 0 || t >= int(p.n)) continue;
         for (int c = 0; c < C; c++) {
-            float v = m[db + c * p.n + uint(t)];
+            float v = ldG(db, c * p.n + uint(t));
             for (int j = 0; j < C; j++) acc[j] += w[(c * C + j) * K + k] * v;
         }
     }
-    for (int j = 0; j < C; j++) m[p.dxB + b * p.dxS + j * p.Lin + u] = acc[j];
+#endif
+    for (int j = 0; j < C; j++) stG(p.dxB + b * p.dxS, j * p.Lin + u, acc[j]);
 }

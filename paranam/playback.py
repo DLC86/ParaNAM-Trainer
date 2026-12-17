@@ -70,6 +70,7 @@ class NativeModel:
             function = getattr(dll, name)
             function.restype, function.argtypes = result, args
         self.block_size = block_size
+        self.sample_rate = sample_rate
         self.handle = dll.pn_load(
             str(Path(path).resolve()).encode("utf-8"),
             sample_rate,
@@ -113,6 +114,14 @@ class NativeModel:
                 / 20
             ),
         )
+
+    def reset(self):
+        """Reset the native DSP at its current rate and fixed control positions."""
+        function = self.library.pn_reset
+        function.restype = ctypes.c_int
+        function.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_int]
+        if not function(self.handle, self.sample_rate, self.block_size):
+            raise RuntimeError(self.library.pn_error().decode("utf-8", errors="replace"))
 
     def process(self, samples):
         samples = np.ascontiguousarray(samples, dtype=np.float32)
@@ -252,9 +261,14 @@ class PlayWorker(QThread):
             current_model_output = gains[
                 self.settings.get("output_mode", "calibrated")
             ][1]
+            from scipy.signal import lfilter
             from .ir import MonitorIR
 
             monitor_ir = MonitorIR(rate, self.settings.get("ir_processor"))
+            dc_pole = math.exp(-2 * math.pi * 5 / rate)
+            dc_gain = (1 + dc_pole) / 2
+            dc_numerator, dc_denominator = (dc_gain, -dc_gain), (1, -dc_pole)
+            dc_state = np.zeros(1)
             input_peak = 0.0
             output_peaks = np.zeros(2)
             meter_clipping = meter_adc = meter_dropout = False
@@ -262,7 +276,7 @@ class PlayWorker(QThread):
 
             def callback(incoming, outgoing, frames, _time, status):
                 nonlocal last_parameters, blend, count, current_input, current_output, current_model_output
-                nonlocal input_peak, output_peaks, meter_clipping, meter_adc, meter_dropout
+                nonlocal input_peak, output_peaks, meter_clipping, meter_adc, meter_dropout, dc_state
                 outgoing.fill(0)
                 if frames <= 0:
                     return
@@ -297,6 +311,8 @@ class PlayWorker(QThread):
                     )
                     current_model_output = float(model_ramp[-1])
                     rendered = model.process(instrument * input_gain) * model_ramp
+                    # Keep the hardware reference and reamp send unfiltered.
+                    rendered, dc_state = lfilter(dc_numerator, dc_denominator, rendered, zi=dc_state)
                     returned = incoming[:, audio.input_channel - 1]
                     target = 1.0 if settings["source"] == "model" else 0.0
                     ramp = blend + np.clip(

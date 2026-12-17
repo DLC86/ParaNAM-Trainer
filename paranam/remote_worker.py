@@ -10,20 +10,25 @@ from .remote_training import PROGRESS_LINE, RESULT, _read, _write, public_progre
 
 
 def main(job):
-    import torch
-
-    from .training import run_job
+    from .fast_cpu_options import uses_cloud_vulkan
     from .workspace import Workspace
 
     job = Path(job).resolve()
-    if not torch.cuda.is_available():
-        raise RuntimeError("No CUDA GPU is available. Select a GPU runtime and try again.")
     project = job / "project"
     (project / "training").mkdir(exist_ok=True)
     spec_path = job / "spec.json"
     spec = _read(spec_path)
     spec.update(project=str(project), original_project=str(project), models_directory=str(job / "models"))
-    spec["learning"]["trainer"]["accelerator"] = "gpu"
+    if uses_cloud_vulkan(spec["preferences"]):
+        from .cloud_vulkan import probe_compute
+        from .fast_cpu_training import run as run_job
+        probe_compute()
+    else:
+        import torch
+        from .training import run_job
+        if not torch.cuda.is_available():
+            raise RuntimeError("No CUDA GPU is available. Select a GPU runtime and try again.")
+        spec["learning"]["trainer"]["accelerator"] = "gpu"
     spec["fingerprint"] = Workspace(project).fingerprint()
     _write(spec_path, spec)
     from .device_transfer import rebase_incoming_state

@@ -97,6 +97,8 @@ def test_colab_automatic_full_workflow_through_official_client_interfaces(tmp_pa
             assert url == proxy.url and token == proxy.token
         def execute_code(self, code, timeout):
             compile(code, "<remote>", "exec")
+            if "process.wait()" in code:
+                assert timeout is None
             calls.append("execute")
             return []
         def stop(self, shutdown_kernel=False):
@@ -250,3 +252,103 @@ def test_colab_pause_downloads_before_releasing_runtime(tmp_path, monkeypatch):
     assert remote._read(tmp_path / "colab.json")["released"]
     with zipfile.ZipFile(tmp_path / "remote" / colab.CHECKPOINT) as archive:
         assert archive.read("resume-0.ckpt") == b"checkpoint"
+
+
+def test_colab_recovers_assignment_by_notebook_id_when_listing_omits_it():
+    pytest.importorskip("colab_cli.client")
+    from datetime import datetime, timezone
+    import uuid
+
+    allocation = uuid.uuid4()
+    proxy = SimpleNamespace(url="https://test.invalid", token="private",
+                            expires_at=lambda: datetime.now(timezone.utc))
+    assignment = SimpleNamespace(endpoint="existing-runtime", runtime_proxy_info=proxy)
+
+    class Client:
+        def list_assignments(self):
+            return []
+
+        def _get_assignment(self, notebook, variant, accelerator, shape):
+            assert notebook == allocation
+            assert variant.value == "GPU"
+            return assignment
+
+    state = {"endpoint": assignment.endpoint, "allocation_id": str(allocation)}
+    assert colab._connection(Client(), state, "job", None).endpoint == assignment.endpoint
+
+
+@pytest.mark.parametrize("proxy_alive", [True, False])
+def test_colab_does_not_replace_a_runtime_after_a_missed_refresh(tmp_path, monkeypatch, proxy_alive):
+    pytest.importorskip("colab_cli.client")
+    import colab_cli.contents
+    from datetime import datetime, timezone
+    from paranam import remote_training as remote
+
+    identifier = "a" * 32
+    remote._write(tmp_path / "instance.json", {"id": identifier})
+    remote._write(tmp_path / "spec.json", {"preferences": {"device": "colab_auto", "cloud_training_engine": "vulkan",
+                                                        "colab_accelerator": "T4"}})
+    remote._write(tmp_path / "colab.json", {"endpoint": "existing-runtime", "contents_prefix": "training"})
+    proxy = SimpleNamespace(url="https://test.invalid", token="private",
+                            expires_at=lambda: datetime.now(timezone.utc))
+    assignment = SimpleNamespace(endpoint="existing-runtime", runtime_proxy_info=proxy)
+    ticks = [1]
+    listings = []
+    released = []
+
+    class Client:
+        def list_assignments(self):
+            listings.append(True)
+            return [assignment] if len(listings) == 1 else []
+
+        def assign(self, *args, **kwargs):
+            pytest.fail("A poll must not allocate a replacement runtime")
+
+        def unassign(self, endpoint):
+            released.append(endpoint)
+
+    class Contents:
+        def __init__(self, connection):
+            assert connection.endpoint == assignment.endpoint
+
+        def _request(self, method, path, **kwargs):
+            if ticks[0] == 1 and path.endswith("/launched.json"):
+                return {"content": {"pid": 100}}
+            if proxy_alive and path.endswith("/progress.json"):
+                return {"content": {"status": "running", "epoch": 4, "epochs": 4,
+                                    "completed_epoch": 3}}
+            if proxy_alive and ticks[0] > colab.RECONNECT_GRACE and path.endswith("/exit.json"):
+                return {"content": {"code": 0}}
+            raise FileNotFoundError()
+
+        def download(self, source, destination):
+            if source.endswith(colab.LIVE_CHECKPOINT):
+                import json
+                import zipfile
+                with zipfile.ZipFile(destination, "w") as archive:
+                    archive.writestr("instance-id.txt", identifier)
+                    archive.writestr("progress.json", json.dumps({"status": "paused", "completed_epoch": 3}))
+                    archive.writestr("resume-0.ckpt", b"checkpoint")
+            else:
+                assert source.endswith(remote.RESULT)
+                Path(destination).write_bytes(b"result")
+
+    monkeypatch.setattr(colab, "_new_client", Client)
+    monkeypatch.setattr(colab_cli.contents, "ContentsClient", Contents)
+    monkeypatch.setattr(colab, "_proxy_refresh_at", lambda _: 0)
+    monkeypatch.setattr(colab.time, "monotonic", lambda: ticks[0])
+    monkeypatch.setattr(colab.time, "sleep", lambda duration: ticks.__setitem__(0, ticks[0] + duration))
+    monkeypatch.setattr(colab, "import_result", lambda job, result: None)
+
+    if proxy_alive:
+        colab.run_colab(tmp_path)
+        assert released == [assignment.endpoint]
+        import zipfile
+        with zipfile.ZipFile(tmp_path / "remote" / colab.CHECKPOINT) as archive:
+            assert archive.read("resume-0.ckpt") == b"checkpoint"
+    else:
+        with pytest.raises(colab._RuntimeExpired, match="training files are unreachable"):
+            colab.run_colab(tmp_path)
+        assert not released
+        assert remote._read(tmp_path / "colab.json")["endpoint"] == assignment.endpoint
+    assert len(listings) > 2

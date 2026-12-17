@@ -21,7 +21,7 @@ See the [0.9.3 release notes](docs/release-0.9.3.md).
 - **Fast CPU (Mike Oliphant)**: native A2 training for static A2, HyperWavenet A2 and both FiLMA2 architectures, with optimized parallel execution, selectable native MRSTFT backends, thread control and optional performance profiling.
 - **Cloud GPU training**: bundled Kaggle and automatic Google Colab clients, browser authentication, concurrent local and remote jobs, live progress/logs, and automatic Colab checkpoint pause/resume.
 - **Faster AMD GPU training**: ROCm convolution backward optimization contributed by [IllusionFpv](https://github.com/IllusionFpv). Optimized native Compare playback includes AVX2/FMA and AArch64 NEON inference kernels.
-- **Updated HyperWavenet A2 recipe**: independent per-epoch decay, low-rank 4 hypernetwork, 80 dB relative energy floor. Existing projects can adopt it using **Default** in the Training preset selector; frozen jobs retain their settings.
+- **Updated HyperWavenet A2 recipe**: independent Dataset-adaptive (√) decay, low-rank 4 hypernetwork, 80 dB relative energy floor. Existing projects can adopt it using **Default** in the Training preset selector; frozen jobs retain their settings.
 - **Audio and installer improvements**: independent Core Audio input/output devices, system mono-audio protection, Python 3.12 and Qt 6.12.1, and safer NVIDIA runtime upgrades and disk-space checks.
 
 The Dual File-normalized ESR loss from Faverooo and revised training recipe introduced in 0.9.0 can substantially reduce ESR on unseen validation captures compared with 0.8.5. Results depend on the rig and dataset. Simultaneous multi-input capture, calibrated multiple sends, improved recording-integrity checks, experimental FiLMA2 models, bundled Faverooo CaptureStimulus and bulk queue management remain available.
@@ -193,7 +193,7 @@ For a static batch, each model's name comes from **Capture**, so the Name field 
 hidden here. Exported filenames follow the model Name, with filesystem-safe
 characters.
 
-**Advanced training settings** is collapsed by default. It includes batch size, optimizer, audio and hypernetwork learning rates, independent decay schedules, NY, MRSTFT, weight decay, waveform objective and architecture-specific controls. Decay cadence can be per epoch, per 62 optimizer updates (A2 cadence), or per 1,000 optimizer updates (Faverooo).
+**Advanced training settings** is collapsed by default. It includes batch size, optimizer, audio and hypernetwork learning rates, independent decay schedules, NY, MRSTFT, weight decay, waveform objective and architecture-specific controls. Parametric decay cadence can be per epoch, per 62 optimizer updates (A2 cadence), per 1,000 optimizer updates (Faverooo), or **Dataset-adaptive (√)**. The adaptive interval is √(62 × complete optimizer updates per epoch), computed from the training dataset, batch size and NY and frozen in the job specification. The audio and hypernetwork schedules remain independently editable.
 
 Parametric **Submodel architecture** choices are:
 
@@ -212,23 +212,25 @@ FiLMA2 jointly trains nested Full (8-channel) and Lite (3-channel) networks, wit
 | Optimizer | Adam | Adam | Adam |
 | Audio LR | 0.004 | 0.002 | Official NAM A2 recipe |
 | Hypernetwork/conditioner LR | 0.001 | 0.002 | — |
-| Audio / conditioner decay | 0.994⁴ / 0.994 per epoch | 0.95 / 0.95 per 1,000 updates | Official NAM A2 recipe |
+| Audio / conditioner decay | 0.994 / 0.994, Dataset-adaptive (√) | 0.95 / 0.95 per 1,000 updates | Official NAM A2 recipe |
 | Batch size | 16 | 12 | 16 |
 | NY | 8192 | 48000 | 8192 |
 | Waveform loss | Dual File-normalized ESR | Dual File-normalized ESR | Official NAM A2 recipe |
 | Pre-emphasis / raw weight / relative floor | 0 / 1 / 80 dB | 0.85 / 1 / 30 dB | — |
 
-New HyperWavenet A2 projects use 100 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and weight decay of 0.000000317. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, weight decay of 0.000000317 and traditional RMS/SNR weighting off.
+New HyperWavenet A2 projects use 200 epochs, rank 4, a 16-neuron single-hidden-layer hypernetwork, unconditioned dilated convolution kernels and weight decay of 0.000040000000. Both FiLMA2 presets use the Faverooo Colab-inspired recipe, including MRSTFT weight 0.0005, gradient clipping 1.0, cuDNN benchmarking on, weight decay of 0.000040000000 and traditional RMS/SNR weighting off.
+
+For parametric training, selecting either Dual File-normalized ESR loss sets Weight Decay to `0.000040000000`. Selecting MSE or ESR per segment sets it to `0.000000317000`. You can edit Weight Decay after selecting the loss.
 
 Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0 and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
 
 cuDNN Benchmark is enabled by default for static and parametric training and all three Submodel architecture recipes. Deterministic training forces it off. Existing projects and saved presets retain their explicit settings.
 
-**Default** in the Training preset selector restores the capture type's default advanced settings and batch size. Personal presets save only the Advanced training settings; epochs and training device are independent. Unsaved advanced settings are labelled **(not saved)**. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
+**Default** in the Training preset selector restores the capture type's default advanced settings and batch size, plus the 200-epoch budget for parametric models. Personal presets save only Advanced training settings and batch size; loading them does not change epochs or the selected device. Unsaved advanced settings are labelled **(not saved)**. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
 #### Training devices and Fast CPU
 
-Select **Automatic** for a supported local GPU, **CPU** for the standard PyTorch CPU backend, **Fast CPU (Mike Oliphant)** for native A2 training, or one of the remote GPU providers described below. Automatic GPU training uses the optimized convolution backward path on compatible AMD ROCm installations; no ROCm installation is bundled.
+Select **Automatic** to try Vulkan GPU first on supported Windows/Linux installations and SDK-enabled experimental macOS builds, then PyTorch GPU (CUDA, ROCm or Metal), Fast CPU, and finally PyTorch CPU. **Vulkan GPU**, **PyTorch GPU**, **Fast CPU (Mike Oliphant)** and **CPU** are also explicitly selectable. Explicit GPU selections require their selected backend; Automatic is the fallback mode. Vulkan accelerates the native A2 and MRSTFT passes; only compatible engines and checkpoint conversions are used. **16-bit GPU training (experimental)** is an opt-in Advanced setting for Vulkan (including Automatic when Vulkan is available, and cloud Vulkan). It reduces intermediate memory traffic with FP16 activations and BF16 layer gradients, and uses packed FP16 arithmetic for A2 Full on capable GPUs; weights, weight-gradient sums and Adam stay FP32. The option is off by default, including in the Default preset. Results may differ slightly from FP32; see [benchmarks and limitations](docs/vulkan-packed-math.md). On the experimental macOS branch, Vulkan selects KosmicKrisp on Apple Silicon/macOS 26 or newer, with MoltenVK as fallback and on older Macs. The dedicated macOS ARM64 test DMG is an Actions artifact only. The PyTorch GPU fallback retains the optimized convolution backward path on compatible AMD ROCm installations; no ROCm installation is bundled.
 
 Fast CPU supports static A2, HyperWavenet A2, FiLMA2 Neural and FiLMA2 Linear. It uses native A2 kernels, parallel training windows, reused forward/backward state and native spectral-loss computation. Conditioning and Adam/AdamW updates are performed outside PyTorch. Architecture-specific objectives, Full/Lite checkpoint selection, RMS/SNR options and learning-rate schedules remain available as appropriate.
 
@@ -266,9 +268,7 @@ parametric `.pnam` exports, with live progress, ESR and log updates.
   Select **Kaggle — remote GPU**, click **Kaggle account…** and sign in in your browser.
   ParaNAM obtains the username from the authenticated account. Verify your phone number on Kaggle to enable GPU and Internet access. Starting the queue creates a private dataset
   for the selected captures and a private GPU notebook requesting a T4 GPU runtime. ParaNAM tracks the
-  notebook, streams logs when available and imports its completed models. Cancel stops preparation before submission;
-  after submission, it opens the associated notebook to cancel the run on Kaggle. The Queue detects confirmed cancellation.
-  The remote notebook and dataset remain in your Kaggle account. Resume after cancellation starts a fresh notebook version using the existing dataset, not a checkpoint.
+  notebook, streams logs and imports its completed models. New interactive Kaggle sessions support cooperative pause, stop and device switching at a complete epoch boundary; ParaNAM downloads and verifies the checkpoint before releasing the GPU. Resume reuses the private capture dataset and restores the checkpoint. Older batch notebook versions retain their legacy cancellation behavior.
 - **Colab (automatic).** Select **Colab — automatic remote GPU**, authorize the Google
   Colab CLI client in **Colab account and GPU…**, paste Google's consent code and
   select a GPU. Start the queue to allocate, upload, train, monitor and import
@@ -283,7 +283,7 @@ parametric `.pnam` exports, with live progress, ESR and log updates.
   When Colab downloads the result ZIP, select **Import Colab results…** on the
   same row. The Colab run continues independently of training on your computer.
 
-Remote runs use the frozen ParaNAM PyTorch recipe. Automatic Colab supports checkpoint pause/resume; Kaggle and manual Colab do not. Kaggle Retry reconnects to an existing run or retries a failed version while reusing the private capture dataset. Both automatic cloud providers check CUDA and run a forward/backward GPU probe before training. Provider quotas, runtime availability and account eligibility remain outside ParaNAM's control; real cloud checkpoint recovery requires account-level validation.
+Remote runs use the frozen ParaNAM recipe. Vulkan GPU is the default Training engine on Kaggle and Colab when the bundled Linux runtime is available; PyTorch (CUDA) remains selectable. The selected engine is probed before training. Automatic Colab and interactive Kaggle support checkpoint pause/resume; manual Colab does not. Kaggle Retry reconnects to an existing run or retries while reusing the private dataset. Compatible Kaggle T4 ×2 sessions can split the native Vulkan batch across both GPUs. Provider quotas, runtime availability and account eligibility remain outside ParaNAM's control; real cloud checkpoint recovery requires account-level validation.
 
 The queue accepts static batches and parametric jobs and retains completed jobs.
 Every instance keeps its own snapshot of recordings, settings and calibration.
@@ -446,7 +446,7 @@ read silence and do not receive the test tone.
 
 Headless Linux installer builds also require `xvfb` and `xauth` for the frozen application's native XCB GUI smoke test. These are build/test tools, not end-user package dependencies.
 
-Local queue scheduling supports one CPU (including Fast CPU) and one GPU training instance concurrently, alongside independent remote providers. Automatic uses the CPU slot if no GPU is available. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.
+Local queue scheduling supports one CPU (including Fast CPU) and one GPU training instance concurrently, alongside independent remote providers. Automatic uses the CPU slot if neither Vulkan nor a PyTorch GPU is usable. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.
 
 For parametric capture, **Fixed anchor + rotating chunks** keeps the first 10 seconds of each bundled input as a timing lead and the final 9 seconds for Train ESR. The adjustable training anchor starts after the lead, and the rotating chunks come from the remaining training audio after the anchor. Custom inputs start the anchor at the beginning of the file and receive a separate timing lead and Train ESR reference. Anchor and chunk durations are bounded by the available audio. Every physical capture retains its exact dry input and source sample range. To use the new layout for an existing bundled plan, apply the plan again and record the affected training takes. Existing queued jobs keep their original dry WAVs.
 
@@ -454,8 +454,8 @@ Newly generated Anchor + chunks signals include 400 milliseconds of silence befo
 
 ### Training queue device switching
 
-Right-click a single PyTorch job and choose **Switch training device** to select Automatic, CPU, GPU or automatic Colab. A running job finishes its current epoch and writes a durable checkpoint before switching. A paused job stays paused until resumed. Fast CPU uses a different checkpoint format; running Kaggle and manual Colab jobs cannot be migrated. Static batches can be expanded to inspect individual trainings; Created and Completed are the final queue columns.
+Right-click a compatible job and choose **Switch training device**. A running job finishes its current epoch and writes a durable checkpoint before switching. A paused job stays paused until resumed. Interactive Kaggle and automatic Colab can transfer a verified portable checkpoint; manual Colab and older submitted Kaggle batch versions have more limited migration options. Static batches can be expanded to inspect individual trainings; Created and Completed are the final queue columns.
 
-Device switching also supports Fast CPU before the first training step and Kaggle before submission (including sending an existing PyTorch checkpoint to Kaggle). Compatible completed jobs retain their completion status and timestamp. Newly completed Kaggle and automatic Colab runs also download a portable PyTorch checkpoint, allowing migration after completion. Native/PyTorch checkpoint conversion and cooperative pause of an already submitted Kaggle version are not supported; no training state is discarded to force a switch.
+Device switching supports compatible native/PyTorch checkpoints, including Adam and LR scheduler state, and portable cloud checkpoints. Compatible completed jobs retain their completion status and timestamp. No training state is discarded to force an incompatible switch.
 
-Automatic now prefers a usable GPU and otherwise selects Fast CPU for compatible fresh jobs, using the CPU slot. If the native engine or recipe is unsupported, or an existing PyTorch checkpoint must be resumed, Automatic uses ordinary PyTorch CPU instead. Native checkpoint instances retain the native backend until a safe cross-backend converter is available.
+Automatic tries Vulkan GPU, PyTorch GPU, Fast CPU and PyTorch CPU in that order. A Vulkan initialization failure returns the instance to the queue for the next backend rather than silently occupying the GPU slot with CPU training. Unsupported checkpoint conversions never discard the existing training state.

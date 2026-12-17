@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint
 
 from nam.capture.project import atomic_write_json
 from paranam import training, kaggle_interactive as kaggle
@@ -70,7 +71,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
     assert training.job_progress(job)["status"] == "paused"
     assert read_json(job / "resume-0.json")["completed_epoch"] == 1
     checkpoint = job / "resume-0.ckpt"
-    before = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    before = load_checkpoint(checkpoint, weights_only=True, map_location="cpu")
     # Conversion itself is platform-independent; do not require a compiled engine.
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     controller.store.update(entry["id"], state="paused")
@@ -82,7 +83,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
         assert json.loads(str(native["frontier"]))["full"]
     assert (job / "member-0" / ("model.nam" if static else "model_parametric.pnam")).is_file()
     controller.store.switch_device(entry["id"], "cpu")
-    after = torch.load(checkpoint, weights_only=True, map_location="cpu")
+    after = load_checkpoint(checkpoint, weights_only=True, map_location="cpu")
     assert after["global_step"] == before["global_step"]
     assert _history(after) == _history(before)
     assert after["state_dict"].keys() == before["state_dict"].keys()
@@ -133,13 +134,14 @@ def test_session_response_does_not_accept_foreign_proxy():
         123, [("https://abc.jupyter-proxy.kaggle.net/session", "")])
 
 
-def test_reconnected_kaggle_switch_downloads_before_release(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["pause", "switch_device", "stop"])
+def test_reconnected_kaggle_switch_downloads_before_release(tmp_path, monkeypatch, action):
     identifier = "a" * 32
     job = tmp_path / "job"
     local = job / "remote"
     local.mkdir(parents=True)
     atomic_write_json(job / "instance.json", {"id": identifier})
-    atomic_write_json(job / "command.json", {"action": "switch_device"})
+    atomic_write_json(job / "command.json", {"action": action})
     state = {"interactive": True, "notebook_saved": True,
              "session_requested": True, "session_id": 123,
              "contents_prefix": "test", "launched": True}
@@ -154,11 +156,18 @@ def test_reconnected_kaggle_switch_downloads_before_release(tmp_path, monkeypatc
                         "completed_epoch": 2}
             if name.endswith("exit.json"):
                 return {"code": 0} if "switch" in events else None
+            if name.endswith("command.json"):
+                return {"action": "switch_device"} if "switch" in events else None
         def get(self, *args, **kwargs):
             return None
-        def execute(self, code):
+        def put(self, name, data):
+            assert name == "test/work/command.json"
+            assert json.loads(data) == {"action": "switch_device"}
+            events.append("switch")
+        def execute(self, code, *, timeout=300):
             compile(code, "<remote>", "exec")
-            events.append("switch" if "switch_device" in code else "package")
+            assert timeout == 900
+            events.append("package")
         def close(self):
             events.append("close")
 
@@ -184,7 +193,52 @@ def test_reconnected_kaggle_switch_downloads_before_release(tmp_path, monkeypatc
     monkeypatch.setattr(kaggle.remote, "_progress", lambda *args, **kwargs: None)
     kaggle.run(job, state)
     assert events == ["switch", "package", "download", "release", "close"]
-    assert state["boundary_status"] == "paused"
+    assert state["boundary_status"] == ("stopped" if action == "stop" else "paused")
+
+
+@pytest.mark.parametrize("failure", ["put", "lost_reply", "unconfirmed"])
+def test_kaggle_boundary_request_uses_atomic_fallback_or_readback(tmp_path, failure):
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "command.json"
+
+    class Connection:
+        def put(self, name, data):
+            assert name == "prefix/work/command.json"
+            raise kaggle.KaggleSessionError("Kaggle Jupyter HTTP 403")
+        def json(self, name):
+            return json.loads(target.read_text()) if target.exists() else None
+        def execute(self, code):
+            if failure == "unconfirmed":
+                raise kaggle.KaggleSessionError("Kaggle Jupyter cell failed (TimeoutError)")
+            exec(code, {})
+            if failure == "lost_reply":
+                raise kaggle.KaggleSessionError("Kaggle Jupyter cell failed (TimeoutError)")
+
+    if failure == "unconfirmed":
+        with pytest.raises(kaggle.KaggleSessionError, match="epoch-boundary pause request failed"):
+            kaggle._send_boundary_command(Connection(), "prefix", str(tmp_path))
+        assert not target.exists()
+    else:
+        kaggle._send_boundary_command(Connection(), "prefix", str(tmp_path))
+        assert json.loads(target.read_text()) == {"action": "switch_device"}
+        assert not list(work.glob("*.tmp"))
+
+
+def test_kaggle_cell_failure_reports_safe_error_type_without_credentials():
+    class Kernel:
+        def execute(self, *args, **kwargs):
+            return {"status": "error", "ename": "PermissionError",
+                    "evalue": "secret-proxy-token", "traceback": ["secret-proxy-token"]}
+
+    connection = kaggle.Jupyter("https://abc.jupyter-proxy.kaggle.net/session", "secret-proxy-token")
+    try:
+        connection.kernel = Kernel()
+        with pytest.raises(kaggle.KaggleSessionError, match="PermissionError") as error:
+            connection.execute("pass")
+        assert "secret-proxy-token" not in str(error.value)
+    finally:
+        connection.close()
 
 
 def test_interactive_runner_source_compiles():

@@ -200,6 +200,7 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
     ("auto", {"device": "cuda:0"}, "GPU"), ("auto", {"device": "mps"}, "GPU"),
     ("auto", {"device": "cpu"}, "CPU"), ("fast_cpu", {}, "Fast CPU"),
     ("colab", {"device": "cuda:0"}, "Colab"),
+    ("kaggle", {"device_name": "Vulkan GPU (Tesla T4)"}, "Kaggle · Vulkan GPU"),
 ])
 def test_device_labels_show_actual_local_device_and_remote_provider(configured, progress, label):
     assert remote.device_label(configured, progress) == label
@@ -430,8 +431,8 @@ def test_kaggle_existing_private_notebook_recovery_checks_job_dataset(tmp_path, 
     assert remote._owned_kernel_metadata(tmp_path, reference, "user/other-data") is None
 
 
-@pytest.mark.parametrize("missing", [None, "wavio"])
-def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
+@pytest.mark.parametrize("missing, engine", [(None, None), ("wavio", None), (None, "vulkan")])
+def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing, engine):
     import subprocess
     from types import SimpleNamespace
 
@@ -440,6 +441,10 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
     calls = []
     checked = []
     source = tmp_path / "source"
+    preferences = {"device": "kaggle"}
+    if engine is not None:
+        preferences["cloud_training_engine"] = engine
+    remote._write(tmp_path / "spec.json", {"preferences": preferences})
 
     def find_spec(name):
         checked.append(name)
@@ -455,7 +460,11 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing):
     namespace["subprocess"] = SimpleNamespace(
         run=run, CalledProcessError=subprocess.CalledProcessError
     )
-    if missing is None:
+    if engine == "vulkan":
+        namespace["run_paranam"](tmp_path / "bundle", tmp_path)
+        assert len(calls) == 1
+        assert calls[0][1:3] == ["-m", "paranam.cloud_vulkan"]
+    elif missing is None:
         namespace["run_paranam"](tmp_path / "bundle", tmp_path)
         assert len(calls) == 2
         assert calls[0][1] == "-c"
@@ -480,6 +489,7 @@ def test_cuda_probe_failure_prevents_cloud_training(tmp_path):
     namespace = {}
     exec(compile(remote.BOOTSTRAP, "<cloud-bootstrap>", "exec"), namespace)
     namespace["stage_paranam"] = lambda bundle, work: tmp_path
+    remote._write(tmp_path / "spec.json", {"preferences": {"device": "colab_auto"}})
     namespace["importlib"] = SimpleNamespace(util=SimpleNamespace(find_spec=lambda name: object()))
     calls = []
 
@@ -782,3 +792,228 @@ def test_kaggle_download_retries_transient_part_failure(tmp_path, monkeypatch):
     interactive._download(Connection(), "prefix", str(directory), source.name, target)
     assert len(calls) == 2
     assert target.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("provider", ["kaggle", "colab", "colab_auto"])
+def test_vulkan_remote_bundle_includes_native_template_and_linux_libraries(workspace, tmp_path, monkeypatch, provider):
+    from paranam import cloud_vulkan
+
+    ready(workspace)
+    libraries = []
+    for name in cloud_vulkan.LIBRARIES:
+        library = tmp_path / name
+        library.write_bytes(b"test artifact")
+        libraries.append(library)
+    monkeypatch.setattr(cloud_vulkan, "library_files", lambda _: libraries)
+    workspace.preferences.update(device=provider, cloud_training_engine="vulkan")
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    bundle = remote.prepare(job, flat_source=provider == "kaggle")
+    with zipfile.ZipFile(bundle) as archive:
+        assert json.loads(archive.read("spec.json"))["preferences"]["cloud_training_engine"] == "vulkan"
+        assert json.loads(archive.read("fast-cpu-template.json"))["native_recipe_version"] == 2
+        if provider == "kaggle":
+            assert all(f"source/paranam/{name}" in archive.namelist() for name in cloud_vulkan.LIBRARIES)
+        else:
+            import io
+            with zipfile.ZipFile(io.BytesIO(archive.read("source.zip"))) as source:
+                assert all(f"paranam/{name}" in source.namelist() for name in cloud_vulkan.LIBRARIES)
+
+
+@pytest.mark.parametrize("provider,names,batch,devices", [
+    ("kaggle", ("Tesla T4", "Tesla T4"), 16, "0,1"),
+    ("kaggle", ("Tesla T4", "Tesla T4"), 1, None),
+    ("colab_auto", ("NVIDIA L4",), 16, None),
+])
+def test_cloud_vulkan_registers_nvidia_icd(tmp_path, monkeypatch, provider, names, batch, devices):
+    import os
+    from types import SimpleNamespace
+    from paranam import cloud_vulkan
+
+    driver = tmp_path / "libEGL_nvidia.so.0"
+    driver.touch()
+    (tmp_path / "spec.json").write_text(json.dumps({"preferences": {"device": provider, "batch_size": batch}}), encoding="utf-8")
+    monkeypatch.setattr(cloud_vulkan, "NVIDIA_LIBRARIES", (tmp_path,))
+    monkeypatch.setattr(cloud_vulkan.shutil, "which", lambda _: "/usr/bin/vulkaninfo")
+    monkeypatch.setattr(cloud_vulkan.ctypes.util, "find_library", lambda _: "libvulkan.so.1")
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICE", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    monkeypatch.setattr(cloud_vulkan.subprocess, "run", lambda *_, **kw: SimpleNamespace(
+        returncode=0, stderr="", stdout="".join(f"deviceName = {name}\n" for name in names)))
+    env = cloud_vulkan.runtime_environment(tmp_path)
+    assert env.get("PARANAM_VULKAN_DEVICES") == devices
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep)[0] == str(tmp_path)
+    icd = json.loads(Path(env["VK_DRIVER_FILES"]).read_text(encoding="utf-8"))
+    assert icd["ICD"]["library_path"] == str(driver)
+
+
+def test_kaggle_oauth_refreshes_expiring_tokens_before_the_first_request(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    kaggle_api = pytest.importorskip("kaggle.api.kaggle_api_extended")
+    sdk = pytest.importorskip("kagglesdk")
+    from paranam.cloud_accounts import authenticated_kaggle_api
+
+    original = sdk.KaggleCredentials.access_token_has_expired
+    monkeypatch.setattr(sdk.KaggleCredentials, "access_token_has_expired", original)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.1.39")
+
+    now = datetime.now(timezone.utc)
+    refreshed = []
+    for minutes in (-5, 5, 60):
+        credentials = sdk.KaggleCredentials(
+            client=None, refresh_token="test-refresh", access_token="test-access",
+            access_token_expiration=now + timedelta(minutes=minutes),
+        )
+
+        def refresh():
+            refreshed.append(minutes)
+            credentials._access_token = "test-refreshed"
+
+        monkeypatch.setattr(credentials, "refresh_access_token", refresh)
+        monkeypatch.setattr(kaggle_api.KaggleApi, "authenticate",
+                            lambda api: credentials.get_access_token())
+        assert isinstance(authenticated_kaggle_api(), kaggle_api.KaggleApi)
+
+    assert refreshed == [-5, 5]
+
+
+@pytest.mark.parametrize("status", [401, 404, "not_found"])
+@pytest.mark.parametrize("upload_accepted", [False, True])
+def test_interactive_kaggle_retry_reconciles_missing_dataset(monkeypatch, tmp_path, status, upload_accepted):
+    from paranam import kaggle_interactive as interactive
+
+    state = {"dataset_requested": True, "dataset_upload_accepted": upload_accepted,
+             "reference": "test-user/paranam-test"}
+    uploads = []
+
+    def poll(noun, reference):
+        assert noun == "datasets" and reference == state["reference"]
+        if status == "not_found":
+            return status
+        raise remote.KaggleRequestError("Kaggle dataset status failed", status)
+
+    monkeypatch.setattr(remote, "_poll_status", poll)
+    monkeypatch.setattr(remote, "_progress", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(remote, "_upload_kaggle_package", lambda job, state: uploads.append(state["reference"]))
+    def stop_after_polling(_):
+        actions.append(None)
+        return "stop" if uploads or len(actions) == 3 else None
+
+    actions = []
+    monkeypatch.setattr(interactive, "_action", stop_after_polling)
+    monkeypatch.setattr(interactive.time, "sleep", lambda _: None)
+    if status == 401:
+        with pytest.raises(remote.KaggleRequestError):
+            interactive._ensure_notebook(tmp_path, state)
+        assert not uploads
+    else:
+        assert interactive._ensure_notebook(tmp_path, state) is False
+        assert uploads == ([] if upload_accepted else [state["reference"]])
+
+
+@pytest.mark.parametrize(
+    "status_error, private, visible, has_file, expected",
+    [
+        (403, True, True, True, "ready"),
+        (403, True, True, False, "pending"),
+        (403, True, 404, False, "not_found"),
+        (403, True, 403, False, "not_found"),
+        (403, True, 403, True, "ready"),
+        (403, False, True, True, "reject"),
+        (401, True, True, True, "unauthorized"),
+    ],
+)
+def test_kaggle_private_status_fallback(status_error, private, visible, has_file, expected):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from requests import HTTPError, Response
+    from paranam.cloud_accounts import _kaggle_command
+
+    pytest.importorskip("kagglesdk")
+    reference = "test-user/paranam-dataset"
+    calls = []
+
+    def http_error(status):
+        response = Response()
+        response.status_code = status
+        return HTTPError(response=response)
+
+    class Api:
+        def dataset_status(self, dataset, format=None):
+            assert dataset == reference
+            raise http_error(status_error)
+
+        def split_dataset_string(self, dataset):
+            return (*dataset.split("/"), None)
+
+        def get_config_value(self, key):
+            assert key == "username"
+            return "test-user"
+
+        def build_kaggle_client(self):
+            return nullcontext(SimpleNamespace(datasets=SimpleNamespace(dataset_api_client=self)))
+
+        def get_dataset(self, request):
+            calls.append("view")
+            assert (request.owner_slug, request.dataset_slug) == ("test-user", "paranam-dataset")
+            if type(visible) is int:
+                raise http_error(visible)
+            return SimpleNamespace(ref=reference, is_private=private, current_version_number=1,
+                                   files=[], versions=[])
+
+        def dataset_list(self, *, mine, search):
+            assert mine and search == "paranam-dataset"
+            calls.append("list")
+            other = SimpleNamespace(ref="test-user/other-dataset", is_private=True)
+            match = SimpleNamespace(ref=reference, is_private=private, current_version_number=1)
+            return [other, match] if has_file else [other]
+
+        def dataset_list_files(self, dataset):
+            assert dataset == reference + "/1"
+            calls.append("files")
+            files = [SimpleNamespace(name=remote.INPUT)] if has_file else []
+            return SimpleNamespace(error_message="", dataset_files=files)
+
+    args = ["datasets", "status", reference, "--format", "json"]
+    if expected == "reject":
+        with pytest.raises(ValueError, match="expected private dataset"):
+            _kaggle_command(Api(), args)
+        assert calls == ["view"]
+    elif expected == "unauthorized":
+        with pytest.raises(HTTPError) as error:
+            _kaggle_command(Api(), args)
+        assert error.value.response.status_code == 401
+        assert not calls
+    else:
+        assert json.loads(_kaggle_command(Api(), args)) == {
+            "status": expected, "current_version_number": int(expected != "not_found"),
+        }
+        expected_calls = ["view"] if visible is True else ["view", "list"]
+        if expected != "not_found":
+            expected_calls.append("files")
+        assert calls == expected_calls
+
+
+def test_kaggle_uses_an_existing_dataset_before_creating_the_private_notebook(tmp_path, monkeypatch):
+    from paranam import kaggle_interactive as interactive
+
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    state = {"dataset_requested": True, "reference": "test-user/paranam-dataset",
+             "kernel_reference": "test-user/paranam-train-job", "kernel_title": "paranam-train-job"}
+    monkeypatch.setattr(remote, "_poll_status", lambda *_: "ready")
+    monkeypatch.setattr(remote, "_upload_kaggle_package", lambda *_: pytest.fail("Dataset already exists"))
+    pushes = []
+
+    def cli(*args):
+        assert args[:2] == ("kernels", "push")
+        metadata = remote._read(Path(args[3]) / "kernel-metadata.json")
+        assert metadata["dataset_sources"] == [state["reference"]]
+        assert metadata["is_private"] is True
+        pushes.append(metadata["id"])
+
+    monkeypatch.setattr(remote, "_cli", cli)
+    assert interactive._ensure_notebook(tmp_path, state)
+    assert pushes == [state["kernel_reference"]]
+    assert state["notebook_saved"] is True

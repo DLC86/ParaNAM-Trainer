@@ -66,9 +66,14 @@ def _backup_checkpoint(path):
         return
     try:
         with _zipfile.ZipFile(path) as archive:
-            if archive.testzip() or not any(
-                name.endswith("data.pkl") for name in archive.namelist()
-            ):
+            names = archive.namelist()
+            # Recognize the new non-pickle checkpoint envelope as well as
+            # historical PyTorch ZIP files. Inspection never deserializes data.
+            safe_format = sorted(names) == [
+                "paranam-checkpoint-v1.json", "tensors.safetensors",
+            ]
+            legacy_format = any(name.endswith("/data.pkl") for name in names)
+            if not (safe_format or legacy_format) or archive.testzip() is not None:
                 return
     except Exception:
         return  # Keep an existing good backup when the current file is damaged.
@@ -419,6 +424,8 @@ class QAModel(_BaseModel):
     # count-in, and such a capture is untrustworthy however ordinary its other fields look.
     blip_delays: list[int] = _Field(default_factory=list)
     messages: list[str] = _Field(default_factory=list)
+    recheck_messages: list[str] = _Field(default_factory=list)
+    recheck_unavailable: list[str] = _Field(default_factory=list)
 
 
 class CaptureEntryModel(_BaseModel):

@@ -173,6 +173,15 @@ def restore_backup(path, source):
     return restore_document(path, data, "Restored backup", f"Restored from {source}")
 
 
+def load_recovery_checkpoint(path):
+    """Restricted checkpoint inspection; fail closed on legacy Torch runtimes."""
+    from .safe_checkpoint import load_checkpoint
+    try:
+        return load_checkpoint(path)
+    except ValueError as error:
+        raise RecoveryRequired(str(error)) from error
+
+
 def checkpoint_progress(job, base=None, *, lock_held=False):
     """Rebuild metadata without racing a live worker or running a training step."""
     from filelock import FileLock, Timeout
@@ -193,8 +202,6 @@ def checkpoint_progress(job, base=None, *, lock_held=False):
 
 
 def _checkpoint_progress_locked(job, spec, base):
-    import torch
-
     members = spec["members"]
     if members > 1 and not base:
         raise RecoveryRequired(
@@ -221,7 +228,7 @@ def _checkpoint_progress_locked(job, spec, base):
                 damaged = archive.testzip()
                 if damaged:
                     raise RecoveryRequired(f"Checkpoint checksum failed: {damaged}")
-            checkpoint = torch.load(candidate, map_location="cpu", weights_only=False)
+            checkpoint = load_recovery_checkpoint(candidate)
             if not checkpoint.get("state_dict") or not checkpoint.get(
                 "optimizer_states"
             ):
@@ -352,7 +359,7 @@ def _checkpoint_progress_locked(job, spec, base):
     return progress
 
 
-def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lock_held=False):
+def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lock_held=False, allow_checkpoint=False):
     path = Path(path)
     key = str(path.resolve())
     stamp = _stamp(path)
@@ -384,6 +391,7 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lo
             cached
             and cached[0] == stamp
             and not worker_lock_held
+            and not allow_checkpoint
             and (len(cached) < 4 or time.monotonic() < cached[3])
         ):
             if cached[2] and not tolerate_corrupt:
@@ -395,17 +403,40 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lo
         except (OSError, ValueError, UnicodeError):
             pass
         detail = str(error)
-        if path.stem.startswith("resume-") and path.suffix == ".json":
+        boundary = path.stem.startswith("resume-") and path.suffix == ".json"
+        # UI reads and registration must remain metadata-only. Never restore an
+        # older progress backup silently when a newer checkpoint may exist.
+        checkpoint_present = (
+            (path.name == "progress.json" and (
+                any(path.parent.glob("resume-*.ckpt*"))
+                or any(path.parent.glob("member-*/checkpoints/*.ckpt"))
+            ))
+            or (boundary and path.with_suffix(".ckpt").is_file())
+        )
+        if (path.name == "progress.json" or boundary) and not (allow_checkpoint or worker_lock_held) and checkpoint_present:
+            message = (
+                "Checkpoint recovery is deferred until explicitly requested in Review recovery. "
+                "The original training files have been kept."
+            )
+            _record(path, "Recovery required", message, blocking=True)
+            value = dict(backup or default or {})
+            if path.name == "progress.json":
+                value.update(status="interrupted", recovery_required=True,
+                             resume_available=False, message=message)
+            else:
+                value = dict(default or {})
+            # Don't cache a successful-looking resume boundary.
+            _cached[key] = (stamp, value, None if path.name == "progress.json" else message)
+            if path.name == "progress.json" or tolerate_corrupt:
+                return value
+            raise RecoveryRequired(message)
+        if boundary and (allow_checkpoint or worker_lock_held):
             try:
-                import torch
-
                 checkpoint_path = path.with_suffix(".ckpt")
                 with zipfile.ZipFile(checkpoint_path) as archive:
                     if archive.testzip() is not None:
                         raise RecoveryRequired("Checkpoint checksum failed")
-                checkpoint = torch.load(
-                    checkpoint_path, map_location="cpu", weights_only=False
-                )
+                checkpoint = load_recovery_checkpoint(checkpoint_path)
                 state = next(
                     state
                     for state in checkpoint.get("callbacks", {}).values()
@@ -427,7 +458,7 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lo
                 )
             except Exception as checkpoint_error:
                 detail += f"; boundary recovery: {checkpoint_error}"
-        if path.name == "progress.json":
+        if path.name == "progress.json" and (allow_checkpoint or worker_lock_held):
             try:
                 # The worker may already own the instance lock (including
                 # during a device transfer). Reacquiring a separate FileLock
@@ -451,7 +482,9 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lo
                 return value
             except Exception as checkpoint_error:
                 detail += f"; checkpoint recovery: {checkpoint_error}"
-        if backup is not None:
+        if backup is not None and not (
+            checkpoint_present and (path.name == "progress.json" or boundary)
+        ):
             if path.name == "queue.json":
                 removed = [
                     entry
@@ -509,6 +542,7 @@ def retry(path):
             path,
             error,
             {"version": 1, "entries": []} if path.name == "queue.json" else {},
+            allow_checkpoint=True,
         )
     _issues.pop(str(path.resolve()), None)
 

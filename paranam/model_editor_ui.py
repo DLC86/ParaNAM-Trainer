@@ -103,6 +103,10 @@ class EditorActions:
         self.editor_save_as_button.clicked.connect(self.editor_save_copy)
         self.editor_save_as_button.setEnabled(False)
         file_row.addWidget(self.editor_save_as_button)
+        self.editor_stability_button = QPushButton("Check model stability")
+        self.editor_stability_button.setEnabled(False)
+        self.editor_stability_button.clicked.connect(self.editor_check_stability)
+        file_row.addWidget(self.editor_stability_button)
         file_row.addStretch()
         layout.addLayout(file_row)
         self.editor_path_label = QLabel("No model loaded")
@@ -116,7 +120,7 @@ class EditorActions:
         metadata_heading = QLabel("MODEL METADATA")
         metadata_heading.setObjectName("eyebrow")
         metadata_layout.addWidget(metadata_heading)
-        self.editor_metadata = MetadataEditor(include_name=False)
+        self.editor_metadata = MetadataEditor(include_name=True)
         self.editor_metadata.changed.connect(self._editor_metadata_changed)
         metadata_layout.addWidget(self.editor_metadata)
         layout.addWidget(metadata_card)
@@ -282,10 +286,20 @@ class EditorActions:
         self._editor_refresh_controls()
         self.editor_save_button.setEnabled(True)
         self.editor_save_as_button.setEnabled(True)
+        self.editor_stability_button.setEnabled(True)
         self.editor_status.setText(
             f"Loaded {self.editor_source_path.name}. "
             + ("Parametric controls are editable." if controls else "Metadata only.")
         )
+
+    def editor_check_stability(self, *_):
+        if self.editor_source_path is None:
+            return
+        from .model_stability_ui import StabilityDialog
+
+        # Test the saved file, not unsaved metadata/default edits. No changes
+        # are made to the original model and no audio device is opened.
+        StabilityDialog(self.editor_source_path, self).exec()
 
     def _editor_current_control(self):
         row = self.editor_control_list.currentItem()

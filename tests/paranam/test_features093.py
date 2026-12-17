@@ -451,6 +451,9 @@ def test_capture_pass_preference_does_not_change_plan(window, workspace):
     headers = [window.capture_table.horizontalHeaderItem(i).text()
                for i in range(window.capture_table.columnCount())]
     assert headers[-2:] == ["Passes", "Replicate ESR"]
+    assert window.capture_passes.minimumHeight() == window.capture_order.minimumHeight()
+    assert window.capture_passes.maximumHeight() == window.capture_order.maximumHeight()
+    assert window.capture_passes.styleSheet() == window.capture_order.styleSheet()
 
 
 def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeypatch):
@@ -461,6 +464,9 @@ def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeyp
     field = window.saved_training_preset
     window.reset_advanced_options()
     assert field.currentText() == "Default"
+    for button in (window.save_training_preset_button, window.delete_training_preset_button):
+        assert button.minimumSize() == button.maximumSize()
+        assert button.width() <= 105
     form = window.advanced_panel.layout()
     assert form.itemAt(0, form.ItemRole.LabelRole).widget().text() == "Training preset"
     assert form.labelForField(window.advanced_fields["a2_flavor"]).text() == "Model size"
@@ -481,9 +487,9 @@ def test_training_preset_default_and_unsaved_tracking(window, workspace, monkeyp
     window.load_saved_training_preset()
     assert field.currentText() == "Default"
     assert workspace.training_batch_size() == new_project_training_defaults("parametric")[0]
-    assert window.advanced_fields["weight_decay"].value() == 0.000000317000
-    assert workspace.training_options()["weight_decay"] == 0.000000317000
-    assert workspace.preferences["epochs"] == 87
+    assert window.advanced_fields["weight_decay"].value() == 0.000040000000
+    assert workspace.training_options()["weight_decay"] == 0.000040000000
+    assert workspace.preferences["epochs"] == 200
     assert workspace.preferences["device"] == "cpu"
     field.setCurrentIndex(field.findText("Small batch"))
     window.load_saved_training_preset()
@@ -584,3 +590,83 @@ def test_unstable_chunk_capture_replacement_keeps_exact_dry_input(workspace):
             assert row.user_metadata["input_chunk"] == original.user_metadata["input_chunk"]
             assert replacement.input_for_entry(row) == original.input_path
 
+
+
+def test_recheck_backfills_missing_replicate_esr_in_capture_table(window, workspace, monkeypatch):
+    from nam.capture.project import load_project
+
+    rate = 48000
+    a = np.random.default_rng(42).normal(0, .03, 9*rate).astype("float32")
+    x = np.concatenate((a, np.zeros(2*rate, dtype="float32"), a))
+    y = x.copy()
+    y[:len(a)] *= 1.2
+    entry = next(e for e in workspace.project.entries if e.split == "train")
+    entry.input_path = "test-repeated-input.wav"
+    sf.write(workspace.directory / entry.input_path, x, rate, subtype="FLOAT")
+    path = workspace.directory / entry.y_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(path, y, rate, subtype="FLOAT")
+    entry.status, entry.delay, entry.qa = "captured", 0, None
+    workspace.project.sample_rate = rate
+    workspace.save()
+    window._attach(workspace)
+
+    def displayed():
+        row = next(i for i, e in enumerate(window._capture_entries) if e.y_path == entry.y_path)
+        return window.capture_table.item(row, window.capture_table.columnCount()-1).text()
+
+    assert displayed() == "—"
+    assert window.recheck_captures_button.isEnabled()
+    # Execute the same worker callable synchronously without requiring hardware.
+    monkeypatch.setattr(window, "run_audio", lambda operation, done: done(operation(None, None)))
+    window.recheck_captures_button.click()
+    assert float(displayed()) == pytest.approx(.04, abs=1e-6)
+    saved = next(e for e in load_project(workspace.directory).entries if e.y_path == entry.y_path)
+    assert saved.qa.replicate_esr == pytest.approx(.04, abs=1e-7)
+    assert saved.status == "captured" and saved.delay == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_chunk_plan_survives_copy_with_changed_timestamp(workspace, tmp_path, legacy):
+    import os
+    import shutil
+    from paranam.chunk_signals import RATE, input_signature
+    from paranam.workspace import Workspace
+
+    source = workspace.directory / "custom.wav"
+    sf.write(source, np.linspace(-0.2, 0.2, 25 * RATE), RATE, subtype="FLOAT")
+    prefs = workspace.preferences
+    prefs.update(input_mode="custom", signal_strategy="chunks", custom_input="custom.wav",
+                 n_train=5)
+    if legacy:
+        signature = input_signature(workspace.directory, prefs)
+        signature.pop("source_sha256")
+        stat = source.stat()
+        signature["custom_input_stat"] = [stat.st_size, stat.st_mtime_ns]
+        prefs["chunk_applied_settings"] = signature
+    workspace.generate_plan()
+    if legacy:
+        # Simulate the timestamp-only signature written by older versions.
+        prefs["chunk_applied_settings"].pop("source_sha256")
+    before = workspace.project.train_input
+    rows = [e for e in workspace.project.entries if e.split == "train"]
+    for row in rows:
+        row.status = "captured"
+        row.delay = 0
+        wet = workspace.directory / row.y_path
+        wet.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(workspace.directory / row.input_path, wet)
+    workspace.save()
+
+    copied = tmp_path / "copied-project"
+    shutil.copytree(workspace.directory, copied)
+    copied_source = copied / "custom.wav"
+    stat = copied_source.stat()
+    os.utime(copied_source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+    reopened = Workspace(copied)
+    assert not reopened.plan_changed()
+    assert reopened.desired_train_input() == before
+    assert [e.input_path for e in reopened.project.entries if e.split == "train"] == [e.input_path for e in rows]
+    assert len(reopened.project.captured_entries()) == len(workspace.project.captured_entries())
+    sf.write(copied_source, np.full(25 * RATE, 0.3), RATE, subtype="FLOAT")
+    assert reopened.plan_changed()

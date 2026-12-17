@@ -1261,6 +1261,7 @@ def test_automatic_without_gpu_uses_cpu_slot(tmp_path, monkeypatch):
 
     controller = QueueController(tmp_path / "queue")
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    monkeypatch.setattr(controller, "_auto_can_try_vulkan", lambda entry: False)
     assert controller._local_slot({"device": "auto"}) == "cpu"
     assert controller._local_slot({"device": "fast_cpu"}) == "cpu"
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
@@ -1304,3 +1305,44 @@ def test_local_process_signals_are_routed_to_the_correct_slot(qapp, tmp_path, mo
     assert sorted(finished) == [("cpu", 0, "cpu-job"), ("gpu", 0, "gpu-job")]
     assert controller.active_id is None
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.mark.parametrize("legacy_timestamp", [False, True])
+def test_retrain_chunk_snapshot_preserves_relocated_input_references(workspace, tmp_path, legacy_timestamp):
+    from paranam.chunk_signals import input_signature
+    small_ready(workspace)
+    source = workspace.directory / "custom-chunks.wav"
+    np_to_wav(np.zeros(48000 * 3, np.float32), source, rate=48000)
+    workspace.preferences.update(input_mode="custom", parametric_input_mode="custom",
+                                 custom_input=source.name, signal_strategy="chunks",
+                                 anchor_seconds=1., chunk_seconds=1.)
+    workspace.generate_plan()
+    for entry in workspace.project.entries:
+        target = workspace.directory / entry.y_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        np_to_wav(np.zeros(48000 * 3, np.float32), target, rate=48000)
+        entry.status, entry.delay = "captured", 0
+    workspace.save()
+    queue = TrainingQueue(tmp_path / "queue")
+    entry = queue.add(workspace)
+    job = Path(entry["job"])
+    spec = read_json(job / "spec.json")
+    frozen = Workspace(Path(spec["project"]))
+    if legacy_timestamp:
+        signature = input_signature(frozen.directory, frozen.preferences)
+        frozen_source = frozen.directory / frozen.preferences["custom_input"]
+        stat = frozen_source.stat()
+        signature.pop("source_sha256")
+        signature["custom_input_stat"] = [stat.st_size, stat.st_mtime_ns - 1000000000]
+        frozen.preferences["chunk_applied_settings"] = signature
+        frozen.save()
+        spec["preferences"]["chunk_applied_settings"] = signature
+        atomic_write_json(job / "spec.json", spec)
+    queue.update(entry["id"], state="completed")
+    editable = queue.retrain(entry["id"])
+    assert not editable.plan_changed()
+    assert editable.training_ready()
+    assert editable.preferences["chunk_applied_input"] == editable.project.train_input
+    assert editable.preferences["chunk_applied_settings"] == input_signature(editable.directory, editable.preferences)
+    assert all(e.status == "captured" for e in editable.project.entries)
+    assert [e.params for e in editable.project.entries] == [e.params for e in frozen.project.entries]

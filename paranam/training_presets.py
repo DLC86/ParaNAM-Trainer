@@ -15,9 +15,12 @@ class TrainingPresets:
         row = QHBoxLayout()
         row.addWidget(self.saved_training_preset, 1)
         save = QPushButton("Save as…")
+        save.setFixedSize(105, 36)
+        self.save_training_preset_button = save
         save.clicked.connect(self.save_training_preset)
         row.addWidget(save)
         self.delete_training_preset_button = QPushButton("Delete")
+        self.delete_training_preset_button.setFixedSize(90, 36)
         self.delete_training_preset_button.clicked.connect(self.delete_training_preset)
         row.addWidget(self.delete_training_preset_button)
         form.insertRow(0, "Training preset", row)

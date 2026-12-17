@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint
 from PySide6.QtWidgets import QMessageBox, QApplication
 
 from nam.capture.project import atomic_write_json, replace_file
@@ -42,7 +43,8 @@ def saved_checkpoint(path, completed=4):
             )
         },
     )
-    torch.save(checkpoint, path)
+    from paranam.safe_checkpoint import save_checkpoint
+    save_checkpoint(checkpoint, path)
     return checkpoint
 
 
@@ -105,6 +107,8 @@ def test_corrupt_progress_recovers_checkpoint_and_queue_order(
         ]
         assert controller.store.get(first["id"])["state"] == "interrupted"
         assert controller.store.get(second["id"])["state"] == "queued"
+        assert training.job_progress(job)["recovery_required"]
+        recovery.retry(job / "progress.json")
         progress = training.job_progress(job)
         assert progress["completed_epoch"] == 4 and progress["restart_epoch"] == 5
         assert len(progress["esr_history"]) == 4
@@ -129,13 +133,15 @@ def test_checkpoint_backup_is_durable_and_recovers_damaged_latest(workspace):
     saved_checkpoint(pending, completed=4)
     replace_file(pending, target)
     backup = target.with_name(target.name + ".bak")
-    assert torch.load(backup, weights_only=False)["global_step"] == 30
+    assert load_checkpoint(backup, weights_only=True)["global_step"] == 30
     target.write_bytes(b"\0" * 10)
     (job / "progress.json").write_bytes(b"\0" * 100)
+    assert training.job_progress(job)["recovery_required"]
+    recovery.retry(job / "progress.json")
     progress = training.job_progress(job)
     assert progress["completed_epoch"] == 3 and progress["restart_epoch"] == 4
-    assert torch.load(target, weights_only=False)["global_step"] == 30
-    assert torch.load(backup, weights_only=False)["global_step"] == 30
+    assert load_checkpoint(target, weights_only=True)["global_step"] == 30
+    assert load_checkpoint(backup, weights_only=True)["global_step"] == 30
     assert next(job.glob("resume-0.ckpt.corrupt-*")).read_bytes() == b"\0" * 10
     assert read_json(job / "resume-0.json")["global_step"] == 30
 
@@ -258,6 +264,8 @@ def test_missing_progress_is_rebuilt_without_changing_checkpoint(workspace):
     job = training.make_job(workspace)
     saved_checkpoint(job / "resume-0.ckpt")
     (job / "progress.json").unlink()
+    assert training.job_progress(job)["recovery_required"]
+    recovery.retry(job / "progress.json")
     assert training.job_progress(job)["completed_epoch"] == 4
 
 
@@ -272,7 +280,7 @@ def test_active_worker_prevents_checkpoint_replacement(workspace):
     before = target.read_bytes()
     (job / "progress.json").write_bytes(b"\0" * 50)
     with FileLock(str(workspace.directory / "training" / "worker.lock")):
-        result = training.job_progress(job)
+        result = recovery.retry(job / "progress.json")
         assert result["status"] == "running"
         assert result["recovery_required"]
         assert target.read_bytes() == before
@@ -290,13 +298,16 @@ def test_resume_checks_backup_even_if_progress_json_is_valid(workspace):
     target.write_bytes(b"\0" * 50)
     recovery.ensure_resume_checkpoint(job)
     assert training.job_progress(job)["completed_epoch"] == 3
-    assert torch.load(target, weights_only=False)["global_step"] == 30
+    assert load_checkpoint(target, weights_only=True)["global_step"] == 30
 
 
 def test_corrupt_boundary_uses_checkpoint_epoch_instead_of_old_json(tmp_path):
     saved_checkpoint(tmp_path / "resume-0.ckpt", completed=4)
     boundary = tmp_path / "resume-0.json"
     boundary.write_bytes(b"\0" * 20)
+    with pytest.raises(recovery.RecoveryRequired):
+        read_json(boundary)
+    recovery.retry(boundary)
     assert read_json(boundary)["completed_epoch"] == 4
     assert read_json(boundary)["restart_epoch"] == 5
     assert next(tmp_path.glob("resume-0.json.corrupt-*")).read_bytes() == b"\0" * 20
@@ -311,6 +322,7 @@ def test_recovery_does_not_overwrite_a_newer_writer_update(tmp_path, monkeypatch
         return {"status": "interrupted", "epoch": 4, "member": 0, "message": "old"}
 
     monkeypatch.setattr(recovery, "checkpoint_progress", recovered)
+    recovery.retry(path)
     assert read_json(path)["status"] == "completed"
     assert read_json(path)["epoch"] == 5
 
@@ -337,6 +349,47 @@ def test_all_checkpoint_saves_keep_previous_good_file_on_write_failure(tmp_path)
         trainer.save_checkpoint(target)
     assert target.read_bytes() == previous
     assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("global_zero", [True, False])
+@pytest.mark.parametrize(
+    "args, kwargs, expected",
+    [
+        ((), {}, False),
+        ((), {"weights_only": None}, False),
+        ((None,), {}, False),
+        ((), {"weights_only": False}, False),
+        ((False,), {}, False),
+        ((), {"weights_only": True}, True),
+        ((True,), {}, True),
+    ],
+)
+def test_durable_checkpoint_save_explicitly_defaults_to_full_state(
+    tmp_path, global_zero, args, kwargs, expected
+):
+    from paranam.checkpoints import install_durable_checkpoint_io
+
+    calls = []
+
+    class Trainer:
+        is_global_zero = global_zero
+
+        def save_checkpoint(self, path, weights_only=None, storage_options=None):
+            calls.append((weights_only, storage_options))
+            if self.is_global_zero:
+                saved_checkpoint(path, completed=2)
+
+    trainer = Trainer()
+    install_durable_checkpoint_io(trainer)
+    target = tmp_path / "resume.ckpt"
+    storage_options = {"example": "forwarded"}
+    trainer.save_checkpoint(target, *args, **kwargs, storage_options=storage_options)
+    assert calls == [(expected, storage_options)]
+    assert target.exists() == global_zero
+    if global_zero:
+        checkpoint = load_checkpoint(target)
+        assert checkpoint["optimizer_states"]
+        assert checkpoint["global_step"] == 20
 
 
 def test_project_can_be_opened_to_rebuild_a_damaged_queue(window, workspace):
@@ -388,3 +441,47 @@ def test_worker_entrypoint_does_not_overwrite_unrecoverable_progress(workspace, 
     assert __main__.main() == 1
     assert (job / "progress.json").read_bytes() == raw
     assert not (job / "resume-0.ckpt").exists()
+
+
+def test_registration_does_not_deserialize_checkpoints(workspace, tmp_path, monkeypatch):
+    ready(workspace)
+    job = training.make_job(workspace)
+    saved_checkpoint(job / "resume-0.ckpt")
+    (job / "progress.json").unlink()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Passive metadata read attempted to deserialize a checkpoint")
+
+    monkeypatch.setattr(torch, "load", forbidden)
+    monkeypatch.setattr(recovery, "load_recovery_checkpoint", forbidden)
+    store = TrainingQueue(tmp_path / "security-queue")
+    store.register_legacy(workspace)
+    assert store.entries()
+    assert store.entries()[0]["state"] == "interrupted"
+    assert training.job_progress(job)["recovery_required"]
+    assert not (job / "progress.json").exists()
+
+
+def test_recovery_loader_rejects_legacy_torch(tmp_path, monkeypatch):
+    path = tmp_path / "resume.ckpt"
+    torch.save({"weight": torch.ones(1)}, path)
+    monkeypatch.setattr(torch, "__version__", "2.2.2")
+    monkeypatch.setattr(torch, "load", lambda *a, **k: pytest.fail("Unsafe runtime used"))
+    with pytest.raises(recovery.RecoveryRequired, match="2.10"):
+        recovery.load_recovery_checkpoint(tmp_path / "resume.ckpt")
+
+
+def test_recovery_loader_never_falls_back_to_unrestricted_pickle(tmp_path, monkeypatch):
+    path = tmp_path / "resume.ckpt"
+    torch.save({"weight": torch.ones(1)}, path)
+    monkeypatch.setattr(torch, "__version__", "2.10.0")
+    calls = []
+
+    def reject(*args, **kwargs):
+        calls.append(kwargs)
+        raise ValueError("unsupported checkpoint")
+
+    monkeypatch.setattr(torch, "load", reject)
+    with pytest.raises(ValueError):
+        recovery.load_recovery_checkpoint(tmp_path / "resume.ckpt")
+    assert calls == [{"map_location": "cpu", "weights_only": True}]

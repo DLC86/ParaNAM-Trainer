@@ -111,6 +111,101 @@ def diagnostic(error):
     return type(error).__name__ + suffix + (f" [{location}]" if location else "")
 
 
+def _kaggle_oauth_token_expired(credentials):
+    from datetime import datetime, timedelta, timezone
+
+    expires = credentials._access_token_expiration
+    return expires is None or expires <= datetime.now(timezone.utc) + timedelta(minutes=30)
+
+
+def authenticated_kaggle_api():
+    """Authenticate with the official client and refresh OAuth before it expires."""
+    from importlib.metadata import version
+
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk import KaggleCredentials
+
+    # SDK issue #74: these releases refresh 30 minutes after expiry.
+    # Limit the workaround to verified affected versions of the bundled SDK.
+    if version("kagglesdk") in {"0.1.38", "0.1.39"}:
+        KaggleCredentials.access_token_has_expired = _kaggle_oauth_token_expired
+    api = KaggleApi()
+    api.authenticate()
+    return api
+
+
+def _kaggle_dataset_status(api, reference, output_format=None):
+    if output_format not in (None, "json"):
+        return api.dataset_status(reference, format=output_format)
+    try:
+        if output_format is None:
+            return api.dataset_status(reference)
+        return api.dataset_status(reference, format=output_format)
+    except Exception as error:
+        if http_status(error) != 403:
+            raise
+
+    # Some private datasets can be read even when the status endpoint denies
+    # access. Verify the exact private dataset and its uploaded package.
+    import json
+    from kagglesdk.datasets.types.dataset_api_service import ApiGetDatasetRequest
+    from .remote_training import INPUT
+
+    owner, slug, version = api.split_dataset_string(reference)
+    username = api.get_config_value("username")
+    if version is not None or not username or owner.casefold() != username.casefold():
+        raise ValueError("Kaggle dataset owner differs from authenticated account")
+    request = ApiGetDatasetRequest()
+    request.owner_slug = owner
+    request.dataset_slug = slug
+    status, current_version = "pending", 0
+    try:
+        with api.build_kaggle_client() as client:
+            dataset = client.datasets.dataset_api_client.get_dataset(request)
+    except Exception as error:
+        if http_status(error) not in (403, 404):
+            raise
+        # The detail endpoint can conceal even the account's own dataset.
+        listed = api.dataset_list(mine=True, search=slug)
+        if listed is None:
+            raise RuntimeError("Kaggle did not return the account's dataset list") from error
+        dataset = next((item for item in listed if item is not None
+                        and item.ref.casefold() == reference.casefold()), None)
+        if dataset is None:
+            status = "not_found"
+
+    if dataset is not None:
+        if dataset.ref.casefold() != reference.casefold() or dataset.is_private is not True:
+            raise ValueError("Kaggle did not return the expected private dataset")
+        current_version = dataset.current_version_number
+        if current_version > 0:
+            current = next((item for item in getattr(dataset, "versions", None) or ()
+                            if item is not None and item.version_number == current_version), None)
+            version_status = current.status.casefold() if current and current.status else ""
+            if version_status in {"error", "failed", "cancelled", "canceled"}:
+                status = version_status
+            elif version_status not in {"pending", "processing", "creating", "not_yet_persisted"}:
+                def has_package(files):
+                    names = {item.name for item in files or () if item is not None}
+                    return INPUT in names or {"spec.json", "instance-id.txt"} <= names
+
+                if has_package(getattr(dataset, "files", None)):
+                    status = "ready"
+                else:
+                    try:
+                        files = api.dataset_list_files(f"{reference}/{current_version}")
+                    except Exception as error:
+                        if http_status(error) != 404:
+                            raise
+                    else:
+                        if not files.error_message and has_package(files.dataset_files):
+                            status = "ready"
+
+    if output_format == "json":
+        return json.dumps({"status": status, "current_version_number": current_version})
+    return status
+
+
 def _kaggle_command(api, args):
     """Use the pinned SDK directly, avoiding the CLI parser and its exit()
     handling in frozen no-console applications."""
@@ -129,9 +224,8 @@ def _kaggle_command(api, args):
             raise RuntimeError("Kaggle rejected private dataset version")
         return "Private dataset version submitted"
     if command == ("datasets", "status"):
-        if "--format" in args:
-            return api.dataset_status(args[2], format=args[args.index("--format")+1])
-        return api.dataset_status(args[2])
+        output_format = args[args.index("--format")+1] if "--format" in args else None
+        return _kaggle_dataset_status(api, args[2], output_format)
     if command == ("kernels", "list"):
         api.kernels_list_cli(mine=True, search=args[args.index("--search")+1], csv_display=True)
         return ""
@@ -190,10 +284,7 @@ def kaggle_cli_worker(path, args):
                 from importlib.metadata import version
                 value = "Kaggle CLI " + version("kaggle")
             else:
-                from kaggle.api.kaggle_api_extended import KaggleApi
-                api = KaggleApi()
-                api.authenticate()
-                value = _kaggle_command(api, args)
+                value = _kaggle_command(authenticated_kaggle_api(), args)
         # Some SDK methods print CSV output rather than returning it.
         data = {"ok": True, "output": str(value or output.getvalue())}
         code = 0
@@ -201,6 +292,10 @@ def kaggle_cli_worker(path, args):
         command = " ".join(args[:2]) if args and args[0] in ("datasets", "kernels") else "startup"
         status = http_status(error)
         data = {"ok": False, "error": f"Kaggle {command}: {diagnostic(error)}", "http_status": status}
+        if status == 401:
+            data["error"] += ". Open Kaggle sign-in in ParaNAM Trainer, sign in again, then retry."
+        if status == 403 and command == "datasets status":
+            data["error"] += ". Kaggle denied access to the private dataset. Check the signed-in Kaggle account and dataset permissions."
         if status == 409 and command == "kernels push":
             data["error"] += ". " + kaggle_conflict_reason(error)
         code = 1
@@ -216,8 +311,7 @@ def kaggle_login_worker(path):
             from kaggle.api.kaggle_api_extended import KaggleApi
             api = KaggleApi()
             api.auth_login_cli(force=True)
-            api = KaggleApi()
-            api.authenticate()
+            api = authenticated_kaggle_api()
             username = api.get_config_value("username")
         if not username:
             raise ValueError("No account returned")

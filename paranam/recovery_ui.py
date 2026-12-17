@@ -63,7 +63,7 @@ class RecoveryActions:
         layout = QVBoxLayout(dialog)
         description = QLabel(
             "The app found damaged JSON state. Safe automatic recoveries are listed below. "
-            "For unresolved files, restore a valid JSON backup or rebuild the queue index. "
+            "For unresolved files, retry recovery explicitly, restore a valid JSON backup or rebuild the queue index. "
             "Recovery does not start training or delete recordings/checkpoints."
         )
         description.setWordWrap(True)
@@ -146,7 +146,19 @@ class RecoveryActions:
                 recovery.restore_backup(path, filename)
 
         restore.clicked.connect(lambda: apply(restore_file))
-        retry.clicked.connect(lambda: apply(recovery.retry))
+        def retry_file(path):
+            if path.name == "progress.json" or path.stem.startswith("resume-"):
+                if QMessageBox.question(
+                    dialog, "Recover training state",
+                    "Only recover checkpoints from projects you trust. "
+                    "Checkpoint recovery may read model and optimizer data. Continue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+            recovery.retry(path)
+
+        retry.clicked.connect(lambda: apply(retry_file))
         rebuild.clicked.connect(lambda: apply(self.rebuild_recovered_queue))
         folder.clicked.connect(
             lambda: (

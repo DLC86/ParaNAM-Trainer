@@ -92,7 +92,9 @@ def train(data_config, model_config, learning, output, callback):
             save_top_k=1,
             filename="{epoch:04d}_{step}",
         )
+        from .safe_checkpoint import checkpoint_io, load_model
         trainer = pl.Trainer(
+            plugins=[checkpoint_io()],
             callbacks=[
                 callback,
                 *([best_by_size] if learning.get("separate_size_checkpoints") else []),
@@ -106,15 +108,13 @@ def train(data_config, model_config, learning, output, callback):
             trainer, learning, model, *loaders, **learning.get("trainer_fit_kwargs", {})
         )
         if best.best_model_path:
-            model = module_class.load_from_checkpoint(
-                best.best_model_path, **module_class.parse_config(model_config)
-            )
+            model = load_model(module_class, best.best_model_path, model_config)
         model.eval()
         if learning.get("separate_size_checkpoints"):
             from nam.train.core import _apply_packed_best_checkpoints
 
             _apply_packed_best_checkpoints(
-                model, model_config, best_by_size.checkpoint_paths
+                model, model_config, best_by_size.checkpoint_paths, safe_io=True
             )
         # Loading the best checkpoint creates a fresh net without dataset export
         # hooks. Restore the recorded level after the Full/Lite weights are chosen.

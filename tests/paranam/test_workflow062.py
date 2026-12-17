@@ -272,8 +272,8 @@ def test_new_recipe_and_independent_epoch_budgets(window, workspace):
     assert recipe["hypernetwork_learning_rate"] == 0.001
     assert recipe["hypernetwork_lr_decay"] == 0.994
     assert recipe["branch_loss_reduction"] == "sum"
-    assert recipe["rate_preset"] == recipe["hypernetwork_rate_preset"] == "manual"
-    assert recipe["lr_decay_factor"] == 4
+    assert recipe["rate_preset"] == recipe["hypernetwork_rate_preset"] == "a2_dataset_sqrt"
+    assert recipe.get("lr_decay_factor", 1) == 1
     assert recipe.get("hypernetwork_lr_decay_factor", 1) == 1
     assert recipe["cudnn_benchmark"] is True
     window._attach(workspace)
@@ -288,6 +288,7 @@ def test_new_recipe_and_independent_epoch_budgets(window, workspace):
     for key in ("rate_preset", "hypernetwork_rate_preset"):
         selector = window.advanced_fields[key]
         assert [selector.itemData(i) for i in range(selector.count())] == [
+            "a2_dataset_sqrt",
             "manual",
             "a2_updates",
             "fixed_1000",

@@ -62,7 +62,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+from nam._training_defaults import (
+    DEFAULT_WEIGHT_DECAY, DEFAULT_WAVEFORM_LOSS_SCALE, WAVEFORM_LOSS_SCALE_RANGE,
+)
 from nam.capture.audio import (
     AudioDeviceError, CoreAudioDevicePair, SounddeviceRecorder,
     VERIFIED_TIMESTAMP_NOTICE, device_indices, device_names, list_devices,
@@ -78,6 +80,7 @@ from nam.capture.project import (
     PROJECT_FILENAME, AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
 )
 from nam.capture.session import CaptureSession, timebase_problem
+from .fast_cpu_options import CLOUD_TRAINING_DEVICES, NATIVE_TRAINING_DEVICES
 from .workspace import Workspace, control_from_dict, read_json
 from .value_format import format_knob_value
 from .plan_rules_ui import PlanRuleDialog, describe_rule
@@ -1299,6 +1302,13 @@ class WizardWindow(
         self.load_capture_button.hide()
         row.addWidget(self.load_capture_button)
         row.addWidget(self.cancel_button)
+        self.recheck_captures_button = button("Re-check all captures", self.recheck_captures)
+        self.recheck_captures_button.setEnabled(False)
+        self.recheck_captures_button.setToolTip(
+            "Re-run offline quality checks on saved captures and raw passes; "
+            "no audio interface required. Audio and delay labels are unchanged."
+        )
+        row.addWidget(self.recheck_captures_button)
         self.volume_check_button = button(
             "Review volume check", self.review_volume_check
         )
@@ -1319,7 +1329,8 @@ class WizardWindow(
         self.capture_passes = QComboBox()
         for title, count in (("Single pass", 1), ("2 passes", 2), ("4 passes", 4)):
             self.capture_passes.addItem(title, count)
-        self.capture_passes.setFixedHeight(26)
+        self.capture_passes.setFixedHeight(self.capture_order.maximumHeight())
+        self.capture_passes.setStyleSheet(self.capture_order.styleSheet())
         self.capture_passes.setAccessibleName("Capture passes")
         self.capture_passes.setToolTip("Record the same setting repeatedly, check and align each recording, then average the samples. Volume calibration keeps its dedicated procedure.")
         self.capture_passes.currentIndexChanged.connect(self._capture_passes_changed)
@@ -1413,15 +1424,16 @@ class WizardWindow(
         )
         self.accelerator = QComboBox()
         self.accelerator.addItem(
-            "Automatic — use a supported GPU when available", "auto"
+            "Automatic — Vulkan / GPU / Fast CPU / CPU", "auto"
         )
-        self.accelerator.addItem("CPU — works on every supported computer", "cpu")
-        from .fast_cpu_model import available
+        self.accelerator.setItemData(0, "Priority: Vulkan GPU, PyTorch GPU (CUDA or Metal), Fast CPU, then PyTorch CPU. "
+                                     "Only compatible engines are selected; existing checkpoints are preserved.",
+                                     Qt.ItemDataRole.ToolTipRole)
+        self.accelerator.addItem("Vulkan GPU", "vulkan")
+        self.accelerator.addItem("PyTorch GPU", "gpu")
         self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
-        native_item = self.accelerator.model().item(self.accelerator.count() - 1)
-        native_item.setEnabled(available())
-        if not native_item.isEnabled():
-            native_item.setToolTip("Native Fast CPU engine unavailable on this installation or processor")
+        self.accelerator.addItem("CPU — works on every supported computer", "cpu")
+        self._refresh_local_training_devices()
         self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
         self.accelerator.setItemData(
             self.accelerator.count() - 1, "Uploads training captures to a private Kaggle dataset.",
@@ -1431,6 +1443,17 @@ class WizardWindow(
         self.accelerator.addItem("Colab (Manual) — run in a notebook", "colab")
         form.addRow("Epochs per model / round", self.epochs)
         form.addRow("Training device", self.accelerator)
+        from .cloud_vulkan import available as cloud_vulkan_available
+        self.cloud_training_engine = QComboBox()
+        self.cloud_training_engine.addItem("Vulkan GPU", "vulkan")
+        self.cloud_training_engine.addItem("PyTorch (CUDA)", "pytorch")
+        self.cloud_training_engine.model().item(0).setEnabled(cloud_vulkan_available())
+        self.cloud_training_engine.setCurrentIndex(0 if cloud_vulkan_available() else 1)
+        self.cloud_training_engine.setToolTip("Vulkan uses the native training engine on the remote NVIDIA GPU.")
+        self.cloud_engine_form = form
+        form.addRow("Training engine", self.cloud_training_engine)
+        form.setRowVisible(self.cloud_training_engine, False)
+        self.cloud_training_engine.currentIndexChanged.connect(self.save_preferences)
         self.kaggle_account_button = button("Kaggle account…", self.configure_kaggle_account)
         form.addRow(self.kaggle_account_button)
         self.kaggle_account_button.hide()
@@ -1497,8 +1520,7 @@ class WizardWindow(
         )
         self.advanced_fields["waveform_loss"] = waveform_loss
         advanced_form.addRow("Waveform loss", waveform_loss)
-        waveform_loss.currentIndexChanged.connect(self.save_preferences)
-        waveform_loss.currentIndexChanged.connect(lambda _: self.refresh_loss_normalization_controls())
+        waveform_loss.currentIndexChanged.connect(self._waveform_loss_changed)
         threshold = QDoubleSpinBox()
         threshold.setRange(*SEGMENT_ESR_RMS_RANGE_DBFS)
         threshold.setDecimals(1)
@@ -1520,6 +1542,20 @@ class WizardWindow(
             field.setFixedWidth(260)
             self.advanced_fields[key] = field
             advanced_form.addRow(caption, field)
+        waveform_scale = QDoubleSpinBox()
+        waveform_scale.setDecimals(9)
+        waveform_scale.setRange(*WAVEFORM_LOSS_SCALE_RANGE)
+        waveform_scale.setSingleStep(0.001)
+        waveform_scale.setValue(DEFAULT_WAVEFORM_LOSS_SCALE)
+        waveform_scale.setFixedWidth(260)
+        waveform_scale.setToolTip(
+            "Multiply the real-capture Dual File ESR term only. 1 = original objective. "
+            "0.007924466 approximately matches the old -18 dBFS RMS-normalized MSE "
+            "when pre-emphasis is 0, raw weight is 1 and neither energy floor is active. "
+            "Does not scale MRSTFT, RMS level loss, synthetic mutes or reported ESR."
+        )
+        self.advanced_fields["waveform_loss_scale"] = waveform_scale
+        advanced_form.addRow("Waveform Loss Scale", waveform_scale)
         level_weight = QDoubleSpinBox()
         level_weight.setDecimals(4)
         level_weight.setRange(*RMS_LEVEL_WEIGHT_RANGE)
@@ -1632,11 +1668,18 @@ class WizardWindow(
         rate_preset = QComboBox()
         hyper_rate_preset = QComboBox()
         for field in (rate_preset, hyper_rate_preset):
+            field.addItem("Dataset-adaptive (√)", "a2_dataset_sqrt")
             field.addItem("per epoch", "manual")
             field.addItem("per 62 optimizer updates (A2 cadence)", "a2_updates")
             field.addItem("per 1,000 optimizer updates (Faverooo)", "fixed_1000")
+            adaptive_tooltip = (
+                "Decay every √(62 × optimizer updates per epoch) optimizer updates. "
+                "The cadence is calculated from complete training batches and fixed for the job."
+            )
+            field.setItemData(field.findData("a2_dataset_sqrt"), adaptive_tooltip, Qt.ItemDataRole.ToolTipRole)
             field.setToolTip(
-                "Cadence of this network's LR Decay. Legacy resumes retain the original checkpoint clock."
+                "Cadence of this network's LR Decay. Legacy resumes retain the original checkpoint clock. "
+                + adaptive_tooltip
             )
         self.advanced_fields["rate_preset"] = rate_preset
         self.advanced_fields["hypernetwork_rate_preset"] = hyper_rate_preset
@@ -1660,7 +1703,9 @@ class WizardWindow(
             pair_layout.setContentsMargins(0, 0, 0, 0)
             pair_layout.setSpacing(10)
             factor = QComboBox()
-            factor.setFixedWidth(96)
+            factor.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+            factor.setMinimumContentsLength(6)
+            factor.setMinimumWidth(120)
             factor.setToolTip(
                 "Decay speed. The learning-rate multiplier is the decay value raised to this power."
             )
@@ -1746,19 +1791,16 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
-        from . import vulkan_model
-        vulkan = QCheckBox("Use a Vulkan GPU (experimental)")
-        if vulkan_model.available():
-            vulkan.setToolTip(
-                "Run the A2 forward and backward passes and the MRSTFT loss on a Vulkan GPU; everything else stays "
-                "on the CPU. If no suitable GPU is found, training continues on the CPU and the log says why.")
-        else:
-            vulkan.setEnabled(False)
-            vulkan.setToolTip("The Vulkan engine is not installed (build it with packaging/build_vulkan_a2.py).")
-        self.advanced_fields["fast_cpu_vulkan"] = vulkan
-        advanced_form.addRow(vulkan)
-        vulkan.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan"):
+        half = QCheckBox("16-bit GPU training (experimental)")
+        half.setToolTip(
+            "Vulkan only. Stores intermediate activations in FP16 and layer gradients in BF16. "
+            "On compatible GPUs, parts of A2 Full also use packed FP16 arithmetic. "
+            "Weights and optimizer state remain FP32. Off by default; results may differ from FP32."
+        )
+        self.advanced_fields["fast_cpu_vulkan_16bit"] = half
+        advanced_form.addRow(half)
+        half.toggled.connect(self.save_preferences)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -1965,6 +2007,11 @@ class WizardWindow(
         self.resume_device.addItem("CPU", "cpu")
         self.resume_device.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
         self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
+        # Keep legacy frozen Vulkan jobs recognizable in the read-only resume UI.
+        from .vulkan_model import training_device_supported
+        if training_device_supported():
+            self.resume_device.addItem("Vulkan GPU", "vulkan")
+            self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
         resume_options.addWidget(label("Resume batch size"))
         resume_options.addWidget(self.resume_batch_size)
         resume_options.addWidget(label("Device"))
@@ -2031,8 +2078,31 @@ class WizardWindow(
         self.training_tabs.addTab(self.details, "Training log")
         layout.addWidget(self.training_tabs, 1)
 
+    def _refresh_local_training_devices(self):
+        from .fast_cpu_model import available as native_available
+        from .vulkan_model import training_device_available
+
+        choices = (
+            ("vulkan", training_device_available(), "Use the native Vulkan training engine.",
+             "Vulkan training engine unavailable on this installation or processor."),
+            ("gpu", QueueController._auto_has_gpu(), "Use PyTorch GPU (CUDA, ROCm or Metal).",
+             "No compatible PyTorch GPU runtime is available."),
+            ("fast_cpu", native_available(), "Use the native Fast CPU training engine.",
+             "Native Fast CPU engine unavailable on this installation or processor."),
+        )
+        for device, available, tooltip, unavailable in choices:
+            item = self.accelerator.model().item(self.accelerator.findData(device))
+            item.setEnabled(available)
+            item.setToolTip(tooltip if available else unavailable)
+
     def _refresh_engine_settings(self, *_):
         device = self.accelerator.currentData()
+        cloud = device in CLOUD_TRAINING_DEVICES
+        from .fast_cpu_model import available as native_available
+        native = (device in NATIVE_TRAINING_DEVICES
+                  or (device == "auto" and native_available())
+                  or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
+        self.cloud_engine_form.setRowVisible(self.cloud_training_engine, cloud)
         self.kaggle_account_button.setVisible(device == "kaggle")
         self.colab_account_button.setVisible(device == "colab_auto")
         expanded = self.advanced_toggle.isChecked()
@@ -2040,12 +2110,16 @@ class WizardWindow(
         self.native_advanced_panel.hide()
         self.advanced_panel.layout().setRowVisible(
             self.advanced_fields["cudnn_benchmark"],
-            device in ("kaggle", "colab", "colab_auto") or (device == "auto" and self._cuda_training_available()),
+            (cloud and not native) or (device in ("auto", "gpu") and self._cuda_training_available()),
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], device == "fast_cpu")
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
+        vulkan = (device == "vulkan"
+                  or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
+                  or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_vulkan_16bit"], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 
@@ -2117,6 +2191,17 @@ class WizardWindow(
         self.refresh_rate_preview(kind)
         self.refresh_training_presets(kind=kind)
 
+    def _waveform_loss_changed(self, *_):
+        from .recipes import default_parametric_weight_decay
+
+        if self.capture_kind.currentData() == "parametric":
+            mode = self.advanced_fields["waveform_loss"].currentData()
+            field = self.advanced_fields["weight_decay"]
+            with QSignalBlocker(field):
+                field.setValue(default_parametric_weight_decay(mode))
+        self.save_preferences()
+        self.refresh_loss_normalization_controls()
+
     def refresh_loss_normalization_controls(self, parametric=None):
         from nam.models.losses import DUAL_FILE_ESR_MODES, RMS_LEVEL_LOSS_MODE
 
@@ -2132,7 +2217,7 @@ class WizardWindow(
         dual = parametric and waveform_loss.currentData() in DUAL_FILE_ESR_MODES
         level = parametric and waveform_loss.currentData() == RMS_LEVEL_LOSS_MODE
         capture_rms = parametric and not (esr or dual)
-        for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db"):
+        for key in ("dual_pre_emphasis", "dual_raw_weight", "dual_floor_db", "waveform_loss_scale"):
             field = self.advanced_fields[key]
             form.setRowVisible(field, dual)
             field.setEnabled(dual)
@@ -2357,7 +2442,7 @@ class WizardWindow(
     def reset_advanced_options(self):
         if not self.workspace or self.busy():
             return
-        from .workspace import new_project_training_defaults
+        from .workspace import new_project_training_defaults, recommended_epochs
 
         prefs = self.workspace.preferences
         kind = prefs["capture_type"]
@@ -2366,6 +2451,11 @@ class WizardWindow(
         prefs["static_batch_size" if kind == "static" else "batch_size"] = batch_size
         with QSignalBlocker(self.batch_size):
             self.batch_size.setValue(batch_size)
+        if kind == "parametric":
+            epochs = recommended_epochs(kind, prefs["input_mode"])
+            prefs["epochs"] = prefs["parametric_epochs"] = epochs
+            with QSignalBlocker(self.epochs):
+                self.epochs.setValue(epochs)
         self.load_advanced_options(kind)
         self.workspace.save()
         self.refresh_training_presets()
@@ -2576,14 +2666,24 @@ class WizardWindow(
                 if author:
                     metadata["modeled_by"] = author
                     workspace.project.user_metadata = metadata
-            # Seed metadata with the current global Settings only if the model
-            # has no explicit value. Editing these fields never writes Settings
-            # or the capture-calibration snapshot.
+            # Existing projects use their historical dataset calibration, not
+            # the currently connected interface. Settings are defaults only
+            # for projects without a capture history/calibration.
+            calibration = workspace.capture_calibration()
+            historical = bool(workspace.project.captured_entries()
+                              or prefs.get("capture_calibration")
+                              or any(calibration.get(key) is not None for key in
+                                     ("input_level_dbu", "output_level_dbu")))
             for key, check, spin in (
                 ("input_level_dbu", self.input_calibration, self.input_dbu),
                 ("output_level_dbu", self.output_calibration, self.output_dbu),
             ):
-                if key not in metadata and check.isChecked():
+                if key in metadata:
+                    continue
+                value = calibration.get(key)
+                if value is not None:
+                    metadata[key] = value
+                elif not historical and check.isChecked():
                     metadata[key] = spin.value()
             workspace.project.user_metadata = dict(metadata)
             self.metadata_editor.set_metadata(metadata)
@@ -2629,9 +2729,25 @@ class WizardWindow(
             self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
-            self.accelerator.setCurrentIndex(
-                max(0, self.accelerator.findData(prefs["device"]))
+            from .cloud_vulkan import available as cloud_vulkan_available
+            cloud_available = cloud_vulkan_available()
+            self.cloud_training_engine.model().item(self.cloud_training_engine.findData("vulkan")).setEnabled(cloud_available)
+            cloud_engine = prefs.get("cloud_training_engine", "vulkan" if cloud_available else "pytorch")
+            if cloud_engine == "vulkan" and not cloud_available:
+                cloud_engine = "pytorch"
+            self.cloud_training_engine.setCurrentIndex(
+                max(0, self.cloud_training_engine.findData(cloud_engine))
             )
+            self._refresh_local_training_devices()
+            device = prefs["device"]
+            if device == "fast_cpu" and workspace.training_options()["fast_cpu_vulkan"]:
+                device = "vulkan"
+            elif device in ("cuda", "mps"):
+                device = "gpu"
+            # Retain saved explicit choices even on a different computer.
+            # The worker reports an unavailable backend rather than silently
+            # running on another resource; Automatic is always selectable.
+            self.accelerator.setCurrentIndex(max(0, self.accelerator.findData(device)))
         finally:
             self._loading = False
         self.save_preferences()
@@ -3244,6 +3360,14 @@ class WizardWindow(
             self.save_metadata(metadata)
         self.refresh_captures()
         self.update_enabled()
+        report = getattr(self, "_capture_recheck_report", None)
+        if report is not None:
+            self._capture_recheck_report = None
+            summary = (f"Re-checked {report['checked']} capture(s); "
+                       f"{report['warnings']} with findings, {report['limited']} with unavailable checks. "
+                       f"{report['synthetic']} synthetic Mute capture(s) skipped.")
+            self.capture_status.setText(summary)
+            self.capture_status.setToolTip("\n".join(report["details"]))
         self._audio_hold_key = None
         self._sync_capture_audio_hold()
         if self._close_after_pause:
@@ -4047,6 +4171,7 @@ class WizardWindow(
             capture_type=self.capture_kind.currentData(),
             mode="normal",  # Active Learning remains implemented but unavailable.
             device=self.accelerator.currentData(),
+            cloud_training_engine=self.cloud_training_engine.currentData(),
             corners=self.corners.isChecked(),
             include_default_as_additional_capture=(
                 self.include_default_as_additional_capture.isChecked()
@@ -4129,7 +4254,7 @@ class WizardWindow(
         self.signal_form.setRowVisible(self.chunk_seconds, chunked)
         self.custom_label.setText("Bundled Faverooo stimulus" if prefs["input_mode"] == "faverooo" else prefs.get("custom_input") or "No custom file selected")
 
-    def apply_plan(self):
+    def apply_plan(self, *, for_capture=False):
         if not self.workspace or self.busy():
             return False
         self.save_preferences()
@@ -4137,7 +4262,12 @@ class WizardWindow(
             key: self.workspace.preferences.get(key)
             for key in ("capture_level_dbfs", "pending_calibration")
         }
-        self.prepare_capture_setup()
+        # Opening or training an existing dataset must not replace the physical
+        # references of its recordings with the current computer's audio setup.
+        use_current_calibration = for_capture or not self.workspace.project.captured_entries()
+        if use_current_calibration:
+            self.prepare_capture_setup()
+        prior_chunk_signature = self.workspace.preferences.get("chunk_applied_settings")
         try:
             if self.workspace.plan_changed():
                 if self.workspace.project.captured_entries():
@@ -4164,7 +4294,11 @@ class WizardWindow(
                 workspace.project = pending.project
                 workspace.preferences = pending.preferences
                 workspace.draft_controls = pending.draft_controls
-                self.remember_capture_calibration()
+                if use_current_calibration:
+                    self.remember_capture_calibration()
+            elif prior_chunk_signature != self.workspace.preferences.get("chunk_applied_settings"):
+                # Save the verified content signature for a migrated legacy plan.
+                self.workspace.save()
             self.refresh_captures()
             return True
         except Exception as error:
@@ -4343,19 +4477,23 @@ class WizardWindow(
                 self.capture_table.horizontalHeader().saveState(),
             )
 
-    @staticmethod
-    def _capture_warnings(entry):
+    def _capture_warnings(self, entry):
+        from nam.capture.output_gain import is_volume_calibration_minimum
+
+        volume_minimum = self.workspace is not None and is_volume_calibration_minimum(
+            self.workspace.project, entry
+        )
         return [
             m
-            for m in (entry.qa.messages if entry.qa else [])
+            for m in (entry.qa.messages + entry.qa.recheck_messages if entry.qa else [])
             if "loopback and amp-return" not in m.lower()
             and not (m.startswith("Delay ") and "project's typical" in m)
+            and not (volume_minimum and m.startswith("Capture is near-silent "))
         ]
 
-    @classmethod
-    def _capture_metrics(cls, entry):
+    def _capture_metrics(self, entry):
         qa = entry.qa
-        warnings = cls._capture_warnings(entry)
+        warnings = self._capture_warnings(entry)
         delay = (
             entry.delay
             if entry.delay is not None
@@ -4373,6 +4511,8 @@ class WizardWindow(
                 else f"{delay} samples"
             )
         peak = f"{qa.peak:.1f}" if qa and qa.peak is not None else "—"
+        if qa and qa.recheck_unavailable:
+            warnings = warnings + ["Re-check limited: " + "; ".join(qa.recheck_unavailable)]
         return latency, peak, " / ".join(warnings) or "—"
 
     def refresh_captures(self):
@@ -4834,6 +4974,47 @@ class WizardWindow(
         if errors:
             self.notify_error("\n".join(errors))
 
+    def recheck_captures(self):
+        if not self.workspace or self.busy() or not self.recheck_captures_button.isEnabled():
+            return
+        from nam.capture.recheck import recheck_all_captures
+
+        workspace = self.workspace
+        snapshot = workspace.project.model_copy(deep=True)
+        if self.session is not None:
+            self.session.project = workspace.project
+        self._recorded_capture_path = None
+        self.capture_progress.setValue(0)
+        self.capture_status.setText("Re-checking saved captures…")
+        self.capture_status.setToolTip("")
+
+        def operation(progress, cancel):
+            return recheck_all_captures(snapshot, workspace.directory, progress, cancel)
+
+        def done(report):
+            # Apply only QA fields; metadata edits during the scan survive.
+            rows = {e.y_path: e for e in workspace.project.entries}
+            previous = {}
+            try:
+                for entry in snapshot.entries:
+                    if entry.status == "captured" and not entry.synthetic_mute:
+                        target = rows.get(entry.y_path)
+                        if target is not None and target.status == "captured":
+                            previous[entry.y_path] = target.qa
+                            target.qa = entry.qa
+                save_project(workspace.project, workspace.directory)
+            except Exception as error:
+                for path, qa in previous.items():
+                    rows[path].qa = qa
+                self.notify_error(error)
+                return
+            if self.session is not None:
+                self.session.project = workspace.project
+            self._capture_recheck_report = report
+            self.refresh_captures()
+
+        self.run_audio(operation, done)
+
     def record(self):
         if not self.workspace or self.busy() or not self.rig_ready.isChecked():
             return
@@ -4855,7 +5036,7 @@ class WizardWindow(
             self.workspace.project.output_level_dbu,
         )
         if references != historical:
-            if self.apply_plan():
+            if self.apply_plan(for_capture=True):
                 self.capture_status.setText(
                     "Capture settings updated. Confirm the rig before recording."
                 )

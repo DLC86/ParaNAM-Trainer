@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paranam-trainer"
-version = "0.9.6"
+version = "0.10.0"
 description = "Self-contained ParaNAM capture and HyperA2 training wizard"
 authors = [
     {name = "Steven Atkinson", email = "steven@atkinson.mn"},
@@ -28,6 +28,8 @@ dependencies = [
     # enough so I'm adding it.
     "PySide6>=6.8,<7",
     "filelock",
+    "cryptography>=41",
+    "safetensors>=0.5",
     "psutil",
     "tqdm",
     "wavio>=0.0.5",

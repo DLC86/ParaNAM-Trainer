@@ -12,11 +12,20 @@ env:
   MKL_NUM_THREADS: '1'
   VULKAN_SDK_VERSION: 1.4.370.0
 jobs:
+  cloud-runtime:
+    uses: ./.github/workflows/build-cloud-vulkan.yml
   build:
+    needs: cloud-runtime
     runs-on: macos-15
+    env:
+      PARANAM_REQUIRE_VULKAN: '1'
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloud-vulkan-linux
+          path: build/cloud-vulkan
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -30,6 +39,7 @@ jobs:
           components=$(sed -n 's/.* name="\([^"]*\)".*/\1/p' "$RUNNER_TEMP/components.txt" | sort -u)
           "$installer" --root "$HOME/VulkanSDK" --accept-licenses --default-answer --confirm-command install $components
           echo "VULKAN_SDK=$HOME/VulkanSDK/macOS" >> "$GITHUB_ENV"
+          echo "$HOME/VulkanSDK/macOS/bin" >> "$GITHUB_PATH"
           icd="$HOME/VulkanSDK/macOS/share/vulkan/icd.d"
           ls "$HOME/VulkanSDK/macOS/lib" "$icd"
           if ! ls "$icd" | grep -qi moltenvk || ! ls "$icd" | grep -qi kosmickrisp; then
@@ -41,6 +51,8 @@ jobs:
         run: python -m pip install --no-cache-dir "torch==2.10.0" --index-url "https://pypi.org/simple"
       - name: Install application and build dependencies
         run: python -m pip install --no-cache-dir -c packaging/constraints-macos-15.txt "numpy>=1.26,<3" "pytorch-lightning==2.6.1" "PySide6==6.12.1" "pyinstaller>=6.13,<7" "pytest" "pytest-mock" "Pillow" -e ".[cloud]"
+      - name: Use verified Eigen mirror
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen
       - name: Build the Vulkan engine
         run: |
           export PATH="$VULKAN_SDK/bin:$PATH"
@@ -51,6 +63,15 @@ jobs:
         run: python -m pytest tests/paranam/test_vulkan_driver.py -q -o addopts= --basetemp .test-temp
       - name: Freeze application and package DMG
         run: python packaging/build.py --flavor Metal
+      - name: Verify packaged macOS Vulkan engine and both ICDs
+        run: |
+          app="dist/ParaNAM Trainer.app"
+          engine=$(find "$app" -name libparanam_vulkan_a2.dylib -type f -print -quit)
+          test -n "$engine"
+          otool -L "$engine" | tee /dev/stderr | grep -q 'libvulkan.1.dylib'
+          for component in libvulkan.1.dylib '*[Mm]olten[Vv][Kk]*.json' '*[Kk]osmic[Kk]risp*.json'; do
+            test -n "$(find "$app" -iname "$component" -print -quit)"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: ParaNAM-vulkan-macos-arm64

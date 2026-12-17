@@ -53,23 +53,27 @@ def build_template(model, metadata, sample_rate, seed=938):
         return template
 
 
-def prepare_switch_template(job, spec, workspace):
+def prepare_switch_template(job, spec, workspace, *, require_local_engine=True):
     """Prepare native state for a job which has not performed any optimizer step."""
     from .fast_cpu_model import available
     from nam.capture.project import atomic_write_json
     from nam.capture.export import apply_model_display_indices
-    if not available():
+    if require_local_engine and not available():
         raise ValueError("The Fast CPU native engine is unavailable on this computer")
     options = spec["preferences"]["advanced_training"]
     if spec["model"]["loss"].get("mrstft_weight") and options["ny"] <= 1024:
         raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
     if spec["preferences"].get("mode") == "active_learning":
         raise ValueError("Fast CPU requires Normal capture planning")
-    metadata = dict(workspace.project.user_metadata)
-    for key in ("input_level_dbu", "output_level_dbu"):
-        value = getattr(workspace.project, key, None)
-        if value is not None:
-            metadata.setdefault(key, value)
+    if spec.get("static_captures") is not None:
+        metadata = dict(workspace.project.user_metadata)
+        for key in ("input_level_dbu", "output_level_dbu"):
+            value = getattr(workspace.project, key, None)
+            if value is not None:
+                metadata.setdefault(key, value)
+    else:
+        # Keep the export metadata frozen when the parametric job was queued.
+        metadata = dict(spec["model"].get("metadata", {}))
     template = build_template(spec["model"], metadata, workspace.project.sample_rate,
                               seed=spec["learning"].get("seed", 938))
     template["native_recipe_version"] = 2

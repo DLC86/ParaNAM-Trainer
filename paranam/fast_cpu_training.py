@@ -1,8 +1,11 @@
 """Fast CPU training worker. Both audio branches and their controls train without torch."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import copy
+import ctypes
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -292,6 +295,32 @@ def active_adam_views(params, inactive_spans):
     return views
 
 
+_adam = None
+
+
+def native_adam():
+    """The Fast CPU library's single-pass Adam, or None (no library, an older one, or PARANAM_NATIVE_ADAM=0)."""
+    global _adam
+    if _adam is None:
+        _adam = False
+        from . import fast_cpu_model
+        if os.environ.get("PARANAM_NATIVE_ADAM", "1") != "0" and fast_cpu_model.available():
+            lib = ctypes.CDLL(str(fast_cpu_model.library_path().resolve()))
+            if hasattr(lib, "adam_update"):
+                # Raw pointers: optimize() checks dtype, shape and layout itself (ndpointer costs ~9 us a call).
+                lib.adam_update.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_size_t, ctypes.c_double,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
+                                            ctypes.c_float, ctypes.c_float]
+                lib.adam_update.restype = None
+                _adam = lib.adam_update
+    return _adam or None
+
+
+def _native_ready(w, g, m, v):
+    return all(a.dtype == np.float32 and a.flags.c_contiguous for a in (w, g, m, v)) and \
+        all(a.flags.writeable for a in (w, m, v)) and w.shape == g.shape == m.shape == v.shape
+
+
 def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None):
     if active_views is not None:
         # Basic slices are views, so optimizer writes update the checkpoint
@@ -304,10 +333,27 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
         )
     if validate and not all(np.isfinite(g).all() for g in gradients):
         raise ValueError("Nonfinite native training gradient")
+    factor = None
     if clip is not None:
         norm = np.sqrt(sum(np.sum(np.square(g, dtype=np.float64)) for g in gradients))
-        gradients = [g*min(1.0, clip/(norm+1e-6)) for g in gradients]
+        factor = min(1.0, clip/(norm+1e-6))
     decay = optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY)
+    adam = native_adam()
+    if adam is not None and all(_native_ready(w, g, m, v)
+                                for w, g, (m, v) in zip(params, gradients, moments)):
+        # Same float operations as below, in one pass per vector (bit for bit; NumPy 2 does the clipped
+        # gradient and the moment updates in float64, which the library reproduces).
+        wide = factor is not None and np.result_type(gradients[0], factor) == np.float64
+        adamw = optimizer.get("class") == "AdamW"
+        mode = 2 if adamw else 1 if decay else 0
+        bias2 = 1-0.999**step
+        for w, g, (m, v), lr in zip(params, gradients, moments, rates):
+            adam(w.ctypes.data, g.ctypes.data, m.ctypes.data, v.ctypes.data, w.size,
+                 1.0 if factor is None else float(factor), int(wide), mode,
+                 decay, 1-lr*decay, lr / (1-0.9**step), bias2)
+        return
+    if factor is not None:
+        gradients = [g*factor for g in gradients]
     for w, g, (m, v), lr in zip(params, gradients, moments, rates):
         if optimizer.get("class") == "AdamW":
             w *= 1-lr*decay
@@ -408,38 +454,74 @@ def effective_native_options(options, batch, deterministic):
     return backend, workers, profile
 
 
-def effective_engine(options):
-    """'vulkan' when the job asks for the Vulkan GPU (PARANAM_FAST_CPU_ENGINE overrides it), else 'cpu'."""
-    engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "vulkan" if options.get("fast_cpu_vulkan") is True else "cpu").lower()
+def effective_engine(options, device=None):
+    """Select the native engine, including the flag used by older jobs."""
+    requested = device == "vulkan" or options.get("fast_cpu_vulkan") is True
+    engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "vulkan" if requested else "cpu").lower()
     if engine not in ("cpu", "vulkan"):
         raise ValueError("PARANAM_FAST_CPU_ENGINE must be cpu or vulkan")
     return engine
 
 
-def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft):
+class VulkanUnavailable(RuntimeError):
+    """A Vulkan device or its buffers could not be initialized."""
+
+
+@contextmanager
+def _engine_storage(half):
+    """16-bit memory and packed fp16 math. The engine reads both when created; a developer's own value wins."""
+    names = [name for name in ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED") if half and name not in os.environ]
+    os.environ.update(dict.fromkeys(names, "1"))
+    try:
+        yield
+    finally:
+        for name in names:
+            os.environ.pop(name, None)
+
+
+def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False, half=False):
     """Put the A2 (and the training MRSTFT) of this member on the Vulkan GPU; False, with a warning, if impossible."""
     from . import vulkan_model
     if not vulkan_model.available():
-        print("WARNING: Vulkan was requested but the Vulkan A2 library is not installed "
-              "(packaging/build_vulkan_a2.py); training on the CPU.", flush=True)
+        where = "is not installed (packaging/build_vulkan_a2.py)"
+        message = f"Vulkan was requested but the Vulkan A2 library {where}"
+        if required:
+            raise VulkanUnavailable(message)
+        print(f"WARNING: {message}; training on the CPU.", flush=True)
         return False
     try:
         # PARANAM_VULKAN_DEVICES=0,1: one training's batch split across several GPUs (same results as one GPU)
         devices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
         devices = [int(d) for d in devices.split(",")] if devices else None
-        audio.gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices)
+        def pair():
+            return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices)
+        try:
+            with _engine_storage(half):
+                audio.gpu = pair()
+        except RuntimeError as error:
+            if not half or "16-bit storage" not in str(error):
+                raise
+            print(f"WARNING: {error}; using 32-bit GPU memory.", flush=True)
+            half = False
+            audio.gpu = pair()
         if spectral_weight and frames > 1024 and gpu_mrstft:
             audio.gpu.attach_spectral()
             audio.gpu_spectral = audio.gpu.spectral
     except (OSError, RuntimeError, ValueError) as error:
         audio.gpu = audio.gpu_spectral = None
+        if required:
+            raise VulkanUnavailable(f"Vulkan GPU unavailable ({error})") from error
         print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
-    print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device})", flush=True)
+    driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
+    if os.environ.get("PARANAM_VULKAN_FP16", "1" if half else "0") not in ("", "0"):
+        driver += ", 16-bit memory"
+    print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device}{driver})",
+          flush=True)
     return True
 
 
-def run(job):
+def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
@@ -449,7 +531,7 @@ def run(job):
         with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
             reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
                            device_name="Fast CPU (Mike Oliphant)")
-            return _run(job, spec, project, reporter)
+            return _run(job, spec, project, reporter, require_vulkan=require_vulkan)
 
 
 def _noise_power(project, row, settings, rate, synthetic):
@@ -507,7 +589,7 @@ def _selected_payload(directory, frontier, method, alpha, shared):
     return payload
 
 
-def _run(job, spec, project, reporter):
+def _run(job, spec, project, reporter, *, require_vulkan=False):
     template = read(job / "fast-cpu-template.json")
     progress = reporter.data
     progress_write = reporter.write
@@ -557,7 +639,9 @@ def _run(job, spec, project, reporter):
     alpha = options.get("checkpoint_alpha", .75)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     backend, workers, profile = effective_native_options(options, batch, deterministic)
-    engine = effective_engine(options)
+    from .fast_cpu_options import uses_cloud_vulkan
+    cloud_vulkan = uses_cloud_vulkan(prefs)
+    engine = "vulkan" if cloud_vulkan or require_vulkan else effective_engine(options, prefs.get("device"))
     gpu_mrstft = os.environ.get("PARANAM_VULKAN_MRSTFT", "gpu").lower()
     if gpu_mrstft not in ("gpu", "cpu"):
         raise ValueError("PARANAM_VULKAN_MRSTFT must be gpu or cpu")
@@ -591,8 +675,12 @@ def _run(job, spec, project, reporter):
         if flavor != "packed":
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
-        if engine == "vulkan" and attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft):
-            progress_write(device_name=f"Fast CPU + Vulkan ({audio.gpu.device})")
+        if engine == "vulkan":
+            if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan or require_vulkan,
+                             half=options.get("fast_cpu_vulkan_16bit") is True):
+                progress_write(device="vulkan", device_name=f"Vulkan GPU ({audio.gpu.device})")
+            else:
+                progress_write(device="cpu", device_name="Fast CPU (Vulkan GPU fallback)")
         params = model.payload["config"].get("params", [])
         splits = {}
         train_rows = []
@@ -743,8 +831,9 @@ def _run(job, spec, project, reporter):
 
                 def report_batch(done, started):
                     nonlocal last_report
+                    # Use a high-resolution clock for sub-15 ms batches on Windows.
+                    timing.record(time.perf_counter()-started)
                     now = time.monotonic()
-                    timing.record(now-started)
                     if now-last_report >= .5 or done == total:
                         fraction = done / total
                         remaining = total-done + max(0, epoch_limit()-epoch-1)*total
@@ -756,10 +845,16 @@ def _run(job, spec, project, reporter):
                                                 timing.iterations_per_second), end="", flush=True)
                         last_report = time.monotonic()
 
+                last_check = 0.
                 for done, windows in enumerate(batches, 1):
-                    if interrupted():
-                        return
-                    batch_started = time.monotonic()
+                    # interrupted() reads two request files (~0.1 ms, about 0.5% of a GPU step): at each epoch's
+                    # start, then at most four times a second.
+                    now = time.monotonic()
+                    if done == 1 or now-last_check >= .25:
+                        last_check = now
+                        if interrupted():
+                            return
+                    batch_started = time.perf_counter()
                     index = windows[0][0]
                     x, y, p = train[index]
                     with timer("conditioner forward"):
@@ -981,6 +1076,14 @@ def _run(job, spec, project, reporter):
                                esr_history=history, esr_history_member=member, resume_available=True,
                                eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
                                message="Epoch completed")
+                if os.environ.get("PARANAM_COLAB_LIVE_CHECKPOINT") == "1":
+                    from .colab_backend import LIVE_CHECKPOINT
+                    from .device_transfer import write_local_checkpoint
+
+                    try:
+                        write_local_checkpoint(job, spec, job.parent / LIVE_CHECKPOINT)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        print("Colab checkpoint backup unavailable: " + type(error).__name__, flush=True)
                 print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
                                         timing.iterations_per_second)
                       + f" | Full={full:.6g} | Lite={lite:.6g} | Train ESR Full={tf:.6g} | Lite={tl:.6g}"

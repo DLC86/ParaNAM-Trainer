@@ -493,9 +493,15 @@ def test_recorded_source_routes_same_signal_to_gear_and_model(
     worker.run()
     assert not errors
     assert 0.09 < outputs[-1][-1, 0] <= 0.101
-    np.testing.assert_allclose(
-        outputs[-1][-1, 2:], [outputs[-1][-1, 0]] * 2, atol=0.001
-    )
+    # The preview feeds the same dry signal to both paths, but only the
+    # model monitor is DC-blocked, with state carried across callbacks.
+    from scipy.signal import lfilter
+    all_outputs = np.concatenate(outputs)
+    pole = np.exp(-2 * np.pi * 5 / 48000)
+    hp = lfilter([(1 + pole) / 2, -(1 + pole) / 2], [1, -pole], all_outputs[:, 0])
+    ramp = 1 - np.exp(-np.arange(1, len(all_outputs) + 1) / (48000 * 0.005))
+    expected = hp * ramp
+    np.testing.assert_allclose(all_outputs[:, 2:], np.column_stack((expected, expected)), atol=2e-6)
     assert not np.any(outputs[-1][:, 1])
 
 

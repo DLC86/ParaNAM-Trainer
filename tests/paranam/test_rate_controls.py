@@ -1,3 +1,4 @@
+from paranam.safe_checkpoint import load_checkpoint
 import math
 
 import pytest
@@ -153,11 +154,10 @@ def test_independent_presets_preview_and_edits_are_saved(window, workspace):
     )
     window._attach(workspace)
     hyper = window.advanced_fields["hypernetwork_rate_preset"]
-    hyper.setCurrentIndex(hyper.findData("a2_updates"))
-    hyper.activated.emit(hyper.currentIndex())
+    assert hyper.currentData() == "a2_dataset_sqrt"
     assert "Independent LR schedules" in window.rate_preview.text()
     assert (
-        "Hypernetwork: per 62 optimizer updates (A2 cadence)"
+        "Hypernetwork: Dataset-adaptive (√)"
         in window.rate_preview.text()
     )
     assert (
@@ -193,7 +193,7 @@ def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(decay_locale,
     from paranam.recipes import LR_DECAY_FACTORS, training_preset
 
     ready_audio(workspace)
-    workspace.preferences["advanced_parametric"] = training_preset("HyperA2")
+    workspace.preferences["advanced_parametric"] = dict(training_preset("HyperA2"), rate_preset="manual", lr_decay_factor=4)
     window._attach(workspace)
     fields = window.advanced_fields
     fields["hypernetwork_rate_preset"].setCurrentIndex(
@@ -238,12 +238,12 @@ def test_decay_speed_changes_effective_gamma_but_keeps_both_clocks(decay_locale,
     }
     assert "0.996995486" in window.rate_preview.text()
     window.reset_advanced_options()
-    assert fields["lr_decay_factor"].currentData() == 4
+    assert fields["lr_decay_factor"].currentData() == 1
     assert fields["hypernetwork_lr_decay_factor"].currentData() == 1
-    assert fields["lr_decay"].suffix() == "⁴"
+    assert fields["lr_decay"].suffix() == ""
     assert fields["hypernetwork_lr_decay"].suffix() == ""
-    assert fields["rate_preset"].currentData() == "manual"
-    assert fields["hypernetwork_rate_preset"].currentData() == "manual"
+    assert fields["rate_preset"].currentData() == "a2_dataset_sqrt"
+    assert fields["hypernetwork_rate_preset"].currentData() == "a2_dataset_sqrt"
 
 
 @pytest.mark.parametrize("old_presets", [False, True])
@@ -287,7 +287,7 @@ def test_real_training_restores_two_lightning_scheduler_states(
         )
         training.run_job(job)
     assert training.job_progress(job)["status"] == "paused"
-    paused = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    paused = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert len(paused["lr_schedulers"]) == 2
     if zeroed_progress:
         import hashlib
@@ -300,7 +300,7 @@ def test_real_training_restores_two_lightning_scheduler_states(
     assert training.make_job(workspace, resume=True) == job
     training.run_job(job)
     assert training.job_progress(job)["status"] == "completed"
-    final = torch.load(job / "resume-0.ckpt", map_location="cpu", weights_only=False)
+    final = load_checkpoint(job / "resume-0.ckpt", map_location="cpu", weights_only=True)
     groups = final["optimizer_states"][0]["param_groups"]
     assert groups[0]["lr"] == pytest.approx(0.004 * 0.9**2)
     assert groups[1]["lr"] == pytest.approx(0.0004 * 0.8)

@@ -10,7 +10,7 @@ from paranam.workspace import read_json
 from tests.paranam.test_workflow055 import ready_audio
 
 
-@pytest.mark.parametrize("preset", ["a2_updates", "manual"])
+@pytest.mark.parametrize("preset", ["a2_updates", "manual", "a2_dataset_sqrt"])
 def test_all_presets_use_editable_independent_decay_values(window, workspace, preset):
     from nam.train.parametric import _ParametricLightningModule
 
@@ -106,7 +106,7 @@ def test_preset_order_is_fixed_and_does_not_reset_values(window, workspace):
         hypernetwork_learning_rate=0.001,
     )
     window._attach(workspace)
-    order = ["manual", "a2_updates", "fixed_1000"]
+    order = ["a2_dataset_sqrt", "manual", "a2_updates", "fixed_1000"]
     for batch in (4, 2):
         window.batch_size.setValue(batch)
         for key in ("rate_preset", "hypernetwork_rate_preset"):

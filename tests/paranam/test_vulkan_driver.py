@@ -78,3 +78,46 @@ def test_packaged_drivers_point_inside_the_application(mac, tmp_path):
     mac.setattr(vulkan_driver, "_bundled", None)
     path = vulkan_driver.manifests()["moltenvk"]  # wins over the SDK's
     assert json.loads(path.read_text())["ICD"]["library_path"] == str(base / "vulkan/libMoltenVK.dylib")
+
+
+
+def test_macos_automatic_prefers_vulkan_over_metal(mac):
+    from paranam import fast_cpu_model, vulkan_model
+    from paranam.queue_controller import QueueController
+
+    mac.setattr(vulkan_model, "available", lambda: True)
+    mac.setattr(fast_cpu_model, "available", lambda: True)
+    assert vulkan_model.training_device_supported()
+    assert vulkan_model.training_device_available()
+    entry = {"device": "auto"}
+    assert QueueController._auto_can_try_vulkan(entry)
+
+    # The GPU slot is chosen for Vulkan even when PyTorch Metal is unavailable.
+    class Controller:
+        _auto_can_try_vulkan = staticmethod(QueueController._auto_can_try_vulkan)
+        _auto_has_gpu = staticmethod(lambda: False)
+
+    controller = Controller()
+    assert QueueController._local_slot(controller, entry) == "gpu"
+    failed = dict(entry, automatic_vulkan_unavailable=True)
+    assert not QueueController._auto_can_try_vulkan(failed)
+    assert QueueController._local_slot(controller, failed) == "cpu"
+    controller._auto_has_gpu = lambda: True
+    assert QueueController._local_slot(controller, failed) == "gpu"
+    mac.setattr(vulkan_model, "available", lambda: False)
+    assert not QueueController._auto_can_try_vulkan(entry)
+
+
+def test_macos_automatic_vulkan_on_intel(mac):
+    from paranam import fast_cpu_model, vulkan_model
+    from paranam.queue_controller import QueueController
+    mac.setattr(vulkan_driver.platform, "machine", lambda: "x86_64")
+    mac.setattr(vulkan_model, "available", lambda: True)
+    mac.setattr(fast_cpu_model, "available", lambda: True)
+    assert QueueController._auto_can_try_vulkan({"device": "auto"})
+    assert vulkan_driver.select(lambda: True) == "MoltenVK"
+
+
+def test_vulkan_mixed_precision_remains_opt_in():
+    from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
+    assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is False

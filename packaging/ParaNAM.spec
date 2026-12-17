@@ -15,6 +15,10 @@ data = [(str(root / "LICENSE"), "licenses"),
 cloud_source = root / "build" / "paranam-source.zip"
 cloud_source.parent.mkdir(parents=True, exist_ok=True)
 runpy.run_path(str(root / "paranam" / "remote_training.py"))["source_bundle"](root, cloud_source)
+if (root / "build" / "cloud-vulkan").is_dir():
+    from paranam.cloud_vulkan import bundle_has_libraries
+    if not bundle_has_libraries(cloud_source):
+        raise RuntimeError("The frozen source bundle is missing the Linux cloud Vulkan libraries")
 data.append((str(cloud_source), "paranam"))
 if sys.platform == "win32":
     # build.py generates the multi-resolution icon before PyInstaller runs.
@@ -58,22 +62,27 @@ if sys.platform.startswith("linux"):
         data += collect_data_files("nvidia", includes=["**/LICENSE*", "**/license*"])
     except Exception:
         pass
-if sys.platform == "darwin" and os.environ.get("VULKAN_SDK") and \
-        (root / "paranam" / "libparanam_vulkan_a2.dylib").is_file():
-    # The optional Vulkan engine needs the SDK's loader and Vulkan-on-Metal drivers (paranam/vulkan_driver.py).
+if sys.platform == "darwin" and (root / "paranam" / "libparanam_vulkan_a2.dylib").is_file():
+    # Keep the loader and portable ICD manifests together with the application.
+    # Intel never uses KosmicKrisp; including its ARM-only library would break
+    # the Intel/Monterey Mach-O checks.
     import json
+    if not os.environ.get("VULKAN_SDK"):
+        raise RuntimeError("VULKAN_SDK is required to package the macOS Vulkan engine and drivers")
     sdk = Path(os.environ["VULKAN_SDK"])
     binaries.append((str(sdk / "lib" / "libvulkan.1.dylib"), "."))
-    drivers = 0
+    expected = {"moltenvk", "kosmickrisp"} if platform.machine() == "arm64" else {"moltenvk"}
+    drivers = set()
     for manifest in (sdk / "share/vulkan/icd.d").glob("*.json"):
-        if not any(name in manifest.name.lower() for name in ("moltenvk", "kosmickrisp")):
+        names = [name for name in expected if name in manifest.name.lower()]
+        if not names or names[0] in drivers:
             continue
         library = json.loads(manifest.read_text())["ICD"]["library_path"]
         binaries.append((os.path.normpath(manifest.parent / library), "vulkan"))
         data.append((str(manifest), "vulkan/icd.d"))
-        drivers += 1
-    if drivers != 2:
-        raise RuntimeError(f"Expected MoltenVK and KosmicKrisp in the Vulkan SDK, found {drivers} driver(s)")
+        drivers.add(names[0])
+    if drivers != expected:
+        raise RuntimeError(f"Missing macOS Vulkan drivers: {sorted(expected - drivers)}")
 hidden = collect_submodules("nam.models") + collect_submodules("paranam")
 # Include official cloud clients, resources, license/entry-point metadata
 # and platform keyring backends in the desktop installer.
@@ -96,6 +105,8 @@ pyz = PYZ(analysis.pure)
 exe_name = "ParaNAM Trainer Core" if sys.platform == "win32" else "ParaNAM Trainer"
 exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name=exe_name,
           debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False,
+          codesign_identity=os.environ.get("PARANAM_CODESIGN_IDENTITY") or None,
+          entitlements_file=str(root / "packaging" / "macos-entitlements.plist") if os.environ.get("PARANAM_CODESIGN_IDENTITY") else None,
           icon=str(root / "packaging" / "icon.ico") if sys.platform == "win32" and (root / "packaging" / "icon.ico").exists() else None)
 bundle = COLLECT(exe, analysis.binaries, analysis.datas, strip=False, upx=False, name="ParaNAM Trainer")
 if sys.platform == "darwin":

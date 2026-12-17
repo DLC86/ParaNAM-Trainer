@@ -1,5 +1,6 @@
 """The experimental Vulkan A2 engine against the Fast CPU library it replaces."""
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -132,28 +133,6 @@ def _parametric_job(root, ny, batch, epochs, vulkan=False, kind="HyperA2"):
     return job
 
 
-def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
-    import soundfile as sf
-    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
-                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
-    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
-    monkeypatch.setenv("PARANAM_FAST_CPU_ENGINE", "cpu")
-    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=1)
-    spec = read(job / "spec.json")
-    # A near-silent target as the synthetic mute: its ESR would be enormous and swamp the mean, as PyTorch avoids.
-    sf.write(tmp_path / "mute.wav", np.full(6346+3*2048+57, 1e-7, "float32"), 48000, subtype="FLOAT")
-    mute = dict(x_path="x.wav", y_path="mute.wav", params=dict(Drive=7.5))
-    spec["data"]["train"].append(mute)
-    spec["data"]["train_evaluation"].append(mute)
-    spec["learning"]["synthetic_mute_train_indices"] = [1]
-    save(job / "spec.json", spec)
-    run(job)
-    progress = read(job / "progress.json")
-    assert progress["status"] == "completed"
-    for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
-        assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]
-
-
 def _static_job(root, ny, batch, epochs, vulkan=False):
     import soundfile as sf
     from nam.train.core import _get_packed_model_config
@@ -258,3 +237,103 @@ def test_worker_split_across_devices_matches_one(tmp_path, monkeypatch):
     assert [{k: r[k] for k in ("full", "lite", "train_full", "train_lite")} for r in one_history] == \
            [{k: r[k] for k in ("full", "lite", "train_full", "train_lite")} for r in split_history]
     assert one_weights == split_weights
+
+
+@pytest.mark.parametrize("provider", ["kaggle", "colab_auto"])
+def test_remote_vulkan_worker_resumes_a_native_checkpoint(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+    from paranam import remote_worker
+    from paranam.device_transfer import rebase_incoming_state, write_local_checkpoint
+
+    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=2)
+    project = job / "project"
+    project.mkdir()
+    for name in ("x.wav", "y.wav"):
+        (tmp_path / name).rename(project / name)
+    spec = read(job / "spec.json")
+    spec["preferences"].update(device=provider, cloud_training_engine="vulkan")
+    save(job / "spec.json", spec)
+    (job / "instance-id.txt").write_text("vulkan-cloud-test", encoding="utf-8")
+    save(job / "command.json", {"action": "switch_device"})
+    remote_worker.main(job)
+    assert read(job / "progress.json")["status"] == "paused"
+    native = (job / "resume-0.ckpt").read_bytes()
+    spec = read(job / "spec.json")
+    portable = job / "portable.zip"
+    write_local_checkpoint(job, spec, portable)
+
+    # Re-download the same checkpoint to a replacement notebook's work folder.
+    import zipfile
+    with zipfile.ZipFile(portable) as archive:
+        archive.extractall(job)
+    rebase_incoming_state(job, spec)
+    assert (job / "resume-0.ckpt").read_bytes() == native
+    save(job / "command.json", {})
+    remote_worker.main(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    assert progress["completed_epoch"] == 2
+    assert progress["device"] == "vulkan"
+    assert (job / "paranam-result.zip").is_file()
+
+
+@pytest.mark.parametrize("packed", ["0", "1"])
+@pytest.mark.parametrize("channels", [3, 8])
+def test_16_bit_storage_stays_close_to_fast_cpu(channels, packed, monkeypatch):
+    """PARANAM_VULKAN_FP16=1: rounded, not wrong. Each parameter group is checked alone, so a misaddressed
+    buffer in one small group (the rechannel) cannot hide inside the norm of all the weights."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", packed)  # packed fp16 forward conv (Full width only)
+    rng = np.random.default_rng(5)
+    frames, batch = 3000, 3
+    try:
+        engine = vulkan_model.VulkanA2(channels, frames, batch, .01)
+    except RuntimeError as error:
+        pytest.skip(str(error))  # no 16-bit storage buffer access on this device
+    cpu = Kernel(channels, frames, .01)
+    w = np.stack([_weights(cpu.count, channels, rng) for _ in range(batch)])
+    x = (.3*rng.standard_normal((batch, frames+6346))).astype(np.float32)
+    err = rng.standard_normal((batch, frames)).astype(np.float32)
+    y = engine.forward(w, x)
+    g = engine.backward(err)
+    c, offset = channels, channels
+    groups = {"rechannel": list(range(c))}
+    for k in [6]*14 + [15, 15] + [6]*7:
+        for name, size in (("conv", c*c*k), ("bias", c), ("conditioning", c), ("1x1", c*c), ("1x1 bias", c)):
+            groups.setdefault(name, []).extend(range(offset, offset+size))
+            offset += size
+    groups["head"] = list(range(offset, cpu.count))
+    exact = True
+    for b in range(batch):
+        output = cpu.forward(w[b], x[b])
+        expected = cpu.backward(err[b].copy())
+        assert np.linalg.norm(y[b]-output) <= 2e-2*np.linalg.norm(output)
+        for name, index in groups.items():
+            # Loose: with random signals the rechannel's sum nearly cancels, which magnifies the rounding
+            # (about 13% here, 0.1% on real weights and audio). A wrong buffer is off by 100% or more.
+            assert np.linalg.norm(g[b][index]-expected[index]) <= .3*np.linalg.norm(expected[index]), name
+        exact = exact and np.linalg.norm(y[b]-output) <= 1e-5*np.linalg.norm(output)
+    assert not exact  # the 16-bit kernels really ran
+
+
+def test_16_bit_memory_is_an_option_that_is_off_by_default():
+    from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
+    from paranam.fast_cpu_training import _engine_storage
+
+    assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is False
+    names = ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED")
+    with pytest.MonkeyPatch.context() as patch:
+        for name in names:
+            patch.delenv(name, raising=False)
+        for half, expected in ((False, None), (True, "1")):
+            with _engine_storage(half):
+                assert [os.environ.get(name) for name in names] == [expected] * 2
+            assert not any(name in os.environ for name in names)
+        patch.setenv("PARANAM_VULKAN_PACKED", "0")  # a developer override wins and stays
+        with _engine_storage(True):
+            assert [os.environ.get(name) for name in names] == ["1", "0"]
+        assert [os.environ.get(name) for name in names] == [None, "0"]

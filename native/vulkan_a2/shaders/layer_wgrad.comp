@@ -11,6 +11,10 @@
 //   SHARED = 1: up to 88 sums at a time go through shared memory, transposed, and lane o adds sum o over the
 //               64 lanes (on 32-lane NVIDIA subgroups a subgroupAdd per weight cost more than the arithmetic).
 layout(constant_id = 3) const int SHARED = 0;
+// SPLIT = 1: K + 1 workgroups per chunk (gl_WorkGroupID.x = part * NCH + chunk): part k < K sums tap k, part K the
+// bias, conditioning and 1x1 weights. Each weight still comes from one workgroup with the same sums in the same
+// order, so the partials are the same bit for bit; the passes run side by side instead of one after another.
+layout(constant_id = 4) const int SPLIT = 0;
 layout(push_constant) uniform P {
     uint dpB, dpS, n, xB, xS, Lin, dOB, dOS, actB, actS, inB, inS, L0, D, last, pB, wOff, count, NCH;
 } p;
@@ -31,10 +35,11 @@ float lanes(uint o) {  // SHARED = 1: sum o over the 64 lanes, in lane order
 }
 void main() {
     lane = gl_LocalInvocationID.x;
-    uint chunk = gl_WorkGroupID.x, b = gl_WorkGroupID.y, t0 = chunk * T;
+    uint part = SPLIT == 1 ? gl_WorkGroupID.x / p.NCH : 0;
+    uint chunk = SPLIT == 1 ? gl_WorkGroupID.x % p.NCH : gl_WorkGroupID.x, b = gl_WorkGroupID.y, t0 = chunk * T;
     uint dpb = p.dpB + b * p.dpS, xb = p.xB + b * p.xS, dob = p.dOB + b * p.dOS, ab = p.actB + b * p.actS;
     uint ib = p.inB + b * p.inS + p.L0 - p.n;
-    {   // bias, conditioning, 1x1 weights and bias
+    if (SPLIT == 0 || part == uint(K)) {   // bias, conditioning, 1x1 weights and bias
         float sb[C], sc[C], sb1[C], sw1[C * C];
         [[unroll]] for (int c = 0; c < C; c++) { sb[c] = 0.0; sc[c] = 0.0; sb1[c] = 0.0; }
         [[unroll]] for (int i = 0; i < C * C; i++) sw1[i] = 0.0;
@@ -42,12 +47,12 @@ void main() {
             uint t = t0 + uint(i) * 64 + lane;
             if (t < p.n) {
                 float inv = m[ib + t];
-                [[unroll]] for (int c = 0; c < C; c++) { float d = m[dpb + c * p.n + t]; sb[c] += d; sc[c] += d * inv; }
+                [[unroll]] for (int c = 0; c < C; c++) { float d = ldG(dpb, c * p.n + t); sb[c] += d; sc[c] += d * inv; }
                 if (p.last == 0) {
                     float dO[C];
-                    [[unroll]] for (int c = 0; c < C; c++) { dO[c] = m[dob + c * p.n + t]; sb1[c] += dO[c]; }
+                    [[unroll]] for (int c = 0; c < C; c++) { dO[c] = ldG(dob, c * p.n + t); sb1[c] += dO[c]; }
                     [[unroll]] for (int j = 0; j < C; j++) {
-                        float a = m[ab + j * p.n + t];
+                        float a = ldA(ab, j * p.n + t);
                         [[unroll]] for (int c = 0; c < C; c++) sw1[c * C + j] += dO[c] * a;
                     }
                 }
@@ -73,16 +78,17 @@ void main() {
             barrier();
         }
     }
-    for (int k = 0; k < K; k++) {   // dilated conv taps
+    int kFirst = SPLIT == 1 ? int(part) : 0, kEnd = SPLIT == 1 ? min(int(part) + 1, K) : K;
+    for (int k = kFirst; k < kEnd; k++) {   // dilated conv taps
         float acc[C * C];
         [[unroll]] for (int i = 0; i < C * C; i++) acc[i] = 0.0;
         for (int i = 0; i < S; i++) {
             uint t = t0 + uint(i) * 64 + lane;
             if (t < p.n) {
                 float xv[C];
-                [[unroll]] for (int j = 0; j < C; j++) xv[j] = m[xb + j * p.Lin + t + p.D * k];
+                [[unroll]] for (int j = 0; j < C; j++) xv[j] = ldA(xb, j * p.Lin + t + p.D * k);
                 [[unroll]] for (int c = 0; c < C; c++) {
-                    float d = m[dpb + c * p.n + t];
+                    float d = ldG(dpb, c * p.n + t);
                     [[unroll]] for (int j = 0; j < C; j++) acc[c * C + j] += d * xv[j];
                 }
             }
@@ -100,6 +106,7 @@ void main() {
     barrier();
     uint pbase = p.pB + (b * p.NCH + chunk) * p.count + p.wOff;
     for (uint o = lane; o < NW; o += 64) {
+        if (SPLIT == 1 && (part == uint(K) ? o < uint(CB) : (o >= uint(CB) || o % uint(K) != part))) continue;
         float v;
         if (SHARED == 0) {
             v = sh[o];

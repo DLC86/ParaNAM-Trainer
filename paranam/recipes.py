@@ -3,8 +3,16 @@
 import math
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
-from nam.models.losses import DEFAULT_RMS_LEVEL_WEIGHT, DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS
+from nam._training_defaults import (
+    DEFAULT_PARAMETRIC_WEIGHT_DECAY,
+    DEFAULT_WAVEFORM_LOSS_SCALE,
+    DEFAULT_WEIGHT_DECAY,
+)
+from nam.models.losses import (
+    DEFAULT_RMS_LEVEL_WEIGHT,
+    DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
+    DUAL_FILE_ESR_MODES,
+)
 from .fast_cpu_options import FAST_CPU_DEFAULTS
 
 
@@ -21,7 +29,7 @@ RATE_PRESET_LABELS = {
     "a2_updates": "A2 Cadence",
     "a2_slow": "A2 Slow",
     "a2_controls": "A2 Slower",
-    "a2_dataset_sqrt": "A2 Dataset-normalized √",
+    "a2_dataset_sqrt": "Dataset-adaptive (√)",
     "a2_dataset": "A2 Dataset-normalized",
 }
 
@@ -61,6 +69,13 @@ def normalize_training_architecture(options):
         options["hypernetwork_recipe"] = "HyperA2"
     return options
 
+def default_parametric_weight_decay(waveform_loss):
+    return (
+        DEFAULT_PARAMETRIC_WEIGHT_DECAY if waveform_loss in DUAL_FILE_ESR_MODES
+        else DEFAULT_WEIGHT_DECAY
+    )
+
+
 def training_preset(name):
     if name not in ("HyperA2", *FILM_PRESETS):
         raise ValueError(f"Unknown training preset: {name}")
@@ -68,11 +83,11 @@ def training_preset(name):
     film = name in FILM_PRESETS
     return dict(
         a2_flavor="packed",
-        rate_preset="fixed_1000" if film else "manual",
+        rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         cudnn_benchmark=True,
         deterministic_training=False,
         **FAST_CPU_DEFAULTS,
-        hypernetwork_rate_preset="fixed_1000" if film else "manual",
+        hypernetwork_rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         hypernetwork_lr_decay=0.95 if film else 0.994,
         hypernetwork_recipe=name,
         hypernetwork_mode="low_rank",
@@ -87,7 +102,6 @@ def training_preset(name):
         learning_rate=0.004 if not film else 0.002,
         hypernetwork_learning_rate=0.001 if not film else 0.002,
         lr_decay=0.95 if film else 0.994,
-        **({} if film else {"lr_decay_factor": 4}),
         ny=48000 if film else 8192,
         fit_mrstft=True,
         rms_loss_normalization=not film,
@@ -95,13 +109,14 @@ def training_preset(name):
         waveform_loss="dual_file_esr",
         dual_pre_emphasis=0.85 if film else 0.0,
         dual_raw_weight=1.0,
+        waveform_loss_scale=DEFAULT_WAVEFORM_LOSS_SCALE,
         dual_floor_db=30.0 if film else 80.0,
         rms_level_weight=DEFAULT_RMS_LEVEL_WEIGHT,
         rms_level_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         snr_weighted_loss_normalization=False,
         mrstft_weight=0.0005,
-        weight_decay=DEFAULT_WEIGHT_DECAY,
+        weight_decay=default_parametric_weight_decay("dual_file_esr"),
         gradient_clipping=True,
         gradient_clip_val=1.0,
         check_nonfinite_gradients=False,

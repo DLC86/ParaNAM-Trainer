@@ -69,11 +69,37 @@ SHADER(mr_bwd)
 SHADER(mr_ola)
 #include "mr_ola.inc"
 ;
+SHADER(layer_fwd_p16)
+#include "layer_fwd_p16.inc"
+;
+SHADER(layer_dx_p16)
+#include "layer_dx_p16.inc"
+;
+SHADER(rechannel_h16)
+#include "rechannel_h16.inc"
+;
+SHADER(layer_fwd_h16)
+#include "layer_fwd_h16.inc"
+;
+SHADER(layer_dpre_h16)
+#include "layer_dpre_h16.inc"
+;
+SHADER(layer_dx_h16)
+#include "layer_dx_h16.inc"
+;
+SHADER(layer_wgrad_h16)
+#include "layer_wgrad_h16.inc"
+;
+SHADER(rech_wgrad_h16)
+#include "rech_wgrad_h16.inc"
+;
 #define ENTRY(name) {#name, kSpv_##name, sizeof kSpv_##name}
 struct Spirv { const char* name; const uint32_t* code; size_t bytes; };
 const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), ENTRY(head_bwd), ENTRY(layer_dpre),
                           ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce),
-                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola)};
+                          ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16), ENTRY(layer_dx_p16),
+                          ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
+                          ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16)};
 
 thread_local std::string lastError;  // per thread: Full and Lite run on two threads
 
@@ -94,8 +120,14 @@ struct Base {
     std::vector<std::vector<std::string>> qnames;
     std::vector<double> lastMs;
     bool profile = false;
-    std::string deviceName, tag;
+    // PARANAM_VULKAN_PROFILE=layers: a barrier after every dispatch and one timestamp per kernel and layer, so each
+    // dispatch is timed alone (overlapping dispatches such as layer_dx and layer_wgrad then run in turn).
+    bool profileLayers = false;
+    int layerTag = -1;  // layer index appended to dispatch names while profiling layers
+    std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
+    bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
+    bool float16 = false;  // fp16 arithmetic, likewise
     uint64_t arenaFloats = 0, stagingFloats = 0;
     VkPhysicalDeviceLimits limits{};
     int B = 1;
@@ -112,13 +144,16 @@ struct Base {
     void openDevice(const char* name) {
         tag = name;
         profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
+        profileLayers = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers";
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "paranam_vulkan_a2";
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
-        // MoltenVK is a portability driver: the loader lists it only when the application asks for those.
-        const char* portability = "VK_KHR_portability_enumeration";
+        // The Vulkan loader hides portability devices (including MoltenVK)
+        // unless the application requests portability enumeration.
 #ifdef VK_KHR_portability_enumeration
-        uint32_t nx = 0; vkEnumerateInstanceExtensionProperties(nullptr, &nx, nullptr);
-        std::vector<VkExtensionProperties> xs(nx); vkEnumerateInstanceExtensionProperties(nullptr, &nx, xs.data());
+        const char* portability = "VK_KHR_portability_enumeration";
+        uint32_t nx = 0; CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &nx, nullptr));
+        std::vector<VkExtensionProperties> xs(nx);
+        CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &nx, xs.data()));
         for (const auto& x : xs)
             if (!std::strcmp(x.extensionName, portability)) {
                 ici.enabledExtensionCount = 1; ici.ppEnabledExtensionNames = &portability;
@@ -134,25 +169,34 @@ struct Base {
         int want = deviceIndex >= 0 ? deviceIndex
                  : std::getenv("PARANAM_VULKAN_DEVICE") ? std::atoi(std::getenv("PARANAM_VULKAN_DEVICE")) : -1;
         if (want >= int(nd)) throw std::runtime_error("Vulkan device " + std::to_string(want) + " requested but there are " + std::to_string(nd) + " devices");
-        phys = devs[want >= 0 ? want : 0];
-        if (want < 0)
+        if (want >= 0) phys = devs[want];
+        else {  // the first discrete GPU, else the first integrated or virtual one; never a software (CPU) device,
+                // which trains slower than the Fast CPU engine (ask for it by index, as the tests do on lavapipe)
+            phys = VK_NULL_HANDLE;
+            int best = 0;
             for (uint32_t i = 0; i < nd; i++) {
                 VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(devs[i], &pr);
-                if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { phys = devs[i]; break; }
+                int rank = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+                         : pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 2 : 0;
+                if (rank > best) { best = rank; phys = devs[i]; }
             }
-        VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            if (phys == VK_NULL_HANDLE) throw std::runtime_error("no Vulkan GPU (only software Vulkan devices)");
+        }
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}; sub.pNext = &drv;
         VkPhysicalDeviceProperties2 pr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2}; pr2.pNext = &sub;
         vkGetPhysicalDeviceProperties2(phys, &pr2);
         const VkPhysicalDeviceProperties& pr = pr2.properties;
         deviceName = pr.deviceName;
+        driver = std::string(drv.driverName) + (drv.driverInfo[0] ? std::string(" ") + drv.driverInfo : std::string());
         subgroupSize = sub.subgroupSize;
         limits = pr.limits;
         tsPeriod = pr.limits.timestampPeriod > 0 ? pr.limits.timestampPeriod : 1;
         if (VK_API_VERSION_MAJOR(pr.apiVersion) == 1 && VK_API_VERSION_MINOR(pr.apiVersion) < 2)
             throw std::runtime_error(deviceName + " supports Vulkan 1." + std::to_string(VK_API_VERSION_MINOR(pr.apiVersion)) + ", 1.2 is required");
         if (!(sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || !(sub.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
-            || sub.subgroupSize < 32 || sub.subgroupSize > 64)
-            throw std::runtime_error(deviceName + ": compute subgroups of 32 or 64 lanes with arithmetic are required");
+            || sub.subgroupSize < 4 || sub.subgroupSize > 64)
+            throw std::runtime_error(deviceName + ": compute subgroups of 4 to 64 lanes with arithmetic are required");
         if (limits.maxComputeSharedMemorySize < 32768 || limits.maxComputeWorkGroupSize[0] < 256 || limits.maxComputeWorkGroupInvocations < 256)
             throw std::runtime_error(deviceName + ": 32 KB of shared memory and 256-thread workgroups are required");
         uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
@@ -162,13 +206,30 @@ struct Base {
         if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
         float prio = 1;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceShaderFloat16Int8Features f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        VkPhysicalDevice16BitStorageFeatures s16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        s16.pNext = &f16;
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; features.pNext = &s16;
+        vkGetPhysicalDeviceFeatures2(phys, &features);
+        half16 = s16.storageBuffer16BitAccess;
+        float16 = f16.shaderFloat16;
+        VkPhysicalDevice16BitStorageFeatures on16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        on16.storageBuffer16BitAccess = s16.storageBuffer16BitAccess;
+        VkPhysicalDeviceShaderFloat16Int8Features onF16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        onF16.shaderFloat16 = f16.shaderFloat16;
+        on16.pNext = &onF16;
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-        // A device that offers the portability subset (MoltenVK) must have it enabled.
+        dci.pNext = &on16;
+        // Preserve the Vulkan 1.2 FP16 feature chain and also enable the
+        // mandatory portability subset extension when the driver advertises it.
         const char* subset = "VK_KHR_portability_subset";
-        uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
-        std::vector<VkExtensionProperties> es(ne); vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, es.data());
+        uint32_t ne = 0; CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr));
+        std::vector<VkExtensionProperties> es(ne);
+        CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, es.data()));
         for (const auto& x : es)
-            if (!std::strcmp(x.extensionName, subset)) { dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &subset; }
+            if (!std::strcmp(x.extensionName, subset)) {
+                dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &subset;
+            }
         CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
         vkGetDeviceQueue(dev, family, 0, &queue);
     }
@@ -275,7 +336,7 @@ struct Base {
 
     // Recording helpers
     VkCommandBuffer cur{}; int curIdx = 0;
-    void stamp(const char* name) {
+    void stamp(const std::string& name) {
         if (!profile) return;
         auto& names = qnames[curIdx];
         if (names.size() + 2 > kQueries) return;
@@ -295,8 +356,14 @@ struct Base {
         vkCmdBindPipeline(cur, VK_PIPELINE_BIND_POINT_COMPUTE, pipe(name, spec));
         vkCmdPushConstants(cur, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, S * 4, pc);
         vkCmdDispatch(cur, gx, gy, 1);
-        if (bar) barrier();
-        stamp(name);
+        if (bar || profileLayers) barrier();
+        if (profileLayers && layerTag >= 0) {
+            char tagged[64];
+            std::snprintf(tagged, sizeof tagged, "%s.%02d", name, layerTag);
+            stamp(tagged);
+        } else {
+            stamp(name);
+        }
     }
     void copy(uint64_t src, uint64_t dst, uint64_t floats, bool toArena) {
         VkBufferCopy r{src * 4, dst * 4, floats * 4};
@@ -344,12 +411,15 @@ constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 struct Engine : Base {
-    int C, S = 16, wgShared = 0; uint32_t N, L0, Hn, count, NCH; float scale;
+    int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
-    Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G;
-    uint64_t sW, sIn, sOut, sE, sG;
+    Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
+    uint64_t sW, sIn, sOut, sE, sG, sSc;
+    int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
+    // The 16-bit build of a kernel that touches activations or layer gradients, when asked for.
+    const char* kernel(const char* plain, const char* half) const { return h16 ? half : plain; }
 
     void recordForward() {
         begin(0);
@@ -357,14 +427,16 @@ struct Engine : Base {
         copy(sIn, in.base, uint64_t(B) * L0, true);
         barrier(); stamp("upload");
         { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0};
-          dispatch("rechannel", spec(6), pc, groups(L0), B); }
+          dispatch(kernel("rechannel", "rechannel_h16"), spec(6), pc, groups(L0), B); }
         for (int i = 0; i < 23; i++) {
             bool last = i == 22;
             uint32_t pc[] = {x[i].base, x[i].stride, L[i], act[i].base, act[i].stride, n[i],
                              last ? 0u : x[i + 1].base, last ? 0u : x[i + 1].stride, in.base, in.stride, L0,
                              W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u};
-            dispatch("layer_fwd", spec(kK[i]), pc, groups(n[i]), B);
+            layerTag = i;
+            dispatch(packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"), spec(kK[i]), pc, groups(n[i]), B);
         }
+        layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
         { uint32_t pc[] = {head.base, head.stride, Hn, out.base, out.stride, N, W.base + headOff, W.stride, sc};
           dispatch("head_fwd", spec(6), pc, groups(N), B); }
@@ -375,6 +447,7 @@ struct Engine : Base {
     void recordBackward() {
         begin(1);
         copy(sE, e.base, uint64_t(B) * N, true);
+        if (packed) copy(sSc, dsc.base, uint64_t(B), true);
         barrier(); stamp("upload");
         { uint32_t pc[] = {e.base, e.stride, N, dHead.base, dHead.stride, Hn, W.base + headOff, W.stride};
           dispatch("head_bwd", spec(6), pc, groups(Hn), B, false); }
@@ -383,22 +456,24 @@ struct Engine : Base {
         int cur_dx = 0;  // dX[cur_dx] receives this layer's input gradient; the other holds dOut
         for (int i = 22; i >= 0; i--) {
             bool last = i == 22;
+            layerTag = i;
             Region dOut = dX[1 - cur_dx], dIn = dX[cur_dx];
             { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
                                W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride};
-              dispatch("layer_dpre", spec(kK[i]), pc, groups(n[i]), B); }
+              dispatch(kernel("layer_dpre", "layer_dpre_h16"), spec(kK[i]), pc, groups(n[i]), B); }
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
-                               uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u};
-              dispatch("layer_dx", spec(kK[i]), pc, groups(L[i]), B, false); }
+                               uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
+              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, false); }
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
-              dispatch("layer_wgrad", {C, kK[i], S, wgShared}, pc, NCH, B); }
+              dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], S, wgShared, wgSplit}, pc, wgSplit ? NCH * (kK[i] + 1) : NCH, B); }
             cur_dx = 1 - cur_dx;
         }
+        layerTag = -1;
         Region dX0 = dX[1 - cur_dx];
         { uint32_t pc[] = {dX0.base, dX0.stride, L0, in.base, in.stride, part.base, count, NCH};
-          dispatch("rech_wgrad", spec(6), pc, NCH, B); }
+          dispatch(kernel("rech_wgrad", "rech_wgrad_h16"), spec(6), pc, NCH, B); }
         { uint32_t pc[] = {part.base, count, NCH, G.base};
           dispatch("reduce", spec(6), pc, groups(count), B); }
         copy(G.base, sG, uint64_t(B) * count, false);
@@ -409,7 +484,7 @@ struct Engine : Base {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
         B = batch; deviceIndex = device;
-        openDevice("vk_a2");
+        openDevice(C == 8 ? "vk_a2 full" : "vk_a2 lite");
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
         L0 = N + rf + 15; L[0] = L0;
         for (int i = 0; i < 23; i++) { n[i] = L[i] - (kK[i] - 1) * kD[i]; L[i + 1] = n[i]; }
@@ -421,16 +496,28 @@ struct Engine : Base {
         // layer_wgrad 17 -> 10 ms); subgroupAdd elsewhere (RX 7600, and Lite everywhere). Overrides for tuning only.
         wgShared = subgroupSize < 64 && C >= 8;
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
+        if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
+        // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
+        if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
+        if (h16 && !half16) throw std::runtime_error(deviceName + ": 16-bit memory needs 16-bit storage buffer access");
+        // Trial: the Full width's forward conv and input gradient in packed fp16; needs 16-bit memory.
+        if (const char* v = std::getenv("PARANAM_VULKAN_DX_SCALE")) dxTarget = std::atoi(v);  // tuning only
+        if (const char* v = std::getenv("PARANAM_VULKAN_PACKED")) packed = h16 && C == 8 && std::atoi(v) != 0;
+        if (packed && !float16) {
+            std::fprintf(stderr, "WARNING: %s has no fp16 arithmetic; computing in 32 bits.\n", deviceName.c_str());
+            packed = false;
+        }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], act[i]);
         alloc(uint64_t(C) * Hn, head); alloc(N, out); alloc(N, e); alloc(uint64_t(C) * Hn, dHead);
         alloc(uint64_t(C) * L0, dPre); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
-        alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G);
+        alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
         sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
-        sG = sE + uint64_t(B) * N; stagingFloats = sG + uint64_t(B) * count;
+        sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;
         openBuffers(2);
         recordForward(); recordBackward();
     }
@@ -476,7 +563,7 @@ struct Mrstft : Base {
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
         for (int i = 0; i < 3; i++) {
@@ -506,7 +593,7 @@ struct Mrstft : Base {
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B)};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, r.count, B, false);
+            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
         for (int i = 0; i < 3; i++) {
@@ -583,6 +670,7 @@ PUBLIC Engine* vk_a2_create_on(int device, int channels, int frames, int batch, 
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 PUBLIC const char* vk_a2_device_name(Engine* e) { return e->deviceName.c_str(); }
+PUBLIC const char* vk_a2_device_driver(Engine* e) { return e->driver.c_str(); }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }
 PUBLIC size_t vk_a2_input_length(Engine* e) { return e->L0; }
@@ -603,6 +691,12 @@ PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept
     try {
         float* dst = e->mapped + e->sE;
         for (size_t i = 0, n = size_t(e->B) * e->N; i < n; i++) dst[i] = error[i] * e->scale;
+        for (int b = 0; e->packed && b < e->B; b++) {  // a power of two, so scaling and back are exact
+            float peak = 0;
+            for (uint32_t i = 0; i < e->N; i++) peak = std::max(peak, std::fabs(error[size_t(b) * e->N + i] * e->scale));
+            int exponent = peak > 0 && std::isfinite(peak) ? std::max(-100, std::min(100, e->dxTarget - std::ilogb(peak) - 1)) : 0;
+            e->mapped[e->sSc + b] = std::ldexp(1.f, exponent);
+        }
         e->run(1, "backward");
         std::memcpy(result, e->mapped + e->sG, size_t(e->B) * e->count * 4);
         return 0;

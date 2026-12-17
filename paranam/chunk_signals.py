@@ -1,6 +1,8 @@
 """Shared dry signals: one fixed anchor and round-robin source slices."""
 
 import hashlib
+import io
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -56,21 +58,90 @@ def source_for_chunks(directory, preferences):
     return source
 
 
+@lru_cache(maxsize=32)
+def _source_digest(path, size, mtime_ns, ctime_ns):
+    # File metadata is only an in-process cache key, never the signal identity.
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _manifest_config(signature):
+    stock = signature["source_mode"] in STOCK_INPUTS
+    anchor_start = TIMING_SAMPLES if stock else 0
+    config = dict(strategy_version=signature["strategy_version"],
+                  source=signature["custom_input"],
+                  source_start=signature["source_start"], source_stop=signature["source_stop"],
+                  chunk_samples=signature["chunk_samples"],
+                  anchor_samples=signature["source_start"] - anchor_start, sample_rate=RATE)
+    if "custom_input_stat" in signature:
+        # Keep the original directory name of a migrated plan.
+        config["source_stat"] = signature["custom_input_stat"]
+    else:
+        config["source_sha256"] = signature["source_sha256"]
+    return config
+
+
+def _manifest_path(root, signature):
+    digest = hashlib.sha256(json.dumps(_manifest_config(signature), sort_keys=True).encode()).hexdigest()[:20]
+    return root / "signals" / ("chunks-" + digest) / "manifest.json"
+
+
+def _legacy_audio_matches(root, applied):
+    """Prove copied legacy dry signals still match the source, without rewriting them."""
+    try:
+        manifest = json.loads(_manifest_path(root, applied).read_text(encoding="utf-8"))
+        checked = 0
+        for chunk in manifest["chunks"]:
+            path = root / chunk["input_path"]
+            if not path.is_file():
+                continue
+            expected = _chunk_audio(root, manifest, chunk)
+            # Compare exactly in the PCM24 domain used when creating the dry files.
+            with io.BytesIO() as buffer:
+                sf.write(buffer, expected, RATE, format="WAV", subtype="PCM_24")
+                buffer.seek(0)
+                quantized, _ = sf.read(buffer, dtype="int32")
+            actual, rate = sf.read(path, dtype="int32")
+            if rate != RATE or not np.array_equal(actual, quantized):
+                return False
+            checked += 1
+        return checked > 0
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
+
+
 def input_signature(directory, preferences, *, version=None):
     root = Path(directory)
     source, start, stop = source_region(root, preferences)
     stat = (root / source).stat()
+    digest = _source_digest(str(root / source), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     signature = dict(strategy_version=PADDED_CHUNK_VERSION, custom_input=source,
                      source_mode=preferences.get("input_mode", "custom"),
                      source_start=start, source_stop=stop,
                      chunk_samples=chunk_frames(preferences, stop - start),
-                     custom_input_stat=[stat.st_size, stat.st_mtime_ns])
+                     source_sha256=digest)
     if version is not None:
         return {**signature, "strategy_version": version}
-    legacy_version = 5 if preferences.get("input_mode") in STOCK_INPUTS else 4
-    legacy = {**signature, "strategy_version": legacy_version}
-    # Keep an applied plan's original dry files until its settings change.
-    return legacy if preferences.get("chunk_applied_settings") == legacy else signature
+    applied = preferences.get("chunk_applied_settings") or {}
+    if applied.get("strategy_version") in (4, 5, PADDED_CHUNK_VERSION):
+        candidate = {**signature, "strategy_version": applied["strategy_version"]}
+        if "custom_input_stat" in applied:
+            candidate["custom_input_stat"] = applied["custom_input_stat"]
+        if applied == candidate:
+            return applied
+        if "source_sha256" not in applied and "custom_input_stat" in applied:
+            old_candidate = {k: v for k, v in candidate.items() if k != "source_sha256"}
+            if applied == old_candidate and (
+                applied["custom_input_stat"] == [stat.st_size, stat.st_mtime_ns]
+                or _legacy_audio_matches(root, applied)
+            ):
+                # Keep the old chunk paths/version, but verify by content from now on.
+                preferences["chunk_applied_settings"] = candidate
+                return candidate
+    return signature
 
 
 def _info(path):
@@ -137,13 +208,9 @@ def chunk_plan(directory, preferences):
     remaining_frames = source_stop - source_start
     frames = signature["chunk_samples"]
     version = signature["strategy_version"]
-    config = dict(strategy_version=version, source=source,
-                  source_stat=signature["custom_input_stat"],
-                  source_start=source_start, source_stop=source_stop,
-                  chunk_samples=frames, anchor_samples=anchor_frames, sample_rate=RATE)
-    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
-    folder = Path("signals") / ("chunks-" + digest)
-    manifest_path = root / folder / "manifest.json"
+    config = _manifest_config(signature)
+    manifest_path = _manifest_path(root, signature)
+    folder = manifest_path.parent.relative_to(root)
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
@@ -167,31 +234,35 @@ def chunk_plan(directory, preferences):
     return manifest
 
 
+def _chunk_audio(root, manifest, chunk):
+    anchor_path = root / manifest["source"]
+    anchor_start = manifest["anchor_start"]
+    if manifest["stock_input"]:
+        lead = _samples(anchor_path, 0, manifest["lead_samples"])
+        tail_start = manifest["source_stop"]
+        tail = _samples(anchor_path, tail_start, tail_start + ESR_SAMPLES)
+    else:
+        # Custom files need the normal timing pre-roll and fixed held-out
+        # ESR reference, independent of the user-selected anchor length.
+        with sf.SoundFile(asset_path("standard.wav")) as standard:
+            lead = standard.read(TIMING_SAMPLES, dtype="float64")
+            standard.seek(len(standard) - ESR_SAMPLES)
+            tail = standard.read(ESR_SAMPLES, dtype="float64")
+    return np.concatenate((
+        lead,
+        _samples(anchor_path, anchor_start, anchor_start + manifest["anchor_samples"]),
+        _samples(root / manifest["source"], chunk["start"], chunk["stop"]),
+        np.zeros(manifest.get("esr_guard_samples", 0), dtype="float64"),
+        tail,
+    ))
+
+
 def ensure_chunk(directory, preferences, manifest, index):
     root = Path(directory)
     chunk = manifest["chunks"][index % len(manifest["chunks"]) ]
     path = root / chunk["input_path"]
     if not path.is_file():
-        anchor_path = root / manifest["source"]
-        anchor_start = manifest["anchor_start"]
-        if manifest["stock_input"]:
-            lead = _samples(anchor_path, 0, manifest["lead_samples"])
-            tail_start = manifest["source_stop"]
-            tail = _samples(anchor_path, tail_start, tail_start + ESR_SAMPLES)
-        else:
-            # Custom files need the normal timing pre-roll and fixed held-out
-            # ESR reference, independent of the user-selected anchor length.
-            with sf.SoundFile(asset_path("standard.wav")) as standard:
-                lead = standard.read(TIMING_SAMPLES, dtype="float64")
-                standard.seek(len(standard) - ESR_SAMPLES)
-                tail = standard.read(ESR_SAMPLES, dtype="float64")
-        audio = np.concatenate((
-            lead,
-            _samples(anchor_path, anchor_start, anchor_start + manifest["anchor_samples"]),
-            _samples(root / manifest["source"], chunk["start"], chunk["stop"]),
-            np.zeros(manifest.get("esr_guard_samples", 0), dtype="float64"),
-            tail,
-        ))
+        audio = _chunk_audio(root, manifest, chunk)
         temporary = path.with_suffix(".pending.wav")
         try:
             sf.write(temporary, audio, RATE, subtype="PCM_24")

@@ -4,6 +4,7 @@ import zipfile
 
 import pytest
 import torch
+from paranam.safe_checkpoint import load_checkpoint, save_checkpoint
 
 from nam.capture.project import atomic_write_json
 from paranam import training
@@ -47,7 +48,7 @@ def test_paused_switch_stays_paused_and_preserves_checkpoint(workspace, tmp_path
     entry = controller.store.add(workspace)
     job = Path(entry["job"])
     checkpoint = job / "resume-0.ckpt"
-    torch.save({"epoch": 1, "state_dict": {"weight": torch.ones(3)}}, checkpoint)
+    save_checkpoint({"epoch": 1, "state_dict": {"weight": torch.ones(3)}}, checkpoint)
     old = checkpoint.read_bytes()
     controller.store.update(entry["id"], state="paused")
     controller.store.switch_device(entry["id"], "gpu")
@@ -76,8 +77,8 @@ def test_portable_checkpoint_rebases_best_paths_and_keeps_optimizer(tmp_path):
              "optimizer_states": [{"state": {0: {"exp_avg": torch.ones(5)}}}],
              "callbacks": {"best": {"dirpath": str(best.parent), "best_model_path": str(best),
                                    "best_k_models": {str(best): torch.tensor(.01)}}}}
-    torch.save(state, original / "resume-0.ckpt")
-    torch.save(state, best)
+    save_checkpoint(state, original / "resume-0.ckpt")
+    save_checkpoint(state, best)
     atomic_write_json(models / "first.nam", {"test": 1})
     target = tmp_path / "replacement"
     (target / "remote").mkdir(parents=True)
@@ -85,7 +86,7 @@ def test_portable_checkpoint_rebases_best_paths_and_keeps_optimizer(tmp_path):
     atomic_write_json(target / "instance.json", {"id": identifier})
     write_local_checkpoint(original, {"models_directory": str(models)}, target / "remote" / CHECKPOINT)
     restore_colab_checkpoint(target, spec)
-    migrated = torch.load(target / "resume-0.ckpt", map_location="cpu", weights_only=True)
+    migrated = load_checkpoint(target / "resume-0.ckpt", map_location="cpu", weights_only=True)
     assert migrated["epoch"] == 2
     assert torch.equal(migrated["state_dict"]["weight"], state["state_dict"]["weight"])
     assert torch.equal(migrated["optimizer_states"][0]["state"][0]["exp_avg"], torch.ones(5))
@@ -256,7 +257,7 @@ def test_kaggle_bundle_contains_local_checkpoint(workspace, tmp_path):
     store = QueueController(tmp_path / "queue").store
     entry = store.add(workspace)
     job = Path(entry["job"])
-    torch.save({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    save_checkpoint({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
     atomic_write_json(job / "resume-0.json", {"completed_epoch": 1})
     atomic_write_json(job / "progress.json", {"status": "paused", "epoch": 1,
                                              "member": 0, "completed_epoch": 1})
@@ -283,7 +284,7 @@ def test_kaggle_completed_checkpoint_switches_back_to_cpu(workspace, tmp_path):
     stamp = time.time() - 10
     atomic_write_json(job / "progress.json", {"status": "completed", "member": 0,
                       "epoch": 1, "completed_epoch": 1, "completed_at": stamp})
-    torch.save({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    save_checkpoint({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
     atomic_write_json(job / "resume-0.json", {"completed_epoch": 1})
     write_local_checkpoint(job, spec, job / "remote" / KAGGLE_CHECKPOINT)
     atomic_write_json(job / "remote.json", {"submitted": True, "kernel_requested": True,
@@ -323,7 +324,7 @@ def test_automatic_preserves_existing_torch_checkpoint(workspace, tmp_path, monk
     store = QueueController(tmp_path / "queue").store
     entry = store.add(workspace)
     job = Path(entry["job"])
-    torch.save({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    save_checkpoint({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
     before = (job / "resume-0.ckpt").read_bytes()
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
@@ -355,3 +356,51 @@ def test_queue_state_colors_match_batch_and_parent(window):
                 "failed": "#ff0000", "stopped": "#ffa500", "completed": "#00ffff"}
     for state, color in expected.items():
         assert window._queue_state_color(state).name() == color
+
+
+
+def test_automatic_vulkan_is_first_and_falls_back_to_pytorch_gpu(workspace, tmp_path, monkeypatch):
+    from paranam import fast_cpu_model, fast_cpu_prepare, vulkan_model
+    from paranam.device_transfer import automatic_vulkan_fallback
+    small_ready(workspace)
+    workspace.preferences["device"] = "auto"
+    workspace.save()
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    identifier = entry["id"]
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    assert controller._local_slot(entry) == "gpu"
+    selected = automatic_vulkan_fallback(controller.store, entry)
+    assert selected["device"] == "vulkan" and selected["automatic_vulkan_selected"]
+    controller.store.update(identifier, state="starting")
+    controller.local_ids["gpu"] = identifier
+    controller.enabled = True
+    controller._finish_local("gpu", 76, identifier)
+    updated = controller.store.get(identifier)
+    assert updated["device"] == "auto" and updated["state"] == "queued"
+    assert updated["automatic_vulkan_unavailable"] and not updated["automatic_vulkan_selected"]
+    assert controller._local_slot(updated) == "gpu"
+    assert not controller._auto_can_try_vulkan(updated)
+    monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    assert controller._local_slot(updated) == "cpu"
+    assert workspace.preferences["device"] == "auto"
+
+
+def test_automatic_vulkan_skips_incompatible_checkpoint(workspace, tmp_path, monkeypatch):
+    from paranam import fast_cpu_model, fast_cpu_prepare, vulkan_model
+    from paranam.device_transfer import automatic_vulkan_fallback
+    small_ready(workspace)
+    workspace.preferences["device"] = "auto"
+    workspace.save()
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    def incompatible(*args):
+        raise ValueError("Incompatible checkpoint")
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", incompatible)
+    selected = automatic_vulkan_fallback(controller.store, entry)
+    assert selected["device"] == "auto" and selected["automatic_vulkan_unavailable"]

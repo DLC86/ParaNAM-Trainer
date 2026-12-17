@@ -13,8 +13,10 @@ import shutil
 import time
 import traceback
 import uuid
+from copy import copy
 from pathlib import Path
 
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, waveform_loss_scale
 from nam.capture.project import atomic_write_json, replace_file
 from nam.models.losses import (
     DUAL_FILE_ESR_MODES,
@@ -24,6 +26,7 @@ from nam.models.losses import (
     waveform_loss_settings,
 )
 from .recipes import effective_lr_decay
+from .fast_cpu_options import uses_cloud_vulkan, uses_native_training
 from .workspace import Workspace, read_json
 
 TERMINAL = {"completed", "paused", "stopped", "failed", "needs_captures"}
@@ -51,6 +54,9 @@ def _parametric_name(spec):
 def current_job(directory):
     pointer = read_json(Path(directory) / "training" / "current.json", {})
     return Path(pointer["directory"]) if pointer.get("directory") else None
+
+
+from .safe_checkpoint import load_checkpoint, load_model
 
 
 def job_progress(job, *, worker_lock_held=False):
@@ -100,7 +106,7 @@ def legacy_checkpoint(job, member):
         return None
     if key in _legacy_checkpoint_cache:
         return _legacy_checkpoint_cache[key]
-    import torch
+    from .recovery import load_recovery_checkpoint
     import zipfile
 
     candidates = []
@@ -109,7 +115,7 @@ def legacy_checkpoint(job, member):
             with zipfile.ZipFile(path) as archive:
                 if archive.testzip() is not None:
                     continue
-            state = torch.load(path, map_location="cpu", weights_only=False)
+            state = load_recovery_checkpoint(path)
             epoch = int(state["epoch"])
             processed = state["loops"]["fit_loop"]["epoch_progress"]["current"][
                 "processed"
@@ -148,6 +154,28 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
     )
 
 
+def _resume_workspace(workspace, spec):
+    """Preserve the previous implicit parametric default for frozen jobs."""
+    if workspace.project.capture_type != "parametric":
+        return workspace
+    advanced = workspace.preferences.get("advanced_parametric", {})
+    decay = spec.get("model", {}).get("optimizer", {}).get("weight_decay")
+    if "weight_decay" in advanced or decay != DEFAULT_WEIGHT_DECAY:
+        return workspace
+    # Compare every other setting normally and leave the project's new-job
+    # defaults alone. Use the same effective settings when saving the resume.
+    resumed = copy(workspace)
+    resumed.preferences = {
+        **workspace.preferences,
+        "advanced_parametric": {**advanced, "weight_decay": decay},
+    }
+    return resumed
+
+
+def job_fingerprint(workspace, spec):
+    return _resume_workspace(workspace, spec).fingerprint()
+
+
 def job_can_resume(workspace, job):
     if not job:
         return False
@@ -165,6 +193,7 @@ def job_can_resume(workspace, job):
         or is_blocked(Path(job) / "spec.json")
     ):
         return False
+    workspace = _resume_workspace(workspace, spec)
     saved_options = spec.get("preferences", {}).get("advanced_training")
     safety_keys = (
         "gradient_clipping",
@@ -180,6 +209,8 @@ def job_can_resume(workspace, job):
             return False
         if waveform_loss[0] in DUAL_FILE_ESR_MODES:
             if dual_file_esr_settings(saved_learning) != dual_file_esr_settings(options):
+                return False
+            if waveform_loss_scale(saved_learning) != waveform_loss_scale(options):
                 return False
         if waveform_loss[0] == RMS_LEVEL_LOSS_MODE:
             if rms_level_loss_settings(saved_learning) != rms_level_loss_settings(options):
@@ -338,7 +369,7 @@ def job_can_resume(workspace, job):
     return (
         (Path(job) / f"resume-{member}.ckpt").is_file()
         or member >= spec.get("members", 1)
-        or legacy_checkpoint(job, member) is not None
+        or any((Path(job) / f"member-{member}" / "checkpoints").glob("*.ckpt"))
     )
 
 
@@ -380,10 +411,10 @@ def make_job(workspace, resume=False, job_directory=None):
                     "The saved checkpoint does not match this project's current captures/settings."
                 )
             spec = read_json(job / "spec.json")
-            spec["model"]["optimizer"]["class"] = workspace.training_options()[
-                "optimizer"
-            ]
-            spec["preferences"]["advanced_training"] = workspace.training_options()
+            resumed = _resume_workspace(workspace, spec)
+            options = resumed.training_options()
+            spec["model"]["optimizer"]["class"] = options["optimizer"]
+            spec["preferences"]["advanced_training"] = options
             spec["learning"]["checkpoint_metric"] = "ESR_full"
             member = job_progress(job).get("member", 0)
             target = job / f"resume-{member}.ckpt"
@@ -411,7 +442,7 @@ def make_job(workspace, resume=False, job_directory=None):
             spec["preferences"]["batch_size"] = workspace.training_batch_size()
             spec["preferences"]["device"] = workspace.preferences["device"]
             spec["learning"]["trainer"]["accelerator"] = workspace.preferences["device"]
-            spec["fingerprint"] = workspace.fingerprint()
+            spec["fingerprint"] = resumed.fingerprint()
             atomic_write_json(job / "spec.json", spec)
             atomic_write_json(job / "command.json", {})
             return job
@@ -693,7 +724,8 @@ def make_job(workspace, resume=False, job_directory=None):
         if waveform_loss in DUAL_FILE_ESR_MODES and not is_static:
             pre, raw, floor = dual_file_esr_settings(options)
             learning.update(waveform_loss=waveform_loss, dual_pre_emphasis=pre,
-                            dual_raw_weight=raw, dual_floor_db=floor)
+                            dual_raw_weight=raw, dual_floor_db=floor,
+                            waveform_loss_scale=waveform_loss_scale(options))
             if waveform_loss == RMS_LEVEL_LOSS_MODE:
                 weight, min_rms = rms_level_loss_settings(options)
                 learning.update(rms_level_weight=weight, rms_level_min_rms_dbfs=min_rms)
@@ -759,16 +791,25 @@ def make_job(workspace, resume=False, job_directory=None):
             logger=False,
             num_sanity_val_steps=0,
         )
-        if prefs["device"] == "fast_cpu":
+        if uses_native_training(prefs):
             from .fast_cpu_model import available
             from .fast_cpu_prepare import build_template
-            if not available():
+            if uses_cloud_vulkan(prefs):
+                from .cloud_vulkan import available as cloud_available
+                if not cloud_available():
+                    raise ValueError("This installation does not include the Linux Vulkan training libraries.")
+            elif not available():
                 raise ValueError("The Fast CPU native engine is unavailable on this computer")
-            metadata = dict(workspace.project.user_metadata)
-            for key in ("input_level_dbu", "output_level_dbu"):
-                value = getattr(workspace.project, key, None)
-                if value is not None:
-                    metadata.setdefault(key, value)
+            if is_static:
+                metadata = dict(workspace.project.user_metadata)
+                for key in ("input_level_dbu", "output_level_dbu"):
+                    value = getattr(workspace.project, key, None)
+                    if value is not None:
+                        metadata.setdefault(key, value)
+            else:
+                # Match PyTorch, including explicit Train overrides and the
+                # common historical reference for a multi-input dataset.
+                metadata = dict(model.get("metadata", {}))
             # New native recipes use the same frozen loss/optimizer/selection
             # settings as PyTorch. Old templates keep their original semantics.
             template = build_template(model, metadata, workspace.project.sample_rate,
@@ -968,7 +1009,7 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
     # Constructors consume CPU RNG; exporting must not change the run.
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         if film:
-            checkpoint = torch.load(paths["full"], map_location="cpu", weights_only=False)
+            checkpoint = load_checkpoint(paths["full"], map_location="cpu", weights_only=True)
             checkpoints = dict.fromkeys(("full", "lite"), checkpoint)
             scores = {size: checkpoint.get(f"validation_esr_{size}")
                       for size in checkpoints}
@@ -976,7 +1017,7 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
                 raise ValueError("The shared FiLMA2 checkpoint has no valid Full/Lite scores")
         else:
             checkpoints = {
-                size: torch.load(path, map_location="cpu", weights_only=False)
+                size: load_checkpoint(path, map_location="cpu", weights_only=True)
                 for size, path in paths.items()
             }
         models = {}
@@ -1087,7 +1128,7 @@ def export_saved_best(job, target):
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-    if spec["preferences"].get("device") == "fast_cpu":
+    if uses_native_training(spec["preferences"]):
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
         if not source.exists():
@@ -1115,7 +1156,7 @@ def export_saved_best(job, target):
         checkpoint = job / f"resume-{member}.ckpt"
         if not checkpoint.is_file():
             raise ValueError("No completed validation epoch is available to export yet")
-        saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        saved = load_checkpoint(checkpoint, map_location="cpu", weights_only=True)
         callbacks = {
             state.get("monitor"): state
             for state in saved.get("callbacks", {}).values()
@@ -1500,7 +1541,8 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
 
         def on_train_epoch_start(self, trainer, module):
             self.epoch_started = time.monotonic()
-            self.batch_started = self.epoch_started
+            # perf_counter for batches: monotonic() is too coarse on Windows for fast ones (see fast_cpu_training).
+            self.batch_started = time.perf_counter()
             self.batch_done = 0
             self.write(
                 epoch=trainer.current_epoch + 1,
@@ -1511,9 +1553,10 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
 
         def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx):
             now = time.monotonic()
+            finished = time.perf_counter()
             if self.batch_started is not None:
-                self.timing.record(now - self.batch_started)
-            self.batch_started = now
+                self.timing.record(finished - self.batch_started)
+            self.batch_started = finished
             self.batch_done = batch_idx + 1
             self.check_action()
             # Throttle disk/GUI updates on short CPU batches.
@@ -1761,12 +1804,7 @@ def _propose_captures(workspace, job, spec, shared):
     )
     models = []
     for member in range(spec["members"]):
-        model = _ParametricLightningModule.load_from_checkpoint(
-            job / f"resume-{member}.ckpt",
-            map_location="cpu",
-            weights_only=False,
-            **_ParametricLightningModule.parse_config(spec["model"]),
-        )
+        model = load_model(_ParametricLightningModule, job / f"resume-{member}.ckpt", spec["model"])
         models.append(_get_parametric_net(model).eval())
     x, _ = wav_to_np(workspace.directory / workspace.project.train_input, info=True)
     x = np.asarray(x).squeeze()
@@ -1864,9 +1902,10 @@ def run_job(job):
         elapsed_base = float(shared.get("elapsed", 0))
         clock_start = time.monotonic()
         requested_total_epochs(job, spec)
+        resume_settings = _resume_workspace(workspace, spec)
         if (
-            workspace.fingerprint() != spec["fingerprint"]
-            and not _matches_legacy_fingerprint(workspace, spec)
+            resume_settings.fingerprint() != spec["fingerprint"]
+            and not _matches_legacy_fingerprint(resume_settings, spec)
         ):
             raise ValueError("Project changed since this training job was prepared")
         os.chdir(workspace.directory)
@@ -1943,6 +1982,7 @@ def run_job(job):
                     learning["trainer_fit_kwargs"]["ckpt_path"] = str(checkpoint)
                 shared["elapsed"] = elapsed_base + time.monotonic() - clock_start
                 progress = build_progress_callback(job, spec, member, shared)
+                progress._paranam_safe_checkpoint = True
                 selector = None
                 if not spec.get("static_captures"):
                     from .checkpoint_selection import build_selector
@@ -1978,7 +2018,7 @@ def run_job(job):
                     if all(chosen.values()):
                         full, lite = chosen["full"], chosen["lite"]
                         if _is_film(spec):
-                            snapshot = torch.load(full["path"], map_location="cpu", weights_only=False)
+                            snapshot = load_checkpoint(full["path"], map_location="cpu", weights_only=True)
                             lite = dict(
                                 epoch=full["epoch"],
                                 val=snapshot["validation_esr_lite"],
@@ -2071,10 +2111,10 @@ def run_job(job):
             # Select the member with the lowest checkpoint ESR. All outputs are nested A2.
             quality = []
             for member in completed:
-                checkpoint = torch.load(
+                checkpoint = load_checkpoint(
                     job / f"resume-{member}.ckpt",
                     map_location="cpu",
-                    weights_only=False,
+                    weights_only=True,
                 )
                 from .checkpoint_selection import saved_selection, candidate_score
 

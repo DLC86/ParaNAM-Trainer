@@ -5,12 +5,15 @@ Apache-2.0 distribution. No terminal, shell CLI or browser scraping is needed.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from concurrent.futures import Future
 import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 import tempfile
+from threading import Thread
 import zipfile
 import time
 import uuid
@@ -18,6 +21,7 @@ import uuid
 from .remote_training import BOOTSTRAP, INPUT, RESULT, _progress, _read, _write, import_result, prepare, report_remote_metrics, sync_remote_log
 
 CHUNK_BYTES = 8 * 1024 * 1024
+RECONNECT_GRACE = 45
 
 
 class ColabJobError(RuntimeError):
@@ -53,9 +57,9 @@ def _check_stop(job):
         raise _PauseRequested()
 
 
-def _execute(runtime, code):
+def _execute(runtime, code, timeout=300):
     """Execute a preparation cell with the official v0.8.0 runtime API."""
-    outputs = runtime.execute_code(code, timeout=300)
+    outputs = runtime.execute_code(code, timeout=timeout)
     for output in outputs:
         if output.get("output_type") == "error":
             name = output.get("ename", "")
@@ -121,6 +125,7 @@ def _launch_code(directory, names, expected):
 import json
 from pathlib import Path
 root = Path({directory!r})
+os.environ["PARANAM_COLAB_LIVE_CHECKPOINT"] = "1"
 try:
     run_paranam(root / {INPUT!r}, root / "work")
 except BaseException:
@@ -176,10 +181,44 @@ if not marker.exists():
             raise
         for name in names:
             (root / name).unlink(missing_ok=True)
+        # Keep the actual training execution in this notebook cell. The
+        # desktop continues polling the Contents API on its own connection.
+        process.wait()
 '''
 
 
+def _submit_training(runtime, contents, prefix, job, code):
+    result = Future()
+
+    def execute():
+        try:
+            try:
+                _execute(runtime, code, timeout=None)
+            finally:
+                runtime.stop(shutdown_kernel=False)
+        except Exception as error:
+            result.set_exception(error)
+        else:
+            result.set_result(None)
+
+    Thread(target=execute, daemon=True, name="colab-training-cell").start()
+    deadline = time.monotonic() + 300
+    while True:
+        if result.done():
+            # Propagate preparation errors if the cell failed before launch.
+            result.result()
+            return
+        _check_stop(job)
+        launched = _get_json(contents, prefix + "/launched.json")
+        if launched and launched.get("pid"):
+            return
+        if time.monotonic() >= deadline:
+            raise ColabJobError("Colab did not confirm the launch. Retry to reconnect to the saved runtime.")
+        time.sleep(0.5)
+
+
 CHECKPOINT = "colab-checkpoint.zip"
+LIVE_CHECKPOINT = "colab-live-checkpoint.zip"
 
 
 def _checkpoint_member(name):
@@ -269,20 +308,44 @@ temporary.replace(target)
 """
 
 
-def _download_checkpoint(runtime, contents, prefix, directory, remote, identifier):
-    _execute(runtime, _checkpoint_code(directory))
-    target = remote / CHECKPOINT
+def _receive_checkpoint(contents, source, target, identifier, *, minimum_boundary=None):
     partial = target.with_suffix(".partial")
     try:
-        contents.download(prefix + "/" + CHECKPOINT, str(partial))
+        contents.download(source, str(partial))
         with zipfile.ZipFile(partial) as saved:
             _checkpoint_entries(saved, identifier)
+            if minimum_boundary is not None:
+                progress = json.loads(saved.read("progress.json"))
+                member, epoch = progress.get("member", 0), progress.get("completed_epoch")
+                if type(member) is not int or type(epoch) is not int or (member, epoch) < minimum_boundary:
+                    raise ColabJobError("Colab has not published the current epoch checkpoint yet.")
             if saved.testzip() is not None:
                 raise ColabJobError("Colab checkpoint transfer is corrupt.")
         partial.replace(target)
     finally:
         partial.unlink(missing_ok=True)
     return target
+
+
+def _download_checkpoint(runtime, contents, prefix, directory, remote, identifier):
+    _execute(runtime, _checkpoint_code(directory))
+    return _receive_checkpoint(contents, prefix + "/" + CHECKPOINT, remote / CHECKPOINT, identifier)
+
+
+def _bundled_source_contains(bundle, path, marker=None):
+    def contains(archive, member):
+        return member in archive.namelist() and (marker is None or marker in archive.read(member))
+
+    try:
+        with zipfile.ZipFile(bundle) as archive:
+            if "source.zip" not in archive.namelist():
+                return contains(archive, "source/" + path)
+            from io import BytesIO
+
+            with zipfile.ZipFile(BytesIO(archive.read("source.zip"))) as source:
+                return contains(source, path)
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def _new_client():
@@ -296,16 +359,51 @@ def _new_client():
     return Client(Prod(), session)
 
 
-def _connection(client, state, job_id):
+def _connection(client, state, job_id, accelerator):
+    from colab_cli.client import Shape, Variant
     from colab_cli.state import SessionState
 
-    assignments = client.list_assignments()
-    assignment = next((a for a in assignments if a.endpoint == state["endpoint"]), None)
+    endpoint = state["endpoint"]
+    assignment = next((a for a in client.list_assignments() if a.endpoint == endpoint), None)
+    if assignment is None and state.get("allocation_id"):
+        # The pinned SDK's GET by notebook hash is a read-only lookup.
+        # Its public assign() also creates a runtime on a miss, so don't use it here.
+        candidate = client._get_assignment(uuid.UUID(state["allocation_id"]),
+                                           Variant.GPU, accelerator, Shape.STANDARD)
+        if getattr(candidate, "endpoint", None) == endpoint:
+            assignment = candidate
     if assignment is None:
-        raise _RuntimeExpired("The saved Colab runtime no longer exists.")
+        raise _RuntimeExpired("Colab no longer reports the saved runtime.")
     proxy = assignment.runtime_proxy_info
     return SessionState(name=job_id, endpoint=assignment.endpoint, url=proxy.url,
                         token=proxy.token, token_expires_at=proxy.expires_at())
+
+
+def _proxy_refresh_at(connection):
+    remaining = (connection.token_expires_at - datetime.now(timezone.utc)).total_seconds()
+    return time.monotonic() + min(180, max(3, remaining - 30))
+
+
+def _transient_connection_failure(error):
+    from requests.exceptions import ConnectionError, Timeout
+    from .cloud_accounts import http_status
+
+    return isinstance(error, (ConnectionError, Timeout)) or http_status(error) in {
+        401, 403, 408, 429, 500, 502, 503, 504,
+    }
+
+
+def _reconnect_saved_runtime(client, state, identifier, accelerator, job):
+    for attempt in range(3):
+        try:
+            return _connection(client, state, identifier, accelerator)
+        except _RuntimeExpired:
+            if attempt == 2:
+                raise
+            _check_stop(job)
+            time.sleep(3)
+
+
 
 
 def run_colab(job):
@@ -313,6 +411,7 @@ def run_colab(job):
     from colab_cli.contents import ContentsClient
     from colab_cli.runtime import ColabRuntime
     from colab_cli.state import SessionState
+    from .fast_cpu_options import uses_cloud_vulkan
 
     job = Path(job)
     instance = _read(job / "instance.json")
@@ -320,6 +419,7 @@ def run_colab(job):
     if not re.fullmatch(r"[a-f0-9]{32}", identifier):
         raise ColabJobError("Invalid training instance identifier.")
     spec = _read(job / "spec.json")
+    live_backups = uses_cloud_vulkan(spec.get("preferences", {}))
     remote = job / "remote"
     remote.mkdir(exist_ok=True)
     metadata = job / "colab.json"
@@ -369,9 +469,11 @@ def run_colab(job):
         if state.get("released"):
             state = {}
             prefix = None
+        gpu = spec.get("preferences", {}).get("colab_accelerator", "T4")
+        accelerator = None if gpu == "Automatic" else Accelerator(gpu)
         if state.get("endpoint"):
             try:
-                connection = _connection(client, state, identifier)
+                connection = _reconnect_saved_runtime(client, state, identifier, accelerator, job)
             except _RuntimeExpired:
                 # The service confirmed this endpoint is gone. A user Retry
                 # can safely allocate a new runtime without duplicating one.
@@ -384,8 +486,6 @@ def run_colab(job):
                 state["allocation_id"] = str(uuid.uuid4())
                 _write(metadata, state)
             # Stable notebook hash across retries reconciles uncertain assignments.
-            gpu = spec.get("preferences", {}).get("colab_accelerator", "T4")
-            accelerator = None if gpu == "Automatic" else Accelerator(gpu)
             _progress(job, status="running", message="Allocating Colab GPU")
             assignment = client.assign(uuid.UUID(state["allocation_id"]), variant=Variant.GPU,
                                        accelerator=accelerator, shape=Shape.STANDARD)
@@ -413,7 +513,9 @@ def run_colab(job):
         if not _get_json(contents, prefix + "/launched.json"):
             _check_stop(job)
             bundle = remote / INPUT
-            if not bundle.is_file():
+            if (not bundle.is_file() or
+                    (live_backups and not _bundled_source_contains(
+                        bundle, "paranam/fast_cpu_training.py", b"PARANAM_COLAB_LIVE_CHECKPOINT"))):
                 bundle = prepare(job)
             _check_stop(job)
             if runtime is None:
@@ -428,30 +530,17 @@ def run_colab(job):
             else:
                 names, expected = _upload_chunks(contents, bundle, prefix, job)
             _check_stop(job)
-            _execute(runtime, _launch_code(directory, names, expected))
-            # The bundle is generated by this installed trainer. If it is
-            # a legacy retained bundle, detect the missing switch worker.
-            try:
-                with zipfile.ZipFile(bundle) as archive:
-                    if "source/paranam/device_transfer.py" in archive.namelist():
-                        supported = True
-                    elif "source.zip" in archive.namelist():
-                        import io
-                        with zipfile.ZipFile(io.BytesIO(archive.read("source.zip"))) as code:
-                            supported = "paranam/device_transfer.py" in code.namelist()
-                    else:
-                        supported = False
-            except (OSError, zipfile.BadZipFile):
-                supported = False
-            state["supports_device_switch"] = supported
+            training_runtime, runtime = runtime, None
+            _submit_training(training_runtime, contents, prefix, job, _launch_code(directory, names, expected))
+            state["supports_device_switch"] = _bundled_source_contains(bundle, "paranam/device_transfer.py")
             _write(metadata, state)
-            runtime.stop(shutdown_kernel=False)
-            runtime = None
         if runtime is not None:
             runtime.stop(shutdown_kernel=False)
             runtime = None
         _progress(job, status="running", message="Colab training")
-        refresh_at = time.monotonic() + 180
+        refresh_at = _proxy_refresh_at(connection)
+        last_contact = time.monotonic()
+        missing_assignment = False
         log_at = 0.
         def fetch_log():
             try:
@@ -466,20 +555,66 @@ def run_colab(job):
                 # Log polling must not interrupt GPU training.
                 pass
         pause_sent = False
+        last_backup = None
+        backup_retry_at = 0.
         while True:
             if _stop_requested(job):
                 raise _StopRequested()
-            if time.monotonic() >= refresh_at:
-                connection = _connection(client, state, identifier)
-                contents = ContentsClient(connection)
-                refresh_at = time.monotonic() + 180
-            progress = _get_json(contents, prefix + "/work/progress.json")
+            now = time.monotonic()
+            if now >= refresh_at:
+                try:
+                    refreshed = _connection(client, state, identifier, accelerator)
+                except _RuntimeExpired:
+                    missing_assignment = True
+                    refresh_at = now + 9
+                except Exception as error:
+                    if not _transient_connection_failure(error):
+                        raise
+                    refresh_at = now + 9
+                else:
+                    connection = refreshed
+                    contents = ContentsClient(connection)
+                    refresh_at = _proxy_refresh_at(connection)
+                    missing_assignment = False
+            try:
+                progress = _get_json(contents, prefix + "/work/progress.json")
+                ended = _get_json(contents, prefix + "/exit.json")
+                if progress is not None or ended is not None:
+                    last_contact = time.monotonic()
+                elif missing_assignment and _get_json(contents, prefix + "/launched.json") is not None:
+                    # An existing launch marker proves that the original
+                    # proxy can still reach this job, even while provisioning.
+                    last_contact = time.monotonic()
+            except Exception as error:
+                if not _transient_connection_failure(error):
+                    raise
+                progress = ended = None
+                refresh_at = min(refresh_at, now + 3)
+                if time.monotonic() - last_contact >= RECONNECT_GRACE and not missing_assignment:
+                    raise ColabJobError("Colab stopped responding. Retry to reconnect to the saved runtime.") from None
+            if missing_assignment and time.monotonic() - last_contact >= RECONNECT_GRACE:
+                note = ("Retry to resume from the local checkpoint."
+                        if (remote / CHECKPOINT).is_file()
+                        else "Retry to allocate a replacement and re-upload the training package.")
+                raise _RuntimeExpired("Colab no longer reports the runtime and its training files are unreachable. " + note)
             if time.monotonic() >= log_at:
                 fetch_log()
                 log_at = time.monotonic() + 12
             if progress:
                 report_remote_metrics(job, progress, "Colab")
-            ended = _get_json(contents, prefix + "/exit.json")
+                epoch = progress.get("completed_epoch")
+                member = progress.get("member", 0)
+                if (live_backups and ended is None and not _pause_requested(job) and progress.get("status") == "running"
+                        and type(epoch) is int and epoch > 0 and type(member) is int
+                        and (member, epoch) != last_backup and time.monotonic() >= backup_retry_at):
+                    try:
+                        _receive_checkpoint(contents, prefix + "/" + LIVE_CHECKPOINT,
+                                            remote / CHECKPOINT, identifier, minimum_boundary=(member, epoch))
+                    except (OSError, ValueError, zipfile.BadZipFile, ColabJobError):
+                        backup_retry_at = time.monotonic() + 12
+                    else:
+                        last_backup = (member, epoch)
+                        _progress(job, resume_available=True)
             if ended is not None:
                 if progress and progress.get("status") == "paused":
                     fetch_log()

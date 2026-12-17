@@ -116,9 +116,19 @@ def main():
                 try:
                     import json
                     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
-                    if preferences.get("device") == "fast_cpu":
-                        from .fast_cpu_training import run
-                        run(job)
+                    from .fast_cpu_options import NATIVE_TRAINING_DEVICES
+                    if preferences.get("device") in NATIVE_TRAINING_DEVICES:
+                        from .fast_cpu_training import run, VulkanUnavailable
+                        try:
+                            if preferences.get("device") == "vulkan":
+                                run(job, require_vulkan=True)
+                            else:
+                                run(job)
+                        except VulkanUnavailable as error:
+                            if "--automatic-vulkan" in args:
+                                print(f"Automatic: {error}; returning to queue for fallback.", flush=True)
+                                return 76
+                            raise
                         return 0
                     from .training_environment import prepare_worker_environment
 
@@ -192,6 +202,15 @@ def main():
         )
         Path(args[2]).write_text(json.dumps(result), encoding="utf-8")
         return 0 if result["ok"] else 1
+    if args and args[0] == "--model-stability":
+        from .model_stability import worker
+
+        code = worker(Path(args[1]), Path(args[2]))
+        # This is an isolated, one-shot process. worker() has closed all
+        # native model handles and atomically published its terminal report.
+        # Avoid interpreter/atexit shutdown of imported native runtimes,
+        # which can hang after the report is already available.
+        os._exit(code)
     if args and args[0] == "--playback-check":
         import json
         import numpy as np

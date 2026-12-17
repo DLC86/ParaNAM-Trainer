@@ -195,3 +195,31 @@ def test_model_dbu_fields_only_change_export_metadata(window, workspace):
     assert workspace.project.user_metadata["output_level_dbu"] == 2.75
     assert window.input_dbu.value() == 12.5
     assert window.output_dbu.value() == 18.25
+
+
+def test_existing_project_dbu_defaults_to_historical_calibration(window, workspace):
+    from nam.capture.export import build_hyper_a2_model_config
+
+    window._attach(workspace)
+    window.input_calibration.setChecked(True)
+    window.output_calibration.setChecked(True)
+    window.input_dbu.setValue(12.5)
+    window.output_dbu.setValue(18.25)
+    workspace.project.input_level_dbu = 10
+    workspace.project.output_level_dbu = 16
+    workspace.project.user_metadata = {}
+    workspace.save()
+    window._attach(workspace)
+    fields = window.metadata_editor.fields
+    assert float(fields["input_level_dbu"].text()) == 10
+    assert float(fields["output_level_dbu"].text()) == 16
+    fields["input_level_dbu"].setText("8")
+    fields["output_level_dbu"].setText("14")
+    window.metadata_editor.emit_metadata()
+    metadata = build_hyper_a2_model_config(workspace.project)["metadata"]
+    assert metadata["input_level_dbu"] == 8
+    assert metadata["output_level_dbu"] == 14
+    assert workspace.project.input_level_dbu == 10
+    assert workspace.project.output_level_dbu == 16
+    assert window.input_dbu.value() == 12.5
+    assert window.output_dbu.value() == 18.25

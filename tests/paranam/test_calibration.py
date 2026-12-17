@@ -313,3 +313,26 @@ def test_additional_returns_share_input_selector_and_single_apply_button(qapp):
         dialog.worker = None
     assert not hasattr(dialog, "use_instrument") and not hasattr(dialog, "use_return")
     dialog.reject()
+
+
+def test_existing_captures_keep_calibration_when_opened_on_another_computer(window, workspace, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from tests.paranam.test_queue import small_ready
+
+    small_ready(workspace)
+    window._attach(workspace)
+    window._set_capture_level(-12.0)
+    window._apply_level_calibration(window.input_calibration, window.input_dbu, 6.123)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: pytest.fail("Unexpected plan update"))
+    assert window.apply_plan()
+    assert workspace.project.capture_level_dbfs == 0.0
+    assert not workspace.plan_changed()
+    calls = []
+    def decline(*args):
+        calls.append(args)
+        return QMessageBox.StandardButton.No
+    monkeypatch.setattr(QMessageBox, "question", decline)
+    assert not window.apply_plan(for_capture=True)
+    assert len(calls) == 1
+    assert workspace.project.capture_level_dbfs == 0.0

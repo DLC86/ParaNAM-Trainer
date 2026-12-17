@@ -1,4 +1,7 @@
 import json
+import math
+
+import pytest
 from pathlib import Path
 
 from nam.capture.params import KnobSpec, SwitchSpec
@@ -21,14 +24,14 @@ def requested_settings():
         "fast_cpu_threads": 0,
         "fast_cpu_profile": False,
         "fast_cpu_vulkan": False,
+        "fast_cpu_vulkan_16bit": False,
         "hypernetwork_recipe": "HyperA2",
         "a2_flavor": "packed",
         "checkpoint_method": "validation",
         "checkpoint_alpha": 0.75,
-        "rate_preset": "manual",
-        "hypernetwork_rate_preset": "manual",
+        "rate_preset": "a2_dataset_sqrt",
+        "hypernetwork_rate_preset": "a2_dataset_sqrt",
         "hypernetwork_learning_rate": 0.001,
-        "lr_decay_factor": 4,
         "hypernetwork_lr_decay": 0.994,
         "hypernetwork_rank": 4,
         "hypernetwork_hidden_size": 16,
@@ -41,8 +44,9 @@ def requested_settings():
         "waveform_loss": "dual_file_esr",
         "dual_pre_emphasis": 0.0,
         "dual_raw_weight": 1.0,
+        "waveform_loss_scale": 1.0,
         "dual_floor_db": 80.0,
-        "weight_decay": 0.000000317000,
+        "weight_decay": 0.000040000000,
         "rms_level_weight": 0.01,
         "rms_level_min_rms_dbfs": -58.0,
         "segment_esr_min_rms_dbfs": -58.0,
@@ -58,7 +62,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace = Workspace.create(tmp_path / "New rig", "New rig")
     expected = requested_settings()
     assert Workspace(workspace.directory).training_options() == expected
-    assert workspace.preferences["epochs"] == 100
+    assert workspace.preferences["epochs"] == 200
     assert workspace.training_batch_size() == 16
     workspace.preferences.update(n_train=2, n_validation=1, corners=False)
     workspace.generate_plan()
@@ -66,17 +70,20 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     spec = read_json(training.make_job(workspace) / "spec.json")
     model = spec["model"]
     assert model["optimizer"]["lr"] == 0.004
-    assert model["optimizer"]["weight_decay"] == 0.000000317000
+    assert model["optimizer"]["weight_decay"] == 0.000040000000
     assert model["optimizer"]["lr"] * model["hypernet_lr_scale"] == 0.001
-    assert model["lr_scheduler"]["kwargs"] == {
-        "audio": {"interval": "epoch", "step_size": 1, "gamma": 0.994**4},
-        "hypernetwork": {"interval": "epoch", "step_size": 1, "gamma": 0.994},
-    }
+    for name in ("audio", "hypernetwork"):
+        schedule = spec["preferences"]["rate_schedule"][name]
+        clock = model["lr_scheduler"]["kwargs"][name]
+        assert clock["interval"] == "step"
+        assert clock["step_size"] == pytest.approx(math.sqrt(62 * schedule["steps_per_epoch"]))
+        assert clock["gamma"] == 0.994
     learning = spec["learning"]
     assert learning["waveform_loss"] == "dual_file_esr"
     assert learning["dual_pre_emphasis"] == 0.0
     assert learning["dual_raw_weight"] == 1.0
     assert learning["dual_floor_db"] == 80.0
+    assert learning["waveform_loss_scale"] == 1.0
 
     from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset
     from paranam.recipes import normalize_training_architecture
@@ -87,8 +94,9 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace.save()
     assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
         legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
-        a2_flavor="packed",
+        a2_flavor="packed", waveform_loss_scale=1.0,
         fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_vulkan=False,
+        fast_cpu_vulkan_16bit=False,
     ))
     workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2
     workspace.save()
@@ -121,18 +129,18 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
     assert spec["model"]["optimizer"] == {
         "class": "Adam",
         "lr": 0.004,
-        "weight_decay": 0.000000317000,
+        "weight_decay": 0.000040000000,
     }
     assert spec["model"]["hypernet_lr_scale"] == 0.25
     assert spec["model"]["loss"]["training_recipe"] == "a2"
     assert spec["model"]["loss"]["mrstft_weight"] == 0.0005
-    assert spec["model"]["lr_scheduler"] == {
-        "class": "IndependentGroupLR",
-        "kwargs": {
-            "audio": {"interval": "epoch", "step_size": 1, "gamma": 0.994**4},
-            "hypernetwork": {"interval": "epoch", "step_size": 1, "gamma": 0.994},
-        },
-    }
+    assert spec["model"]["lr_scheduler"]["class"] == "IndependentGroupLR"
+    for name in ("audio", "hypernetwork"):
+        clock = spec["model"]["lr_scheduler"]["kwargs"][name]
+        schedule = spec["preferences"]["rate_schedule"][name]
+        assert clock["interval"] == "step"
+        assert clock["step_size"] == pytest.approx(math.sqrt(62 * schedule["steps_per_epoch"]))
+        assert clock["gamma"] == 0.994
     assert spec["learning"]["trainer"]["gradient_clip_val"] == 1.0
     assert spec["learning"]["trainer"]["benchmark"] is True
     assert spec["learning"]["trainer"]["deterministic"] is False

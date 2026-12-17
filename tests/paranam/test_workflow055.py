@@ -131,15 +131,23 @@ def test_rate_preset_preview_persists_and_updates_with_batch(window, workspace):
     workspace.preferences["advanced_parametric"] = dict(rate_preset="a2_dataset_sqrt")
     window._attach(workspace)
     selector = window.advanced_fields["rate_preset"]
-    assert selector.currentData() == "a2_updates"
+    from paranam.recipes import workspace_group_schedules
+    assert selector.currentData() == "a2_dataset_sqrt"
+    assert selector.currentText() == "Dataset-adaptive (√)"
     assert window.advanced_fields["lr_decay"].isEnabled()
-    assert "62 optimizer updates" in window.rate_preview.text()
+    gamma = window.advanced_fields["lr_decay"].value()
+    first = workspace_group_schedules(workspace)["audio"]
+    assert first["step_size"] == pytest.approx(math.sqrt(62 * first["steps_per_epoch"]))
+    assert f"every {first['step_size']:.8g} optimizer updates" in window.rate_preview.text()
     assert "after 2 epochs" in window.rate_preview.text()
-    first = window.rate_preview.text()
     window.batch_size.setValue(2)
-    assert "62 optimizer updates" in window.rate_preview.text()
+    second = workspace_group_schedules(workspace)["audio"]
+    assert second["step_size"] == pytest.approx(math.sqrt(62 * second["steps_per_epoch"]))
+    assert second["step_size"] > first["step_size"]
+    assert f"every {second['step_size']:.8g} optimizer updates" in window.rate_preview.text()
+    assert window.advanced_fields["lr_decay"].value() == gamma
     assert (
-        Workspace(workspace.directory).training_options()["rate_preset"] == "a2_updates"
+        Workspace(workspace.directory).training_options()["rate_preset"] == "a2_dataset_sqrt"
     )
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
     assert not selector.isEnabled() and window.rate_preview.isHidden()

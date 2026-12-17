@@ -5,6 +5,8 @@ import math
 import numpy as np
 from scipy.fft import irfft, rfft
 
+from nam._training_defaults import waveform_loss_scale
+
 
 def mean_power(x):
     return np.mean(np.square(x, dtype=np.float64))
@@ -40,6 +42,7 @@ def waveform_gradient(pred, target, settings, energies=None, synthetic=False, sc
         eligible = power >= target.shape[-1]*10**(settings["segment_esr_min_rms_dbfs"]/10)
         return np.where(eligible, 2*error/(power+1e-12), 0) / max(1, eligible.sum())
     raw, emphasized = energies
+    scale *= waveform_loss_scale(settings)
     pre = settings.get("dual_pre_emphasis", .85)
     grad = error * (2*settings.get("dual_raw_weight", 1.)*scale/(raw*error.size))
     hp = pre_emphasis(error, pre)

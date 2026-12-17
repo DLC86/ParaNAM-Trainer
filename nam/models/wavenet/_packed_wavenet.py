@@ -249,12 +249,8 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
         return list(paths)
 
     def _load_packed_checkpoint(self, checkpoint_path: str) -> "PackedWaveNet":
-        try:
-            checkpoint = _torch.load(
-                checkpoint_path, map_location="cpu", weights_only=False
-            )
-        except TypeError:
-            checkpoint = _torch.load(checkpoint_path, map_location="cpu")
+        from paranam.safe_checkpoint import load_checkpoint
+        checkpoint = load_checkpoint(checkpoint_path)
         sample_rate = (
             checkpoint.get("sample_rate")
             if isinstance(checkpoint, _Mapping) and "sample_rate" in checkpoint

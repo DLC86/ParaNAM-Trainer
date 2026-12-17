@@ -104,10 +104,10 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     assert window.advanced_fields["learning_rate"].value() == 0.004
     assert window.advanced_fields["hypernetwork_learning_rate"].value() == 0.001
     assert window.advanced_fields["optimizer"].currentData() == "Adam"
-    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 1
     assert window.advanced_fields["hypernetwork_lr_decay_factor"].currentData() == 1
-    assert window.advanced_fields["rate_preset"].currentData() == "manual"
-    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "manual"
+    assert window.advanced_fields["rate_preset"].currentData() == "a2_dataset_sqrt"
+    assert window.advanced_fields["hypernetwork_rate_preset"].currentData() == "a2_dataset_sqrt"
     assert window.advanced_fields["dual_floor_db"].value() == 80.0
     assert window.advanced_fields["hypernetwork_rank"].value() == 4
     window.advanced_fields["hypernetwork_learning_rate"].setValue(0.0013)
@@ -127,7 +127,7 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     optimizers, schedules = configured
     assert optimizers[0].param_groups[-1]["lr"] == pytest.approx(0.0013)
     assert len(schedules) == 2
-    assert all(schedule["interval"] == "epoch" for schedule in schedules)
+    assert all(schedule["interval"] == "step" for schedule in schedules)
     selector.setCurrentIndex(selector.findData("HyperA2"))
     window.apply_training_preset()
     assert window.batch_size.value() == 16
@@ -136,13 +136,13 @@ def test_presets_and_independent_hypernetwork_lr_are_saved(window, workspace):
     window.batch_size.setValue(8)
     window.advanced_fields["learning_rate"].setValue(0.01)
     window.advanced_fields["lr_decay_factor"].setCurrentIndex(
-        window.advanced_fields["lr_decay_factor"].findData(1))
+        window.advanced_fields["lr_decay_factor"].findData(4))
     window.advanced_fields["hypernetwork_rank"].setValue(2)
     window.advanced_fields["dual_floor_db"].setValue(40)
     window.reset_advanced_options()
     assert window.batch_size.value() == 16
     assert workspace.training_options() == preset_options
-    assert window.advanced_fields["lr_decay_factor"].currentData() == 4
+    assert window.advanced_fields["lr_decay_factor"].currentData() == 1
     assert window.advanced_fields["hypernetwork_rank"].value() == 4
     assert window.advanced_fields["dual_floor_db"].value() == 80.0
 
@@ -461,7 +461,7 @@ def test_reset_advanced_settings_matches_a_new_project(window, workspace, tmp_pa
     assert restored.training_options(other) == previous_other
     batch_key = "static_batch_size" if kind == "static" else "batch_size"
     assert restored.preferences[batch_key] == window.batch_size.value() == fresh.preferences[batch_key]
-    assert window.epochs.value() == restored.preferences["epochs"] == 42
+    assert window.epochs.value() == restored.preferences["epochs"] == (200 if kind == "parametric" else 42)
     assert window.advanced_fields["ny"].value() == 8192
 
 
@@ -573,7 +573,7 @@ def test_fast_cpu_uses_same_advanced_panel_as_pytorch(window, workspace, kind):
 
 
 
-def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace, monkeypatch):
+def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, workspace):
     from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
     window._attach(workspace)
     window.advanced_toggle.setChecked(True)
@@ -583,16 +583,16 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
-    for key in FAST_CPU_DEFAULTS:
+    keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit"}
+    for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
-    for key in FAST_CPU_DEFAULTS:
+    for key in keys:
         assert form.isRowVisible(fields[key])
+    assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
-    fields["fast_cpu_vulkan"].setEnabled(True)  # whether or not the Vulkan library is built here
-    fields["fast_cpu_vulkan"].setChecked(True)
     fields["deterministic_training"].setChecked(True)
     assert not fields["fast_cpu_threads"].isEnabled()
     fields["deterministic_training"].setChecked(False)
@@ -600,10 +600,123 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     reopened = Workspace(workspace.directory)
     opts = reopened.training_options()
     assert (opts["fast_cpu_mrstft"], opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == ("native-pffft", 12, True)
-    assert opts["fast_cpu_vulkan"] is True
     engine.setCurrentIndex(engine.findData("cpu"))
     assert fields["fast_cpu_threads"].isHidden()
     engine.setCurrentIndex(index)
     assert fields["fast_cpu_threads"].value() == 12
     window.reset_advanced_options()
     assert all(workspace.training_options()[key] == value for key, value in FAST_CPU_DEFAULTS.items())
+
+
+@pytest.mark.parametrize("device", ["vulkan", "gpu"])
+def test_explicit_gpu_devices_persist_and_use_correct_options(window, workspace, monkeypatch, device):
+    from paranam import fast_cpu_model, vulkan_model
+    from paranam.queue_controller import QueueController
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
+    monkeypatch.setattr(window, "_cuda_training_available", lambda: True)
+    workspace.preferences["device"] = device
+    workspace.save()
+    window._attach(workspace)
+    engine = window.accelerator
+    assert [engine.itemData(i) for i in range(5)] == ["auto", "vulkan", "gpu", "fast_cpu", "cpu"]
+    assert engine.currentData() == device
+    assert engine.itemText(engine.findData("vulkan")) == "Vulkan GPU"
+    assert engine.itemText(engine.findData("gpu")) == "PyTorch GPU"
+    assert engine.model().item(engine.findData(device)).isEnabled()
+    window.advanced_toggle.setChecked(True)
+    form = window.advanced_panel.layout()
+    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"]) == (device == "vulkan")
+    assert form.isRowVisible(window.advanced_fields["cudnn_benchmark"]) == (device == "gpu")
+    assert Workspace(workspace.directory).preferences["device"] == device
+    assert window.queue_controller._local_slot({"device": device}) == "gpu"
+    assert window.queue_controller._local_slot({"device": "auto"}) == "gpu"
+
+
+def test_unavailable_explicit_gpu_devices_are_disabled(window, workspace, monkeypatch):
+    from paranam import vulkan_model
+    from paranam.queue_controller import QueueController
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: False)
+    monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: False))
+    workspace.preferences["device"] = "auto"
+    window._attach(workspace)
+    engine = window.accelerator
+    assert engine.currentData() == "auto"
+    for device in ("vulkan", "gpu"):
+        assert not engine.model().item(engine.findData(device)).isEnabled()
+
+
+def test_cloud_vulkan_default_on_new_projects_and_explicit_choice_preserved(window, tmp_path, monkeypatch):
+    from paranam import cloud_vulkan
+    monkeypatch.setattr(cloud_vulkan, "available", lambda: True)
+    fresh = Workspace.create(tmp_path / "Cloud defaults", "Cloud defaults")
+    assert fresh.preferences["cloud_training_engine"] == "vulkan"
+    window._attach(fresh)
+    window.accelerator.setCurrentIndex(window.accelerator.findData("kaggle"))
+    assert window.cloud_training_engine.currentData() == "vulkan"
+    window.cloud_training_engine.setCurrentIndex(window.cloud_training_engine.findData("pytorch"))
+    window._attach(Workspace(fresh.directory))
+    assert window.cloud_training_engine.currentData() == "pytorch"
+
+
+def test_cloud_training_engine_is_visible_only_for_notebooks(window, workspace):
+    window._attach(workspace)
+    for device in ("cpu", "kaggle", "colab_auto", "colab"):
+        window.accelerator.setCurrentIndex(window.accelerator.findData(device))
+        assert window.cloud_engine_form.isRowVisible(window.cloud_training_engine) == (device != "cpu")
+    vulkan = window.cloud_training_engine.findData("vulkan")
+    window.cloud_training_engine.model().item(vulkan).setEnabled(True)
+    window.cloud_training_engine.setCurrentIndex(vulkan)
+    assert Workspace(workspace.directory).preferences["cloud_training_engine"] == "vulkan"
+
+
+def test_decay_factor_selectors_fit_longest_current_value(window):
+    from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
+    for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
+        combo = window.advanced_fields[key]
+        combo.ensurePolished()
+        combo.resize(combo.sizeHint())
+        option = QStyleOptionComboBox()
+        combo.initStyleOption(option)
+        rect = combo.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option,
+            QStyle.SubControl.SC_ComboBoxEditField, combo,
+        )
+        assert rect.width() >= max(
+            combo.fontMetrics().horizontalAdvance(combo.itemText(i))
+            for i in range(combo.count())
+        )
+
+
+
+def test_vulkan_16bit_option_is_opt_in_and_visible_for_automatic(window, workspace, monkeypatch):
+    from paranam import fast_cpu_model, vulkan_model, cloud_vulkan
+    from paranam.queue_controller import QueueController
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(cloud_vulkan, "available", lambda: True)
+    monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
+    workspace.preferences["device"] = "auto"
+    window._attach(workspace)
+    window.advanced_toggle.setChecked(True)
+    field = window.advanced_fields["fast_cpu_vulkan_16bit"]
+    form = window.advanced_panel.layout()
+    assert form.isRowVisible(field) and not field.isChecked()
+    field.setChecked(True)
+    assert Workspace(workspace.directory).training_options()["fast_cpu_vulkan_16bit"] is True
+    for device, visible in (("vulkan", True), ("gpu", False), ("fast_cpu", False),
+                            ("cpu", False), ("auto", True)):
+        window.accelerator.setCurrentIndex(window.accelerator.findData(device))
+        assert form.isRowVisible(field) == visible
+        assert field.isChecked()
+    for device in ("kaggle", "colab_auto", "colab"):
+        window.accelerator.setCurrentIndex(window.accelerator.findData(device))
+        window.cloud_training_engine.setCurrentIndex(window.cloud_training_engine.findData("vulkan"))
+        assert form.isRowVisible(field)
+        window.cloud_training_engine.setCurrentIndex(window.cloud_training_engine.findData("pytorch"))
+        assert not form.isRowVisible(field)
+    window.accelerator.setCurrentIndex(window.accelerator.findData("auto"))
+    window.reset_advanced_options()
+    assert not field.isChecked()
+    assert not Workspace(workspace.directory).training_options()["fast_cpu_vulkan_16bit"]

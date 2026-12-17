@@ -178,7 +178,10 @@ def test_cancelling_recapture_does_not_invalidate_the_old_dataset(
     monkeypatch.setattr(
         QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
     )
-    assert not window.apply_plan()
+    assert window.apply_plan()
+    assert workspace.training_ready()
+    assert workspace.capture_calibration() == before
+    assert not window.apply_plan(for_capture=True)
     assert workspace.training_ready()
     assert workspace.capture_calibration() == before
 

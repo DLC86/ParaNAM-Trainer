@@ -121,13 +121,14 @@ def test_new_choices_and_restored_presets_preserve_old_project(window, workspace
     for key in ("rate_preset", "hypernetwork_rate_preset"):
         selector = window.advanced_fields[key]
         assert [selector.itemData(i) for i in range(selector.count())] == [
+            "a2_dataset_sqrt",
             "manual",
             "a2_updates",
             "fixed_1000",
         ]
     assert window.advanced_fields["rate_preset"].currentData() == "manual"
     assert (
-        window.advanced_fields["hypernetwork_rate_preset"].currentData() == "a2_updates"
+        window.advanced_fields["hypernetwork_rate_preset"].currentData() == "a2_dataset_sqrt"
     )
     assert "Independent LR schedules" in window.rate_preview.text()
     hyper = window.advanced_fields["hypernetwork_rate_preset"]
@@ -137,3 +138,34 @@ def test_new_choices_and_restored_presets_preserve_old_project(window, workspace
         Workspace(workspace.directory).training_options()["hypernetwork_rate_preset"]
         == "manual"
     )
+
+
+
+@pytest.mark.parametrize("adaptive_group", ["audio", "hypernetwork", "both"])
+def test_adaptive_cadence_survives_queue_snapshot(workspace, tmp_path, adaptive_group):
+    from pathlib import Path
+    from paranam.training_queue import TrainingQueue
+
+    ready_audio(workspace)
+    workspace.preferences["advanced_parametric"] = dict(
+        rate_preset="a2_dataset_sqrt" if adaptive_group in ("audio", "both") else "manual",
+        hypernetwork_rate_preset="a2_dataset_sqrt" if adaptive_group in ("hypernetwork", "both") else "fixed_1000",
+        lr_decay=0.994,
+        lr_decay_factor=4,
+        hypernetwork_lr_decay=0.98,
+        hypernetwork_lr_decay_factor=0.5,
+    )
+    queue = TrainingQueue(tmp_path / "adaptive-queue")
+    entry = queue.add(workspace)
+    spec = read_json(Path(entry["job"]) / "spec.json")
+    schedules = spec["preferences"]["rate_schedule"]
+    for group, gamma, fixed in (("audio", 0.994**4, 1), ("hypernetwork", 0.98**0.5, 1000)):
+        schedule = schedules[group]
+        frozen = spec["model"]["lr_scheduler"]["kwargs"][group]
+        assert frozen["gamma"] == pytest.approx(gamma)
+        if adaptive_group in (group, "both"):
+            assert schedule["preset"] == "a2_dataset_sqrt"
+            assert frozen["interval"] == "step"
+            assert frozen["step_size"] == pytest.approx(math.sqrt(62 * schedule["steps_per_epoch"]))
+        else:
+            assert frozen["step_size"] == fixed

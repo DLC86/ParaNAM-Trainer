@@ -41,9 +41,9 @@ def _action(job):
 
 
 def _sdk():
-    from kaggle.api.kaggle_api_extended import KaggleApi
-    api = KaggleApi()
-    api.authenticate()
+    from .cloud_accounts import authenticated_kaggle_api
+
+    api = authenticated_kaggle_api()
     return api.build_kaggle_client()
 
 
@@ -359,15 +359,25 @@ class Jupyter:
         except Exception:
             raise KaggleSessionError("Kaggle Jupyter kernel could not be connected") from None
 
-    def execute(self, code):
+    def execute(self, code, *, timeout=300):
         try:
-            reply = self.kernel.execute(code, timeout=300, stop_on_error=True)
-            if reply.get("status") != "ok":
-                raise KaggleSessionError("Kaggle preparation cell failed")
-        except KaggleSessionError:
-            raise
-        except Exception:
-            raise KaggleSessionError("Kaggle preparation cell failed") from None
+            reply = self.kernel.execute(code, timeout=timeout, stop_on_error=True)
+        except Exception as error:
+            # Never include arbitrary exception messages, URLs, or tracebacks:
+            # the proxy connection contains private credentials.
+            name = type(error).__name__
+            detail = name if name in ("TimeoutError", "TimeoutExpired", "ConnectionError",
+                                      "ReadTimeout", "WebSocketTimeoutException") else "kernel connection error"
+            raise KaggleSessionError(f"Kaggle Jupyter cell failed ({detail})") from None
+        if not isinstance(reply, dict):
+            raise KaggleSessionError("Kaggle Jupyter cell returned an invalid reply")
+        if reply.get("status") != "ok":
+            name = reply.get("ename")
+            known = ("AssertionError", "FileNotFoundError", "PermissionError", "OSError",
+                     "RuntimeError", "ValueError", "TypeError", "NameError", "ImportError",
+                     "MemoryError", "KeyboardInterrupt", "JSONDecodeError")
+            detail = name if name in known else "aborted" if reply.get("status") == "aborted" else "execution error"
+            raise KaggleSessionError(f"Kaggle Jupyter cell failed ({detail})")
 
     def close(self):
         if self.kernel is not None:
@@ -395,23 +405,70 @@ def _connect(job, state, identifier):
     raise KaggleSessionError("Kaggle Jupyter proxy is unavailable; Retry or stop the session in Kaggle.")
 
 
+def _send_boundary_command(connection, prefix, directory):
+    # The worker is a separate process: it needs a file, not execution on
+    # the potentially stale or busy Jupyter control kernel. Prefer the
+    # Contents API; keep the atomic cell path for servers that reject PUT
+    # or when the work directory is still being prepared.
+    path = prefix + "/work/command.json"
+    command = {"action": "switch_device"}
+    try:
+        connection.put(path, json.dumps(command, separators=(",", ":")).encode("utf-8"))
+        if connection.json(path) == command:
+            return
+    except (KaggleSessionError, OSError, ValueError):
+        pass
+    try:
+        connection.execute(_pause_command_code(directory, "switch_device"))
+    except KaggleSessionError as error:
+        # A lost execute reply does not prove that the command failed.
+        try:
+            if connection.json(path) == command:
+                return
+        except (KaggleSessionError, OSError, ValueError):
+            pass
+        raise KaggleSessionError(
+            f"Kaggle epoch-boundary pause request failed: {error}. "
+            "The remote session was retained; use Retry to reconnect."
+        ) from None
+
+
 def _ensure_notebook(job, state):
     if state.get("notebook_saved"):
         return True
     metadata = job / remote.REMOTE_METADATA
-    if not state.get("dataset_requested"):
+    def dataset_status():
+        try:
+            return remote._poll_status("datasets", state["reference"])
+        except RuntimeError as error:
+            if getattr(error, "status", None) == 404 or remote._missing_dataset(error):
+                return None
+            raise
+
+    if _action(job) in ("pause", "stop", "switch_device"):
+        return False
+
+    # The upload records its intent before the first API call. A rejected
+    # request can leave that flag set without a dataset on Kaggle.
+    status = dataset_status() if state.get("dataset_requested") else None
+    if status in (None, "not_found") and not state.get("dataset_upload_accepted"):
         remote._progress(job, status="running", message="Uploading captures to a private Kaggle dataset")
         remote._upload_kaggle_package(job, state)
+        status = None
     deadline = time.monotonic() + 1800
     while True:
         if _action(job) in ("pause", "stop", "switch_device"):
             return False
-        status = remote._poll_status("datasets", state["reference"])
+        if status is None:
+            status = dataset_status()
         if status in ("ready", "complete", "completed"):
             break
         if status in ("error", "failed", "cancelled", "canceled") or time.monotonic() >= deadline:
-            raise KaggleSessionError("The private Kaggle dataset did not become ready.")
+            raise KaggleSessionError(
+                f"The private Kaggle dataset did not become ready: {status or 'not visible'}."
+            )
         time.sleep(8)
+        status = None
     with tempfile.TemporaryDirectory(dir=job / "remote") as directory:
         folder = Path(directory)
         notebook = dict(nbformat=4, nbformat_minor=5, metadata={
@@ -686,6 +743,7 @@ def run(job, state):
         state["launched"] = True
         remote._write(metadata, state)
         sent = None
+        boundary_failures = 0
         log_at = 0.
         def fetch_log():
             try:
@@ -714,10 +772,31 @@ def run(job, state):
                 if ended.get("code") != 0 or not progress or progress.get("status") not in ("paused","completed"):
                     raise KaggleSessionError("Kaggle training failed; the session was retained to protect its checkpoint. Inspect the worker log and Kaggle notebook.")
                 remote._progress(job, status="running", message="Downloading complete Kaggle checkpoint")
-                connection.execute(_checkpoint_code(directory))
+                # Packaging can take longer than a normal control cell,
+                # especially when retaining optimizer states for many members.
+                # Reconnect once if the long-lived kernel connection failed.
+                try:
+                    connection.execute(_checkpoint_code(directory), timeout=900)
+                except KaggleSessionError:
+                    connection.close()
+                    connection = None
+                    try:
+                        connection = _connect(job, state, identifier)
+                        connection.execute(_checkpoint_code(directory), timeout=900)
+                    except KaggleSessionError as error:
+                        raise KaggleSessionError(
+                            f"Kaggle checkpoint packaging failed: {error}. "
+                            "The remote session was retained; use Retry to recover the checkpoint."
+                        ) from None
                 temporary = checkpoint.with_suffix(".verified.tmp")
                 try:
-                    _download(connection, prefix, directory, "colab-checkpoint.zip", temporary)
+                    try:
+                        _download(connection, prefix, directory, "colab-checkpoint.zip", temporary)
+                    except KaggleSessionError as error:
+                        raise KaggleSessionError(
+                            f"Kaggle checkpoint transfer failed: {error}. "
+                            "The remote session was retained; use Retry to recover the checkpoint."
+                        ) from None
                     with zipfile.ZipFile(temporary) as archive:
                         _checkpoint_entries(archive, identifier)
                         if archive.testzip() is not None:
@@ -746,9 +825,19 @@ def run(job, state):
                 # the first epoch, so a portable checkpoint always exists.
                 state["pending_boundary_action"] = action
                 remote._write(metadata, state)
-                connection.execute(_pause_command_code(directory, "switch_device"))
-                sent = action
-                remote._progress(job, status="running", message="Waiting for Kaggle checkpoint boundary")
+                try:
+                    _send_boundary_command(connection, prefix, directory)
+                except KaggleSessionError:
+                    # Check exit/progress again before retrying. The worker may
+                    # already have reached its boundary despite a lost reply.
+                    boundary_failures += 1
+                    if boundary_failures >= 3:
+                        raise
+                    remote._progress(job, status="running", message="Retrying Kaggle epoch-boundary pause request")
+                else:
+                    boundary_failures = 0
+                    sent = action
+                    remote._progress(job, status="running", message="Waiting for Kaggle checkpoint boundary")
             time.sleep(3)
     finally:
         if connection is not None:
