@@ -41,7 +41,7 @@ def editable_cadences(workspace, options, schedules=None):
             if "lr_decay_factor" in result:
                 result[gamma_key + "_factor"] = result["lr_decay_factor"]
             continue
-        if preset in ("manual", "a2_updates", "fixed_1000"):
+        if preset in ("manual", "a2_updates", "fixed_1000", "a2_dataset_sqrt"):
             continue
         original = (schedules or {}).get(group, {})
         if preset == "a2_dataset":

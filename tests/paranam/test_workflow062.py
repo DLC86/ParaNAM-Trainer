@@ -291,6 +291,7 @@ def test_new_recipe_and_independent_epoch_budgets(window, workspace):
             "manual",
             "a2_updates",
             "fixed_1000",
+            "a2_dataset_sqrt",
         ]
 
 

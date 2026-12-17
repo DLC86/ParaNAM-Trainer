@@ -193,7 +193,7 @@ For a static batch, each model's name comes from **Capture**, so the Name field 
 hidden here. Exported filenames follow the model Name, with filesystem-safe
 characters.
 
-**Advanced training settings** is collapsed by default. It includes batch size, optimizer, audio and hypernetwork learning rates, independent decay schedules, NY, MRSTFT, weight decay, waveform objective and architecture-specific controls. Decay cadence can be per epoch, per 62 optimizer updates (A2 cadence), or per 1,000 optimizer updates (Faverooo).
+**Advanced training settings** is collapsed by default. It includes batch size, optimizer, audio and hypernetwork learning rates, independent decay schedules, NY, MRSTFT, weight decay, waveform objective and architecture-specific controls. Parametric decay cadence can be per epoch, per 62 optimizer updates (A2 cadence), per 1,000 optimizer updates (Faverooo), or **Dataset-adaptive (√)**. The adaptive interval is √(62 × complete optimizer updates per epoch), computed from the training dataset, batch size and NY and frozen in the job specification. The audio and hypernetwork schedules remain independently editable.
 
 Parametric **Submodel architecture** choices are:
 

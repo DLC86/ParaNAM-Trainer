@@ -1678,8 +1678,15 @@ class WizardWindow(
             field.addItem("per epoch", "manual")
             field.addItem("per 62 optimizer updates (A2 cadence)", "a2_updates")
             field.addItem("per 1,000 optimizer updates (Faverooo)", "fixed_1000")
+            field.addItem("Dataset-adaptive (√)", "a2_dataset_sqrt")
+            adaptive_tooltip = (
+                "Decay every √(62 × optimizer updates per epoch) optimizer updates. "
+                "The cadence is calculated from complete training batches and fixed for the job."
+            )
+            field.setItemData(field.findData("a2_dataset_sqrt"), adaptive_tooltip, Qt.ItemDataRole.ToolTipRole)
             field.setToolTip(
-                "Cadence of this network's LR Decay. Legacy resumes retain the original checkpoint clock."
+                "Cadence of this network's LR Decay. Legacy resumes retain the original checkpoint clock. "
+                + adaptive_tooltip
             )
         self.advanced_fields["rate_preset"] = rate_preset
         self.advanced_fields["hypernetwork_rate_preset"] = hyper_rate_preset

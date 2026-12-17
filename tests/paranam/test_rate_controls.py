@@ -154,11 +154,10 @@ def test_independent_presets_preview_and_edits_are_saved(window, workspace):
     )
     window._attach(workspace)
     hyper = window.advanced_fields["hypernetwork_rate_preset"]
-    hyper.setCurrentIndex(hyper.findData("a2_updates"))
-    hyper.activated.emit(hyper.currentIndex())
+    assert hyper.currentData() == "a2_dataset_sqrt"
     assert "Independent LR schedules" in window.rate_preview.text()
     assert (
-        "Hypernetwork: per 62 optimizer updates (A2 cadence)"
+        "Hypernetwork: Dataset-adaptive (√)"
         in window.rate_preview.text()
     )
     assert (

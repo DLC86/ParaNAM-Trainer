@@ -29,7 +29,7 @@ RATE_PRESET_LABELS = {
     "a2_updates": "A2 Cadence",
     "a2_slow": "A2 Slow",
     "a2_controls": "A2 Slower",
-    "a2_dataset_sqrt": "A2 Dataset-normalized √",
+    "a2_dataset_sqrt": "Dataset-adaptive (√)",
     "a2_dataset": "A2 Dataset-normalized",
 }
 
