@@ -1,4 +1,4 @@
-name: ParaNAM 0.9.7 draft release
+name: ParaNAM 0.10.0 draft release
 on:
   workflow_dispatch:
   push:
@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: paranam-v097-draft-release-vulkan-speed
+  group: paranam-v0100-draft-release
   cancel-in-progress: false
 jobs:
   prepare-draft:
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Create or locate only the 0.9.7 draft
+      - name: Create or locate only the 0.10.0 draft
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -32,20 +32,20 @@ jobs:
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
-          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.7
+          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.10.0
           gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > releases.json
-          jq '[.[][] | select(.tag_name == "v0.9.7" or .name == "ParaNAM Trainer 0.9.7")]' releases.json > candidates.json
+          jq '[.[][] | select(.tag_name == "v0.10.0" or .name == "ParaNAM Trainer 0.10.0")]' releases.json > candidates.json
           count=$(jq length candidates.json)
           if [ "$count" = 0 ]; then
-            jq -n --arg sha "$GITHUB_SHA" --rawfile notes docs/release-0.9.7.md \
-              '{tag_name:"v0.9.7",name:"ParaNAM Trainer 0.9.7",target_commitish:$sha,draft:true,prerelease:false,body:$notes}' \
+            jq -n --arg sha "$GITHUB_SHA" --rawfile notes docs/release-0.10.0.md \
+              '{tag_name:"v0.10.0",name:"ParaNAM Trainer 0.10.0",target_commitish:$sha,draft:true,prerelease:false,body:$notes}' \
               | gh api --method POST "repos/$GH_REPO/releases" --input - > draft.json
           elif [ "$count" = 1 ]; then
             jq '.[0]' candidates.json > draft.json
           else
-            echo "Multiple 0.9.7 release candidates"; exit 1
+            echo "Multiple 0.10.0 release candidates"; exit 1
           fi
-          jq -e '.draft == true and .name == "ParaNAM Trainer 0.9.7" and (.tag_name == "v0.9.7" or (.tag_name | startswith("untagged-")))' draft.json
+          jq -e '.draft == true and .name == "ParaNAM Trainer 0.10.0" and (.tag_name == "v0.10.0" or (.tag_name | startswith("untagged-")))' draft.json
           id=$(jq -er .id draft.json)
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
           jq '{id,name,tag_name,draft,target_commitish,html_url}' draft.json
@@ -63,8 +63,8 @@ jobs:
           fetch-depth: 0
       - name: Check release version
         run: |
-          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.9.7
-          grep -Fx 'version = "0.9.7"' pyproject.toml
+          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.10.0
+          grep -Fx 'version = "0.10.0"' pyproject.toml
       - id: select
         env:
           GH_TOKEN: ${{ github.token }}
@@ -203,8 +203,8 @@ jobs:
           python -m pytest -q -o addopts= --basetemp .test-temp tests/paranam/test_queue.py::test_delete_training_data_preserves_models_and_prunes_only_unused_audio tests/paranam/test_queue.py::test_clear_cache_removes_unused_retrain_and_removed_jobs
       - name: Verify simultaneous capture and input selector UI
         run: python -m pytest tests/paranam/test_multi_input_capture.py tests/paranam/test_additional_sends.py tests/paranam/test_settings_polish.py tests/paranam/test_interface_calibration.py tests/paranam/test_input_calibration.py tests/paranam/test_settings_audio.py tests/paranam/test_hypernetwork_trunk.py -q -o addopts= --basetemp .test-temp-multi
-      - name: Verify 0.9.7 feature integrations
-        run: python -m pytest tests/test_nam/test_models/test_base.py tests/paranam/test_loudness.py tests/paranam/test_features093.py tests/capture/test_recheck.py -q -o addopts= --basetemp .test-temp-097
+      - name: Verify 0.10.0 feature integrations
+        run: python -m pytest tests/test_nam/test_models/test_base.py tests/paranam/test_loudness.py tests/paranam/test_features093.py tests/capture/test_recheck.py -q -o addopts= --basetemp .test-temp-0100
       - name: Configure Apple Developer ID signing
         if: runner.os == 'macOS'
         env:
@@ -231,7 +231,7 @@ jobs:
       - name: Verify single-width Fast CPU jobs with the built library
         run: |
           python -c "from paranam.fast_cpu_model import available; assert available()"
-          python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-097-fast
+          python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-0100-fast
       - name: Verify native and remote training
         run: >-
           python -m pytest -q -o addopts= --basetemp .test-temp-cloud
@@ -272,7 +272,7 @@ jobs:
           pattern: ParaNAM-*
           path: installers
           merge-multiple: true
-      - name: Upload verified 0.9.7 installers to draft
+      - name: Upload verified 0.10.0 installers to draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -301,11 +301,11 @@ jobs:
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           packages=(
-            installers/ParaNAM-Trainer-0.9.7-Windows-x64-Setup.exe
-            installers/ParaNAM-Trainer-0.9.7-Linux-amd64.deb
-            installers/ParaNAM-Trainer-0.9.7-Linux-x86_64.tar.gz
-            installers/ParaNAM-Trainer-0.9.7-macOS-arm64.dmg
-            installers/ParaNAM-Trainer-0.9.7-macOS-x86_64.dmg
+            installers/ParaNAM-Trainer-0.10.0-Windows-x64-Setup.exe
+            installers/ParaNAM-Trainer-0.10.0-Linux-amd64.deb
+            installers/ParaNAM-Trainer-0.10.0-Linux-x86_64.tar.gz
+            installers/ParaNAM-Trainer-0.10.0-macOS-arm64.dmg
+            installers/ParaNAM-Trainer-0.10.0-macOS-x86_64.dmg
             installers/windows-build-inventory.cdx.json
             installers/linux-build-inventory.cdx.json
             installers/macos-arm64-build-inventory.cdx.json
@@ -314,7 +314,7 @@ jobs:
           for package in "${packages[@]}"; do test -s "$package"; done
           endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
           gh api "$endpoint" > before.json
-          jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.9.7" and (.tag_name == "v0.9.7" or (.tag_name | startswith("untagged-")))' before.json
+          jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.0" and (.tag_name == "v0.10.0" or (.tag_name | startswith("untagged-")))' before.json
           old_target=$(jq -er .target_commitish before.json)
           git merge-base --is-ancestor "$old_target" "$publish_head"
           declare -A staged original
@@ -343,7 +343,7 @@ jobs:
           if ! git fetch --no-tags origin "$GITHUB_REF" ||
              ! branch_head=$(git rev-parse FETCH_HEAD) ||
              ! publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head") ||
-             ! git show "$publish_head:docs/release-0.9.7.md" > release-notes.md; then
+             ! git show "$publish_head:docs/release-0.10.0.md" > release-notes.md; then
             for id in "${staged[@]}"; do
               gh api --method DELETE "$asset_api/$id" --silent ||
                 echo "::warning::Could not remove this run's staged asset $id"
@@ -388,9 +388,9 @@ jobs:
             fi
           done
           jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
-            '{tag_name:"v0.9.7",target_commitish:$sha,draft:true,body:$notes}' \
+            '{tag_name:"v0.10.0",target_commitish:$sha,draft:true,body:$notes}' \
             | gh api --method PATCH "$endpoint" --input - > verified.json
-          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.9.7" and (.assets | map(select(.name != "release-manifest.json")) | length == 9)' verified.json
+          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.10.0" and (.assets | map(select(.name != "release-manifest.json")) | length == 9)' verified.json
           for package in "${packages[@]}"; do
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
             jq -e --arg name "${package##*/}" --arg digest "$digest" '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' verified.json

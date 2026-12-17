@@ -2702,8 +2702,10 @@ class WizardWindow(
             self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
             from .cloud_vulkan import available as cloud_vulkan_available
-            cloud_engine = prefs.get("cloud_training_engine", "vulkan" if cloud_vulkan_available() else "pytorch")
-            if cloud_engine == "vulkan" and not cloud_vulkan_available():
+            cloud_available = cloud_vulkan_available()
+            self.cloud_training_engine.model().item(self.cloud_training_engine.findData("vulkan")).setEnabled(cloud_available)
+            cloud_engine = prefs.get("cloud_training_engine", "vulkan" if cloud_available else "pytorch")
+            if cloud_engine == "vulkan" and not cloud_available:
                 cloud_engine = "pytorch"
             self.cloud_training_engine.setCurrentIndex(
                 max(0, self.cloud_training_engine.findData(cloud_engine))

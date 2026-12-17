@@ -25,6 +25,7 @@ def workspace(tmp_path):
         epochs=2,
         batch_size=1,
         device="cpu",
+        cloud_training_engine="pytorch",  # Most cloud regression fixtures exercise the legacy CUDA path.
         advanced_parametric={},
     )
     ws.generate_plan()

@@ -1261,6 +1261,7 @@ def test_automatic_without_gpu_uses_cpu_slot(tmp_path, monkeypatch):
 
     controller = QueueController(tmp_path / "queue")
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    monkeypatch.setattr(controller, "_auto_can_try_vulkan", lambda entry: False)
     assert controller._local_slot({"device": "auto"}) == "cpu"
     assert controller._local_slot({"device": "fast_cpu"}) == "cpu"
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
