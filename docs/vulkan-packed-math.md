@@ -101,3 +101,30 @@ aggiunge di visibile.
 
 Rischio da tenere d'occhio: un overflow darebbe gradienti NaN, che il worker salta senza fermarsi
 (`check_nonfinite_gradients`); in un addestramento intero va controllato il conteggio dei batch saltati.
+
+### Fase 4: addestramento intero (DC30, ricetta B + wd 4e-5, 100 epoche, stesso job e semi)
+
+Modelli esportati, valutati in PyTorch fp32 cattura per cattura. ESR fp32 (14/12) / 16 bit / 16 bit + packed:
+
+| | Full mediana | Full media | Lite mediana | Lite media |
+|---|---|---|---|---|
+| validation (18) | 0,0058 / 0,0055 / 0,0059 | 0,0087 / 0,0077 / 0,0085 | 0,0141 / 0,0146 / 0,0142 | 0,0189 / 0,0191 / 0,0184 |
+| train (360) | 0,0133 / 0,0127 / 0,0134 | 0,0147 / 0,0141 / 0,0147 | 0,0279 / 0,0291 / 0,0284 | 0,0318 / 0,0330 / 0,0320 |
+
+Il modello packed è alla pari col riferimento fp32. Sul Full è circa il 5% peggio della corsa a soli 16 bit (meglio su
+31 catture train su 360), sul Lite un po' meglio: con un solo addestramento per parte non si distingue un effetto
+del packed dalla variazione fra corse. Nessun NaN nel log e modello finale sano (il job non controlla i gradienti non
+finiti: un overflow sarebbe finito nei pesi). Ascolto: da fare.
+
+Tempi, rispetto alla corsa a 16 bit: passo GPU 11,4 -> 10,2 ms alla prima epoca (-10%), epoca 75 74 -> 65 s, totale
+7149 -> 6561 s (-8%). Il rallentamento a fine corsa c'è anche qui, più forte nell'ultima epoca (96 s contro 83).
+
+## Idea da provare: attivazioni a 8 bit
+
+Salvare x e act in int8 (con una scala per strato e per finestra) dimezzerebbe di nuovo il loro traffico rispetto a
+fp16; i calcoli resterebbero in fp16 o fp32. La RX 7600 ha anche il prodotto scalare a 4 vie in int8, ma per i
+gradienti e per addestrare in int8 non ci contiamo: sono piccoli e con valori molto diversi fra loro.
+
+Prova a basso costo, prima di scrivere un kernel: nel motore a 32 bit arrotondare x e act a 8 bit (emulazione, senza
+cambiare dove stanno i dati) e misurare l'errore di uscite e gradienti rispetto a fp32 sul DC30. Se è di qualche
+percento, si chiude qui: l'ESR che cerchiamo è intorno a 0,01.
