@@ -192,12 +192,15 @@ class StabilityDialog(QDialog):
             if self.report_received_at is None:
                 self._consume_report()
             if self.report_received_at is not None:
-                if (self.process is not None
-                        and self.process.state() != QProcess.ProcessState.NotRunning
-                        and not self.exit_kill_requested
-                        and time.monotonic()-self.report_received_at > self.REPORT_EXIT_GRACE_SECONDS):
-                    self.exit_kill_requested = True
-                    self.process.kill()
+                if self.process is not None:
+                    if self.process.state() == QProcess.ProcessState.NotRunning:
+                        # The exit signal can be delayed or missed. Once the
+                        # child is stopped, release the controls independently.
+                        self.finished(self.process.exitCode(), self.process.exitStatus())
+                    elif (not self.exit_kill_requested
+                          and time.monotonic()-self.report_received_at > self.REPORT_EXIT_GRACE_SECONDS):
+                        self.exit_kill_requested = True
+                        self.process.kill()
                 return
         try:
             path = Path(self.folder.name)/"progress.json"

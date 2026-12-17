@@ -162,11 +162,14 @@ def test_dialog_missing_report_is_explicit_failure(qapp, tmp_path):
         dialog.cleanup()
 
 
-def test_dialog_delivers_report_before_worker_exit(qapp, tmp_path):
+@pytest.mark.parametrize("deliver_finished_signal", [True, False])
+def test_dialog_delivers_report_before_worker_exit(qapp, tmp_path, deliver_finished_signal):
     import sys
+    import time
     from pathlib import Path
     from tempfile import TemporaryDirectory
     from PySide6.QtCore import QProcess
+    from PySide6.QtTest import QTest
     from paranam.model_stability_ui import StabilityDialog
     path = tmp_path / "test.pnam"
     path.write_text(json.dumps(dict(architecture="Test", config=dict(receptive_field=1), weights=[1])))
@@ -175,8 +178,11 @@ def test_dialog_delivers_report_before_worker_exit(qapp, tmp_path):
     try:
         dialog.folder = TemporaryDirectory()
         dialog.process = QProcess(dialog)
-        dialog.process.finished.connect(dialog.finished)
+        if deliver_finished_signal:
+            dialog.process.finished.connect(dialog.finished)
         dialog.start_button.setEnabled(False)
+        for field in (dialog.mode, dialog.warning, dialog.severe):
+            field.setEnabled(False)
         dialog.process.start(sys.executable, ["-c", "import time; time.sleep(60)"])
         assert dialog.process.waitForStarted(5000)
         (Path(dialog.folder.name) / "report.json").write_text(json.dumps(result, allow_nan=False))
@@ -192,10 +198,22 @@ def test_dialog_delivers_report_before_worker_exit(qapp, tmp_path):
         dialog.report_received_at -= dialog.REPORT_EXIT_GRACE_SECONDS + 1
         dialog.poll()
         assert dialog.exit_kill_requested
-        assert dialog.process.waitForFinished(5000) or dialog.process.state() == QProcess.ProcessState.NotRunning
+        # Unlike waitForFinished(), the GUI event loop delivers queued Qt
+        # signals and timer events. Exercise both normal signal delivery and
+        # the timer fallback rather than assuming a synchronous UI update.
+        dialog.timer.start()
+        deadline = time.monotonic() + 5
+        while (dialog.process.state() != QProcess.ProcessState.NotRunning
+               or not dialog.start_button.isEnabled()) and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert dialog.process.state() == QProcess.ProcessState.NotRunning
         assert dialog.report == result
         assert dialog.start_button.isEnabled()
+        assert all(field.isEnabled() for field in (dialog.mode, dialog.warning, dialog.severe))
         assert dialog.export_button.isEnabled()
+        assert dialog.progress.value() == dialog.progress.maximum()
+        assert dialog.cases.count() == count
+        assert not dialog.timer.isActive()
     finally:
         dialog.cleanup()
 
