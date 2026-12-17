@@ -17,6 +17,7 @@ import soundfile as sf
 
 from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from .fast_cpu_model import Conditioner, hidden_slope, FilmBranch, HyperBranch, Kernel, Spectral, has_native_mrstft
+from .fast_cpu_options import MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
 from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
 from .model_names import model_basename
@@ -456,7 +457,7 @@ def effective_native_options(options, batch, deterministic):
 
 def effective_engine(options, device=None):
     """Select the native engine, including the flag used by older jobs."""
-    requested = device == "vulkan" or options.get("fast_cpu_vulkan") is True
+    requested = device in VULKAN_TRAINING_DEVICES or options.get("fast_cpu_vulkan") is True
     engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "vulkan" if requested else "cpu").lower()
     if engine not in ("cpu", "vulkan"):
         raise ValueError("PARANAM_FAST_CPU_ENGINE must be cpu or vulkan")
@@ -465,6 +466,25 @@ def effective_engine(options, device=None):
 
 class VulkanUnavailable(RuntimeError):
     """A Vulkan device or its buffers could not be initialized."""
+
+
+@contextmanager
+def _requested_mac_driver(device):
+    if device not in MAC_VULKAN_DEVICES:
+        yield
+        return
+    if sys.platform != "darwin":
+        raise VulkanUnavailable(f"{MAC_VULKAN_DEVICES[device]} is only available on macOS")
+    key = "PARANAM_VULKAN_DRIVER"
+    previous = os.environ.get(key)
+    os.environ[key] = device
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
 
 
 @contextmanager
@@ -524,14 +544,15 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
 def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
-    with FileLock(str(project / "training" / "worker.lock"), timeout=0):
+    device = spec["preferences"].get("device")
+    with _requested_mac_driver(device), FileLock(str(project / "training" / "worker.lock"), timeout=0):
         from .training_log import member_marker
         print(member_marker(-1), end="", flush=True)
         print("Fast CPU (Mike Oliphant): preparing training data", flush=True)
         with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
             reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
                            device_name="Fast CPU (Mike Oliphant)")
-            return _run(job, spec, project, reporter, require_vulkan=require_vulkan)
+            return _run(job, spec, project, reporter, require_vulkan=require_vulkan or device in MAC_VULKAN_DEVICES)
 
 
 def _noise_power(project, row, settings, rate, synthetic):
@@ -678,7 +699,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if engine == "vulkan":
             if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan or require_vulkan,
                              half=options.get("fast_cpu_vulkan_16bit") is True):
-                progress_write(device="vulkan", device_name=f"Vulkan GPU ({audio.gpu.device})")
+                requested_driver = prefs.get("device")
+                if requested_driver in MAC_VULKAN_DEVICES and requested_driver not in audio.gpu.driver.lower():
+                    raise VulkanUnavailable(f"{MAC_VULKAN_DEVICES[requested_driver]} was requested but the actual driver is {audio.gpu.driver}")
+                details = audio.gpu.device
+                if sys.platform == "darwin" and audio.gpu.driver:
+                    details += f"; {audio.gpu.driver}"
+                progress_write(device="vulkan", device_name=f"Vulkan GPU ({details})")
             else:
                 progress_write(device="cpu", device_name="Fast CPU (Vulkan GPU fallback)")
         params = model.payload["config"].get("params", [])

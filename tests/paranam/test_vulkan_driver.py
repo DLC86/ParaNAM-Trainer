@@ -172,3 +172,29 @@ def test_worker_classifies_only_exact_missing_device(mac, message, expected):
             vulkan_driver.main(["--run", "unused"])
     else:
         assert vulkan_driver.main(["--run", "unused"]) == expected
+
+
+def test_explicit_macos_driver_availability(mac):
+    from paranam import vulkan_model
+    mac.setattr(vulkan_model, "training_device_available", lambda: True)
+    assert vulkan_model.mac_driver_available("kosmickrisp")
+    assert vulkan_model.mac_driver_available("moltenvk")
+    mac.setattr(vulkan_driver.platform, "release", lambda: "24.6.0")
+    assert not vulkan_model.mac_driver_available("kosmickrisp")
+    assert vulkan_model.mac_driver_available("moltenvk")
+
+
+@pytest.mark.parametrize("device", ["kosmickrisp", "moltenvk"])
+def test_explicit_mac_driver_is_native_and_forced_without_fallback(mac, device):
+    from paranam.fast_cpu_training import _requested_mac_driver, effective_engine
+    from paranam.fast_cpu_options import uses_native_training
+    from paranam.queue_controller import QueueController
+    mac.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
+    mac.setenv("PARANAM_VULKAN_DRIVER", "auto")
+    assert uses_native_training({"device": device})
+    assert effective_engine({}, device) == "vulkan"
+    assert QueueController._local_slot(None, {"device": device}) == "gpu"
+    with _requested_mac_driver(device):
+        assert vulkan_driver.requested() == device
+        assert vulkan_driver.select(lambda: False) == vulkan_driver.NAMES[device]
+    assert vulkan_driver.requested() == "auto"

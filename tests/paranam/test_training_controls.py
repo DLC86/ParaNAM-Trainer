@@ -620,7 +620,8 @@ def test_explicit_gpu_devices_persist_and_use_correct_options(window, workspace,
     workspace.save()
     window._attach(workspace)
     engine = window.accelerator
-    assert [engine.itemData(i) for i in range(5)] == ["auto", "vulkan", "gpu", "fast_cpu", "cpu"]
+    from paranam.fast_cpu_options import MAC_VULKAN_DEVICES
+    assert [engine.itemData(i) for i in range(engine.count()) if engine.itemData(i) not in MAC_VULKAN_DEVICES][:5] == ["auto", "vulkan", "gpu", "fast_cpu", "cpu"]
     assert engine.currentData() == device
     assert engine.itemText(engine.findData("vulkan")) == "Vulkan GPU"
     assert engine.itemText(engine.findData("gpu")) == "PyTorch GPU"

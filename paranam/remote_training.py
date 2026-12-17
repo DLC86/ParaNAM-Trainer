@@ -28,11 +28,19 @@ def preferred_device(entry, spec):
 
 
 def device_label(device, progress):
+    from .fast_cpu_options import MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
+    name = str(progress.get("device_name") or "")
     if device in REMOTE_DEVICES:
-        vulkan = str(progress.get("device_name") or "").startswith("Vulkan GPU")
+        vulkan = name.startswith("Vulkan GPU")
         return REMOTE_DEVICES[device] + (" · Vulkan GPU" if vulkan else "")
-    if device == "vulkan" or str(progress.get("device_name") or "").startswith("Vulkan GPU"):
-        return "Vulkan GPU" if progress.get("device") != "cpu" else "Fast CPU"
+    if device in VULKAN_TRAINING_DEVICES or name.startswith("Vulkan GPU"):
+        if progress.get("device") == "cpu":
+            return "Fast CPU"
+        if name.startswith("Vulkan GPU"):
+            for driver, label in MAC_VULKAN_DEVICES.items():
+                if driver in name.lower():
+                    return label
+        return MAC_VULKAN_DEVICES.get(device, "Vulkan GPU")
     if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
         return "Fast CPU"
     actual = (progress.get("device") or "").split(":")[0]

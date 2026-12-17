@@ -7,11 +7,12 @@ import tempfile
 import zipfile
 
 from nam.capture.project import atomic_write_json
-from .fast_cpu_options import NATIVE_TRAINING_DEVICES, uses_cloud_vulkan, uses_native_training
+from .fast_cpu_options import (NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES,
+                               MAC_VULKAN_DEVICES, uses_cloud_vulkan, uses_native_training)
 from .workspace import Workspace, read_json
 from . import training
 
-DEVICES = ("auto", "cpu", "gpu", "fast_cpu", "vulkan", "colab_auto", "kaggle")
+DEVICES = ("auto", "cpu", "gpu", "fast_cpu", *VULKAN_TRAINING_DEVICES, "colab_auto", "kaggle")
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
 INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
 CLOUD = {"colab_auto", "kaggle", "colab"}
@@ -29,7 +30,7 @@ def _has_training_state(job, spec):
 
 def _destination_preferences(preferences, device):
     engine = "vulkan" if device in CLOUD and (
-        preferences.get("device") == "vulkan" or uses_cloud_vulkan(preferences)) else "pytorch"
+        preferences.get("device") in VULKAN_TRAINING_DEVICES or uses_cloud_vulkan(preferences)) else "pytorch"
     return {**preferences, "device": device, "cloud_training_engine": engine}
 
 
@@ -44,9 +45,10 @@ def switch_options(entry):
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
     options = list(DEVICES)
-    from .vulkan_model import training_device_available
+    from .vulkan_model import training_device_available, mac_driver_available
     if not training_device_available():
         options.remove("vulkan")
+    options = [d for d in options if d not in MAC_VULKAN_DEVICES or mac_driver_available(d)]
     if old == "colab_auto":
         state = read_json(job / "colab.json", {})
         if active and state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):

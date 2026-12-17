@@ -33,6 +33,21 @@ def training_device_available():
     return training_device_supported() and available() and native_available()
 
 
+def mac_driver_available(device):
+    # Cheap UI check only: actual GPU initialization is done by the worker.
+    if sys.platform != "darwin" or not training_device_available():
+        return False
+    from . import vulkan_driver
+    if device == "kosmickrisp" and not vulkan_driver.supports_kosmickrisp():
+        return False
+    if device not in vulkan_driver.NAMES:
+        return False
+    try:
+        return device in vulkan_driver.manifests()
+    except (OSError, ValueError, RuntimeError, KeyError):
+        return False
+
+
 def available():
     return library_path().is_file()
 

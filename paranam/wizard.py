@@ -80,7 +80,7 @@ from nam.capture.project import (
     PROJECT_FILENAME, AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
 )
 from nam.capture.session import CaptureSession, timebase_problem
-from .fast_cpu_options import CLOUD_TRAINING_DEVICES, NATIVE_TRAINING_DEVICES
+from .fast_cpu_options import CLOUD_TRAINING_DEVICES, NATIVE_TRAINING_DEVICES, MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
 from .workspace import Workspace, control_from_dict, read_json
 from .value_format import format_knob_value
 from .plan_rules_ui import PlanRuleDialog, describe_rule
@@ -1430,6 +1430,9 @@ class WizardWindow(
                                      "Only compatible engines are selected; existing checkpoints are preserved.",
                                      Qt.ItemDataRole.ToolTipRole)
         self.accelerator.addItem("Vulkan GPU", "vulkan")
+        if sys.platform == "darwin":
+            for device, name in MAC_VULKAN_DEVICES.items():
+                self.accelerator.addItem(name, device)
         self.accelerator.addItem("PyTorch GPU", "gpu")
         self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
         self.accelerator.addItem("CPU — works on every supported computer", "cpu")
@@ -2012,6 +2015,9 @@ class WizardWindow(
         if training_device_supported():
             self.resume_device.addItem("Vulkan GPU", "vulkan")
             self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
+        for device, name in MAC_VULKAN_DEVICES.items():
+            self.resume_device.addItem(name, device)
+            self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
         resume_options.addWidget(label("Resume batch size"))
         resume_options.addWidget(self.resume_batch_size)
         resume_options.addWidget(label("Device"))
@@ -2080,7 +2086,7 @@ class WizardWindow(
 
     def _refresh_local_training_devices(self):
         from .fast_cpu_model import available as native_available
-        from .vulkan_model import training_device_available
+        from .vulkan_model import training_device_available, mac_driver_available
 
         choices = (
             ("vulkan", training_device_available(), "Use the native Vulkan training engine.",
@@ -2094,6 +2100,15 @@ class WizardWindow(
             item = self.accelerator.model().item(self.accelerator.findData(device))
             item.setEnabled(available)
             item.setToolTip(tooltip if available else unavailable)
+        for device, name in MAC_VULKAN_DEVICES.items():
+            index = self.accelerator.findData(device)
+            if index < 0:
+                continue
+            available = mac_driver_available(device)
+            item = self.accelerator.model().item(index)
+            item.setEnabled(available)
+            item.setToolTip(f"Force {name} without driver fallback." if available else
+                            f"{name} requires a compatible Mac and installed Vulkan driver.")
 
     def _refresh_engine_settings(self, *_):
         device = self.accelerator.currentData()
@@ -2116,7 +2131,7 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
-        vulkan = (device == "vulkan"
+        vulkan = (device in VULKAN_TRAINING_DEVICES
                   or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
                   or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_vulkan_16bit"], vulkan)
@@ -2744,6 +2759,9 @@ class WizardWindow(
                 device = "vulkan"
             elif device in ("cuda", "mps"):
                 device = "gpu"
+            if device in MAC_VULKAN_DEVICES and self.accelerator.findData(device) < 0:
+                self.accelerator.addItem(MAC_VULKAN_DEVICES[device], device)
+                self._refresh_local_training_devices()
             # Retain saved explicit choices even on a different computer.
             # The worker reports an unavailable backend rather than silently
             # running on another resource; Automatic is always selectable.
