@@ -27,6 +27,8 @@ import time
 import numpy as np
 
 NAMES = {"kosmickrisp": "KosmicKrisp", "moltenvk": "MoltenVK"}
+NO_VULKAN_DEVICE = 77
+ALLOW_PARAVIRTUAL = "--allow-paravirtual-kosmickrisp-unavailable"
 
 
 def manifest_folders():
@@ -156,16 +158,29 @@ def _run(output, frames=8192, batch=8, repeats=5):
     for _ in range(repeats):
         y, g, spectral = once()
     elapsed = (time.perf_counter() - start)/repeats
-    print(f"  device: {pair.device}")
+    print(f"  device: {pair.device}; driver: {pair.driver}")
     print(f"  forward + backward + MRSTFT, {batch} windows of {frames}: {elapsed*1000:.1f} ms")
-    if fast_cpu_model.library_path().is_file():
+    cpu_checked = fast_cpu_model.library_path().is_file()
+    if cpu_checked:
         for side, channels in enumerate(vulkan_model.CHANNELS):
             cpu = fast_cpu_model.Kernel(channels, frames, .01)
             out = cpu.forward(weights[side], samples[0])
             grad = cpu.backward(error[0].copy())
-            print(f"  against Fast CPU, {channels} channels: output {_difference(y[side][0], out):.1e}, "
-                  f"gradient {_difference(g[side][0], grad):.1e}")
-    np.savez(output, lite=y[0], full=y[1], lite_gradient=g[0], full_gradient=g[1], mrstft=spectral)
+            forward_error = _difference(y[side][0], out)
+            gradient_error = _difference(g[side][0], grad)
+            print(f"  against Fast CPU, {channels} channels: output {forward_error:.1e}, "
+                  f"gradient {gradient_error:.1e}")
+            if not (forward_error <= 1e-4 and gradient_error <= 1e-4):
+                raise RuntimeError("Vulkan A2 differs from the FP32 CPU reference")
+    from .fast_cpu_loss import spectral_gradient
+    expected = spectral_gradient(y[1], target)
+    np.testing.assert_allclose(spectral, expected, rtol=1e-3,
+                               atol=1e-3 * np.abs(expected).max(), equal_nan=False)
+    print(f"  MRSTFT relative error against CPU: {_difference(spectral, expected):.1e}")
+    arrays = dict(lite=y[0], full=y[1], lite_gradient=g[0], full_gradient=g[1], mrstft=spectral)
+    if not all(np.isfinite(value).all() for value in arrays.values()):
+        raise RuntimeError("Non-finite Vulkan result")
+    np.savez(output, **arrays, device=pair.device, driver=pair.driver, cpu_checked=cpu_checked)
 
 
 def _difference(a, b):
@@ -176,36 +191,77 @@ def _difference(a, b):
 def main(args=None):
     args = sys.argv[1:] if args is None else args
     if len(args) == 2 and args[0] == "--run":
-        _run(args[1])
+        try:
+            _run(args[1])
+        except RuntimeError as error:
+            # Distinguish the exact enumeration error from a broken ICD,
+            # missing library, shader error, crash or numerical regression.
+            if requested() == "kosmickrisp" and str(error) == "Vulkan A2 engine unavailable: no Vulkan device":
+                print(f"  UNAVAILABLE: {error}", flush=True)
+                return NO_VULKAN_DEVICE
+            raise
         return 0
+    if args not in ([], [ALLOW_PARAVIRTUAL]):
+        raise ValueError(f"Unknown Vulkan check arguments: {args}")
+    allow_paravirtual = args == [ALLOW_PARAVIRTUAL]
     if sys.platform != "darwin":
         print("This check compares the two macOS Vulkan drivers; there is nothing to compare here.")
         return 0
     found = manifests()
     worker = ([sys.executable, "--vulkan-check"] if getattr(sys, "frozen", False)
               else [sys.executable, "-m", "paranam.vulkan_driver"])
-    results, failed = {}, False
+    results, failures, devices, drivers, cpu_checks = {}, {}, {}, {}, {}
+    choices = dict(NAMES)
+    if allow_paravirtual:
+        choices["auto"] = "Automatic driver selection"
     with tempfile.TemporaryDirectory() as folder:
-        for name, label in NAMES.items():
+        for name, label in choices.items():
             print(f"{label}:", flush=True)
-            if name not in found:
-                print("  not installed (driver manifest not found)")
-                failed = True
+            if name != "auto" and name not in found:
+                print("  FAILED: driver manifest not found")
+                failures[name] = "missing"
                 continue
             output = Path(folder) / f"{name}.npz"
-            # One process per driver: the loader reads the environment when the engine is created.
             code = subprocess.run([*worker, "--run", str(output)],
-                                  env={**os.environ, "PARANAM_VULKAN_DRIVER": name}).returncode
+                                  env={**os.environ, "PARANAM_VULKAN_DRIVER": name,
+                                       "PARANAM_VULKAN_FP16": "0", "PARANAM_VULKAN_PACKED": "0"}).returncode
             if code:
-                print(f"  FAILED (exit code {code})")
-                failed = True
+                print(f"  {'UNAVAILABLE' if code == NO_VULKAN_DEVICE and name == 'kosmickrisp' else 'FAILED'} (exit code {code})")
+                failures[name] = code
                 continue
-            with np.load(output) as data:
-                results[name] = dict(data)
-    if len(results) == 2:
+            with np.load(output, allow_pickle=False) as data:
+                devices[name] = str(data["device"].item())
+                drivers[name] = str(data["driver"].item())
+                cpu_checks[name] = bool(data["cpu_checked"].item())
+                results[name] = {key: data[key] for key in ("lite", "full", "lite_gradient", "full_gradient", "mrstft")}
+    if allow_paravirtual:
+        if not cpu_checks.get("moltenvk") or not cpu_checks.get("auto"):
+            failures["cpu_reference"] = "missing successful CPU comparison"
+        if (failures.get("kosmickrisp") == NO_VULKAN_DEVICE
+                and "apple paravirtual" in devices.get("moltenvk", "").lower()
+                and "moltenvk" in drivers.get("moltenvk", "").lower()
+                and "moltenvk" in drivers.get("auto", "").lower()):
+            del failures["kosmickrisp"]
+            print("  SKIPPED: KosmicKrisp exposed no Vulkan device on the confirmed Apple Paravirtual GPU; physical Mac testing is still required.")
+        if "auto" in results and "moltenvk" in results:
+            selected = ("kosmickrisp" if "kosmickrisp" in drivers["auto"].lower()
+                        else "moltenvk" if "moltenvk" in drivers["auto"].lower() else None)
+            expected = "kosmickrisp" if supports_kosmickrisp() and "kosmickrisp" in results else "moltenvk"
+            if selected != expected or selected not in results:
+                failures["auto"] = f"expected {expected}, selected {drivers['auto']}"
+            else:
+                for key, reference in results[selected].items():
+                    error = _difference(results["auto"][key], reference)
+                    if not error <= (1e-3 if key == "mrstft" else 1e-4):
+                        failures["auto"] = f"result mismatch: {key} ({error:.3g})"
+                if "auto" not in failures:
+                    print(f"  PASS: Automatic selected {selected}; results match the forced driver.")
+    if "moltenvk" in results and "kosmickrisp" in results:
         a, b = results["moltenvk"], results["kosmickrisp"]
         print("KosmicKrisp against MoltenVK: " + ", ".join(f"{k} {_difference(b[k], a[k]):.1e}" for k in a))
-    return int(failed)
+    if failures:
+        print(f"Vulkan check failed: {failures}")
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

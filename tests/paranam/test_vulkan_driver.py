@@ -121,3 +121,54 @@ def test_macos_automatic_vulkan_on_intel(mac):
 def test_vulkan_mixed_precision_remains_opt_in():
     from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
     assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is False
+
+
+@pytest.mark.parametrize("kosmic_code, device, auto_driver, auto_error, relaxed, expected", [
+    (77, "Apple Paravirtual device", "MoltenVK", False, True, 0),
+    (77, "Apple M4", "MoltenVK", False, True, 1),
+    (1, "Apple Paravirtual device", "MoltenVK", False, True, 1),
+    (77, "Apple Paravirtual device", "KosmicKrisp", False, True, 1),
+    (77, "Apple Paravirtual device", "MoltenVK", True, True, 1),
+    (77, "Apple Paravirtual device", "MoltenVK", False, False, 1),
+    (0, "Apple M4", "KosmicKrisp", False, True, 0),
+    (0, "Apple M4", "MoltenVK", False, True, 1),
+])
+def test_driver_check_does_not_hide_real_failures(mac, kosmic_code, device, auto_driver,
+                                                  auto_error, relaxed, expected):
+    import numpy as np
+    from types import SimpleNamespace
+    calls = []
+
+    def run(command, env):
+        name = env["PARANAM_VULKAN_DRIVER"]
+        calls.append(name)
+        assert env["PARANAM_VULKAN_FP16"] == env["PARANAM_VULKAN_PACKED"] == "0"
+        if name == "kosmickrisp" and kosmic_code:
+            return SimpleNamespace(returncode=kosmic_code)
+        driver = {"kosmickrisp": "KosmicKrisp", "moltenvk": "MoltenVK", "auto": auto_driver}[name]
+        arrays = {key: np.ones(3, dtype=np.float32)
+                  for key in ("lite", "full", "lite_gradient", "full_gradient", "mrstft")}
+        if name == "auto" and auto_error:
+            arrays["lite"] *= 2
+        np.savez(command[-1], **arrays, device=device, driver=driver, cpu_checked=True)
+        return SimpleNamespace(returncode=0)
+
+    mac.setattr(vulkan_driver.subprocess, "run", run)
+    assert vulkan_driver.main([vulkan_driver.ALLOW_PARAVIRTUAL] if relaxed else []) == expected
+    assert calls == (["kosmickrisp", "moltenvk", "auto"] if relaxed else ["kosmickrisp", "moltenvk"])
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("Vulkan A2 engine unavailable: no Vulkan device", 77),
+    ("Vulkan A2 engine unavailable: no compute queue", None),
+])
+def test_worker_classifies_only_exact_missing_device(mac, message, expected):
+    mac.setenv("PARANAM_VULKAN_DRIVER", "kosmickrisp")
+    def fail(_):
+        raise RuntimeError(message)
+    mac.setattr(vulkan_driver, "_run", fail)
+    if expected is None:
+        with pytest.raises(RuntimeError, match="no compute queue"):
+            vulkan_driver.main(["--run", "unused"])
+    else:
+        assert vulkan_driver.main(["--run", "unused"]) == expected
