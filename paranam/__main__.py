@@ -116,7 +116,7 @@ def main():
                     if preferences.get("device") in NATIVE_TRAINING_DEVICES:
                         from .fast_cpu_training import run, VulkanUnavailable
                         try:
-                            if "--automatic-vulkan" in args:
+                            if preferences.get("device") == "vulkan":
                                 run(job, require_vulkan=True)
                             else:
                                 run(job)

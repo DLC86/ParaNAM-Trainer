@@ -1429,13 +1429,11 @@ class WizardWindow(
         self.accelerator.setItemData(0, "Priority: Vulkan GPU, PyTorch GPU (CUDA or Metal), Fast CPU, then PyTorch CPU. "
                                      "Only compatible engines are selected; existing checkpoints are preserved.",
                                      Qt.ItemDataRole.ToolTipRole)
-        self.accelerator.addItem("CPU — works on every supported computer", "cpu")
-        from .fast_cpu_model import available
+        self.accelerator.addItem("Vulkan GPU", "vulkan")
+        self.accelerator.addItem("PyTorch GPU", "gpu")
         self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
-        native_item = self.accelerator.model().item(self.accelerator.count() - 1)
-        native_item.setEnabled(available())
-        if not native_item.isEnabled():
-            native_item.setToolTip("Native Fast CPU engine unavailable on this installation or processor")
+        self.accelerator.addItem("CPU — works on every supported computer", "cpu")
+        self._refresh_local_training_devices()
         self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
         self.accelerator.setItemData(
             self.accelerator.count() - 1, "Uploads training captures to a private Kaggle dataset.",
@@ -2071,6 +2069,23 @@ class WizardWindow(
         self.training_tabs.addTab(self.details, "Training log")
         layout.addWidget(self.training_tabs, 1)
 
+    def _refresh_local_training_devices(self):
+        from .fast_cpu_model import available as native_available
+        from .vulkan_model import training_device_available
+
+        choices = (
+            ("vulkan", training_device_available(), "Use the native Vulkan training engine.",
+             "Vulkan training engine unavailable on this installation or processor."),
+            ("gpu", QueueController._auto_has_gpu(), "Use PyTorch GPU (CUDA, ROCm or Metal).",
+             "No compatible PyTorch GPU runtime is available."),
+            ("fast_cpu", native_available(), "Use the native Fast CPU training engine.",
+             "Native Fast CPU engine unavailable on this installation or processor."),
+        )
+        for device, available, tooltip, unavailable in choices:
+            item = self.accelerator.model().item(self.accelerator.findData(device))
+            item.setEnabled(available)
+            item.setToolTip(tooltip if available else unavailable)
+
     def _refresh_engine_settings(self, *_):
         device = self.accelerator.currentData()
         cloud = device in CLOUD_TRAINING_DEVICES
@@ -2086,7 +2101,7 @@ class WizardWindow(
         self.native_advanced_panel.hide()
         self.advanced_panel.layout().setRowVisible(
             self.advanced_fields["cudnn_benchmark"],
-            (cloud and not native) or (device == "auto" and self._cuda_training_available()),
+            (cloud and not native) or (device in ("auto", "gpu") and self._cuda_training_available()),
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
@@ -2710,11 +2725,15 @@ class WizardWindow(
             self.cloud_training_engine.setCurrentIndex(
                 max(0, self.cloud_training_engine.findData(cloud_engine))
             )
+            self._refresh_local_training_devices()
             device = prefs["device"]
-            if device == "vulkan" or (device == "fast_cpu" and workspace.training_options()["fast_cpu_vulkan"]):
-                # Old editable projects now request Automatic; frozen jobs
-                # continue to use their explicitly recorded backend.
-                device = "auto"
+            if device == "fast_cpu" and workspace.training_options()["fast_cpu_vulkan"]:
+                device = "vulkan"
+            elif device in ("cuda", "mps"):
+                device = "gpu"
+            # Retain saved explicit choices even on a different computer.
+            # The worker reports an unavailable backend rather than silently
+            # running on another resource; Automatic is always selectable.
             self.accelerator.setCurrentIndex(max(0, self.accelerator.findData(device)))
         finally:
             self._loading = False

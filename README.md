@@ -230,7 +230,7 @@ cuDNN Benchmark is enabled by default for static and parametric training and all
 
 #### Training devices and Fast CPU
 
-Select **Automatic** to try Vulkan GPU first on supported Windows/Linux installations, then PyTorch GPU (CUDA or Metal), Fast CPU, and finally PyTorch CPU. **CPU** and **Fast CPU (Mike Oliphant)** remain explicitly selectable. Vulkan accelerates the native A2 and MRSTFT passes; only compatible engines and checkpoint conversions are used. The PyTorch GPU fallback retains the optimized convolution backward path on compatible AMD ROCm installations; no ROCm installation is bundled.
+Select **Automatic** to try Vulkan GPU first on supported Windows/Linux installations, then PyTorch GPU (CUDA, ROCm or Metal), Fast CPU, and finally PyTorch CPU. **Vulkan GPU**, **PyTorch GPU**, **Fast CPU (Mike Oliphant)** and **CPU** are also explicitly selectable. Explicit GPU selections require their selected backend; Automatic is the fallback mode. Vulkan accelerates the native A2 and MRSTFT passes; only compatible engines and checkpoint conversions are used. The PyTorch GPU fallback retains the optimized convolution backward path on compatible AMD ROCm installations; no ROCm installation is bundled.
 
 Fast CPU supports static A2, HyperWavenet A2, FiLMA2 Neural and FiLMA2 Linear. It uses native A2 kernels, parallel training windows, reused forward/backward state and native spectral-loss computation. Conditioning and Adam/AdamW updates are performed outside PyTorch. Architecture-specific objectives, Full/Lite checkpoint selection, RMS/SNR options and learning-rate schedules remain available as appropriate.
 

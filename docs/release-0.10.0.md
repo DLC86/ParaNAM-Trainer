@@ -15,7 +15,7 @@ This release includes the changes since the public 0.9.6 release. The intervenin
 
 ## Vulkan GPU and native training
 
-- **Automatic now prioritizes Vulkan GPU → PyTorch GPU → Fast CPU → PyTorch CPU.** The standalone local Vulkan choice has been folded into Automatic. Unsupported hardware, recipes or compatible-checkpoint conversion limitations are handled without silently discarding training state.
+- **Automatic now prioritizes Vulkan GPU → PyTorch GPU → Fast CPU → PyTorch CPU.** Vulkan GPU and PyTorch GPU are also independently selectable in Training device, alongside Fast CPU and CPU. Explicit GPU selections require the selected backend; Automatic provides the ordered fallbacks. Unsupported hardware, recipes or compatible-checkpoint conversion limitations are handled without silently discarding training state.
 - Vulkan runs native A2 forward/backward and the MRSTFT gradient on supported hardware (Windows and Linux). The conditioner, remaining losses, optimizer, checkpoints and export retain native training semantics. Software-only Vulkan devices are not selected.
 - **Vulkan GPU is the default remote Training engine** for Kaggle and Colab when the Linux native runtime is bundled; PyTorch (CUDA) remains selectable. NVIDIA Vulkan loader/ICD setup and forward/backward probing are performed in the notebook.
 - Kaggle T4 ×2 can split batches across both GPUs; single-window workloads stay on one GPU.

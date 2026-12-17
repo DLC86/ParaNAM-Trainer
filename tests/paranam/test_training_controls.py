@@ -607,20 +607,43 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert all(workspace.training_options()[key] == value for key, value in FAST_CPU_DEFAULTS.items())
 
 
-def test_legacy_vulkan_device_maps_to_automatic_and_native_options(window, workspace, monkeypatch):
+@pytest.mark.parametrize("device", ["vulkan", "gpu"])
+def test_explicit_gpu_devices_persist_and_use_correct_options(window, workspace, monkeypatch, device):
     from paranam import fast_cpu_model, vulkan_model
+    from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
-    workspace.preferences["device"] = "vulkan"
+    monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
+    monkeypatch.setattr(window, "_cuda_training_available", lambda: True)
+    workspace.preferences["device"] = device
     workspace.save()
     window._attach(workspace)
     engine = window.accelerator
-    assert engine.findData("vulkan") == -1
-    assert engine.currentData() == "auto"
+    assert [engine.itemData(i) for i in range(5)] == ["auto", "vulkan", "gpu", "fast_cpu", "cpu"]
+    assert engine.currentData() == device
+    assert engine.itemText(engine.findData("vulkan")) == "Vulkan GPU"
+    assert engine.itemText(engine.findData("gpu")) == "PyTorch GPU"
+    assert engine.model().item(engine.findData(device)).isEnabled()
     window.advanced_toggle.setChecked(True)
-    assert window.advanced_panel.layout().isRowVisible(window.advanced_fields["fast_cpu_profile"])
-    assert Workspace(workspace.directory).preferences["device"] == "auto"
+    form = window.advanced_panel.layout()
+    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"]) == (device == "vulkan")
+    assert form.isRowVisible(window.advanced_fields["cudnn_benchmark"]) == (device == "gpu")
+    assert Workspace(workspace.directory).preferences["device"] == device
+    assert window.queue_controller._local_slot({"device": device}) == "gpu"
     assert window.queue_controller._local_slot({"device": "auto"}) == "gpu"
+
+
+def test_unavailable_explicit_gpu_devices_are_disabled(window, workspace, monkeypatch):
+    from paranam import vulkan_model
+    from paranam.queue_controller import QueueController
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: False)
+    monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: False))
+    workspace.preferences["device"] = "auto"
+    window._attach(workspace)
+    engine = window.accelerator
+    assert engine.currentData() == "auto"
+    for device in ("vulkan", "gpu"):
+        assert not engine.model().item(engine.findData(device)).isEnabled()
 
 
 def test_cloud_vulkan_default_on_new_projects_and_explicit_choice_preserved(window, tmp_path, monkeypatch):
