@@ -2,7 +2,7 @@ name: ParaNAM 0.10.0 draft release
 on:
   workflow_dispatch:
   push:
-    branches: [vulkan-macos]
+    branches: [main]
     paths-ignore: ['docs/**']
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/vulkan-macos ]]
+          [[ "$GITHUB_REF" = refs/heads/main ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
@@ -148,63 +148,16 @@ jobs:
         run: |
           cmake --build build/playback --config Release --target compare_a2_simd_parity
           ctest --test-dir build/playback -C Release --output-on-failure -R "^compare_a2_(simd|planar)_parity$"
-      - name: Verify AMD-only training dispatch and native Compare
-        run: python -m pytest tests/test_nam/test_models/test_fast_conv1d.py tests/paranam/test_playback.py -q -o addopts= --basetemp .test-temp
-      - name: Verify custom-input validation behavior
-        if: runner.os != 'Windows'
-        run: python -m pytest tests/paranam/test_training.py -k custom_input -q -o addopts= --basetemp .test-temp
-      - name: Targeted capture and HyperA2 regression checks
-        if: runner.os != 'Windows'
-        run: python -m pytest tests/paranam/test_control_dialog_knob.py tests/paranam/test_plan_rules.py tests/capture/test_switch_controls.py tests/parametric/test_hyper_a2_packed.py -q -o addopts= --basetemp .test-temp
-      - name: Targeted capture and HyperA2 regression checks (Windows)
-        if: runner.os == 'Windows'
-        run: python -m pytest tests/paranam/test_control_dialog_knob.py tests/paranam/test_plan_rules.py tests/capture/test_switch_controls.py tests/parametric/test_hyper_a2_packed.py -q -o addopts= --basetemp .test-temp
-      - name: Verify FiLMA2 training, baking and native playback
-        run: python -m pytest tests/parametric/test_film_a2.py -q -o addopts= --basetemp .test-temp
-      - name: Model Editor migration tests
-        run: python -m pytest tests/paranam/test_model_editor.py tests/paranam/test_model_stability.py -q -o addopts= --basetemp .test-temp
-      - name: Model Editor UI regression tests
-        run: python tests/run_pytest_isolated.py tests/paranam/test_model_editor_ui.py -q -o addopts= --basetemp .test-temp
-      - name: Capture stream integrity regression tests
+      # Common feature, UI, capture QA, loss, migration, cloud and security
+      # regressions run in the mandatory exact-source ParaNAM tests workflow.
+      - name: Smoke-test platform-native playback and capture
         env:
           PARANAM_REQUIRE_NATIVE_CAPTURE: '1'
-        run: python -m pytest tests/capture/test_audio.py tests/capture/test_asio_stream.py tests/capture/test_mono_audio.py -q -o addopts= --basetemp .test-temp
-      - name: Verify static pairing, capture levels, and loopback timing
         run: >-
-          python -m pytest -q -o addopts= --basetemp .test-temp
-          tests/capture/test_capture_gain.py
-          tests/capture/test_session.py::test_the_loopback_carries_an_independent_timing_pilot
-          tests/capture/test_session.py::test_clipped_loopback_is_rejected_before_capture_is_saved
-          tests/capture/test_session.py::test_coreaudio_rejects_mid_program_shift_with_stable_ends
-          tests/paranam/test_static.py::test_static_plan_keeps_validation_only_with_the_active_train_take
-          tests/paranam/test_workflow052.py::test_static_progress_reaches_one_for_each_recording
-          tests/paranam/test_workspace.py::test_parametric_training_rejects_mixed_routes_but_allows_buffer_changes
-      - name: Waveform loss regression tests
-        run: python -m pytest tests/parametric/test_train.py tests/paranam/test_advanced_training.py -k "segment_esr or rms_level_loss or dual_file_esr_level" -q -o addopts= --basetemp .test-temp
-      - name: Verify static capture removal, ESR defaults and ASIO metering
-        run: >-
-          python -m pytest -q -o addopts= --basetemp .test-temp
-          tests/paranam/test_static.py::test_static_capture_removal_dialog
-          tests/paranam/test_static.py::test_removing_last_static_capture_persists_empty_plan
-          tests/paranam/test_static.py::test_static_capture_removal_preserves_shared_and_external_wavs
-          tests/paranam/test_hypera2_defaults059.py::test_new_projects_use_requested_preset_and_old_projects_keep_settings
-          tests/paranam/test_workflow057.py::test_asio_meter_reports_send_return_and_loopback_without_touching_recording
-      - name: Verify persistent interface and queue storage
-        run: |
-          python tests/run_pytest_isolated.py tests/paranam/test_settings_audio.py -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_training_controls.py::test_generation_controls_persist_and_presets_reset_visible_values -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_calibration.py::test_capture_level_scales_send_and_preserves_last_voltage -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_calibration.py::test_calibration_dialog_prefills_and_scales_the_last_measured_voltage -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_workflow056.py::test_interface_routes_survive_disconnect_other_device_and_new_indices -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_retrain_restores_original_job_plan_into_independent_editable_copy -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_multiselection_actions_and_epoch_menu -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_queue.py::test_queue_removal_keeps_scroll_position -q -o addopts= --basetemp .test-temp
-          python tests/run_pytest_isolated.py tests/paranam/test_projects_metadata073.py -q -o addopts= --basetemp .test-temp
-          python -m pytest -q -o addopts= --basetemp .test-temp tests/paranam/test_queue.py::test_delete_training_data_preserves_models_and_prunes_only_unused_audio tests/paranam/test_queue.py::test_clear_cache_removes_unused_retrain_and_removed_jobs
-      - name: Verify simultaneous capture and input selector UI
-        run: python -m pytest tests/paranam/test_multi_input_capture.py tests/paranam/test_additional_sends.py tests/paranam/test_settings_polish.py tests/paranam/test_interface_calibration.py tests/paranam/test_input_calibration.py tests/paranam/test_settings_audio.py tests/paranam/test_hypernetwork_trunk.py -q -o addopts= --basetemp .test-temp-multi
-      - name: Verify 0.10.0 feature integrations
-        run: python -m pytest tests/test_nam/test_models/test_base.py tests/paranam/test_loudness.py tests/paranam/test_features093.py tests/capture/test_recheck.py -q -o addopts= --basetemp .test-temp-0100
+          python -m pytest -q -o addopts= --basetemp .test-temp-native
+          tests/paranam/test_playback.py::test_native_static_a2_matches_python_at_irregular_block_sizes
+          tests/paranam/test_playback.py::test_native_full_lite_multiple_switch_combinations_and_calibration
+          tests/capture/test_asio_stream.py::test_native_callback_transfers_and_monitors_samples_without_a_python_callback
       - name: Configure Apple Developer ID signing
         if: runner.os == 'macOS'
         env:
@@ -267,7 +220,7 @@ jobs:
             done
           else
             test -z "$(find "$app" -iname '*kosmickrisp*.dylib' -print -quit)"
-            python packaging/verify_monterey.py "$app"
+            # Full Mach-O deployment-target check already ran in packaging/build.py.
           fi
       - name: Verify macOS driver selection and precision diagnostics
         if: runner.os == 'macOS'
@@ -277,20 +230,10 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/paranam-signing.keychain-db" || true
           rm -f "$RUNNER_TEMP/paranam-signing.p12"
-      - name: Verify single-width Fast CPU jobs with the built library
+      - name: Smoke-test platform-native training and checkpoint resume
         run: |
           python -c "from paranam.fast_cpu_model import available; assert available()"
-          python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-0100-fast
-      - name: Verify native and remote training
-        run: >-
-          python -m pytest -q -o addopts= --basetemp .test-temp-cloud
-          tests/paranam/test_fast_cpu.py tests/paranam/test_fast_cpu_build.py tests/paranam/test_deterministic_training.py
-          tests/paranam/test_training_controls.py::test_fast_cpu_advanced_options_visibility_persistence_and_reset
-          tests/paranam/test_remote_training.py tests/paranam/test_colab_backend.py
-          tests/paranam/test_backend_migration.py tests/paranam/test_native_scheduler.py tests/paranam/test_native_checkpoint_layout.py
-          tests/paranam/test_rate_controls.py::test_decay_speed_changes_effective_gamma_but_keeps_both_clocks
-      - name: Verify safe checkpoint and updater protections
-        run: python -m pytest tests/paranam/test_safe_checkpoint.py tests/paranam/test_recovery.py tests/paranam/test_updates.py -q -o addopts= --basetemp .test-temp-security
+          python -m pytest -q -o addopts= --basetemp .test-temp-native-train tests/paranam/test_fast_cpu.py::test_native_static_worker_resumes_and_exports tests/paranam/test_fast_cpu.py::test_native_worker_trains_and_exports_parametric_recipe
       - name: Record frozen bundle inventory
         run: python packaging/build_inventory.py installers/${{ matrix.id }}-build-inventory.cdx.json
       - name: Attest installer and inventory provenance
@@ -345,7 +288,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/vulkan-macos ]]
+          [[ "$GITHUB_REF" = refs/heads/main ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")

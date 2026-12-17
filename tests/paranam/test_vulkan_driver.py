@@ -1,10 +1,16 @@
 """The choice of Vulkan driver on macOS (no GPU or Mac needed)."""
 import json
 import os
+import platform
+import sys
+from types import SimpleNamespace
 
 import pytest
 
-from paranam import vulkan_driver
+from paranam import vulkan_driver, vulkan_model
+
+HOST_PLATFORM = sys.platform
+HOST_MACHINE = platform.machine()
 
 
 @pytest.fixture
@@ -15,14 +21,27 @@ def mac(tmp_path, monkeypatch):
     for name in ("libkosmickrisp_icd.json", "MoltenVK_icd.json"):
         (folder / name).write_text("{}")
     monkeypatch.setattr(vulkan_driver, "manifest_folders", lambda: [folder])
-    monkeypatch.setattr(vulkan_driver.sys, "platform", "darwin")
-    monkeypatch.setattr(vulkan_driver.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(vulkan_driver.platform, "release", lambda: "25.0.0")
+    # Never change the shared sys/platform modules: lazily imported native
+    # dependencies must see the real host architecture.
+    simulated_sys = SimpleNamespace(platform="darwin", executable=sys.executable, argv=sys.argv)
+    monkeypatch.setattr(vulkan_driver, "sys", simulated_sys)
+    monkeypatch.setattr(vulkan_model, "sys", simulated_sys)
+    monkeypatch.setattr(vulkan_driver, "platform",
+                        SimpleNamespace(machine=lambda: "arm64", release=lambda: "25.0.0"))
     # setenv then delenv: monkeypatch restores the variable even though select() writes it.
     for key in ("PARANAM_VULKAN_DRIVER", "VK_DRIVER_FILES"):
         monkeypatch.setenv(key, "")
         monkeypatch.delenv(key)
     return monkeypatch
+
+
+def test_mac_fixture_does_not_change_host_architecture(mac):
+    assert vulkan_driver.sys is not sys
+    assert vulkan_driver.platform is not platform
+    assert sys.platform == HOST_PLATFORM
+    assert platform.machine() == HOST_MACHINE
+    import soundfile
+    assert soundfile.__libsndfile_version__
 
 
 def _chosen():
@@ -153,7 +172,7 @@ def test_driver_check_does_not_hide_real_failures(mac, kosmic_code, device, auto
         np.savez(command[-1], **arrays, device=device, driver=driver, cpu_checked=True)
         return SimpleNamespace(returncode=0)
 
-    mac.setattr(vulkan_driver.subprocess, "run", run)
+    mac.setattr(vulkan_driver, "subprocess", SimpleNamespace(run=run))
     assert vulkan_driver.main([vulkan_driver.ALLOW_PARAVIRTUAL] if relaxed else []) == expected
     assert calls == (["kosmickrisp", "moltenvk", "auto"] if relaxed else ["kosmickrisp", "moltenvk"])
 
@@ -186,15 +205,16 @@ def test_explicit_macos_driver_availability(mac):
 
 @pytest.mark.parametrize("device", ["kosmickrisp", "moltenvk"])
 def test_explicit_mac_driver_is_native_and_forced_without_fallback(mac, device):
-    from paranam.fast_cpu_training import _requested_mac_driver, effective_engine
+    from paranam import fast_cpu_training as native
     from paranam.fast_cpu_options import uses_native_training
     from paranam.queue_controller import QueueController
+    mac.setattr(native, "sys", vulkan_driver.sys)
     mac.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     mac.setenv("PARANAM_VULKAN_DRIVER", "auto")
     assert uses_native_training({"device": device})
-    assert effective_engine({}, device) == "vulkan"
+    assert native.effective_engine({}, device) == "vulkan"
     assert QueueController._local_slot(None, {"device": device}) == "gpu"
-    with _requested_mac_driver(device):
+    with native._requested_mac_driver(device):
         assert vulkan_driver.requested() == device
         assert vulkan_driver.select(lambda: False) == vulkan_driver.NAMES[device]
     assert vulkan_driver.requested() == "auto"

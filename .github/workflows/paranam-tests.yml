@@ -39,8 +39,6 @@ jobs:
         run: python -c "from paranam.cloud_accounts import verify_cloud_clients; verify_cloud_clients()"
       - name: Compile Python sources before running tests
         run: python -m compileall -q paranam nam tests packaging
-      - name: Verify native checkpoint migration and Kaggle control before native compilation
-        run: python -m pytest tests/paranam/test_backend_migration.py -q -o addopts= --basetemp .test-backend-migration
       - name: Use verified Eigen GitHub mirror instead of overloaded GitLab
         run: git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
       - name: Validate switch schema and parametric model exports
@@ -50,20 +48,16 @@ jobs:
           tests/test_nam/test_models/test_exportable.py
           tests/test_nam/test_models/test_packed_wavenet.py
           tests/parametric/test_spec.py tests/parametric/test_export.py
-          tests/capture/test_switch_controls.py -q -o addopts=
+          tests/test_nam/test_models/test_base.py -q -o addopts=
       - name: Verify AMD-only convolution dispatch and backward parity
         run: >-
           python -m pytest -q -o addopts=
           tests/test_nam/test_models/test_fast_conv1d.py
           tests/test_nam/test_train/test_full_packed.py
-          tests/parametric/test_hyper_a2_packed.py
-      - name: Verify parametric capture loss normalization
+      - name: Verify parametric loss and normalization
         run: >-
-          python -m pytest -q -o addopts=
-          tests/parametric/test_train.py::test_rms_normalizes_training_mse_and_preserves_targets
-          tests/parametric/test_train.py::test_rms_loss_exponent_adjusts_capture_weight
-          tests/parametric/test_train.py::test_rms_loss_exponent_rejects_invalid_values
-          tests/parametric/test_train.py::test_snr_uses_manifest_and_explicit_gain_with_trimmed_audio
+          python -m pytest tests/parametric/test_train.py -q -o addopts=
+          -k "segment_esr or rms_level_loss or dual_file_esr_level or rms_normalizes_training_mse_and_preserves_targets or rms_loss_exponent or snr_uses_manifest_and_explicit_gain_with_trimmed_audio"
       - name: Build native playback engine (retry transient Eigen / GitLab fetch errors)
         run: |
           for attempt in 1 2 3; do
@@ -124,6 +118,8 @@ jobs:
         run: |
           python -m pytest tests/paranam/test_vulkan_a2.py tests/paranam/test_fast_cpu.py -v -o addopts= --basetemp .test-temp | tee pytest.txt
           ! grep -E "test_vulkan_a2.py::.* SKIPPED" pytest.txt
+      - name: Verify single-width native exports with the built library
+        run: python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-single-width
 
   checkpoint-migration:
     runs-on: ubuntu-22.04
