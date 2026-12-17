@@ -20,17 +20,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install the Vulkan SDK with KosmicKrisp
+      - name: Install the Vulkan SDK with MoltenVK and KosmicKrisp
         run: |
           curl -sSfLo "$RUNNER_TEMP/sdk.zip" "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/mac/vulkan-sdk.zip"
           unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP/sdk"
           installer=$(ls -d "$RUNNER_TEMP"/sdk/*.app/Contents/MacOS/* | head -1)
-          # KosmicKrisp may be an optional component: ask the installer for its ID.
-          "$installer" search kosmic | tee "$RUNNER_TEMP/components.txt" || true
-          component=$(sed -n 's/.* name="\([^"]*\)".*/\1/p' "$RUNNER_TEMP/components.txt" | head -1)
-          "$installer" --root "$HOME/VulkanSDK" --accept-licenses --default-answer --confirm-command install $component
+          # The core component ships KosmicKrisp; MoltenVK has to be asked for. Ask the installer for the IDs.
+          "$installer" search '[Mm]olten|[Kk]osmic' | tee "$RUNNER_TEMP/components.txt" || true
+          components=$(sed -n 's/.* name="\([^"]*\)".*/\1/p' "$RUNNER_TEMP/components.txt" | sort -u)
+          "$installer" --root "$HOME/VulkanSDK" --accept-licenses --default-answer --confirm-command install $components
           echo "VULKAN_SDK=$HOME/VulkanSDK/macOS" >> "$GITHUB_ENV"
-          ls "$HOME/VulkanSDK/macOS/lib" "$HOME/VulkanSDK/macOS/share/vulkan/icd.d"
+          icd="$HOME/VulkanSDK/macOS/share/vulkan/icd.d"
+          ls "$HOME/VulkanSDK/macOS/lib" "$icd"
+          if ! ls "$icd" | grep -qi moltenvk || ! ls "$icd" | grep -qi kosmickrisp; then
+            echo "A Vulkan driver is missing; the installer offers these components:"
+            "$installer" search '.' || true
+            exit 1
+          fi
       - name: Install bundled training engine
         run: python -m pip install --no-cache-dir "torch==2.10.0" --index-url "https://pypi.org/simple"
       - name: Install application and build dependencies
