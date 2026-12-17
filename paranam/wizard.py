@@ -1791,7 +1791,16 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+        half = QCheckBox("16-bit GPU training (experimental)")
+        half.setToolTip(
+            "Vulkan only. Stores intermediate activations in FP16 and layer gradients in BF16. "
+            "On compatible GPUs, parts of A2 Full also use packed FP16 arithmetic. "
+            "Weights and optimizer state remain FP32. Off by default; results may differ from FP32."
+        )
+        self.advanced_fields["fast_cpu_vulkan_16bit"] = half
+        advanced_form.addRow(half)
+        half.toggled.connect(self.save_preferences)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -2107,6 +2116,10 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
+        vulkan = (device == "vulkan"
+                  or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
+                  or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_vulkan_16bit"], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 

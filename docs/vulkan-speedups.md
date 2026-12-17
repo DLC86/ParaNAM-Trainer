@@ -170,3 +170,34 @@ del Lite; `layer_fwd`, `layer_dx` Full e `layer_wgrad` Full restano uguali. Erro
 relativo (arrotondamento), gradienti 4-6% relativo senza scala: per la versione vera servono bf16 o fp16 scalato
 per i gradienti, e un addestramento completo per giudicare la qualità. Da sistemare: le capability fp16 sono
 dichiarate negli shader anche dove il device non le supporta.
+
+## Memoria a 16 bit (branch `vulkan-fp16`)
+
+Opzione dell'app «16-bit GPU memory (experimental)», spenta di default (o `PARANAM_VULKAN_FP16=1`): attivazioni (x, act) in fp16, gradienti di strato (dPre, dX) in bf16, calcoli, somme dei pesi
+e Adam in fp32. Sono le varianti `*_h16` dei sei kernel che toccano quei buffer; serve solo
+`storageBuffer16BitAccess`. Senza la variabile i risultati sono identici bit per bit a prima.
+
+Passo vero (`step_real.py`, RX 7600, batch 16): 13,4 → 11,45 ms (−15%).
+
+Scarto da fp32 su pesi e audio veri del DC30: uscite 1-6e-3 relativo, gradiente dei pesi 1-7e-3. Con segnali casuali
+il gradiente del rechannel arriva al 13% (la somma quasi si annulla).
+
+Correzione alla prova veloce sopra: il 4-6% sui gradienti non veniva dalla mancanza di scala ma da un indirizzo
+sbagliato in `rech_wgrad` (scostamento raddoppiato). Corretto, con un test che controlla il gradiente per gruppo.
+
+### Addestramento intero (DC30 dc30_ch2/a, ricetta B + wd 4e-5, 100 epoche, stesso job e semi)
+
+Riferimento fp32 del 14/12 (motore di allora, MRSTFT con tutte le FFT). Modelli esportati (checkpoint scelti),
+valutati in PyTorch fp32 cattura per cattura; ESR mediana fp32 / 16 bit:
+
+| | Full | Lite |
+|---|---|---|
+| validation (18) | 0,0058 / 0,0055 | 0,0141 / 0,0146 |
+| train (360) | 0,0133 / 0,0127 | 0,0279 / 0,0291 |
+
+Alla pari: il Full è appena meglio a 16 bit, il Lite appena peggio (~4% sulla mediana train), con un solo
+addestramento per parte. Nessuna instabilità. Ascolto: da fare.
+
+Velocità: ~79 it/s di solo training nelle prime epoche (vulkan-speed fp32 ~65). Dopo l'epoca 50 il passo GPU è
+salito del 19% (riferimento fp32: ~7%). Con pesi iniziali o finali il passo di banco è lo stesso, quindi non sono i
+valori; l'ipotesi è la frequenza della scheda sotto carico prolungato, non verificata.

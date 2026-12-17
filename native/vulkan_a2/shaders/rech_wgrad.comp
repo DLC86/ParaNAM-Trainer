@@ -10,7 +10,7 @@ void main() {
     int c = int(gl_LocalInvocationID.x);
     if (c >= C) return;
     float acc = 0.0;
-    uint xb = p.dxB + b * p.dxS + c * p.L0 + t0;
-    for (uint tt = 0; tt < len; tt++) acc += m[xb + tt] * si[tt];
+    uint xb = p.dxB + b * p.dxS, first = c * p.L0 + t0;
+    for (uint tt = 0; tt < len; tt++) acc += ldG(xb, first + tt) * si[tt];
     m[p.pB + (b * p.NCH + chunk) * p.count + c] = acc;
 }

@@ -583,12 +583,13 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
-    keys = FAST_CPU_DEFAULTS.keys() & fields.keys()
+    keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit"}
     for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
     for key in keys:
         assert form.isRowVisible(fields[key])
+    assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
@@ -686,3 +687,36 @@ def test_decay_factor_selectors_fit_longest_current_value(window):
             combo.fontMetrics().horizontalAdvance(combo.itemText(i))
             for i in range(combo.count())
         )
+
+
+
+def test_vulkan_16bit_option_is_opt_in_and_visible_for_automatic(window, workspace, monkeypatch):
+    from paranam import fast_cpu_model, vulkan_model, cloud_vulkan
+    from paranam.queue_controller import QueueController
+    monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
+    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(cloud_vulkan, "available", lambda: True)
+    monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
+    workspace.preferences["device"] = "auto"
+    window._attach(workspace)
+    window.advanced_toggle.setChecked(True)
+    field = window.advanced_fields["fast_cpu_vulkan_16bit"]
+    form = window.advanced_panel.layout()
+    assert form.isRowVisible(field) and not field.isChecked()
+    field.setChecked(True)
+    assert Workspace(workspace.directory).training_options()["fast_cpu_vulkan_16bit"] is True
+    for device, visible in (("vulkan", True), ("gpu", False), ("fast_cpu", False),
+                            ("cpu", False), ("auto", True)):
+        window.accelerator.setCurrentIndex(window.accelerator.findData(device))
+        assert form.isRowVisible(field) == visible
+        assert field.isChecked()
+    for device in ("kaggle", "colab_auto", "colab"):
+        window.accelerator.setCurrentIndex(window.accelerator.findData(device))
+        window.cloud_training_engine.setCurrentIndex(window.cloud_training_engine.findData("vulkan"))
+        assert form.isRowVisible(field)
+        window.cloud_training_engine.setCurrentIndex(window.cloud_training_engine.findData("pytorch"))
+        assert not form.isRowVisible(field)
+    window.accelerator.setCurrentIndex(window.accelerator.findData("auto"))
+    window.reset_advanced_options()
+    assert not field.isChecked()
+    assert not Workspace(workspace.directory).training_options()["fast_cpu_vulkan_16bit"]
