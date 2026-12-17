@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
 project(paranam_vulkan_a2 LANGUAGES CXX)
 # The Vulkan SDK provides the loader import library, the headers and glslc.
+if(APPLE)
+  # The macOS SDK also has vulkan.framework, which the packaged application does not carry: link libvulkan.1.dylib.
+  set(CMAKE_FIND_FRAMEWORK NEVER)
+endif()
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 set(shaders rechannel layer_fwd head_fwd head_bwd layer_dpre layer_dx layer_wgrad head_wgrad rech_wgrad reduce mr_fwd mr_norm mr_bwd mr_ola)
 set(generated)
