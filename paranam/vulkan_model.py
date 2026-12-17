@@ -12,6 +12,8 @@ import sys
 
 import numpy as np
 
+from . import vulkan_driver
+
 RECEPTIVE_FIELD = 6346
 CHANNELS = (3, 8)  # Lite, Full (same order as the Fast CPU kernels)
 
@@ -28,10 +30,11 @@ def available():
 
 
 _lib = None
+_driver = None  # macOS: display name of the chosen driver (vulkan_driver.select)
 
 
 def _library():
-    global _lib
+    global _lib, _driver
     if _lib is None:
         lib = ctypes.CDLL(str(library_path().resolve()))
         handle = ctypes.c_void_p
@@ -66,6 +69,14 @@ def _library():
             lib.vk_mrstft_partial_sizes.restype = None
             lib.vk_mrstft_partials.argtypes = [handle, array, array, array]
             lib.vk_mrstft_finish.argtypes = [handle, array, array]
+
+        def starts():
+            engine = lib.vk_a2_create(CHANNELS[0], 64, 1, .01)
+            if engine:
+                lib.vk_a2_destroy(engine)
+            return bool(engine)
+
+        _driver = vulkan_driver.select(starts)
         _lib = lib
     return _lib
 
@@ -84,6 +95,8 @@ class VulkanA2:
         if lib.vk_a2_input_length(self.handle) != frames + RECEPTIVE_FIELD:
             raise RuntimeError("Vulkan A2 receptive field differs from the Fast CPU kernels")
         self.device = lib.vk_a2_device_name(self.handle).decode(errors="replace")
+        if _driver:
+            self.device += f", {_driver}"
 
     def __del__(self):
         if getattr(self, "handle", None):

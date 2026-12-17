@@ -18,4 +18,8 @@ add_library(paranam_vulkan_a2 SHARED engine.cpp ${generated})
 target_include_directories(paranam_vulkan_a2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(paranam_vulkan_a2 PRIVATE cxx_std_17)
 target_link_libraries(paranam_vulkan_a2 PRIVATE Vulkan::Vulkan)
+if(APPLE)
+  # Keep the path to the SDK's Vulkan loader (@rpath/libvulkan.1.dylib) in the installed library.
+  set_target_properties(paranam_vulkan_a2 PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+endif()
 install(TARGETS paranam_vulkan_a2 RUNTIME DESTINATION . LIBRARY DESTINATION .)

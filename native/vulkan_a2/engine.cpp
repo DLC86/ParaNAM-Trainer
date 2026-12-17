@@ -114,6 +114,17 @@ struct Base {
         profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "paranam_vulkan_a2";
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
+        // MoltenVK is a portability driver: the loader lists it only when the application asks for those.
+        const char* portability = "VK_KHR_portability_enumeration";
+#ifdef VK_KHR_portability_enumeration
+        uint32_t nx = 0; vkEnumerateInstanceExtensionProperties(nullptr, &nx, nullptr);
+        std::vector<VkExtensionProperties> xs(nx); vkEnumerateInstanceExtensionProperties(nullptr, &nx, xs.data());
+        for (const auto& x : xs)
+            if (!std::strcmp(x.extensionName, portability)) {
+                ici.enabledExtensionCount = 1; ici.ppEnabledExtensionNames = &portability;
+                ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            }
+#endif
         const char* layer = "VK_LAYER_KHRONOS_validation";
         if (std::getenv("PARANAM_VULKAN_VALIDATION")) { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer; }
         CHECK(vkCreateInstance(&ici, nullptr, &inst));
@@ -152,6 +163,12 @@ struct Base {
         float prio = 1;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        // A device that offers the portability subset (MoltenVK) must have it enabled.
+        const char* subset = "VK_KHR_portability_subset";
+        uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
+        std::vector<VkExtensionProperties> es(ne); vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, es.data());
+        for (const auto& x : es)
+            if (!std::strcmp(x.extensionName, subset)) { dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &subset; }
         CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
         vkGetDeviceQueue(dev, family, 0, &queue);
     }
