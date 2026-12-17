@@ -482,7 +482,10 @@ struct Engine : Base {
         // Trial: the Full width's forward conv and input gradient in packed fp16; needs 16-bit memory.
         if (const char* v = std::getenv("PARANAM_VULKAN_DX_SCALE")) dxTarget = std::atoi(v);  // tuning only
         if (const char* v = std::getenv("PARANAM_VULKAN_PACKED")) packed = h16 && C == 8 && std::atoi(v) != 0;
-        if (packed && !float16) throw std::runtime_error(deviceName + ": PARANAM_VULKAN_PACKED needs fp16 arithmetic");
+        if (packed && !float16) {
+            std::fprintf(stderr, "WARNING: %s has no fp16 arithmetic; computing in 32 bits.\n", deviceName.c_str());
+            packed = false;
+        }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);

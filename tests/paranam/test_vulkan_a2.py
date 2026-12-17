@@ -325,13 +325,15 @@ def test_16_bit_memory_is_an_option_that_is_off_by_default():
     from paranam.fast_cpu_training import _engine_storage
 
     assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is False
+    names = ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED")
     with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("PARANAM_VULKAN_FP16", raising=False)
+        for name in names:
+            patch.delenv(name, raising=False)
         for half, expected in ((False, None), (True, "1")):
             with _engine_storage(half):
-                assert os.environ.get("PARANAM_VULKAN_FP16") == expected
-            assert "PARANAM_VULKAN_FP16" not in os.environ
-        patch.setenv("PARANAM_VULKAN_FP16", "0")  # a developer override wins and stays
+                assert [os.environ.get(name) for name in names] == [expected] * 2
+            assert not any(name in os.environ for name in names)
+        patch.setenv("PARANAM_VULKAN_PACKED", "0")  # a developer override wins and stays
         with _engine_storage(True):
-            assert os.environ["PARANAM_VULKAN_FP16"] == "0"
-        assert os.environ["PARANAM_VULKAN_FP16"] == "0"
+            assert [os.environ.get(name) for name in names] == ["1", "0"]
+        assert [os.environ.get(name) for name in names] == [None, "0"]

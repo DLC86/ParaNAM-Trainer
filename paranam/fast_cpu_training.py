@@ -465,15 +465,14 @@ def effective_engine(options, device=None):
 
 @contextmanager
 def _engine_storage(half):
-    """The engine reads PARANAM_VULKAN_FP16 when it is created; a value already set by a developer wins."""
-    if not half or "PARANAM_VULKAN_FP16" in os.environ:
-        yield
-        return
-    os.environ["PARANAM_VULKAN_FP16"] = "1"
+    """16-bit memory and packed fp16 math. The engine reads both when created; a developer's own value wins."""
+    names = [name for name in ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED") if half and name not in os.environ]
+    os.environ.update(dict.fromkeys(names, "1"))
     try:
         yield
     finally:
-        os.environ.pop("PARANAM_VULKAN_FP16", None)
+        for name in names:
+            os.environ.pop(name, None)
 
 
 def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False, half=False):

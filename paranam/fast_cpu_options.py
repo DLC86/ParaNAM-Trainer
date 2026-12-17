@@ -1,7 +1,7 @@
 """Torch-free Fast CPU configuration shared by the GUI and native worker."""
 
 # fast_cpu_vulkan: run the A2 passes and the MRSTFT gradient on a Vulkan GPU (experimental, falls back to the CPU).
-# fast_cpu_vulkan_16bit: with Vulkan, keep activations and layer gradients in 16 bits (faster, experimental).
+# fast_cpu_vulkan_16bit: with Vulkan, 16-bit GPU memory and packed fp16 math (faster, experimental).
 NATIVE_TRAINING_DEVICES = ("fast_cpu", "vulkan")
 
 FAST_CPU_DEFAULTS = dict(fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False,

@@ -1789,9 +1789,10 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
-        half = QCheckBox("16-bit GPU memory (experimental)")
+        half = QCheckBox("16-bit GPU training (experimental)")
         half.setToolTip(
-            "Vulkan only. Keeps activations and layer gradients in 16 bits: faster training steps, with slightly "
+            "Vulkan only. Keeps activations and layer gradients in 16 bits and, on GPUs with fp16 arithmetic, "
+            "computes part of the Full model in 16 bits: faster training steps, with slightly "
             "different results. Off by default."
         )
         self.advanced_fields["fast_cpu_vulkan_16bit"] = half

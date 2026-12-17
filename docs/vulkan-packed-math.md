@@ -25,6 +25,8 @@ Profilo di riferimento (32 bit, ms di GPU per passo, da `vulkan-speedups.md`):
 - Opzione separata, spenta di default: `PARANAM_VULKAN_PACKED=1`, valida solo con la memoria a 16 bit.
   Varianti di shader a parte, come `*_h16`: senza l'opzione il codice compilato non cambia.
 - Serve `shaderFloat16`; se manca, si va con i calcoli a 32 bit e un avviso.
+- Nell'app la casella «16-bit GPU training (experimental)» accende memoria a 16 bit e packed insieme; le due
+  variabili restano separate per misurarli uno alla volta, e se già impostate vincono sulla casella.
 - Le somme dei gradienti dei pesi, i pesi e Adam restano a 32 bit.
 
 ## Fasi
