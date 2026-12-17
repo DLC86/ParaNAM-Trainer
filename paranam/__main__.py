@@ -192,7 +192,12 @@ def main():
     if args and args[0] == "--model-stability":
         from .model_stability import worker
 
-        return worker(Path(args[1]), Path(args[2]))
+        code = worker(Path(args[1]), Path(args[2]))
+        # This is an isolated, one-shot process. worker() has closed all
+        # native model handles and atomically published its terminal report.
+        # Avoid interpreter/atexit shutdown of imported native runtimes,
+        # which can hang after the report is already available.
+        os._exit(code)
     if args and args[0] == "--playback-check":
         import json
         import numpy as np

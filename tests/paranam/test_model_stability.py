@@ -160,3 +160,79 @@ def test_dialog_missing_report_is_explicit_failure(qapp, tmp_path):
         assert dialog.progress.value() == 0
     finally:
         dialog.cleanup()
+
+
+def test_dialog_delivers_report_before_worker_exit(qapp, tmp_path):
+    import sys
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from PySide6.QtCore import QProcess
+    from paranam.model_stability_ui import StabilityDialog
+    path = tmp_path / "test.pnam"
+    path.write_text(json.dumps(dict(architecture="Test", config=dict(receptive_field=1), weights=[1])))
+    result = run_stability(path, "Quick", factory=FakeModel)
+    dialog = StabilityDialog(path)
+    try:
+        dialog.folder = TemporaryDirectory()
+        dialog.process = QProcess(dialog)
+        dialog.process.finished.connect(dialog.finished)
+        dialog.start_button.setEnabled(False)
+        dialog.process.start(sys.executable, ["-c", "import time; time.sleep(60)"])
+        assert dialog.process.waitForStarted(5000)
+        (Path(dialog.folder.name) / "report.json").write_text(json.dumps(result, allow_nan=False))
+        dialog.poll()
+        assert dialog.process.state() != QProcess.ProcessState.NotRunning
+        assert dialog.report == result
+        assert dialog.export_button.isEnabled()
+        assert dialog.progress.value() == dialog.progress.maximum()
+        assert not dialog.start_button.isEnabled()
+        count = dialog.cases.count()
+        dialog.poll()
+        assert dialog.cases.count() == count
+        dialog.report_received_at -= dialog.REPORT_EXIT_GRACE_SECONDS + 1
+        dialog.poll()
+        assert dialog.exit_kill_requested
+        assert dialog.process.waitForFinished(5000) or dialog.process.state() == QProcess.ProcessState.NotRunning
+        assert dialog.report == result
+        assert dialog.start_button.isEnabled()
+        assert dialog.export_button.isEnabled()
+    finally:
+        dialog.cleanup()
+
+
+def test_dialog_terminal_error_before_worker_exit(qapp, tmp_path):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from PySide6.QtCore import QProcess
+    from paranam.model_stability_ui import StabilityDialog
+    dialog = StabilityDialog(tmp_path / "test.nam")
+    try:
+        dialog.folder = TemporaryDirectory()
+        (Path(dialog.folder.name) / "report.json").write_text(json.dumps(dict(ok=False, error="native failure")))
+        dialog.poll()
+        assert dialog.report is None
+        assert dialog.report_received_at is not None
+        assert "native failure" in dialog.details.toPlainText()
+        dialog.finished(1, QProcess.ExitStatus.CrashExit)
+        assert "native failure" in dialog.details.toPlainText()
+        assert not dialog.export_button.isEnabled()
+    finally:
+        dialog.cleanup()
+
+
+def test_stability_cli_skips_interpreter_shutdown():
+    import subprocess
+    import sys
+    script = """
+import atexit
+import sys
+import time
+from paranam import model_stability
+from paranam.__main__ import main
+model_stability.worker = lambda request, folder: 0
+atexit.register(lambda: time.sleep(60))
+sys.argv = ["paranam", "--model-stability", "request.json", "."]
+main()
+"""
+    completed = subprocess.run([sys.executable, "-c", script], timeout=30)
+    assert completed.returncode == 0

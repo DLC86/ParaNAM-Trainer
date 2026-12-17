@@ -61,6 +61,7 @@ class StabilityDialog(QDialog):
     # A native hang must not leave the modal dialog waiting indefinitely.
     # Active workers publish progress at most every 250 ms, after each test.
     STALL_TIMEOUT_SECONDS = 300
+    REPORT_EXIT_GRACE_SECONDS = 2
 
     def __init__(self, path, parent=None):
         super().__init__(parent)
@@ -75,6 +76,8 @@ class StabilityDialog(QDialog):
         self.last_progress_at = 0.
         self.last_progress_stamp = None
         self.stall_message = None
+        self.report_received_at = None
+        self.exit_kill_requested = False
         layout = QVBoxLayout(self)
         intro = QLabel(f"{self.path.name}\nOffline test of the saved model. No signal is sent to audio outputs.")
         intro.setWordWrap(True)
@@ -141,6 +144,8 @@ class StabilityDialog(QDialog):
         self.last_progress_at = time.monotonic()
         self.last_progress_stamp = None
         self.stall_message = None
+        self.report_received_at = None
+        self.exit_kill_requested = False
         self.report = None
         self.records = []
         self.cases.clear()
@@ -180,6 +185,20 @@ class StabilityDialog(QDialog):
     def poll(self):
         if self.folder is None:
             return
+        # The worker publishes report.json with an atomic rename, only after
+        # the tests and native model.close() have completed. Do not wait for
+        # Python/Qt/native library shutdown to display this terminal result.
+        if not self.cancelled and self.stall_message is None:
+            if self.report_received_at is None:
+                self._consume_report()
+            if self.report_received_at is not None:
+                if (self.process is not None
+                        and self.process.state() != QProcess.ProcessState.NotRunning
+                        and not self.exit_kill_requested
+                        and time.monotonic()-self.report_received_at > self.REPORT_EXIT_GRACE_SECONDS):
+                    self.exit_kill_requested = True
+                    self.process.kill()
+                return
         try:
             path = Path(self.folder.name)/"progress.json"
             stamp = path.stat().st_mtime_ns
@@ -204,32 +223,64 @@ class StabilityDialog(QDialog):
         if error == QProcess.ProcessError.FailedToStart:
             self.finished(1,QProcess.ExitStatus.NormalExit)
 
+    def _show_failure(self, error):
+        self.report = None
+        self.records.clear()
+        self.cases.clear()
+        self.cases.setEnabled(False)
+        self.case_text.clear()
+        self.waveforms.set_record(None)
+        self.export_button.setEnabled(False)
+        message = f"Check failed or worker stopped: {error}. No stability pass was issued."
+        self.status.setText(message)
+        self.details.setPlainText(message)
+
+    def _consume_report(self):
+        if self.report_received_at is not None:
+            return True
+        if self.folder is None:
+            return False
+        path = Path(self.folder.name)/"report.json"
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            # A transient sharing violation must not discard the result.
+            # finished() diagnoses a missing/unreadable file if the worker exits.
+            return False
+        self.report_received_at = time.monotonic()
+        try:
+            if not isinstance(report, dict):
+                raise ValueError("Invalid stability report")
+            if report.get("ok") is not True:
+                raise RuntimeError(report.get("error", "Worker reported a failure"))
+            if not isinstance(report.get("branches"), list) or not report["branches"]:
+                raise ValueError("Stability report contains no completed branches")
+            self.report = report
+            self.show_report()
+        except Exception as error:
+            self._show_failure(error)
+        self.stop_button.setEnabled(False)
+        self.progress.setRange(0,1)
+        self.progress.setValue(int(self.report is not None))
+        return True
+
     def finished(self,code,exit_status):
         self.timer.stop()
         try:
-            if self.cancelled:
+            if self.cancelled and self.report_received_at is None:
                 self.status.setText("Check cancelled. No complete result.")
-            else:
-                if self.stall_message:
-                    raise RuntimeError(self.stall_message)
-                if self.folder is None:
-                    raise RuntimeError("Worker output directory is unavailable")
-                report_path = Path(self.folder.name)/"report.json"
-                if not report_path.is_file():
-                    diagnostic = bytes(self.process.readAllStandardError()).decode("utf-8", "replace").strip() if self.process else ""
-                    raise RuntimeError(f"Worker exited with code {code} ({exit_status.name}). "
-                                       + (diagnostic[-1500:] or "No report was written"))
-                report = json.loads(report_path.read_text(encoding="utf-8"))
-                if not report.get("ok") or code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
-                    raise RuntimeError(report.get("error", f"Worker exited with code {code}"))
-                self.report = report
-                self.show_report()
+            elif self.report_received_at is not None:
+                # A terminal report already delivered by poll() is authoritative.
+                # A forced or abnormal shutdown must not erase completed tests.
+                pass
+            elif self.stall_message:
+                raise RuntimeError(self.stall_message)
+            elif not self._consume_report():
+                diagnostic = bytes(self.process.readAllStandardError()).decode("utf-8", "replace").strip() if self.process else ""
+                raise RuntimeError(f"Worker exited with code {code} ({exit_status.name}). "
+                                   + (diagnostic[-1500:] or "No report was written or it could not be read"))
         except Exception as error:
-            self.report = None
-            self.export_button.setEnabled(False)
-            message = f"Check failed or worker stopped: {error}. No stability pass was issued."
-            self.status.setText(message)
-            self.details.setPlainText(message)
+            self._show_failure(error)
         finally:
             self.start_button.setEnabled(True)
             self.stop_button.setEnabled(False)
@@ -302,6 +353,8 @@ class StabilityDialog(QDialog):
                 QMessageBox.warning(self,"Cannot export report",str(error))
 
     def cancel(self):
+        if self.report_received_at is not None:
+            return
         self.cancelled = True
         if self.process is not None:
             self.process.kill()
