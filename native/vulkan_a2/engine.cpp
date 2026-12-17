@@ -126,6 +126,7 @@ struct Base {
     int layerTag = -1;  // layer index appended to dispatch names while profiling layers
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
+    uint32_t vendorID = 0;
     bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
     bool float16 = false;  // fp16 arithmetic, likewise
     uint64_t arenaFloats = 0, stagingFloats = 0;
@@ -190,6 +191,7 @@ struct Base {
         deviceName = pr.deviceName;
         driver = std::string(drv.driverName) + (drv.driverInfo[0] ? std::string(" ") + drv.driverInfo : std::string());
         subgroupSize = sub.subgroupSize;
+        vendorID = pr.vendorID;
         limits = pr.limits;
         tsPeriod = pr.limits.timestampPeriod > 0 ? pr.limits.timestampPeriod : 1;
         if (VK_API_VERSION_MAJOR(pr.apiVersion) == 1 && VK_API_VERSION_MINOR(pr.apiVersion) < 2)
@@ -504,7 +506,10 @@ struct Engine : Base {
         if (h16 && !half16) throw std::runtime_error(deviceName + ": 16-bit memory needs 16-bit storage buffer access");
         // Trial: the Full width's forward conv and input gradient in packed fp16; needs 16-bit memory.
         if (const char* v = std::getenv("PARANAM_VULKAN_DX_SCALE")) dxTarget = std::atoi(v);  // tuning only
-        if (const char* v = std::getenv("PARANAM_VULKAN_PACKED")) packed = h16 && C == 8 && std::atoi(v) != 0;
+        // Not on NVIDIA: on an L4 the packed input gradient slowed training (memory-only 16 bit was 8.5% faster than
+        // 32 bit, with packed math 2% slower) and the packed forward conv alone gained nothing. 2 turns it on anyway.
+        if (const char* v = std::getenv("PARANAM_VULKAN_PACKED"))
+            packed = h16 && C == 8 && std::atoi(v) != 0 && (vendorID != 0x10DE || std::atoi(v) == 2);
         if (packed && !float16) {
             std::fprintf(stderr, "WARNING: %s has no fp16 arithmetic; computing in 32 bits.\n", deviceName.c_str());
             packed = false;

@@ -287,7 +287,7 @@ def test_16_bit_storage_stays_close_to_fast_cpu(channels, packed, monkeypatch):
     """PARANAM_VULKAN_FP16=1: rounded, not wrong. Each parameter group is checked alone, so a misaddressed
     buffer in one small group (the rechannel) cannot hide inside the norm of all the weights."""
     monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
-    monkeypatch.setenv("PARANAM_VULKAN_PACKED", packed)  # packed fp16 forward conv (Full width only)
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "2" if packed == "1" else "0")  # packed math (Full only), NVIDIA too
     rng = np.random.default_rng(5)
     frames, batch = 3000, 3
     try:
