@@ -78,3 +78,17 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
+  # The virtual GPU can legitimately lack KosmicKrisp support. All other
+  # failures are fatal, and Automatic must actually execute through Vulkan.
+  check-macos-26:
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ParaNAM-vulkan-macos-arm64
+      - name: Verify Vulkan drivers and Automatic fallback in the packaged application
+        run: |
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/volume" ./*.dmg
+          "$RUNNER_TEMP/volume/ParaNAM Trainer.app/Contents/MacOS/ParaNAM Trainer" --vulkan-check --allow-paravirtual-kosmickrisp-unavailable
