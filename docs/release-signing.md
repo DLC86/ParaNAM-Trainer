@@ -55,7 +55,7 @@ draft-release workflows are green, run from the repository root:
 
 The default is the highest-version stable draft and the encrypted private key
 at `$HOME\.paranam-signing\private_key.pem`. Optional parameters are
-`-Tag v0.9.7`, `-KeyPath C:\secure\private_key.pem`, `-Workflow release-v097-draft.yml`
+`-Tag v0.10.1`, `-KeyPath C:\secure\private_key.pem`, `-Workflow release-v0101-draft.yml`
 (if the workflow naming changes), and `-VerifyOnly` (download and check
 without signing/uploading). If the execution policy blocks the reviewed
 script, use a process-only policy override, not a global policy change:
