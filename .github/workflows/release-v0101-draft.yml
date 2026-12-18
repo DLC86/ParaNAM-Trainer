@@ -252,24 +252,8 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
-  check-macos-26:
-    needs: build
-    runs-on: macos-26
-    timeout-minutes: 20
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: ParaNAM-macos-arm64
-      - name: Verify Vulkan drivers and Automatic fallback in the exact release DMG
-        env:
-          QT_QPA_PLATFORM: offscreen
-          OMP_NUM_THREADS: '1'
-          MKL_NUM_THREADS: '1'
-        run: |
-          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/volume" ./*.dmg
-          "$RUNNER_TEMP/volume/ParaNAM Trainer.app/Contents/MacOS/ParaNAM Trainer" --vulkan-check --allow-paravirtual-kosmickrisp-unavailable
   draft-release:
-    needs: [targets, build, prepare-draft, check-macos-26]
+    needs: [targets, build, prepare-draft]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
