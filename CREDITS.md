@@ -28,7 +28,7 @@ attribution; this summary does not replace it.
 
 ## Training loss and numerical libraries
 
-**[Mike Oliphant](https://github.com/mikeoliphant)** — [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer) is the inspiration and source of the native A2 forward/backward kernels used by Fast CPU. ParaNAM integrates the pinned trainer and its dependencies with its own static and parametric Full/Lite training, conditioning and losses. See [native/fast_cpu](native/fast_cpu/README.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the pinned source, original licenses and attribution.
+**[Mike Oliphant](https://github.com/mikeoliphant)** — [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer) is the inspiration and source of the native A2 forward/backward kernels used by Fast CPU. ParaNAM integrates the pinned trainer and its dependencies with its own static and parametric Full/Lite training, conditioning and losses. See [native/fast_cpu](native/fast_cpu/README.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the pinned source, original licenses and attribution. The single-submission Vulkan training step, with the loss on the GPU, follows the approach of the Vulkan backend in Mike Oliphant's [cpugrad](https://github.com/mikeoliphant/cpugrad).
 
 **[IllusionFpv](https://github.com/IllusionFpv)** — contributed further performance optimizations to the Fast CPU training backend, as well as the AMD ROCm convolution backward optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)).
 
