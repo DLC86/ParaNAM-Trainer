@@ -224,6 +224,8 @@ def test_resident_widths_share_physical_audio_allocation():
     frames = 2048
     block = np.linspace(-.1, .1, frames+RECEPTIVE_FIELD+frames, dtype=np.float16)
     first = VulkanA2(3, frames, 1, .01, single_submit=True, data=block)
+    with pytest.raises(RuntimeError, match="same Vulkan device"):
+        VulkanA2(8, frames, 1, .01, device=999, single_submit=True, data=block, peer=first)
     second = VulkanA2(8, frames, 1, .01, single_submit=True, data=block, peer=first)
     assert second.lib.vk_a2_shares_audio(first.handle, second.handle)
     del first

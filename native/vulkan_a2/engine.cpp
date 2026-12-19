@@ -184,6 +184,7 @@ struct Base {
         profileLayers = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers";
         if (peer) {
             if (!peer->context || !peer->audioStorage) throw std::runtime_error("invalid resident audio owner");
+            if (deviceIndex != peer->deviceIndex) throw std::runtime_error("shared resident audio must use the same Vulkan device");
             context = peer->context; audioStorage = peer->audioStorage;
             inst = peer->inst; phys = peer->phys; dev = peer->dev; queue = peer->queue; family = peer->family;
             limits = peer->limits; tsPeriod = peer->tsPeriod; deviceName = peer->deviceName;

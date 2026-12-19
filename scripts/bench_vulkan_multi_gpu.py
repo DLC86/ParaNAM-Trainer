@@ -12,6 +12,71 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
+
+
+
+def run_measured(command, cwd, env, log):
+    """Sample NVIDIA VRAM during the run, without requiring NVIDIA on other GPUs."""
+    samples = []
+    stop = threading.Event()
+
+    def monitor():
+        while not stop.is_set():
+            try:
+                raw = subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu",
+                     "--format=csv,noheader,nounits"], env=env, text=True,
+                    stderr=subprocess.DEVNULL, timeout=5)
+                for line in raw.splitlines():
+                    index, memory, utilization = map(int, line.split(","))
+                    samples.append((index, memory, utilization))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return
+            stop.wait(1)
+
+    sampler = threading.Thread(target=monitor, daemon=True)
+    sampler.start()
+    try:
+        # Keep the complete output even if the notebook is interrupted.
+        with log.open("w") as stream:
+            subprocess.run(command, cwd=cwd, env=env, stdout=stream,
+                           stderr=subprocess.STDOUT, text=True, check=True)
+    finally:
+        stop.set()
+        sampler.join()
+    peaks = {}
+    for index, memory, utilization in samples:
+        entry = peaks.setdefault(str(index), {"peak_vram_mib": 0, "utilization_samples": []})
+        entry["peak_vram_mib"] = max(entry["peak_vram_mib"], memory)
+        entry["utilization_samples"].append(utilization)
+    for entry in peaks.values():
+        values = entry.pop("utilization_samples")
+        entry["mean_utilization_percent"] = round(statistics.mean(values), 1)
+        entry["samples"] = len(values)
+    return log.read_text(), peaks
+
+
+def validate_run(label, output, devices):
+    if "on Vulkan" not in output or "Vulkan GPU unavailable" in output:
+        raise RuntimeError(f"{label} fell back to CPU; see log")
+    # Precision reporting supplies one line per width and actual active GPU.
+    for width in ("Lite", "Full"):
+        if len(re.findall(rf"(?m)^  {width} on .+:", output)) != len(devices.split(",")):
+            raise RuntimeError(f"{label} did not activate all selected GPUs for {width}; see log")
+    if label == "baseline-two":
+        return {}
+    if "hypernetwork and Adam on Vulkan" not in output:
+        raise RuntimeError(f"{label} optimizer fell back to CPU; see log")
+    cache = re.search(r"training audio on Vulkan \(.*?shared Lite/Full; (\d+)/(\d+) captures;", output)
+    if not cache:
+        raise RuntimeError(f"{label} did not enable shared resident audio; see log")
+    count, total = map(int, cache.groups())
+    if label == "two-partial" and not 0 < count < total:
+        raise RuntimeError("Partial cache did not cache a strict subset; adjust --cache-mb")
+    if label != "two-partial" and count != total:
+        raise RuntimeError(f"{label} did not cache the whole dataset; see log")
+    return {"cached_captures": count, "total_captures": total}
 
 
 def main():
@@ -48,7 +113,9 @@ def main():
         setup = out / "runtime"
         setup.mkdir()
         (setup / "spec.json").write_text(json.dumps({"preferences": {"device": "kaggle", "batch_size": 16}}))
-        env.update(runtime_environment(setup))
+        runtime = runtime_environment(setup)
+        env.update({k: runtime[k] for k in ("LD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES",
+                                            "XDG_RUNTIME_DIR") if k in runtime})
         env.pop("PARANAM_VULKAN_DEVICE", None)
         env.pop("PARANAM_VULKAN_AUDIO_CACHE_MB", None)
         env.pop("PARANAM_VULKAN_PROFILE", None)
@@ -85,14 +152,13 @@ def main():
             command = [sys.executable, str(repo / "scripts/bench_fast_cpu.py"), str(destination),
                        "--captures", str(args.captures), "--seconds", str(args.seconds), "--validation", "1",
                        "--epochs", str(args.epochs), "--threads", "4", "--preset", "HyperA2"]
-            done = subprocess.run(command, cwd=repo, env=e, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            (out / f"{label}-{repeat+1}.log").write_text(done.stdout)
-            done.check_returncode()
-            if "on Vulkan" not in done.stdout or "Vulkan GPU unavailable" in done.stdout:
-                raise RuntimeError(f"{label} fell back to CPU; see log")
-            report = json.loads(done.stdout[done.stdout.rfind("\n{"):])
-            report["resident_audio"] = "training audio on Vulkan" in done.stdout
-            report["resident_optimizer"] = "hypernetwork and Adam on Vulkan" in done.stdout
+            output, peaks = run_measured(command, repo, e, out / f"{label}-{repeat+1}.log")
+            cache = validate_run(label, output, devices)
+            report = json.loads(output[output.rfind("\n{"):])
+            report["resident_audio"] = "training audio on Vulkan" in output
+            report["resident_optimizer"] = "hypernetwork and Adam on Vulkan" in output
+            report["nvidia_gpu_samples"] = peaks
+            report.update(cache)
             results[label].append(report)
             print(label, repeat+1, report["wall_seconds"], flush=True)
             (out / "results.json").write_text(json.dumps(results, indent=2))
