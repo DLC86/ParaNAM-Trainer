@@ -829,6 +829,9 @@ def test_vulkan_remote_bundle_includes_native_template_and_linux_libraries(works
     ("kaggle", ("Tesla T4", "Tesla T4"), 16, "0,1"),
     ("kaggle", ("Tesla T4", "Tesla T4"), 1, None),
     ("colab_auto", ("NVIDIA L4",), 16, None),
+    ("colab_auto", ("NVIDIA L4", "NVIDIA L4"), 16, "0,1"),
+    ("colab_auto", ("NVIDIA L4", "Tesla T4"), 16, None),
+    ("kaggle", ("Tesla T4", "Tesla T4", "Tesla T4"), 2, "0,1"),
 ])
 def test_cloud_vulkan_registers_nvidia_icd(tmp_path, monkeypatch, provider, names, batch, devices):
     import os

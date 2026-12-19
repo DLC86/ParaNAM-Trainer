@@ -565,3 +565,18 @@ def test_validation_and_checkpoint_choices_are_opt_in_and_persist(window, worksp
     assert reopened.preferences["validation_method"] == "farthest"
     assert reopened.training_options()["checkpoint_method"] == "combined"
     assert reopened.training_options()["checkpoint_alpha"] == pytest.approx(0.65)
+
+def test_removed_gpu_residency_option_preserves_legacy_fingerprint(window, workspace):
+    import copy
+    from paranam.training import _matches_legacy_fingerprint
+
+    assert "fast_cpu_vulkan_on_device" not in window.advanced_fields
+    workspace.preferences["device"] = "fast_cpu"
+    workspace.preferences["advanced_parametric"] = {"fast_cpu_vulkan_on_device": True}
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_on_device"] is False
+    legacy = copy.copy(workspace)
+    legacy.training_options = lambda kind=None: dict(
+        workspace.training_options(kind), fast_cpu_vulkan_on_device=True)
+    spec = {"fingerprint": legacy.fingerprint(), "preferences": {
+        "advanced_training": {"fast_cpu_vulkan_on_device": True}}}
+    assert _matches_legacy_fingerprint(workspace, spec)

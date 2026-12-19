@@ -927,12 +927,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         # HyperA2 conditioner and Adam, and the training audio, on the Vulkan device as well (experimental option;
         # PARANAM_VULKAN_HYPER and PARANAM_VULKAN_DATA override it)
         device_net = None
-        wanted = "1" if options.get("fast_cpu_vulkan_on_device") is True else "0"
+        wanted = "1"  # Automatic for old and new jobs; environment overrides are for diagnostics.
         hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
-        eligible = (hyper_on_device and audio.gpu.single_submit and not model.film and not model.static
+        eligible = (hyper_on_device and (audio.gpu.single_submit or audio.gpu.split_submit) and not model.film and not model.static
                     and active_views is None and len(audio.active_sides) == 2)
         if hyper_on_device and not eligible:
-            print("Fast CPU: optimizer and audio stay on the CPU (needs HyperA2 on one GPU).", flush=True)
+            print("Fast CPU: optimizer and audio stay on the CPU (needs compatible fused HyperA2 training).", flush=True)
         if eligible:
             from .vulkan_hyper import device_conditioner
             device_net, device_data = device_conditioner(

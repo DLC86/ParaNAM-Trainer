@@ -470,7 +470,7 @@ class VulkanPair:
         # ones only if requested by a caller or needed for a fallback.
         self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices, floor_dbfs,
                                         lazy=split_candidate) if self.devices
-                          else VulkanSpectral(self.frames, self.batch, floor_dbfs=floor_dbfs)) if side in self.active_sides else None
+                          else VulkanSpectral(self.frames, self.batch, device=self.device_index, floor_dbfs=floor_dbfs)) if side in self.active_sides else None
                          for side in range(2)]
         # On one device the whole step can run in one submission (PARANAM_VULKAN_SINGLE_SUBMIT=0: three)
         # The trainable IR filters on the CPU between forward and loss: three submissions.
@@ -606,11 +606,14 @@ class VulkanPair:
         return out
 
     def _backward_sum(self, side, error, count):
-        # Only full batches on one GPU use the optimized reduction. Keep
-        # the established order for partial batches and across devices.
-        if (not self.devices and count == self.batch
-                and os.environ.get("PARANAM_VULKAN_SUM_GRADIENTS", "1") != "0"):
-            return self.engines[side].backward_sum(error)
+        # Use one reduced gradient vector per device on complete batches.
+        if count == self.batch and os.environ.get("PARANAM_VULKAN_SUM_GRADIENTS", "1") != "0":
+            if not self.devices:
+                return self.engines[side].backward_sum(error)
+            parts = self.parts[side]
+            gradients = list(self._devices.map(
+                lambda i: parts[i].backward_sum(error[slice(*self.bounds[i])]), range(len(parts))))
+            return np.sum(gradients, axis=0)
         return np.sum(self._run(side, "backward", error)[:count], axis=0)
 
     def step(self, weights, samples, loss, *, summed=False):

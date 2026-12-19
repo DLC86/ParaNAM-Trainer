@@ -143,6 +143,16 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
     from .recipes import normalize_training_architecture
     old_recipe = (spec.get("preferences", {}).get("advanced_training") or {}).get("hypernetwork_recipe")
     current = workspace.training_options()
+    # The removed checkbox was included in the hash only when checked. Rebuild
+    # precisely that old hash without weakening any other resume checks.
+    old_options = spec.get("preferences", {}).get("advanced_training") or {}
+    if old_options.get("fast_cpu_vulkan_on_device") is True:
+        import copy
+        legacy = copy.copy(workspace)
+        legacy.training_options = lambda kind=None: dict(
+            workspace.training_options(kind), fast_cpu_vulkan_on_device=True)
+        if saved == legacy.fingerprint(batch_size=batch_size):
+            return True
     if old_recipe and old_recipe != normalize_training_architecture({"hypernetwork_recipe": old_recipe})["hypernetwork_recipe"] and current["hypernetwork_recipe"] == "HyperA2":
         import copy
         legacy = copy.copy(workspace)

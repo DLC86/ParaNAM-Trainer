@@ -766,6 +766,17 @@ struct Engine : Base {
         h.adam(*this, G.base);
         h.forward(*this, W.base);
         forwardPasses();
+        if (splitStep()) {
+            spectralForward(out, tgt);
+            uint64_t offset = sPart;
+            for (auto& r : res) {
+                copy(r.part, offset, uint64_t(B) * r.count * 2, false);
+                offset += uint64_t(B) * r.count * 2;
+            }
+            end();
+            W.stride = stride;
+            return;
+        }
         spectralPasses(out, tgt, mrg);
         { uint32_t pc[] = {out.base, co.base, N};
           dispatch("loss_level", {}, pc, 1, B); }
@@ -783,6 +794,40 @@ struct Engine : Base {
         W.stride = stride;
     }
 
+    // Each replica keeps its forward activations until all devices' spectral partials
+    // have arrived. Reduce A2 gradients locally, then condition on the GLOBAL gradient.
+    void recordSplitHyperBackward() {
+        const uint32_t stride = W.stride;
+        W.stride = 0;
+        begin(10);
+        uint64_t offset = sAll;
+        for (auto& r : res) {
+            copy(offset, r.all, uint64_t(total) * r.count * 2, true);
+            offset += uint64_t(total) * r.count * 2;
+        }
+        barrier(); stamp("partials");
+        spectralBackward(mrg, N, total);
+        { uint32_t pc[] = {out.base, co.base, N};
+          dispatch("loss_level", {}, pc, 1, B); }
+        { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
+          dispatch("loss", {}, pc, groups(N), B); }
+        if (packed) {
+            uint32_t pc[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
+            dispatch("loss_peak", {}, pc, 1, B);
+        }
+        backwardPasses(true);
+        copy(G.base, sG, count, false);
+        end();
+        W.stride = stride;
+        begin(11);
+        copy(sG, G.base, count, true);
+        barrier(); stamp("global gradient");
+        hyper->backward(*this, G.base);
+        hyper->squares(*this, G.base);
+        copy(hyper->sums.base, sSums, HyperPart::kSums, false);
+        end();
+    }
+
     void recordHyper() {
         begin(5);
         hyper->copyState(*this, sState, true);
@@ -795,6 +840,7 @@ struct Engine : Base {
         end();
         recordHyperStep();
         if (dataSamples) recordHyperStep(true);
+        if (splitStep()) recordSplitHyperBackward();
     }
 
     // Upload the training data (IEEE 16-bit floats) in chunks through the staging buffer
@@ -866,7 +912,6 @@ struct Engine : Base {
             uint64_t sConst = sCo + uint64_t(B) * kCoeffs;
             stagingFloats = sConst + constants.size();
             if (splitStep()) {
-                if (spec) throw std::runtime_error("the conditioner needs the whole batch on one device");
                 sPart = stagingFloats; stagingFloats += uint64_t(B) * partialFloats();
                 sAll = stagingFloats; stagingFloats += uint64_t(total) * partialFloats();
             }
@@ -885,7 +930,7 @@ struct Engine : Base {
                 data.base = allocOnce((samples + 1) / 2); offs.base = allocOnce(uint64_t(B) * 2);
                 sOffs = stagingFloats; sData = sOffs + uint64_t(B) * 2; stagingFloats = sData + kChunk;
             }
-            openBuffers(samples ? 10 : spec ? 8 : splitStep() ? 6 : 5);
+            openBuffers(spec && splitStep() ? 12 : samples ? 10 : spec ? 8 : splitStep() ? 6 : 5);
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
             if (spec) std::memcpy(mapped + sHyper, hyper->constants.data(), hyper->constants.size() * 4);
             begin(4);
@@ -893,7 +938,8 @@ struct Engine : Base {
             if (spec) hyper->copyConstants(*this, sHyper);
             end();
             run(4, "constants");
-            recordStep();
+            // Split hyper uses command 5 for state upload, not the ordinary split finish.
+            if (!spec || !splitStep()) recordStep();
             if (spec) recordHyper();
         } else {
             openBuffers(3);
@@ -1260,6 +1306,17 @@ PUBLIC Engine* vk_a2_create_hyper(int device, int channels, int frames, int batc
         return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, 0, &spec, dataSamples);
     } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
+PUBLIC Engine* vk_a2_create_split_hyper(int device, int channels, int frames, int batch, int total, float scale,
+                                        int fastTanh, float floorDbfs, int weights, int layers, const int* sizes,
+                                        float slope, const uint32_t* fwdTable, const uint32_t* bwdTable,
+                                        const float* anchor, uint64_t dataSamples) noexcept {
+    try {
+        lastError.clear();
+        if (total <= batch) throw std::runtime_error("split conditioner needs larger whole batch");
+        const HyperSpec spec{weights, layers, sizes, slope, fwdTable, bwdTable, anchor};
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, &spec, dataSamples);
+    } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
 // state: base, parameters, base moments m and v, parameter moments m and v (vk_a2_hyper_state_size floats)
 PUBLIC size_t vk_a2_hyper_state_size(Engine* e) { return e->hyper ? size_t(e->hyper->stateFloats()) : 0; }
 PUBLIC int vk_a2_hyper_upload(Engine* e, const float* state) noexcept {
@@ -1320,6 +1377,56 @@ PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* 
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
         e->run(8, "hyper-step");
+        double sum = 0;
+        for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
+        *squares = sum;
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+
+// Split hyper: first submission gathers local spectral partials; second uses the whole batch's normalization.
+// Third receives the sum of all local A2 gradients, computes the conditioner gradient and its norm.
+PUBLIC int vk_a2_hyper_partials(Engine* e, const float* settings, const float* controls, const float* input,
+                                const float* target, const uint32_t* offsets, const float* coeffs,
+                                float* partials) noexcept {
+    try {
+        if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
+        std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
+        std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
+        if (offsets) {
+            if (!e->dataSamples) throw std::runtime_error("no resident audio");
+            for (int b = 0; b < e->B; b++)
+                if (uint64_t(offsets[2 * b]) + e->L0 > e->dataSamples ||
+                    uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
+                    throw std::runtime_error("window outside the training data");
+            std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
+        } else {
+            if (!input || !target) throw std::runtime_error("missing batch audio");
+            std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+            std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        }
+        float* co = e->mapped + e->sCo;
+        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        e->run(offsets ? 8 : 6, "hyper partials");
+        std::memcpy(partials, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_hyper_finish(Engine* e, const float* whole, float* gradient) noexcept {
+    try {
+        if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
+        std::memcpy(e->mapped + e->sAll, whole, size_t(e->total) * e->partialFloats() * 4);
+        e->run(10, "hyper finish");
+        std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_hyper_global(Engine* e, const float* gradient, double* squares) noexcept {
+    try {
+        if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
+        std::memcpy(e->mapped + e->sG, gradient, size_t(e->count) * 4);
+        e->run(11, "hyper global");
         double sum = 0;
         for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
         *squares = sum;

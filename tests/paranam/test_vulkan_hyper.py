@@ -43,7 +43,7 @@ def test_conditioner_matches_numpy(slope):
         gpu.update()
 
 
-def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False):
+def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False, batch=1):
     """A small HyperA2 job through the real worker; returns the checkpoint arrays."""
     from paranam import fast_cpu_training as T
     from tests.paranam.test_vulkan_a2 import _parametric_job, read, save
@@ -51,7 +51,7 @@ def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None
     monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
     monkeypatch.setenv("PARANAM_VULKAN_HYPER", "1" if device else "0")
     monkeypatch.setenv("PARANAM_VULKAN_DATA", "1" if data else "0")
-    job = _parametric_job(root, ny=2048, batch=1, epochs=resume_after or epochs, vulkan=True)
+    job = _parametric_job(root, ny=2048, batch=batch, epochs=resume_after or epochs, vulkan=True)
     spec = read(job / "spec.json")
     spec["model"]["optimizer"]["class"] = optimizer
     if mute:  # a second capture that the device step leaves to the CPU path, in the middle of the epoch
@@ -130,7 +130,8 @@ def test_device_training_falls_back(tmp_path, monkeypatch, capsys, failing):
     _equal(result, _train(tmp_path / "plain", monkeypatch, device=failing == "data"))
 
 
-def test_job_option_turns_the_device_path_on(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("legacy", [None, False, True])
+def test_device_path_is_automatic_for_old_jobs(tmp_path, monkeypatch, capsys, legacy):
     from paranam import fast_cpu_training as T
     from tests.paranam.test_vulkan_a2 import _parametric_job, read, save
 
@@ -139,8 +140,45 @@ def test_job_option_turns_the_device_path_on(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("PARANAM_VULKAN_DATA", raising=False)
     job = _parametric_job(tmp_path, ny=2048, batch=1, epochs=1, vulkan=True)
     spec = read(job / "spec.json")
-    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_on_device"] = True
+    if legacy is None:
+        spec["preferences"]["advanced_training"].pop("fast_cpu_vulkan_on_device", None)
+    else:
+        spec["preferences"]["advanced_training"]["fast_cpu_vulkan_on_device"] = legacy
     save(job / "spec.json", spec)
     T.run(job, require_vulkan=True)
     out = capsys.readouterr().out
     assert "hypernetwork and Adam on Vulkan" in out and "training audio on Vulkan" in out
+
+@pytest.mark.parametrize("data", [False, True])
+@pytest.mark.parametrize("optimizer", ["Adam", "AdamW"])
+def test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, optimizer):
+    from tests.paranam.test_vulkan_a2 import _default_device_index
+
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_SINGLE_SUBMIT", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_SPLIT_SUBMIT", raising=False)
+    one = _train(tmp_path / "one", monkeypatch, device=True, data=data, batch=3,
+                 optimizer=optimizer, epochs=1)
+    device = _default_device_index()
+    # Unequal shares, 2+1; a single physical Vulkan GPU is sufficient for the
+    # mathematical synchronization test, but not a performance benchmark.
+    monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{device},{device}")
+    split = _train(tmp_path / "split", monkeypatch, device=True, data=data, batch=3,
+                   optimizer=optimizer, epochs=1)
+    out = capsys.readouterr().out
+    assert "two submissions per device" in out
+    assert out.count("hypernetwork and Adam on Vulkan") == 2
+    assert out.count("training audio on Vulkan") == 2*int(data)
+    _close(one, split)
+
+
+def test_split_device_conditioner_resume(tmp_path, monkeypatch):
+    from tests.paranam.test_vulkan_a2 import _default_device_index
+
+    device = _default_device_index()
+    monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{device},{device}")
+    monkeypatch.delenv("PARANAM_VULKAN_SINGLE_SUBMIT", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_SPLIT_SUBMIT", raising=False)
+    straight = _train(tmp_path / "straight", monkeypatch, device=True, data=True, batch=3)
+    resumed = _train(tmp_path / "resume", monkeypatch, device=True, data=True, batch=3, resume_after=1)
+    _equal(straight, resumed)

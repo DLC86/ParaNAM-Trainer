@@ -198,6 +198,7 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
+    monkeypatch.setenv("PARANAM_VULKAN_HYPER", "0")  # reference CPU conditioner parity
     results = {}
     for engine in ("cpu", "vulkan"):  # chosen by the job's frozen fast_cpu_vulkan option
         if kind == "static-ir":
@@ -272,7 +273,8 @@ def test_worker_split_across_devices_matches_one(tmp_path, monkeypatch):
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
-    # A split batch computes the waveform loss on the CPU; compare with one device doing the same.
+    # Compare the exact reference accumulation order, rather than GPU-local reductions.
+    monkeypatch.setenv("PARANAM_VULKAN_SUM_GRADIENTS", "0")
     monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
     device = _default_device_index()
     results = []
