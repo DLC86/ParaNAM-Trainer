@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,7 +11,7 @@ import torch
 from paranam import fast_cpu_model, vulkan_model
 from paranam.fast_cpu_model import Kernel
 from paranam.fast_cpu_prepare import build_template
-from paranam.fast_cpu_training import read, run, save
+from paranam.fast_cpu_training import attach_vulkan, parametric_gradients, read, run, save
 
 
 def _vulkan_ready():
@@ -270,6 +271,8 @@ def test_worker_split_across_devices_matches_one(tmp_path, monkeypatch):
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
+    # A split batch computes the waveform loss on the CPU; compare with one device doing the same.
+    monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
     device = _default_device_index()
     results = []
     for name, devices in (("one", None), ("split", f"{device},{device}")):
@@ -441,3 +444,62 @@ def test_trainable_ir_vulkan_gradient_and_partial_batch():
         cpu = IRKernel(c, frames-19, .01, "LeakyReLU", taps)
         np.testing.assert_allclose(outputs[side][0, :frames-19], cpu.forward(weights[side], short),
                                    rtol=1e-4, atol=5e-7)
+
+
+@pytest.mark.parametrize("mode,synthetic", [("mse", False), ("segment_esr", False), ("dual_file_esr", False),
+                                            ("dual_file_esr_level", False), ("dual_file_esr_level", True)])
+@pytest.mark.parametrize("bits,floor,activation", [(32, -300., "LeakyReLU"), (16, -300., "LeakyReLU"),
+                                                   (32, -40., "LeakyReLU"), (32, -300., "Fasttanh"),
+                                                   (16, -300., "Fasttanh")])
+def test_single_submit_step_matches_three_submissions(monkeypatch, mode, synthetic, bits, floor, activation):
+    """Forward, loss and backward in one submission give the gradients of the CPU waveform loss path."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1" if bits == 16 else "0")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "1" if bits == 16 else "0")
+    batch, frames = 4, 4096
+    rng = np.random.default_rng(17)
+    x = list(rng.normal(0, .1, (batch, frames + vulkan_model.RECEPTIVE_FIELD)).astype("float32"))
+    targets = rng.normal(0, .1, (batch, frames)).astype("float32")
+    targets[1] *= .01  # quiet: below the RMS level and segment ESR floors set here
+    settings = dict(waveform_loss=mode, segment_esr_min_rms_dbfs=-40, rms_level_min_rms_dbfs=-40,
+                    rms_level_weight=.3, dual_raw_weight=1., dual_pre_emphasis=.85)
+    energies = (float(np.mean(targets**2)), float(np.mean(np.diff(targets)**2)))
+    results = []
+    for single in ("0", "1"):
+        monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", single)
+        try:
+            pair = vulkan_model.VulkanPair(frames, batch, (.01, .02), activation=activation)
+            pair.attach_spectral(floor)
+        except RuntimeError as error:
+            pytest.skip(str(error))
+        assert pair.single_submit == (single == "1")
+        audio = SimpleNamespace(gpu=pair, gpu_spectral=pair.spectral, active_sides=(0, 1), mrstft_floor_dbfs=floor)
+        weights = [_weights(pair.engines[side].count, channels, np.random.default_rng(side))
+                   for side, channels in enumerate(vulkan_model.CHANNELS)]
+        results.append(parametric_gradients(None, audio, weights, x, targets, settings, energies,
+                                            synthetic, 1.3, .0005, .5, .7))
+    for separate, together in zip(*results):
+        assert np.linalg.norm(separate) > 0
+        assert np.linalg.norm(together - separate) <= (1e-4 if bits == 32 else 2e-2)*np.linalg.norm(separate)
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_attached_engines_keep_the_16bit_choice(monkeypatch, half):
+    """The engines rebuilt for single-submit steps use the storage the 16-bit option asked for."""
+    for key in ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED", "PARANAM_VULKAN_DEVICES", "PARANAM_VULKAN_SINGLE_SUBMIT"):
+        monkeypatch.delenv(key, raising=False)
+    audio = SimpleNamespace(model=SimpleNamespace(scales=(.01, .02)), active_sides=(0, 1), gpu=None, gpu_spectral=None,
+                            mrstft_floor_dbfs=-300.)
+    assert attach_vulkan(audio, 4096, 2, .0005, True, required=True, half=half)
+    assert audio.gpu.single_submit
+    records = audio.gpu.precision_report()
+    if half and not all(r["storage16_supported"] for r in records):
+        pytest.skip("no 16-bit storage")
+    assert [r["storage16"] for r in records] == [half, half]
+
+
+def test_trainable_ir_keeps_three_submissions(monkeypatch):
+    """The IR filters between the forward and the loss on the CPU, so the step cannot be one submission."""
+    monkeypatch.delenv("PARANAM_VULKAN_SINGLE_SUBMIT", raising=False)
+    pair = vulkan_model.VulkanPair(4096, 2, (.01, .02), ir_taps=16)
+    pair.attach_spectral()
+    assert not pair.single_submit

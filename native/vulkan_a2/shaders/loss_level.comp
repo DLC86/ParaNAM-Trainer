@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
+// The RMS level term's factor of one window (row), which needs the prediction's power: coefficient 4 goes from
+// "weight" to "weight * Huber slope / prediction power" (coefficient 5: target level in dB).
+layout(push_constant) uniform P { uint outB, coB, N; } p;
+shared float sums[256];
+void main() {
+    uint lid = gl_LocalInvocationID.x, b = gl_WorkGroupID.y, c = p.coB + b * 8;
+    if (m[c + 4] == 0.0) return;  // the same for every thread of the group
+    float s = 0.0;
+    for (uint i = lid; i < p.N; i += 256) { float v = m[p.outB + b * p.N + i]; s += v * v; }
+    sums[lid] = s;
+    barrier();
+    for (uint w = 128; w > 0; w >>= 1) {
+        if (lid < w) sums[lid] += sums[lid + w];
+        barrier();
+    }
+    if (lid == 0) {
+        float power = sums[0] / float(p.N) + 1e-14;
+        float db = 10.0 * (log(power) / log(10.0));
+        m[c + 4] = m[c + 4] * clamp((db - m[c + 5]) / 3.0, -1.0, 1.0) / power;
+    }
+}

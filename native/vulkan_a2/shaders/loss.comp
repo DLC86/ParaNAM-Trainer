@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
+// dLoss/dOutput of one window (row): the waveform loss gradient of fast_cpu_loss.waveform_gradient written as
+// per-window factors, plus the MRSTFT gradient. Factors as in vk_a2_step.
+layout(push_constant) uniform P { uint outB, tgtB, mrgB, eB, coB, N; } p;
+uint ob, tb;
+float error(uint i) { return m[ob + i] - m[tb + i]; }
+void main() {
+    uint i = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
+    if (i >= p.N) return;
+    ob = p.outB + b * p.N; tb = p.tgtB + b * p.N;
+    uint c = p.coB + b * 8;
+    float cA = m[c], cB = m[c + 1], pre = m[c + 2], cS = m[c + 3], cL = m[c + 4], scale = m[c + 6];
+    float err = error(i), g = cA * err;
+    if (cB != 0.0) {  // the pre-emphasised error and its adjoint
+        if (i >= 1) g += cB * (err - pre * error(i - 1));
+        if (i + 1 < p.N) g -= pre * (cB * (error(i + 1) - pre * err));
+    }
+    if (cL != 0.0) g += cL * m[ob + i];
+    if (cS != 0.0) g += cS * m[p.mrgB + b * p.N + i];
+    m[p.eB + b * p.N + i] = g * scale;
+}

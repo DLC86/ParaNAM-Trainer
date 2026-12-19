@@ -69,6 +69,15 @@ SHADER(mr_bwd)
 SHADER(mr_ola)
 #include "mr_ola.inc"
 ;
+SHADER(loss)
+#include "loss.inc"
+;
+SHADER(loss_level)
+#include "loss_level.inc"
+;
+SHADER(loss_peak)
+#include "loss_peak.inc"
+;
 SHADER(layer_fwd_p16)
 #include "layer_fwd_p16.inc"
 ;
@@ -99,12 +108,19 @@ const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), E
                           ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce),
                           ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16), ENTRY(layer_dx_p16),
                           ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
-                          ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16)};
+                          ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16),
+                          ENTRY(loss), ENTRY(loss_level), ENTRY(loss_peak)};
 
 thread_local std::string lastError;  // per thread: Full and Lite run on two threads
 
 namespace {
 struct Region { uint32_t base = 0, stride = 0; };
+
+// Batch MRSTFT resolutions: FFT size, hop, window length (paranam/fast_cpu_loss.py: RESOLUTIONS)
+constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}};
+
+constexpr uint32_t kWG = 64;
+uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 // One device, one storage buffer ("arena") holding every array, a host-visible staging buffer, and command
 // buffers recorded once and resubmitted. Kernels address the arena by float index (push constants).
@@ -336,6 +352,73 @@ struct Base {
         return pipes[key];
     }
 
+    // Batch MRSTFT gradient (kRes): windows and twiddles (`constants`, at constBase), per-frame buffers, passes.
+    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all, floorBits; } res[3];
+    std::vector<float> constants;
+    uint32_t constBase = 0;
+    // Windows, twiddles and buffers for `samples` per window; `total`: windows of the whole batch when this device
+    // runs a share of it
+    void spectralLayout(uint32_t samples, uint32_t total, float floorDbfs) {
+        if (!std::isfinite(floorDbfs) || floorDbfs < -300.f || floorDbfs > 0.f) throw std::runtime_error("invalid MRSTFT soft floor");
+        for (int i = 0; i < 3; i++) {
+            Res& r = res[i];
+            r.fft = kRes[i][0]; r.hop = kRes[i][1]; r.length = kRes[i][2];
+            float floorPower = 0.f;
+            if (floorDbfs > -300.f) {
+                const double magnitude = r.length * .25 * std::pow(10., double(floorDbfs) / 20.);
+                floorPower = static_cast<float>(magnitude * magnitude);
+            }
+            std::memcpy(&r.floorBits, &floorPower, sizeof(float));
+            r.log = 0; while ((1 << r.log) < r.fft) r.log++;
+            r.count = samples / r.hop + 1;  // (samples + 2*pad - fft)//hop + 1
+            r.bins = r.fft / 2 + 1;
+            // Hann window of `length` points zero-padded to the FFT size, as hann() in fast_cpu_loss.py
+            r.win = uint32_t(constants.size());
+            int left = (r.fft - r.length) / 2;
+            for (int j = 0; j < r.fft; j++) {
+                int k = j - left;
+                constants.push_back(k >= 0 && k < r.length ? float(.5f - .5f * std::cos(2 * M_PI * k / r.length)) : 0.f);
+            }
+            r.tw = uint32_t(constants.size());
+            for (int k = 0; k < r.fft / 2; k++) {
+                double a = 2 * M_PI * k / r.fft;
+                constants.push_back(float(std::cos(a))); constants.push_back(float(-std::sin(a)));
+            }
+        }
+        constBase = allocOnce(constants.size());
+        for (auto& r : res) {
+            r.win += constBase; r.tw += constBase;
+            r.spec = allocOnce(uint64_t(B) * r.count * r.bins * 3);
+            r.part = allocOnce(uint64_t(B) * r.count * 2);
+            r.all = total != uint32_t(B) ? allocOnce(uint64_t(total) * r.count * 2) : r.part;
+            r.frames = allocOnce(uint64_t(B) * r.count * r.fft);
+            r.norm = allocOnce(2);
+        }
+    }
+    void spectralPasses(Region pred, Region tgt, Region grad) {
+        const uint32_t N = pred.stride;  // samples per window
+        for (auto& r : res) {
+            uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part};
+            dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
+        }
+        barrier(); stamp("spectra");
+        for (auto& r : res) {
+            uint32_t pc[] = {r.part, uint32_t(B) * r.count, r.norm};
+            dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
+        }
+        barrier(); stamp("norms");
+        for (auto& r : res) {
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B), r.floorBits};
+            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
+        }
+        barrier(); stamp("frame gradients");
+        for (int i = 0; i < 3; i++) {
+            auto& r = res[i];
+            uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
+            dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
+        }
+    }
+
     // Recording helpers
     VkCommandBuffer cur{}; int curIdx = 0;
     void stamp(const std::string& name) {
@@ -409,10 +492,12 @@ struct Base {
 
 const int kK[23] = {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6};
 const int kD[23] = {1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239};
-constexpr uint32_t kWG = 64;
-uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
 struct Engine : Base {
+    static constexpr uint32_t kCoeffs = 8;  // per window: see vk_a2_step
+    bool hasStep = false;
+    Region tgt, mrg, co;
+    uint64_t sTgt = 0, sCo = 0;
     int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     bool fastTanh = false;
@@ -425,11 +510,7 @@ struct Engine : Base {
     // The 16-bit build of a kernel that touches activations or layer gradients, when asked for.
     const char* kernel(const char* plain, const char* half) const { return h16 ? half : plain; }
 
-    void recordForward() {
-        begin(0);
-        copy(sW, W.base, uint64_t(B) * count, true);
-        copy(sIn, in.base, uint64_t(B) * L0, true);
-        barrier(); stamp("upload");
+    void forwardPasses() {
         { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0};
           dispatch(kernel("rechannel", "rechannel_h16"), spec(6), pc, groups(L0), B); }
         for (int i = 0; i < 23; i++) {
@@ -445,15 +526,19 @@ struct Engine : Base {
         uint32_t sc; std::memcpy(&sc, &scale, 4);
         { uint32_t pc[] = {head.base, head.stride, Hn, out.base, out.stride, N, W.base + headOff, W.stride, sc};
           dispatch("head_fwd", spec(6), pc, groups(N), B); }
+    }
+
+    void recordForward() {
+        begin(0);
+        copy(sW, W.base, uint64_t(B) * count, true);
+        copy(sIn, in.base, uint64_t(B) * L0, true);
+        barrier(); stamp("upload");
+        forwardPasses();
         copy(out.base, sOut, uint64_t(B) * N, false);
         end();
     }
 
-    void recordBackward(bool summed = false) {
-        begin(summed ? 2 : 1);
-        copy(sE, e.base, uint64_t(B) * N, true);
-        if (packed) copy(sSc, dsc.base, uint64_t(B), true);
-        barrier(); stamp("upload");
+    void backwardPasses(bool summed) {
         { uint32_t pc[] = {e.base, e.stride, N, dHead.base, dHead.stride, Hn, W.base + headOff, W.stride};
           dispatch("head_bwd", spec(6), pc, groups(Hn), B, false); }
         { uint32_t pc[] = {e.base, e.stride, N, head.base, head.stride, Hn, part.base, headOff, count, NCH};
@@ -482,13 +567,48 @@ struct Engine : Base {
           dispatch(kernel("rech_wgrad", "rech_wgrad_h16"), spec(6), pc, NCH, B); }
         { uint32_t pc[] = {part.base, count, NCH, G.base, summed ? uint32_t(B) : 1u};
           dispatch("reduce", spec(6), pc, groups(count), summed ? 1u : uint32_t(B)); }
+    }
+
+    void recordBackward(bool summed = false) {
+        begin(summed ? 2 : 1);
+        copy(sE, e.base, uint64_t(B) * N, true);
+        if (packed) copy(sSc, dsc.base, uint64_t(B), true);
+        barrier(); stamp("upload");
+        backwardPasses(summed);
         copy(G.base, sG, uint64_t(summed ? 1 : B) * count, false);
         end();
     }
 
-    Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false) : C(channels), N(frames), scale(headScale), fastTanh(smooth) {
+    // A whole training step in one submission: forward, the batch MRSTFT gradient, the waveform loss gradient
+    // (loss.comp, from per-window coefficients) and backward.
+    void recordStep() {
+        begin(3);
+        copy(sW, W.base, uint64_t(B) * count, true);
+        copy(sIn, in.base, uint64_t(B) * L0, true);
+        copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
+        barrier(); stamp("upload");
+        forwardPasses();
+        spectralPasses(out, tgt, mrg);
+        { uint32_t pc[] = {out.base, co.base, N};
+          dispatch("loss_level", {}, pc, 1, B); }
+        { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
+          dispatch("loss", {}, pc, groups(N), B); }
+        if (packed) {
+            uint32_t pc[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
+            dispatch("loss_peak", {}, pc, 1, B);
+        }
+        backwardPasses(true);
+        copy(G.base, sG, count, false);
+        end();
+    }
+
+    Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
+           bool step = false, float floorDbfs = -300.f)
+            : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step) {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
+        if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
         B = batch; deviceIndex = device;
         openDevice(C == 8 ? "vk_a2 full" : "vk_a2 lite");
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
@@ -528,13 +648,26 @@ struct Engine : Base {
         alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
         sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
         sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;
-        openBuffers(3);
+        if (hasStep) {
+            alloc(N, tgt); alloc(N, mrg); alloc(kCoeffs, co);
+            spectralLayout(N, B, floorDbfs);
+            sTgt = stagingFloats; sCo = sTgt + uint64_t(B) * N;
+            uint64_t sConst = sCo + uint64_t(B) * kCoeffs;
+            stagingFloats = sConst + constants.size();
+            openBuffers(5);
+            std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
+            begin(4);
+            copy(sConst, constBase, constants.size(), true);
+            end();
+            run(4, "constants");
+            recordStep();
+        } else {
+            openBuffers(3);
+        }
         recordForward(); recordBackward(); recordBackward(true);
     }
 };
 
-// Batch MRSTFT gradient (paranam/fast_cpu_loss.py: RESOLUTIONS, hann, spectral_gradient)
-constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}};
 
 // A device can also run a share of a larger batch (T windows over several devices). The spectral convergence norms
 // span the whole batch, so the gradient takes two submissions: `partials` runs this device's windows up to their
@@ -543,9 +676,7 @@ constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}}
 struct Mrstft : Base {
     uint32_t N, T;  // T: windows of the whole batch (B of them on this device)
     Region pred, tgt, grad;
-    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all; uint32_t floorBits = 0; } res[3];
     uint64_t sPred, sTgt, sGrad, sConst, sPart = 0, sAll = 0;
-    std::vector<float> constants;  // windows and twiddles, uploaded once
     bool split() const { return T != uint32_t(B); }
     uint64_t partialFloats() const { uint64_t n = 0; for (auto& r : res) n += uint64_t(r.count) * 2; return n; }  // per window
 
@@ -591,26 +722,7 @@ struct Mrstft : Base {
         copy(sPred, pred.base, uint64_t(B) * N, true);
         copy(sTgt, tgt.base, uint64_t(B) * N, true);
         barrier(); stamp("upload");
-        for (auto& r : res) {
-            uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part};
-            dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
-        }
-        barrier(); stamp("spectra");
-        for (auto& r : res) {
-            uint32_t pc[] = {r.part, uint32_t(B) * r.count, r.norm};
-            dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
-        }
-        barrier(); stamp("norms");
-        for (auto& r : res) {
-            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B), r.floorBits};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
-        }
-        barrier(); stamp("frame gradients");
-        for (int i = 0; i < 3; i++) {
-            auto& r = res[i];
-            uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
-            dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
-        }
+        spectralPasses(pred, tgt, grad);
         copy(grad.base, sGrad, uint64_t(B) * N, false);
         end();
     }
@@ -622,40 +734,7 @@ struct Mrstft : Base {
         B = batch; deviceIndex = device;
         openDevice("vk_mrstft");
         alloc(N, pred); alloc(N, tgt); alloc(N, grad);
-        for (int i = 0; i < 3; i++) {
-            Res& r = res[i];
-            r.fft = kRes[i][0]; r.hop = kRes[i][1]; r.length = kRes[i][2];
-            float floorPower = 0.f;
-            if (floorDbfs > -300.f) {
-                const double magnitude = r.length * .25 * std::pow(10., double(floorDbfs) / 20.);
-                floorPower = static_cast<float>(magnitude * magnitude);
-            }
-            std::memcpy(&r.floorBits, &floorPower, sizeof(float));
-            r.log = 0; while ((1 << r.log) < r.fft) r.log++;
-            r.count = (N + r.fft - r.fft) / r.hop + 1;  // (samples + 2*pad - fft)//hop + 1
-            r.bins = r.fft / 2 + 1;
-            // Hann window of `length` points zero-padded to the FFT size, as hann() in fast_cpu_loss.py
-            r.win = uint32_t(constants.size());
-            int left = (r.fft - r.length) / 2;
-            for (int j = 0; j < r.fft; j++) {
-                int k = j - left;
-                constants.push_back(k >= 0 && k < r.length ? float(.5f - .5f * std::cos(2 * M_PI * k / r.length)) : 0.f);
-            }
-            r.tw = uint32_t(constants.size());
-            for (int k = 0; k < r.fft / 2; k++) {
-                double a = 2 * M_PI * k / r.fft;
-                constants.push_back(float(std::cos(a))); constants.push_back(float(-std::sin(a)));
-            }
-        }
-        uint32_t constBase = allocOnce(constants.size());
-        for (auto& r : res) {
-            r.win += constBase; r.tw += constBase;
-            r.spec = allocOnce(uint64_t(B) * r.count * r.bins * 3);
-            r.part = allocOnce(uint64_t(B) * r.count * 2);
-            r.all = split() ? uint32_t(allocOnce(uint64_t(T) * r.count * 2)) : r.part;
-            r.frames = allocOnce(uint64_t(B) * r.count * r.fft);
-            r.norm = allocOnce(2);
-        }
+        spectralLayout(N, T, floorDbfs);
         sPred = 0; sTgt = sPred + uint64_t(B) * N; sGrad = sTgt + uint64_t(B) * N; sConst = sGrad + uint64_t(B) * N;
         stagingFloats = sConst + constants.size();
         if (split()) {
@@ -738,6 +817,33 @@ PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept
 PUBLIC int vk_a2_backward_sum(Engine* e, const float* error, float* result) noexcept {
     return backward(e, error, result, true);
 }
+
+// As vk_a2_create_on, for an engine that also runs whole training steps (vk_a2_step); NY must exceed 1024
+PUBLIC Engine* vk_a2_create_step(int device, int channels, int frames, int batch, float scale, int fastTanh,
+                                 float floorDbfs) noexcept {
+    try { lastError.clear(); return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+
+// vk_a2_forward, the loss gradient and vk_a2_backward_sum (one weight vector for all windows) in one submission. target: batch x frames. coeffs: batch x 8,
+// per window: waveform error factor, pre-emphasised error factor, pre-emphasis, MRSTFT factor, RMS level factor
+// (0: none), target level in dB, factor of the whole gradient, unused. result: count, the summed gradient.
+PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const float* target, const float* coeffs,
+                      float* result) noexcept {
+    try {
+        if (!e->hasStep) throw std::runtime_error("vk_a2_step needs an engine from vk_a2_create_step");
+        std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
+        std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+        std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        float* co = e->mapped + e->sCo;
+        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;  // head scale, as vk_a2_backward
+        e->run(3, "step");
+        std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC double vk_a2_step_ms(Engine* e) { return e->hasStep ? e->lastMs[3] : 0; }
 
 // GPU time of the last forward and backward submissions, in ms
 PUBLIC void vk_a2_gpu_ms(Engine* e, double* out) { out[0] = e->lastMs[0]; out[1] = e->lastMs[1]; }
