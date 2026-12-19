@@ -32,6 +32,7 @@ def requested_settings():
         "mrstft_floor_dbfs": -300.0,
         "checkpoint_method": "validation",
         "checkpoint_alpha": 0.75,
+        "train_esr_every": 1,
         "rate_preset": "a2_dataset_sqrt",
         "hypernetwork_rate_preset": "a2_dataset_sqrt",
         "hypernetwork_learning_rate": 0.001,
@@ -99,6 +100,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
         legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
         a2_flavor="packed", waveform_loss_scale=1.0,
         a2_activation="LeakyReLU", trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,
+        train_esr_every=1,
         fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_vulkan=False,
         fast_cpu_vulkan_16bit=False,
     ))

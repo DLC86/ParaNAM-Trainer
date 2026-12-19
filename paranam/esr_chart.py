@@ -204,7 +204,8 @@ class ESRChart(QWidget):
             for entry in self.history:
                 value = entry.get(size)
                 if value is None or not math.isfinite(value) or value < 0:
-                    connected = False
+                    # Train ESR may be computed every few epochs: join its measured points.
+                    connected = connected and size.startswith("train_")
                     continue
                 pos = point(entry["epoch"], value)
                 if connected:

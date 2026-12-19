@@ -1294,6 +1294,7 @@ class Workspace:
             optimizer="Adam",
             checkpoint_method="validation",
             checkpoint_alpha=0.75,
+            train_esr_every=1,
             learning_rate=0.004,
             lr_decay=0.994,
             ny=self.project.train_window.ny or 8192,
@@ -1336,6 +1337,8 @@ class Workspace:
             options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
         if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
             options["fast_cpu_threads"] = 0
+        if type(options["train_esr_every"]) is not int or not 1 <= options["train_esr_every"] <= 10:
+            options["train_esr_every"] = 1
         if type(options["fast_cpu_profile"]) is not bool:
             options["fast_cpu_profile"] = False
         if type(options["fast_cpu_vulkan"]) is not bool:
@@ -1476,6 +1479,8 @@ class Workspace:
                 options.pop("a2_activation", None)
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
+            # Only how often a figure is computed: it never changes the weights, so it can change on resume.
+            options.pop("train_esr_every", None)
             from .fast_cpu_options import FAST_CPU_DEFAULTS, uses_native_training
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.

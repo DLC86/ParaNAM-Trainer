@@ -659,6 +659,13 @@ def _noise_power(project, row, settings, rate, synthetic):
     return noise * row.get("y_scale", 1.)**2
 
 
+def train_esr_due(every, epoch, last_epoch, method, improved):
+    """Whether this epoch needs the Train ESR: every `every` epochs, the last one, a new best model (so a saved
+    model always carries its own figure) and checkpoint rules that select on it."""
+    return (every <= 1 or method != "validation" or improved or epoch == 1 or epoch >= last_epoch
+            or epoch % every == 0)
+
+
 def _select_native(frontier, candidate, method, alpha):
     from .checkpoint_selection import add_candidate, select_candidate
     if method == "validation":
@@ -735,6 +742,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     members = spec.get("static_captures") or [None]
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
+    train_esr_every = options.get("train_esr_every", 1)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     backend, workers, profile = effective_native_options(options, batch, deterministic)
     from .fast_cpu_options import uses_cloud_vulkan
@@ -1034,7 +1042,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                                      counts=gpu_ms_count, precision=audio.gpu.precision_report())) + "\n")
                 metrics = {}
                 validation_started = time.monotonic()
+                separate_lite = use_recipe and not model.film
                 for split in ("validation", "train_evaluation"):
+                    if split == "train_evaluation":
+                        lite, full = metrics["validation"]
+                        improved = (full < best or (separate_lite and lite < lite_best)
+                                    or (modern and (not frontier["full"] or (not model.film and not frontier["lite"]))))
+                        if not train_esr_due(train_esr_every, epoch+1, epoch_limit(), method, improved):
+                            continue
                     split_started = time.perf_counter()
                     phase = "Validation ESR" if split == "validation" else "Train ESR"
                     progress_write(message=phase, batch_fraction=1)
@@ -1113,9 +1128,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 progress_write(message="Saving checkpoint")
                 epoch += 1
                 lite, full = metrics["validation"]
-                tl, tf = metrics["train_evaluation"]
-                record = dict(epoch=epoch, full=full, lite=lite, mean=(lite+full)/2, train_full=tf, train_lite=tl)
-                separate_lite = use_recipe and not model.film
+                tl, tf = metrics.get("train_evaluation", (None, None))
+                record = dict(epoch=epoch, full=full, lite=lite, mean=(lite+full)/2)
+                if tf is not None:
+                    record.update(train_full=tf, train_lite=tl)
                 replace_full = full < best
                 replace_lite = lite < lite_best if separate_lite else replace_full
                 if modern:
@@ -1195,12 +1211,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     global_step=schedule_step, adam_step=step, best_esr=best)
                 if spec.get("static_captures") is not None:
                     resume_info.update(esr_history=list(history),
-                                       best_train_esr=min(r["train_full"] for r in history))
+                                       best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
+                                                          default=None))
                 save(job / f"resume-{member}.json", resume_info)
                 timer.add("checkpoint", time.perf_counter()-checkpoint_started)
                 timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
                 progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
-                               best_esr=best, best_train_esr=min(r["train_full"] for r in history),
+                               best_esr=best,
+                               best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
+                                                  default=None),
                                esr_history=history, esr_history_member=member, resume_available=True,
                                eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
                                message="Epoch completed")
@@ -1214,7 +1233,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         print("Colab checkpoint backup unavailable: " + type(error).__name__, flush=True)
                 print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
                                         timing.iterations_per_second)
-                      + f" | Full={full:.6g} | Lite={lite:.6g} | Train ESR Full={tf:.6g} | Lite={tl:.6g}"
+                      + f" | Full={full:.6g} | Lite={lite:.6g}"
+                      + (f" | Train ESR Full={tf:.6g} | Lite={tl:.6g}" if tf is not None else "")
                       + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
                 if read(job / "command.json", {}).get("action") == "switch_device":
                     if epoch < epoch_limit():
