@@ -1687,7 +1687,7 @@ class WizardWindow(
         train_esr.setRange(1, 10)
         train_esr.setValue(5)
         train_esr.setToolTip(
-            "Compute Train ESR every N epochs (1 = every epoch), plus on a new best model and on the last epoch; 5 is a good choice. "
+            "Compute Train ESR at the first epoch, every N epochs and at the last epoch (1 = every epoch). The selected model's Train ESR is measured at export if needed. "
             "Validation ESR is always every epoch. Fast CPU and Vulkan only; ignored when checkpoint selection "
             "uses Train ESR."
         )
@@ -1861,10 +1861,7 @@ class WizardWindow(
         for key, title, hint in (
             ("fast_cpu_vulkan_async_validation", "Asynchronous CPU ESR (experimental)",
              "Calculate Validation ESR and Train ESR on the CPU while the GPU trains the next epoch. "
-             "Uses a separate epoch snapshot and CPU threads. May change ESR slightly or be slower on some systems."),
-            ("fast_cpu_vulkan_defer_wgrad", "Deferred Vulkan barriers (experimental)",
-             "Overlap the weight-gradient kernel with preparation of the next backward layer. "
-             "Requires an extra gradient buffer; performance depends on the GPU."),
+             "Uses a separate epoch snapshot and CPU threads. Automatically falls back to GPU ESR if faster; periodically rechecks CPU overlap. May change ESR slightly."),
         ):
             option = QCheckBox(title)
             option.setToolTip(hint)
@@ -1872,7 +1869,7 @@ class WizardWindow(
             advanced_form.addRow(option)
             option.toggled.connect(self.save_preferences)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
-                    "fast_cpu_vulkan_mrstft_residual", "fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_defer_wgrad"):
+                    "fast_cpu_vulkan_mrstft_residual", "fast_cpu_vulkan_async_validation"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -2204,7 +2201,7 @@ class WizardWindow(
                   or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
                   or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
-                    "fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_defer_wgrad"):
+                    "fast_cpu_vulkan_async_validation"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()

@@ -803,10 +803,10 @@ def test_mrstft_target_cache_reuse_and_invalidation(fast):
 
 def test_train_esr_due():
     from paranam.fast_cpu_training import train_esr_due
-    assert all(train_esr_due(1, e, 20, "validation", False) for e in range(1, 21))
-    assert [e for e in range(1, 18) if train_esr_due(5, e, 17, "validation", False)] == [1, 5, 10, 15, 17]
-    assert train_esr_due(5, 3, 17, "validation", True)
-    assert train_esr_due(5, 3, 17, "combined", False) and train_esr_due(5, 3, 17, "tolerance", False)
+    assert all(train_esr_due(1, e, 20, "validation") for e in range(1, 21))
+    assert [e for e in range(1, 18) if train_esr_due(5, e, 17, "validation")] == [1, 5, 10, 15, 17]
+    assert not train_esr_due(5, 3, 17, "validation")
+    assert train_esr_due(5, 3, 17, "combined") and train_esr_due(5, 3, 17, "tolerance")
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
@@ -848,16 +848,16 @@ def test_train_esr_every_skips_only_the_figure(tmp_path, monkeypatch):
             child["model"]["metadata"].pop("date", None)
         exports.append(export)
     full, sparse = histories
-    best = [float("inf"), float("inf")]
     for a, b in zip(full, sparse):
-        improved = a["full"] < best[0] or a["lite"] < best[1]
-        best = [min(best[0], a["full"]), min(best[1], a["lite"])]
         assert (a["full"], a["lite"]) == (b["full"], b["lite"])
-        due = improved or a["epoch"] in (1, 6)
+        due = a["epoch"] in (1, 6)
         assert ("train_full" in b) == ("train_lite" in b) == due
         if due:
             assert (a["train_full"], a["train_lite"]) == (b["train_full"], b["train_lite"])
     assert json.dumps(exports[0]["config"]) == json.dumps(exports[1]["config"])
+    for side in ("full", "lite"):
+        key = "train_esr_" + side
+        assert exports[1]["metadata"]["training"][key] == pytest.approx(exports[0]["metadata"]["training"][key], rel=1e-6)
 
 
 def test_train_esr_every_keeps_checkpoints_resumable(tmp_path):
@@ -894,3 +894,24 @@ def test_requested_residual_mrstft_environment_restored(monkeypatch, options, ov
             assert os.environ.get(key) == expected
             raise RuntimeError("training interrupted")
     assert os.environ.get(key) == override
+
+def test_removed_barrier_option_preserves_legacy_fingerprint(tmp_path):
+    from copy import copy
+    from paranam.workspace import Workspace
+    from paranam.training import _matches_legacy_fingerprint
+
+    workspace = Workspace.create(tmp_path / "rig", "Rig")
+    workspace.preferences["device"] = "vulkan"
+    advanced = workspace.preferences[f"advanced_{workspace.project.capture_type}"]
+    advanced["fast_cpu_vulkan_defer_wgrad"] = False
+    current = workspace.fingerprint()
+    advanced["fast_cpu_vulkan_defer_wgrad"] = True
+    assert workspace.fingerprint() == current
+    assert "fast_cpu_vulkan_defer_wgrad" not in workspace.training_options()
+    legacy = copy(workspace)
+    legacy.training_options = lambda kind=None: dict(
+        workspace.training_options(kind), fast_cpu_vulkan_defer_wgrad=True)
+    spec = dict(fingerprint=legacy.fingerprint(),
+                preferences=dict(advanced_training=legacy.training_options()))
+    assert spec["fingerprint"] != current
+    assert _matches_legacy_fingerprint(workspace, spec)

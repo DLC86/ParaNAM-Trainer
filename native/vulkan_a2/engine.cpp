@@ -806,7 +806,7 @@ struct Engine : Base {
     }
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
-    bool fastTanh = false, deferWgrad = false;
+    bool fastTanh = false, deferWgrad = true;
     Region derivative[23]{};
     Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;

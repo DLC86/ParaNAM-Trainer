@@ -726,7 +726,7 @@ def test_deferred_weight_gradient_dependencies(monkeypatch, channels):
     y = ref.forward(w, x)
     expected = ref.backward(error)
     assert np.isfinite(expected).all()
-    monkeypatch.setenv("PARANAM_VULKAN_DEFER_WGRAD", "1")
+    monkeypatch.delenv("PARANAM_VULKAN_DEFER_WGRAD", raising=False)  # default for old and new jobs
     trial = vulkan_model.VulkanA2(channels, 257, 2, .01)
     np.testing.assert_array_equal(trial.forward(w, x), y)
     np.testing.assert_array_equal(trial.backward(error), expected)
@@ -804,3 +804,50 @@ def test_16_channel_gradient_direction(monkeypatch):
         return np.sum(engine.forward(weights, x).astype(np.float64) * error)
     measured = (objective(w + eps*direction) - objective(w - eps*direction))/(2*eps)
     assert measured == pytest.approx(float(np.sum(grad*direction)), rel=.02)
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_train_esr_cadence_with_default_barriers(tmp_path, monkeypatch, asynchronous):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    monkeypatch.delenv("PARANAM_VULKAN_DEFER_WGRAD", raising=False)
+    monkeypatch.setenv("PARANAM_VULKAN_ASYNC_VALIDATION", str(int(asynchronous)))
+    monkeypatch.setenv("PARANAM_VULKAN_HYPER", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_DATA", "0")
+    job = _parametric_job(tmp_path / "cadence", ny=2048, batch=2, epochs=4, vulkan=True)
+    spec = read(job / "spec.json")
+    spec["preferences"]["advanced_training"].update(
+        train_esr_every=3, fast_cpu_vulkan_defer_wgrad=False)
+    save(job / "spec.json", spec)
+    run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    assert [r["epoch"] for r in progress["esr_history"]] == [1, 2, 3, 4]
+    assert [r["epoch"] for r in progress["esr_history"] if "train_full" in r] == [1, 3, 4]
+    export = read(Path(progress["export"]))["metadata"]["training"]
+    assert export["train_esr_full"] is not None and export["train_esr_lite"] is not None
+
+def test_adaptive_esr_gpu_fallback_keeps_epoch_checkpoints(tmp_path, monkeypatch, capsys):
+    from paranam.vulkan_esr_policy import ESRPlacement
+
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    monkeypatch.setenv("PARANAM_VULKAN_ASYNC_VALIDATION", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_HYPER", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_DATA", "0")
+    observe = ESRPlacement.observe_cpu
+    monkeypatch.setattr(ESRPlacement, "observe_cpu",
+                        lambda self, due, wait, train: observe(self, due, 1000., 1.))
+    job = _parametric_job(tmp_path / "fallback", ny=2048, batch=2, epochs=3, vulkan=True)
+    spec = read(job / "spec.json")
+    spec["preferences"]["advanced_training"]["train_esr_every"] = 1
+    save(job / "spec.json", spec)
+    run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    assert [r["epoch"] for r in progress["esr_history"]] == [1, 2, 3]
+    assert all("train_full" in r for r in progress["esr_history"])
+    assert "Validation + Train ESR -> GPU probe" in capsys.readouterr().out
+    with np.load(job / "resume-0.ckpt", allow_pickle=False) as state:
+        assert int(state["epoch"]) == 3

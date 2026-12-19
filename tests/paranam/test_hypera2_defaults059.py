@@ -27,6 +27,7 @@ def requested_settings():
         "fast_cpu_vulkan_16bit": False,
         "fast_cpu_vulkan_mrstft_residual": False,
         "fast_cpu_vulkan_on_device": False,
+        "fast_cpu_vulkan_async_validation": False,
         "hypernetwork_recipe": "HyperA2",
         "a2_flavor": "packed",
         "a2_activation": "LeakyReLU",

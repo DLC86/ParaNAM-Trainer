@@ -632,8 +632,7 @@ def _requested_residual_mrstft(options):
     As with GPU storage precision, an explicit developer environment override wins.
     Restore the worker's previous environment on exit (also after errors or pause).
     """
-    keys = {"PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual",
-            "PARANAM_VULKAN_DEFER_WGRAD": "fast_cpu_vulkan_defer_wgrad"}
+    keys = {"PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual"}
     previous = {key: os.environ.get(key) for key in keys}
     for key, option in keys.items():
         if options.get(option) is True:
@@ -691,10 +690,11 @@ def _noise_power(project, row, settings, rate, synthetic):
     return noise * row.get("y_scale", 1.)**2
 
 
-def train_esr_due(every, epoch, last_epoch, method, improved):
-    """Whether this epoch needs the Train ESR: every `every` epochs, the last one, a new best model (so a saved
-    model always carries its own figure) and checkpoint rules that select on it."""
-    return (every <= 1 or method != "validation" or improved or epoch == 1 or epoch >= last_epoch
+def train_esr_due(every, epoch, last_epoch, method):
+    """Always measure the first/last and scheduled epochs; ESR-based selection needs every epoch.
+    A new validation minimum does not override the requested interval. Missing Train ESR
+    of the selected model is calculated once at final export."""
+    return (every <= 1 or method != "validation" or epoch == 1 or epoch >= last_epoch
             or epoch % every == 0)
 
 
@@ -1006,8 +1006,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         completed_epoch = epoch
         separate_lite = use_recipe and not model.film
         pending_epoch = None
+        from .vulkan_esr_policy import ESRPlacement
+        placement = ESRPlacement()
 
-        def evaluate(model, audio, pool, epoch, limit, timer, background=False):
+        def evaluate(model, audio, pool, epoch, limit, timer, background=False, train_only=False):
             def report(**updates):
                 if not background:
                     progress_write(**updates)
@@ -1018,13 +1020,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             def cancelled():
                 return not background and interrupted()
             metrics = {}
-            separate_lite = use_recipe and not model.film
-            for split in ("validation", "train_evaluation"):
-                if split == "train_evaluation":
-                    lite, full = metrics["validation"]
-                    improved = (full < best or (separate_lite and lite < lite_best)
-                                or (modern and (not frontier["full"] or (not model.film and not frontier["lite"]))))
-                    if not train_esr_due(train_esr_every, epoch+1, limit, method, improved):
+            for split in (("train_evaluation",) if train_only else ("validation", "train_evaluation")):
+                if split == "train_evaluation" and not train_only:
+                    if not train_esr_due(train_esr_every, epoch+1, limit, method):
                         continue
                 split_started = time.perf_counter()
                 phase = "Validation ESR" if split == "validation" else "Train ESR"
@@ -1213,13 +1211,23 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
             completed_epoch = epoch
 
-        def finish_pending():
+        def log_placement(change, train_due):
+            if change:
+                split = "Validation + Train ESR" if train_due else "Validation ESR"
+                print(f"Vulkan adaptive ESR: {split} -> {change}", flush=True)
+
+        def finish_pending(overlapping_seconds=None):
             nonlocal pending_epoch
             if pending_epoch is not None:
-                future, args = pending_epoch
+                future, args, train_due = pending_epoch
                 started = time.monotonic()
+                if not future.done():
+                    progress_write(message="Waiting for CPU ESR")
                 metrics = future.result()
-                timing.validation_times.append(time.monotonic()-started)
+                waited = time.monotonic()-started
+                timing.validation_times.append(waited)
+                if overlapping_seconds is not None:
+                    log_placement(placement.observe_cpu(train_due, waited, overlapping_seconds), train_due)
                 commit_epoch(*args[:6], metrics, *args[6:])
                 pending_epoch = None
 
@@ -1229,6 +1237,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 (ThreadPoolExecutor(validation_workers) if async_validation else nullcontext()) as validation_pool, \
                 (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator:
             while epoch < epoch_limit():
+                epoch_started = time.monotonic()
                 seed = learning.get("seed", 938) if modern else 938
                 rng = np.random.default_rng(seed + member + epoch*1009)
                 batches = []
@@ -1399,9 +1408,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                                      counts=gpu_ms_count, precision=audio.gpu.precision_report())) + "\n")
                 # Finalize the previous epoch before deciding this epoch's Train ESR
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
-                finish_pending()
+                finish_pending(time.monotonic()-epoch_started)
                 limit = epoch_limit()
-                if async_validation:
+                train_due = train_esr_due(train_esr_every, epoch+1, limit, method)
+                if async_validation and placement.use_cpu(train_due) and epoch+1 < limit:
                     snapshot = Model(member_template)
                     for destination, source in zip(snapshot.params, model.params):
                         destination[:] = source
@@ -1412,7 +1422,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             timer, total, skipped)
                     future = coordinator.submit(evaluate, snapshot, snapshot_audio, validation_pool,
                                                 epoch, limit, timer, True)
-                    pending_epoch = (future, args)
+                    pending_epoch = (future, args, train_due)
                     timer = PhaseTimer(enabled=profile)
                     epoch += 1
                 else:
@@ -1420,7 +1430,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     metrics = evaluate(model, audio, pool, epoch, limit, timer)
                     if metrics is None:
                         return
-                    timing.validation_times.append(time.monotonic()-validation_started)
+                    elapsed = time.monotonic()-validation_started
+                    timing.validation_times.append(elapsed)
+                    if async_validation and not placement.use_cpu(train_due):
+                        log_placement(placement.observe_gpu(train_due, elapsed), train_due)
                     epoch += 1
                     commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps,
                                  metrics, timer, total, skipped)
@@ -1436,6 +1449,30 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                    message="Device switch: complete native epoch checkpoint saved")
                     return
             finish_pending()
+            # Measure missing Train ESR only for the selected exported weights,
+            # not for every interim validation improvement. Packed selection may
+            # combine Lite and Full from different epochs; evaluate both together.
+            selected = read(best_path)
+            training = selected["metadata"]["training"]
+            if any(training.get(f"train_esr_{side}") is None for side in ("full", "lite")):
+                selected_model = Model({**member_template, "model": selected})
+                if capture:
+                    # Static exports undo target normalization; evaluation uses
+                    # normalized captures and the original training head scales.
+                    selected_model.scales[:] = model.scales
+                selected_audio = Audio(selected_model, frames)
+                selected_audio.active_sides = audio.active_sides
+                selected_audio.gpu = audio.gpu
+                progress_write(message="Train ESR of selected model")
+                scores = evaluate(selected_model, selected_audio, pool, epoch-1, epoch,
+                                  PhaseTimer(enabled=False), train_only=True)
+                if scores is None:
+                    return
+                lite, full = scores["train_evaluation"]
+                for side, value in (("full", full), ("lite", lite)):
+                    if training.get(f"train_esr_{side}") is None:
+                        training[f"train_esr_{side}"] = value
+                save(best_path, selected)
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)
