@@ -43,8 +43,9 @@ class Kernel:
         lib.a2_count.restype = ctypes.c_size_t
         lib.a2_forward.argtypes = [handle, array, array, array]
         lib.a2_backward.argtypes = [handle, array, array]
-        from nam._a2_options import a2_activation
-        if a2_activation(activation) == "Fasttanh":
+        if activation not in ("LeakyReLU", "Fasttanh"):
+            raise ValueError(f"Unsupported acoustic activation: {activation!r}")
+        if activation == "Fasttanh":
             if not hasattr(lib, "a2_create_activation"):
                 raise RuntimeError("The Fast CPU library must be rebuilt for FastTanh")
             lib.a2_create_activation.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int]

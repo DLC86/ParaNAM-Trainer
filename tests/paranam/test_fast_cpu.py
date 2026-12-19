@@ -605,7 +605,7 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
     from paranam import fast_cpu_training as native
     monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT", raising=False)
     monkeypatch.setattr(native, "has_native_mrstft", lambda: True)
-    monkeypatch.setattr(native, "Spectral", lambda frames, fast: (frames, fast))
+    monkeypatch.setattr(native, "Spectral", lambda frames, fast, floor_dbfs=-300.0: (frames, fast))
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft")
     assert native.Audio.spectral_states(audio, 2) == [(8192, True)] * 2
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="numpy")

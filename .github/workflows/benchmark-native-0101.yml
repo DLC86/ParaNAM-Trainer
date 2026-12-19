@@ -1,0 +1,73 @@
+name: Benchmark native training 0.10.0 vs 0.10.1
+on:
+  push:
+    branches: [dev/0.10.1]
+    paths:
+      - '.github/workflows/benchmark-native-0101.yml'
+      - 'scripts/bench_native_versions.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            backend: cpu
+          - os: windows-latest
+            backend: cpu
+          - os: macos-15
+            backend: cpu
+          - os: macos-15-intel
+            backend: cpu
+          - os: ubuntu-22.04
+            backend: vulkan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      PARANAM_VULKAN_DEVICE: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 5ab301e2408517765d77475cd09f955735b0ff71
+          path: baseline
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y clang libvulkan1 mesa-vulkan-drivers
+      - if: matrix.backend == 'vulkan'
+        run: python candidate/packaging/install_vulkan_sdk.py "$RUNNER_TEMP/vulkan-sdk"
+      - name: Install benchmark dependencies
+        run: python -m pip install "numpy==1.26.4"
+      - name: Use verified Eigen mirror
+        shell: bash
+        run: git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
+      - name: Build baseline Fast CPU
+        run: python baseline/packaging/build_fast_cpu.py
+      - name: Build candidate Fast CPU
+        run: python candidate/packaging/build_fast_cpu.py
+      - if: matrix.backend == 'vulkan'
+        name: Build both Vulkan engines
+        run: |
+          python baseline/packaging/build_vulkan_a2.py
+          python candidate/packaging/build_vulkan_a2.py
+      - name: Compare both revisions on the same runner
+        run: python candidate/scripts/bench_native_versions.py --compare baseline candidate --backend ${{ matrix.backend }} --output results
+      - name: Preserve timings and numerical results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-benchmark-${{ matrix.os }}-${{ matrix.backend }}
+          path: results/
+          if-no-files-found: warn

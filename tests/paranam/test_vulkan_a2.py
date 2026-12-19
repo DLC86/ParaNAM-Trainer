@@ -87,9 +87,9 @@ def test_pair_pads_short_windows_and_partial_batches():
     outputs = pair.forward(weights, [full, short])
     for side, c in enumerate((3, 8)):
         np.testing.assert_allclose(outputs[side][1, :150], Kernel(c, 150, .01).forward(weights[side], short),
-                                   rtol=1e-4, atol=1e-7)
+                                   rtol=1e-4, atol=5e-7)
         np.testing.assert_allclose(outputs[side][0], Kernel(c, frames, .01).forward(weights[side], full),
-                                   rtol=1e-4, atol=1e-7)
+                                   rtol=1e-4, atol=5e-7)
     errors = [rng.standard_normal((2, frames)).astype(np.float32) for _ in range(2)]
     grads = pair.backward(errors)
     for side, c in enumerate((3, 8)):

@@ -139,8 +139,9 @@ class VulkanA2:
     def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU"):
         self.lib = lib = _library()
         self.frames, self.batch = frames, batch
-        from nam._a2_options import a2_activation
-        if a2_activation(activation) == "Fasttanh":
+        if activation not in ("LeakyReLU", "Fasttanh"):
+            raise ValueError(f"Unsupported acoustic activation: {activation!r}")
+        if activation == "Fasttanh":
             if not hasattr(lib, "vk_a2_create_activation"):
                 raise RuntimeError("The Vulkan library must be rebuilt for FastTanh")
             self.handle = lib.vk_a2_create_activation(-1 if device is None else device, channels, frames, batch, scale, 1)
