@@ -10,6 +10,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "562e61e1bd4997d5114464164975747a5a2e4d4d"
 URL = "https://github.com/mikeoliphant/nam-cpu-trainer.git"
+OPTIMIZED_GRAD_PIN = "c9d6e64e7a19797f07d7937599bf32dae1344a32"
+OPTIMIZED_GRAD_URL = "https://github.com/mikeoliphant/cpugrad.git"
 
 # On Windows the A2 backward pass is several times faster when built with a
 # recent clang-cl over the MSVC STL than with MSVC or older clang-cl (the
@@ -129,6 +131,20 @@ def build():
         raise RuntimeError(f"Fast CPU source must be {PIN}")
     fetch_with_retry(run, source, "submodule", "update", "--init", "--recursive",
                      "--depth", "1", "--jobs", "2", shallow_fallback=True)
+    # Keep the known A2 layout and Ooura/PFFFT loss backends from PIN, but
+    # compile the model with the optimized, pre-GPU-refactor cpugrad kernels.
+    grad = ROOT / "build" / "cpugrad-optimized"
+    if not grad.exists():
+        run("git", "init", grad)
+        run("git", "-C", grad, "remote", "add", "origin", OPTIMIZED_GRAD_URL)
+    if not (grad / "cpugrad" / "OuterProduct.h").exists():
+        fetch_with_retry(run, grad, "fetch", "--depth", "1", "origin", OPTIMIZED_GRAD_PIN)
+        run("git", "-C", grad, "checkout", "--detach", OPTIMIZED_GRAD_PIN)
+    grad_head = subprocess.check_output(["git", "-C", str(grad), "rev-parse", "HEAD"], text=True).strip()
+    if grad_head != OPTIMIZED_GRAD_PIN:
+        raise RuntimeError(f"Optimized cpugrad source must be {OPTIMIZED_GRAD_PIN}")
+    fetch_with_retry(run, grad, "submodule", "update", "--init", "--recursive",
+                     "--depth", "1", "--jobs", "2", shallow_fallback=True)
     env, folder = None, "fast-cpu"
     if sys.platform == "win32":
         options, env, folder = windows_toolchain()
@@ -136,7 +152,7 @@ def build():
         options = ["-DCMAKE_BUILD_TYPE=Release",
                    *(["-DCMAKE_CXX_COMPILER=clang++"] if sys.platform == "linux" else [])]
     output = ROOT / "build" / folder
-    run("cmake", "-S", ROOT / "native/fast_cpu", "-B", output, f"-DMIKE_TRAINER={source}", *options, env=env)
+    run("cmake", "-S", ROOT / "native/fast_cpu", "-B", output, f"-DMIKE_TRAINER={source}", f"-DOPTIMIZED_CPUGRAD={grad}", *options, env=env)
     run("cmake", "--build", output, "--config", "Release", "--parallel", "2", env=env)
     run("cmake", "--install", output, "--config", "Release", "--prefix", ROOT / "paranam", env=env)
     shutil.copyfile(source / "LICENSE", output / "LICENSE-nam-cpu-trainer.txt")

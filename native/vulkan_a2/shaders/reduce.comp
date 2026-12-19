@@ -1,11 +1,18 @@
 #version 450
 #include "common.glsl"
-layout(push_constant) uniform P { uint pB, count, NCH, gB; } p;
+layout(push_constant) uniform P { uint pB, count, NCH, gB, windows; } p;
 void main() {
     uint w = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
     if (w >= p.count) return;
-    uint base = p.pB + b * p.NCH * p.count + w;
-    float acc = 0.0;
-    for (uint ch = 0; ch < p.NCH; ch++) acc += m[base + ch * p.count];
-    m[p.gB + b * p.count + w] = acc;
+    // In the normal path each invocation reduces one window. For a training
+    // batch with shared weights, sum the window totals in the same order.
+    float total = 0.0;
+    for (uint j = 0; j < p.windows; j++) {
+        uint base = p.pB + (b + j) * p.NCH * p.count + w;
+        float acc = 0.0;
+        for (uint ch = 0; ch < p.NCH; ch++) acc += m[base + ch * p.count];
+        if (j == 0) total = acc;
+        else total += acc;
+    }
+    m[p.gB + b * p.count + w] = total;
 }

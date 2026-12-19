@@ -223,8 +223,8 @@ class Audio:
         for side in self.active_sides:
             diff = outputs[side][:len(samples)] - targets
             errors[side] = diff * (2*mse_multiplier/targets.shape[1])
-        grads = self.gpu.backward(errors, pool)
-        return [np.mean(grads[side], axis=0) if side in self.active_sides else np.zeros_like(weights[side])
+        grads = self.gpu.backward(errors, pool, summed=True)
+        return [grads[side] / len(samples) if side in self.active_sides else np.zeros_like(weights[side])
                 for side in range(2)]
 
     def gpu_errors(self, jobs):
@@ -386,8 +386,8 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 gradient += spectral_weight*spectral_scale*spectral
             return gradient * reduction
         with timer("vulkan step"):
-            by_side = audio.gpu.step(weights, samples, side_loss)
-        return [np.sum(by_side[i], axis=0) if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+            by_side = audio.gpu.step(weights, samples, side_loss, summed=True)
+        return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     kernels = audio.batch_kernels(count) if audio.gpu is None else None
     # Lite and Full of each window are separate tasks, Full (about 4x the
     # work) first, so workers finish together when the batch is not a
@@ -427,7 +427,8 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
 
     with timer("native backward"):
         if audio.gpu is not None:
-            by_side = audio.gpu.backward([gradients[:, 0], gradients[:, 1]], pool)
+            by_side = audio.gpu.backward([gradients[:, 0], gradients[:, 1]], pool, summed=True)
+            return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
         else:
             by_side = [[None]*count, [None]*count]
             for (i, side), result in zip(tasks, pool.map(backward, tasks)):

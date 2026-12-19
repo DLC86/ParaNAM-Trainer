@@ -37,7 +37,7 @@ struct Kernel : cpugrad::TrainingContextT<float> {
     }
 
     cpugrad::BatchBufferArenaT<float>& GetBufferArena() override { return arena; }
-    void AddWeightGradient(float* w, float* dw, size_t count) override {
+    void AddWeightGradient(float* w, float* dw, size_t count, float /*learningRateScale*/) override {
         blocks.push_back({w, dw, count});
     }
 };

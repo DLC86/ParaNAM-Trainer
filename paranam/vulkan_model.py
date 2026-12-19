@@ -74,6 +74,9 @@ def _library():
         lib.vk_a2_count.restype = lib.vk_a2_input_length.restype = ctypes.c_size_t
         lib.vk_a2_forward.argtypes = [handle, array, array, array]
         lib.vk_a2_backward.argtypes = [handle, array, array]
+        if hasattr(lib, "vk_a2_backward_sum"):
+            lib.vk_a2_backward_sum.argtypes = [handle, array, array]
+            lib.vk_a2_backward_sum.restype = ctypes.c_int
         lib.vk_a2_gpu_ms.argtypes = [handle, np.ctypeslib.ndpointer(np.float64)]
         lib.vk_a2_gpu_ms.restype = None
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -161,6 +164,15 @@ class VulkanA2:
         result = np.empty((self.batch, self.count), np.float32)
         if self.lib.vk_a2_backward(self.handle, error, result):
             raise RuntimeError(f"Vulkan A2 backward failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return result
+
+    def backward_sum(self, error):
+        """Reduce the whole batch gradient on the device when available."""
+        if not hasattr(self.lib, "vk_a2_backward_sum"):
+            return np.sum(self.backward(error), axis=0)
+        result = np.empty(self.count, np.float32)
+        if self.lib.vk_a2_backward_sum(self.handle, error, result):
+            raise RuntimeError(f"Vulkan A2 summed backward failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
     def gpu_ms(self):
@@ -373,7 +385,15 @@ class VulkanPair:
             out[s] = r
         return out
 
-    def step(self, weights, samples, loss):
+    def _backward_sum(self, side, error, count):
+        # Only full batches on one GPU use the optimized reduction. Keep
+        # the established order for partial batches and across devices.
+        if (not self.devices and count == self.batch
+                and os.environ.get("PARANAM_VULKAN_SUM_GRADIENTS", "1") != "0"):
+            return self.engines[side].backward_sum(error)
+        return np.sum(self._run(side, "backward", error)[:count], axis=0)
+
+    def step(self, weights, samples, loss, *, summed=False):
         """One training step, each side as its own chain on its own thread: forward, then
         loss(side, predictions) -> dLoss/dOutput (CPU waveform loss, GPU MRSTFT), then backward. While one
         side computes its loss on the CPU the GPU runs the other, so it rarely idles. Each side's arithmetic
@@ -385,6 +405,8 @@ class VulkanPair:
             prediction = self._run(side, "forward", self._weights(side, weights, count), x)[:count]
             e = np.zeros((self.batch, self.frames), np.float32)
             e[:count] = loss(side, prediction)
+            if summed:
+                return self._backward_sum(side, e, count)
             return self._run(side, "backward", e)[:count]
 
         sides = [s for s in (1, 0) if s in self.active_sides]  # Full first: the longer chain
@@ -426,10 +448,12 @@ class VulkanPair:
         count = len(samples)
         return self._both(lambda side: self._run(side, "forward", self._weights(side, weights, count), x), pool)
 
-    def backward(self, errors, pool=None):
+    def backward(self, errors, pool=None, *, summed=False):
         """errors[side]: (windows, frames). Per-window gradients per side, each (windows, count)."""
         def run(side):
             e = np.zeros((self.batch, self.frames), np.float32)
             e[:len(errors[side])] = errors[side]
+            if summed:
+                return self._backward_sum(side, e, len(errors[side]))
             return self._run(side, "backward", e)[:len(errors[side])]
         return self._both(run, pool)

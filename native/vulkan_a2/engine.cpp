@@ -446,8 +446,8 @@ struct Engine : Base {
         end();
     }
 
-    void recordBackward() {
-        begin(1);
+    void recordBackward(bool summed = false) {
+        begin(summed ? 2 : 1);
         copy(sE, e.base, uint64_t(B) * N, true);
         if (packed) copy(sSc, dsc.base, uint64_t(B), true);
         barrier(); stamp("upload");
@@ -476,9 +476,9 @@ struct Engine : Base {
         Region dX0 = dX[1 - cur_dx];
         { uint32_t pc[] = {dX0.base, dX0.stride, L0, in.base, in.stride, part.base, count, NCH};
           dispatch(kernel("rech_wgrad", "rech_wgrad_h16"), spec(6), pc, NCH, B); }
-        { uint32_t pc[] = {part.base, count, NCH, G.base};
-          dispatch("reduce", spec(6), pc, groups(count), B); }
-        copy(G.base, sG, uint64_t(B) * count, false);
+        { uint32_t pc[] = {part.base, count, NCH, G.base, summed ? uint32_t(B) : 1u};
+          dispatch("reduce", spec(6), pc, groups(count), summed ? 1u : uint32_t(B)); }
+        copy(G.base, sG, uint64_t(summed ? 1 : B) * count, false);
         end();
     }
 
@@ -523,8 +523,8 @@ struct Engine : Base {
         alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
         sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
         sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;
-        openBuffers(2);
-        recordForward(); recordBackward();
+        openBuffers(3);
+        recordForward(); recordBackward(); recordBackward(true);
     }
 };
 
@@ -698,7 +698,7 @@ PUBLIC int vk_a2_forward(Engine* e, const float* weights, const float* input, fl
 }
 
 // error: batch x frames (dLoss/dOutput), result: batch x count gradients, after vk_a2_forward on the same batch
-PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept {
+static int backward(Engine* e, const float* error, float* result, bool summed) noexcept {
     try {
         float* dst = e->mapped + e->sE;
         for (size_t i = 0, n = size_t(e->B) * e->N; i < n; i++) dst[i] = error[i] * e->scale;
@@ -708,10 +708,19 @@ PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept
             int exponent = peak > 0 && std::isfinite(peak) ? std::max(-100, std::min(100, e->dxTarget - std::ilogb(peak) - 1)) : 0;
             e->mapped[e->sSc + b] = std::ldexp(1.f, exponent);
         }
-        e->run(1, "backward");
-        std::memcpy(result, e->mapped + e->sG, size_t(e->B) * e->count * 4);
+        e->run(summed ? 2 : 1, summed ? "backward-sum" : "backward");
+        if (summed) e->lastMs[1] = e->lastMs[2];
+        std::memcpy(result, e->mapped + e->sG, size_t(summed ? 1 : e->B) * e->count * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+
+PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept {
+    return backward(e, error, result, false);
+}
+// All windows have the same weight vector; return only their summed gradient.
+PUBLIC int vk_a2_backward_sum(Engine* e, const float* error, float* result) noexcept {
+    return backward(e, error, result, true);
 }
 
 // GPU time of the last forward and backward submissions, in ms

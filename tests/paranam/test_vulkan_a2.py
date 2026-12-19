@@ -59,6 +59,23 @@ def test_batch_matches_fast_cpu_windows(channels):
     np.testing.assert_array_equal(engine.backward(err), g)
 
 
+@pytest.mark.parametrize("channels", [3, 8])
+def test_summed_backward_matches_window_reduction(channels):
+    rng = np.random.default_rng(42)
+    frames, batch = 300, 5
+    engine = vulkan_model.VulkanA2(channels, frames, batch, .01)
+    assert hasattr(engine.lib, "vk_a2_backward_sum")
+    w = np.repeat(_weights(engine.count, channels, rng)[None, :], batch, axis=0)
+    x = (.1 * rng.standard_normal((batch, frames + 6346))).astype(np.float32)
+    error = rng.standard_normal((batch, frames)).astype(np.float32)
+    engine.forward(w, x)
+    expected = engine.backward(error).sum(axis=0)
+    engine.forward(w, x)
+    actual = engine.backward_sum(error)
+    np.testing.assert_allclose(actual, expected, rtol=2e-6,
+                               atol=2e-7 * np.abs(expected).max())
+
+
 def test_pair_pads_short_windows_and_partial_batches():
     rng = np.random.default_rng(9)
     frames = 200
