@@ -525,6 +525,36 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
         assert not fields[key].isEnabled()
 
 
+def test_trainable_ir_static_only_and_relative_energy_floor_help(window, workspace):
+    window._attach(workspace)
+    fields = window.advanced_fields
+    form = window.advanced_panel.layout()
+    ir = fields["trainable_ir_taps"]
+    floor = fields["dual_floor_db"]
+
+    assert form.labelForField(ir).text() == "Trainable impulse response"
+    assert not form.isRowVisible(ir)
+    assert not ir.isEnabled()
+    assert "median energy" in floor.toolTip()
+    assert "Lower values" in floor.toolTip()
+    assert form.labelForField(floor).toolTip() == floor.toolTip()
+
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
+    assert form.isRowVisible(ir)
+    assert ir.isEnabled()
+    ir.setCurrentIndex(ir.findData(64))
+    assert Workspace(workspace.directory).training_options("static")["trainable_ir_taps"] == 64
+
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
+    assert not form.isRowVisible(ir)
+    assert not ir.isEnabled()
+    assert Workspace(workspace.directory).training_options("parametric")["trainable_ir_taps"] == 0
+
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
+    assert form.isRowVisible(ir)
+    assert ir.currentData() == 64
+
+
 def test_mrstft_soft_floor_steps_save_without_capture_plan_refresh(window, workspace, monkeypatch):
     window._attach(workspace)
     floor = window.advanced_fields["mrstft_floor_dbfs"]

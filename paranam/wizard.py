@@ -1545,6 +1545,14 @@ class WizardWindow(
             field.setFixedWidth(260)
             self.advanced_fields[key] = field
             advanced_form.addRow(caption, field)
+            if key == "dual_floor_db":
+                field.setToolTip(
+                    "Minimum normalization energy for Dual File ESR, in dB below "
+                    "the median energy of real training captures. Lower values "
+                    "apply a stronger floor, preventing very quiet captures from "
+                    "dominating the loss. Synthetic mutes are excluded."
+                )
+                advanced_form.labelForField(field).setToolTip(field.toolTip())
         waveform_scale = QDoubleSpinBox()
         waveform_scale.setDecimals(9)
         waveform_scale.setRange(*WAVEFORM_LOSS_SCALE_RANGE)
@@ -1647,7 +1655,7 @@ class WizardWindow(
             ir.addItem(f"{taps} taps", taps)
         ir.setToolTip("Experimental: jointly train a causal impulse response after each static A2 width. Exports a Sequential NAM containing WaveNet and Linear; requires a compatible player. Vulkan runs the IR on the CPU.")
         self.advanced_fields["trainable_ir_taps"] = ir
-        advanced_form.addRow("Trainable impulse response (static)", ir)
+        advanced_form.addRow("Trainable impulse response", ir)
         ir.currentIndexChanged.connect(self.save_preferences)
         self.advanced_fields["optimizer"] = optimizer
         advanced_form.insertRow(0, "Optimizer", optimizer)
@@ -2218,7 +2226,9 @@ class WizardWindow(
             kind or self.workspace.preferences["capture_type"]
         ) == "parametric"
         self.refresh_loss_normalization_controls(parametric)
-        self.advanced_fields["trainable_ir_taps"].setEnabled(not parametric)
+        ir = self.advanced_fields["trainable_ir_taps"]
+        self.advanced_panel.layout().setRowVisible(ir, not parametric)
+        ir.setEnabled(not parametric)
         self.advanced_fields["hypernetwork_recipe"].setEnabled(parametric)
         self.advanced_fields["hypernetwork_learning_rate"].setEnabled(parametric)
         self.advanced_fields["cudnn_benchmark"].setEnabled(
