@@ -395,20 +395,22 @@ struct Base {
             r.norm = allocOnce(2);
         }
     }
-    void spectralPasses(Region pred, Region tgt, Region grad) {
+    void spectralForward(Region pred, Region tgt) {
         const uint32_t N = pred.stride;  // samples per window
         for (auto& r : res) {
             uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part};
             dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
         }
         barrier(); stamp("spectra");
+    }
+    void spectralBackward(Region grad, uint32_t N, uint32_t total) {
         for (auto& r : res) {
-            uint32_t pc[] = {r.part, uint32_t(B) * r.count, r.norm};
+            uint32_t pc[] = {r.all, total * r.count, r.norm};
             dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
         }
         barrier(); stamp("norms");
         for (auto& r : res) {
-            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B), r.floorBits};
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, total, r.floorBits};
             dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
@@ -417,6 +419,11 @@ struct Base {
             uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
             dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
         }
+    }
+
+    void spectralPasses(Region pred, Region tgt, Region grad) {
+        spectralForward(pred, tgt);
+        spectralBackward(grad, pred.stride, uint32_t(B));
     }
 
     // Recording helpers
@@ -497,7 +504,14 @@ struct Engine : Base {
     static constexpr uint32_t kCoeffs = 8;  // per window: see vk_a2_step
     bool hasStep = false;
     Region tgt, mrg, co;
-    uint64_t sTgt = 0, sCo = 0;
+    uint64_t sTgt = 0, sCo = 0, sPart = 0, sAll = 0;
+    uint32_t total = 0;
+    bool splitStep() const { return hasStep && total != uint32_t(B); }
+    uint64_t partialFloats() const {
+        uint64_t n = 0;
+        for (auto& r : res) n += uint64_t(r.count) * 2;
+        return n;
+    }
     int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     bool fastTanh = false;
@@ -589,7 +603,25 @@ struct Engine : Base {
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         barrier(); stamp("upload");
         forwardPasses();
-        spectralPasses(out, tgt, mrg);
+        spectralForward(out, tgt);
+        if (splitStep()) {
+            uint64_t offset = sPart;
+            for (auto& r : res) {
+                copy(r.part, offset, uint64_t(B) * r.count * 2, false);
+                offset += uint64_t(B) * r.count * 2;
+            }
+            end();
+            // The host gathers every device's sums in batch order. Keep the
+            // forward activations and spectra resident for the second submit.
+            begin(5);
+            offset = sAll;
+            for (auto& r : res) {
+                copy(offset, r.all, uint64_t(total) * r.count * 2, true);
+                offset += uint64_t(total) * r.count * 2;
+            }
+            barrier(); stamp("partials");
+        }
+        spectralBackward(mrg, N, total);
         { uint32_t pc[] = {out.base, co.base, N};
           dispatch("loss_level", {}, pc, 1, B); }
         { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
@@ -604,11 +636,13 @@ struct Engine : Base {
     }
 
     Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
-           bool step = false, float floorDbfs = -300.f)
-            : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step) {
+           bool step = false, float floorDbfs = -300.f, int wholeBatch = 0)
+            : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
+              total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
         if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
+        if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
         B = batch; deviceIndex = device;
         openDevice(C == 8 ? "vk_a2 full" : "vk_a2 lite");
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
@@ -650,11 +684,15 @@ struct Engine : Base {
         sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;
         if (hasStep) {
             alloc(N, tgt); alloc(N, mrg); alloc(kCoeffs, co);
-            spectralLayout(N, B, floorDbfs);
+            spectralLayout(N, total, floorDbfs);
             sTgt = stagingFloats; sCo = sTgt + uint64_t(B) * N;
             uint64_t sConst = sCo + uint64_t(B) * kCoeffs;
             stagingFloats = sConst + constants.size();
-            openBuffers(5);
+            if (splitStep()) {
+                sPart = stagingFloats; stagingFloats += uint64_t(B) * partialFloats();
+                sAll = stagingFloats; stagingFloats += uint64_t(total) * partialFloats();
+            }
+            openBuffers(splitStep() ? 6 : 5);
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
             begin(4);
             copy(sConst, constBase, constants.size(), true);
@@ -831,7 +869,7 @@ PUBLIC Engine* vk_a2_create_step(int device, int channels, int frames, int batch
 PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const float* target, const float* coeffs,
                       float* result) noexcept {
     try {
-        if (!e->hasStep) throw std::runtime_error("vk_a2_step needs an engine from vk_a2_create_step");
+        if (!e->hasStep || e->splitStep()) throw std::runtime_error("vk_a2_step needs a whole-batch step engine");
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
         std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
         std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
@@ -843,7 +881,45 @@ PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
-PUBLIC double vk_a2_step_ms(Engine* e) { return e->hasStep ? e->lastMs[3] : 0; }
+// Two submissions for one share of a multi-device batch, with globally normalized MRSTFT.
+PUBLIC Engine* vk_a2_create_split_step(int device, int channels, int frames, int batch, int total, float scale,
+                                       int fastTanh, float floorDbfs) noexcept {
+    try {
+        lastError.clear();
+        if (total <= batch) throw std::runtime_error("split step requires a larger whole batch");
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total);
+    } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC void vk_a2_step_partial_sizes(Engine* e, size_t* out) {
+    for (int i = 0; i < 3; i++) out[i] = size_t(e->res[i].count) * 2;
+}
+PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* input, const float* target,
+                              const float* coeffs, float* partials) noexcept {
+    try {
+        if (!e->splitStep()) throw std::runtime_error("split step engine required");
+        std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
+        std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+        std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        float* co = e->mapped + e->sCo;
+        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        e->run(3, "step partials");
+        std::memcpy(partials, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_step_finish(Engine* e, const float* whole, float* result) noexcept {
+    try {
+        if (!e->splitStep()) throw std::runtime_error("split step engine required");
+        std::memcpy(e->mapped + e->sAll, whole, size_t(e->total) * e->partialFloats() * 4);
+        e->run(5, "step finish");
+        std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC double vk_a2_step_ms(Engine* e) {
+    return e->hasStep ? e->lastMs[3] + (e->splitStep() ? e->lastMs[5] : 0.) : 0.;
+}
 
 // GPU time of the last forward and backward submissions, in ms
 PUBLIC void vk_a2_gpu_ms(Engine* e, double* out) { out[0] = e->lastMs[0]; out[1] = e->lastMs[1]; }

@@ -407,13 +407,14 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                          timer=PhaseTimer(False)):
     count = len(samples)
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
-            and audio.gpu.single_submit and count == audio.gpu.batch):
+            and (audio.gpu.single_submit or getattr(audio.gpu, "split_submit", False)) and count == audio.gpu.batch):
         coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
         if not synthetic:
             coefficients[:, 3] = spectral_weight*spectral_scale
         coefficients[:, 6] = reduction
         with timer("vulkan step"):
-            by_side = audio.gpu.step_single(weights, samples, targets, coefficients)
+            fused_step = audio.gpu.step_split if getattr(audio.gpu, "split_submit", False) else audio.gpu.step_single
+            by_side = fused_step(weights, samples, targets, coefficients)
         return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if audio.gpu is not None and audio.gpu_spectral is not None:
         def side_loss(side, pred):
@@ -597,6 +598,8 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
     driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
     print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device}{driver})",
           flush=True)
+    if getattr(audio.gpu, "split_submit", False):
+        print("Vulkan step: two submissions per device, global MRSTFT normalization.", flush=True)
     report = audio.gpu.precision_report()
     print(f"Vulkan precision: 16-bit checkbox {'ON' if half else 'OFF'}; "
           f"environment overrides FP16={os.environ.get('PARANAM_VULKAN_FP16', 'unset')}, "

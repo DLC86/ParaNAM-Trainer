@@ -241,8 +241,9 @@ def _default_device_index():
     pytest.skip("default Vulkan device not found by index")
 
 
-def test_split_batch_matches_one_device():
-    """A batch split across devices (two engines on one GPU here) gives one device's results bit for bit."""
+def test_split_batch_matches_one_device(monkeypatch):
+    """The separate path retains bit-for-bit batch-split equivalence."""
+    monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
     batch, frames = 5, 4096  # uneven shares (3 + 2)
     rng = np.random.default_rng(11)
     x = rng.normal(0, .1, (batch, frames + vulkan_model.RECEPTIVE_FIELD)).astype("float32")
@@ -503,3 +504,71 @@ def test_trainable_ir_keeps_three_submissions(monkeypatch):
     pair = vulkan_model.VulkanPair(4096, 2, (.01, .02), ir_taps=16)
     pair.attach_spectral()
     assert not pair.single_submit
+
+
+@pytest.mark.parametrize("mode,synthetic,bits,floor,activation", [
+    ("mse", False, 32, -300., "LeakyReLU"),
+    ("segment_esr", False, 32, -300., "LeakyReLU"),
+    ("dual_file_esr", False, 32, -40., "Fasttanh"),
+    ("dual_file_esr_level", False, 16, -40., "LeakyReLU"),
+    ("dual_file_esr_level", True, 32, -300., "LeakyReLU"),
+])
+def test_split_fused_step_matches_separate_global_loss(monkeypatch, mode, synthetic, bits, floor, activation):
+    """Unequal shares on two logical engines; deliberately different local spectral energies."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1" if bits == 16 else "0")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "1" if bits == 16 else "0")
+    monkeypatch.setenv("PARANAM_VULKAN_SPLIT_SUBMIT", "1")
+    batch, frames = 3, 2048
+    rng = np.random.default_rng(42)
+    x = rng.normal(0, .1, (batch, frames + vulkan_model.RECEPTIVE_FIELD)).astype("float32")
+    targets = rng.normal(0, .1, (batch, frames)).astype("float32")
+    targets[-1] *= .003  # different energy on the second device, including ineligible ESR windows
+    settings = dict(waveform_loss=mode, segment_esr_min_rms_dbfs=-40, rms_level_min_rms_dbfs=-40,
+                    rms_level_weight=.3, dual_raw_weight=1., dual_pre_emphasis=.85, waveform_loss_scale=.7)
+    energies = (float(np.mean(targets**2)), float(np.mean(np.diff(targets)**2)))
+    device = _default_device_index()
+    results = []
+    for fused in ("0", "1"):
+        monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", fused)
+        try:
+            pair = vulkan_model.VulkanPair(frames, batch, (.01, .02), devices=[device, device], activation=activation)
+        except RuntimeError as error:
+            if bits == 16 and "16-bit storage" in str(error):
+                pytest.skip(str(error))
+            raise
+        pair.attach_spectral(floor)
+        assert not pair.single_submit
+        assert pair.split_submit == (fused == "1")
+        audio = SimpleNamespace(gpu=pair, gpu_spectral=pair.spectral, active_sides=(0, 1), mrstft_floor_dbfs=floor)
+        weights = [_weights(pair.engines[side].count, channels, np.random.default_rng(side))
+                   for side, channels in enumerate(vulkan_model.CHANNELS)]
+        # Isolate the globally normalized spectral gradient in the MSE case so
+        # a normalization bug cannot be hidden behind a large waveform gradient.
+        mse_scale = 0.0 if mode == "mse" else 1.3
+        mrstft_weight = .1 if mode == "mse" else .0005
+        results.append(parametric_gradients(None, audio, weights, x, targets, settings, energies,
+                                            synthetic, mse_scale, mrstft_weight, .5, .7))
+        del audio, pair
+    for separate, together in zip(*results):
+        assert np.isfinite(together).all()
+        assert np.linalg.norm(separate) > 0
+        assert np.linalg.norm(together - separate) <= (1e-4 if bits == 32 else 2e-2)*np.linalg.norm(separate)
+
+
+def test_split_step_allocation_failure_falls_back(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_SPLIT_SUBMIT", "1")
+    device = _default_device_index()
+    pair = vulkan_model.VulkanPair(2048, 3, (.01, .02), devices=[device, device])
+    original = vulkan_model.VulkanA2
+
+    def engine(*args, **kwargs):
+        if kwargs.get("total"):
+            raise RuntimeError("simulated combined arena storage limit")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(vulkan_model, "VulkanA2", engine)
+    pair.attach_spectral()
+    assert not pair.split_submit
+    assert all(len(pair.parts[side]) == 2 for side in pair.active_sides)
+    assert all(pair.spectral[side] is not None for side in pair.active_sides)

@@ -89,6 +89,16 @@ def _library():
             lib.vk_a2_step.argtypes = [handle, array, array, array, array, array]
             lib.vk_a2_step_ms.argtypes = [handle]
             lib.vk_a2_step_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_create_split_step"):
+            lib.vk_a2_create_split_step.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                    ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float]
+            lib.vk_a2_create_split_step.restype = handle
+            lib.vk_a2_step_partial_sizes.argtypes = [handle, np.ctypeslib.ndpointer(np.uintp)]
+            lib.vk_a2_step_partial_sizes.restype = None
+            lib.vk_a2_step_partials.argtypes = [handle, array, array, array, array, array]
+            lib.vk_a2_step_partials.restype = ctypes.c_int
+            lib.vk_a2_step_finish.argtypes = [handle, array, array]
+            lib.vk_a2_step_finish.restype = ctypes.c_int
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.vk_mrstft_create.restype = handle
         if hasattr(lib, "vk_mrstft_create_floor"):
@@ -144,12 +154,15 @@ class VulkanA2:
     """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
 
     def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU", single_submit=False,
-                 floor_dbfs=-300.0):
+                 floor_dbfs=-300.0, total=None):
         self.lib = lib = _library()
-        self.frames, self.batch = frames, batch
+        self.frames, self.batch, self.total = frames, batch, total or batch
         if activation not in ("LeakyReLU", "Fasttanh"):
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
-        if single_submit:
+        if single_submit and self.total != batch:
+            self.handle = lib.vk_a2_create_split_step(-1 if device is None else device, channels, frames,
+                                                      batch, self.total, scale, activation == "Fasttanh", floor_dbfs)
+        elif single_submit:
             self.handle = lib.vk_a2_create_step(-1 if device is None else device, channels, frames, batch, scale,
                                                 activation == "Fasttanh", floor_dbfs)
         elif activation == "Fasttanh":
@@ -210,6 +223,40 @@ class VulkanA2:
         result = np.empty(self.count, np.float32)
         if self.lib.vk_a2_step(self.handle, weights, inputs, target, coefficients, result):
             raise RuntimeError(f"Vulkan A2 step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return result
+
+    def step_partial_sizes(self):
+        sizes = np.zeros(3, np.uintp)
+        self.lib.vk_a2_step_partial_sizes(self.handle, sizes)
+        return [int(n) for n in sizes]
+
+    def step_partials(self, weights, inputs, target, coefficients):
+        """Forward and local MRSTFT partials; weights and activation state remain on this device."""
+        weights = np.ascontiguousarray(weights, np.float32)
+        inputs = np.ascontiguousarray(inputs, np.float32)
+        target = np.ascontiguousarray(target, np.float32)
+        coefficients = np.ascontiguousarray(coefficients, np.float32)
+        if (weights.shape != (self.batch, self.count)
+                or inputs.shape != (self.batch, self.frames + RECEPTIVE_FIELD)
+                or target.shape != (self.batch, self.frames)
+                or coefficients.shape != (self.batch, 8)):
+            raise ValueError("Vulkan split step batch shape mismatch")
+        sizes = self.step_partial_sizes()
+        result = np.empty(self.batch * sum(sizes), np.float32)
+        if self.lib.vk_a2_step_partials(self.handle, weights, inputs, target, coefficients, result):
+            raise RuntimeError(f"Vulkan split step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        bounds = np.cumsum([0] + [self.batch * n for n in sizes])
+        return [result[a:b].reshape(self.batch, n) for a, b, n in zip(bounds, bounds[1:], sizes)]
+
+    def step_finish(self, whole):
+        """Global MRSTFT norms, waveform loss and backward; return the local summed weight gradient."""
+        sizes = self.step_partial_sizes()
+        if len(whole) != len(sizes) or any(p.shape != (self.total, n) for p, n in zip(whole, sizes)):
+            raise ValueError("Vulkan split step needs the whole batch partials in order")
+        flat = np.ascontiguousarray(np.concatenate([p.ravel() for p in whole]), np.float32)
+        result = np.empty(self.count, np.float32)
+        if self.lib.vk_a2_step_finish(self.handle, flat, result):
+            raise RuntimeError(f"Vulkan split step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
     def step_ms(self):
@@ -308,11 +355,21 @@ class SplitSpectral:
     the same whole-batch partials to the same norms as one device would, then backpropagates its own windows.
     """
 
-    def __init__(self, samples, batch, devices, pool, floor_dbfs=-300.0):
+    def __init__(self, samples, batch, devices, pool, floor_dbfs=-300.0, lazy=False):
         self.samples, self.batch, self.pool = samples, batch, pool
-        sizes = shares(batch, len(devices))
-        self.bounds = np.cumsum([0, *sizes])
-        self.parts = [VulkanSpectral(samples, n, batch, d, floor_dbfs) for n, d in zip(sizes, devices)]
+        self.devices, self.floor_dbfs = devices, floor_dbfs
+        self.sizes = shares(batch, len(devices))
+        self.bounds = np.cumsum([0, *self.sizes])
+        self._parts = None
+        if not lazy:
+            self.parts  # allocate now and report driver errors during initialization
+
+    @property
+    def parts(self):
+        if self._parts is None:
+            self._parts = [VulkanSpectral(self.samples, n, self.batch, d, self.floor_dbfs)
+                           for n, d in zip(self.sizes, self.devices)]
+        return self._parts
 
     def gradient(self, pred, target):
         pred = np.ascontiguousarray(pred, np.float32)
@@ -342,6 +399,7 @@ class VulkanPair:
     """
 
     single_submit = False  # step_single() available (set by attach_spectral)
+    split_submit = False   # step_split() available (two submissions per device)
 
     def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU", ir_taps=0):
         self.frames, self.batch, self.active_sides = frames, batch, tuple(active_sides)
@@ -393,8 +451,8 @@ class VulkanPair:
         timings = {}
         for side in self.active_sides:
             label = ("Lite", "Full")[side]
-            if self.single_submit and spectral:
-                timings[f"{label} step"] = float(self.engines[side].step_ms())
+            if (self.single_submit or self.split_submit) and spectral:
+                timings[f"{label} step"] = max(float(e.step_ms()) for e in self._side_engines(side))
                 continue
             values = np.max([engine.gpu_ms() for engine in self._side_engines(side)], axis=0)
             timings[f"{label} forward"] = float(values[0])
@@ -404,7 +462,14 @@ class VulkanPair:
         return timings
 
     def attach_spectral(self, floor_dbfs=-300.0):
-        self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices, floor_dbfs) if self.devices
+        split_candidate = bool(self.devices and not self.ir_taps and self.frames > 1024
+                               and hasattr(_library(), "vk_a2_create_split_step")
+                               and os.environ.get("PARANAM_VULKAN_SINGLE_SUBMIT") != "0"
+                               and os.environ.get("PARANAM_VULKAN_SPLIT_SUBMIT", "1") != "0")
+        # The fused split path has its own spectral buffers. Allocate the separate
+        # ones only if requested by a caller or needed for a fallback.
+        self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices, floor_dbfs,
+                                        lazy=split_candidate) if self.devices
                           else VulkanSpectral(self.frames, self.batch, floor_dbfs=floor_dbfs)) if side in self.active_sides else None
                          for side in range(2)]
         # On one device the whole step can run in one submission (PARANAM_VULKAN_SINGLE_SUBMIT=0: three)
@@ -417,6 +482,50 @@ class VulkanPair:
                 self.engines[side] = VulkanA2(CHANNELS[side], self.frames, self.batch, self.scales[side], device,
                                               self.activation, True, floor_dbfs)
             self.single_submit = True
+        elif split_candidate:
+            # Release the old engines before attempting the larger combined arenas.
+            # If a driver/storage limit prevents fusion, rebuild the established path.
+            self.engines = [None, None]
+            self.parts = [None, None]
+            sizes = shares(self.batch, len(self.devices))
+            try:
+                for side in self.active_sides:
+                    self.parts[side] = [VulkanA2(CHANNELS[side], self.frames, n, self.scales[side], d,
+                                                self.activation, True, floor_dbfs, total=self.batch)
+                                        for n, d in zip(sizes, self.devices)]
+                self.split_submit = True
+            except (RuntimeError, OSError) as exc:
+                print(f"WARNING: Vulkan split-step fusion unavailable ({exc}); using separate submissions.", flush=True)
+                self.parts = [None, None]
+            if not self.split_submit:
+                for side in self.active_sides:
+                    self.parts[side] = [VulkanA2(CHANNELS[side], self.frames, n, self.scales[side], d,
+                                                self.activation) for n, d in zip(sizes, self.devices)]
+                    self.spectral[side].parts  # verify the fallback spectral engine too
+            self.engines = [p[0] if p else None for p in self.parts]
+
+    def step_split(self, weights, samples, targets, coefficients):
+        """Two submissions per device, sharing whole-batch MRSTFT partials per width."""
+        if not self.split_submit or len(samples) != self.batch:
+            raise ValueError("Vulkan split step requires a complete batch and fused engines")
+        x = self._inputs(samples)
+        targets = np.ascontiguousarray(targets, np.float32)
+        coefficients = np.ascontiguousarray(coefficients, np.float32)
+        if targets.shape != (self.batch, self.frames) or coefficients.shape != (self.batch, 8):
+            raise ValueError("Vulkan split step batch shape mismatch")
+
+        def chain(side):
+            parts = self.parts[side]
+            w = self._weights(side, weights, self.batch)
+            partials = list(self._devices.map(
+                lambda i: parts[i].step_partials(*(a[slice(*self.bounds[i])] for a in (w, x, targets, coefficients))),
+                range(len(parts))))
+            # Same per-resolution, per-window order as SplitSpectral and a whole batch.
+            whole = [np.concatenate([p[r] for p in partials], axis=0) for r in range(3)]
+            grads = list(self._devices.map(lambda part: part.step_finish(whole), parts))
+            return np.sum(grads, axis=0)
+
+        return self._both(chain, self._chains)
 
     def step_single(self, weights, samples, targets, coefficients):
         """step() with the loss on the GPU too, one submission per side; only for a whole batch on one device.
