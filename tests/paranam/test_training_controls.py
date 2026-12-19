@@ -645,7 +645,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     for key in keys:
         assert form.isRowVisible(fields[key])
     assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
-    assert not form.isRowVisible(fields["fast_cpu_vulkan_on_device"])
+    assert "fast_cpu_vulkan_on_device" not in fields
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)

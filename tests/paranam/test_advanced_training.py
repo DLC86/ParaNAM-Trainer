@@ -571,6 +571,7 @@ def test_removed_gpu_residency_option_preserves_legacy_fingerprint(window, works
     from paranam.training import _matches_legacy_fingerprint
 
     assert "fast_cpu_vulkan_on_device" not in window.advanced_fields
+    ready(workspace)
     workspace.preferences["device"] = "fast_cpu"
     workspace.preferences["advanced_parametric"] = {"fast_cpu_vulkan_on_device": True}
     assert workspace.training_options("parametric")["fast_cpu_vulkan_on_device"] is False
@@ -587,6 +588,7 @@ def test_validation_checkpoint_defaults_to_train_esr_every_five(window, workspac
     assert workspace.training_options("parametric")["train_esr_every"] == 5
     assert workspace.training_options("static")["train_esr_every"] == 5
     assert training_preset("HyperA2")["train_esr_every"] == 5
+    window._attach(workspace)
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
     method = window.advanced_fields["checkpoint_method"]
     interval = window.advanced_fields["train_esr_every"]

@@ -33,7 +33,7 @@ def requested_settings():
         "mrstft_floor_dbfs": -300.0,
         "checkpoint_method": "validation",
         "checkpoint_alpha": 0.75,
-        "train_esr_every": 1,
+        "train_esr_every": 5,
         "rate_preset": "a2_dataset_sqrt",
         "hypernetwork_rate_preset": "a2_dataset_sqrt",
         "hypernetwork_learning_rate": 0.001,
@@ -96,6 +96,8 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace.preferences["advanced_parametric"] = {
         key: value for key, value in legacy.items() if key != "waveform_loss"
     }
+    # An explicitly saved legacy cadence is retained; new projects default to 5.
+    workspace.preferences["advanced_parametric"]["train_esr_every"] = 1
     workspace.save()
     assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
         legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
