@@ -627,22 +627,25 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
 
 @contextmanager
 def _requested_residual_mrstft(options):
-    """Keep the per-job choice active for every Vulkan engine, including later resident replicas.
+    """Keep per-job shader choices active for every Vulkan engine, including later resident replicas.
 
     As with GPU storage precision, an explicit developer environment override wins.
     Restore the worker's previous environment on exit (also after errors or pause).
     """
-    key = "PARANAM_VULKAN_MRSTFT_RESIDUAL"
-    previous = os.environ.get(key)
-    if options.get("fast_cpu_vulkan_mrstft_residual") is True:
-        os.environ.setdefault(key, "1")
+    keys = {"PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual",
+            "PARANAM_VULKAN_DEFER_WGRAD": "fast_cpu_vulkan_defer_wgrad"}
+    previous = {key: os.environ.get(key) for key in keys}
+    for key, option in keys.items():
+        if options.get(option) is True:
+            os.environ.setdefault(key, "1")
     try:
         yield
     finally:
-        if previous is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = previous
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def run(job, *, require_vulkan=False):
@@ -994,7 +997,237 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 print(f"WARNING: training audio stays in system memory ({error})", flush=True)
             finally:
                 block = None
-        with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
+        # Keep evaluation on a separate CPU pool, with immutable epoch snapshots.
+        # Opt-in until real-GPU benchmarks establish the best default.
+        async_validation = audio.gpu is not None and os.environ.get("PARANAM_VULKAN_ASYNC_VALIDATION",
+            "1" if options.get("fast_cpu_vulkan_async_validation") else "0") == "1"
+        validation_workers = (max(1, min(workers, int(os.environ.get("PARANAM_VULKAN_VALIDATION_THREADS", "4"))))
+                              if async_validation else 1)
+        completed_epoch = epoch
+        separate_lite = use_recipe and not model.film
+        pending_epoch = None
+
+        def evaluate(model, audio, pool, epoch, limit, timer, background=False):
+            def report(**updates):
+                if not background:
+                    progress_write(**updates)
+            def show(message):
+                if not background:
+                    print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, message,
+                                            timing.iterations_per_second), end="", flush=True)
+            def cancelled():
+                return not background and interrupted()
+            metrics = {}
+            separate_lite = use_recipe and not model.film
+            for split in ("validation", "train_evaluation"):
+                if split == "train_evaluation":
+                    lite, full = metrics["validation"]
+                    improved = (full < best or (separate_lite and lite < lite_best)
+                                or (modern and (not frontier["full"] or (not model.film and not frontier["lite"]))))
+                    if not train_esr_due(train_esr_every, epoch+1, limit, method, improved):
+                        continue
+                split_started = time.perf_counter()
+                phase = "Validation ESR" if split == "validation" else "Train ESR"
+                report(message=phase, batch_fraction=1)
+                show(phase)
+                # Every window of every capture is queued at once so all
+                # workers stay busy; errors are summed afterwards in the
+                # serial window order, keeping the float64 totals identical.
+                queued = []
+                for i, (x, y, p) in enumerate(splits[split]):
+                    if split == "validation" and i in excluded_validation:
+                        continue
+                    if split == "train_evaluation" and not capture and i in synthetic_indices:
+                        # Rows match the train indices; a synthetic mute has no meaningful ESR
+                        # denominator (as paranam.evaluation.TrainEvaluator).
+                        continue
+                    target = y[context:]
+                    power = np.sum(target**2, dtype=np.float64)
+                    if power == 0:
+                        continue
+                    w = model.forward(p)
+                    if audio.gpu is not None:
+                        queued.append((i, power, [(w, x[pos:pos+frames+context], target[pos:pos+frames])
+                                                  for pos in range(0, len(target), frames)]))
+                        continue
+                    queued.append((i, power, [
+                        pool.submit(audio.window, w, x[pos:pos+frames+context], target[pos:pos+frames], False)
+                        for pos in range(0, len(target), frames)]))
+                if audio.gpu is not None:
+                    # Windows of every capture go to the GPU a batch at a time (weights per window);
+                    # each capture's errors are then summed in window order, as on the CPU.
+                    jobs = [job for _, _, windows in queued for job in windows]
+                    results = []
+                    last_report = 0.
+                    group = 8*batch  # windows per call: both sides stay busy, progress and stop stay responsive
+                    for start in range(0, len(jobs), group):
+                        if cancelled():
+                            return None
+                        results.extend(audio.gpu_errors(jobs[start:start+group]))
+                        now = time.monotonic()
+                        if now-last_report >= .5:
+                            message = f"{phase}: {100*len(results)/len(jobs):.0f}%"
+                            report(message=message)
+                            show(message)
+                            last_report = now
+                    done = iter(results)
+                    queued = [(i, power, [_Done(next(done)) for _ in windows]) for i, power, windows in queued]
+                scores = []
+                last_report = 0.
+                for i, power, windows in queued:
+                    error = np.zeros(2)
+                    for n, future in enumerate(windows, 1):
+                        # interrupted() reads request files: skip it for results the GPU already computed
+                        # (checked once per group above), as it cost more than the validation forwards.
+                        if not isinstance(future, _Done) and cancelled():
+                            for _, _, pending in queued:
+                                for f in pending:
+                                    f.cancel()
+                            return None
+                        error += future.result()
+                        now = time.monotonic()
+                        if now-last_report >= .5:
+                            message = f"{phase}: capture {i+1}/{len(splits[split])}, {100*n/len(windows):.0f}%"
+                            report(message=message)
+                            show(message)
+                            last_report = now
+                    scores.append(error/power)
+                if not scores:
+                    raise ValueError("Validation requires non-silent audio")
+                metrics[split] = np.mean(scores, axis=0).tolist()
+                timer.add(split, time.perf_counter()-split_started)
+            return metrics
+
+        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped):
+            nonlocal best, lite_best, frontier, history, completed_epoch
+            checkpoint_started = time.perf_counter()
+            progress_write(message="Saving checkpoint")
+            lite, full = metrics["validation"]
+            tl, tf = metrics.get("train_evaluation", (None, None))
+            record = dict(epoch=epoch, full=full, lite=lite, mean=(lite+full)/2)
+            if tf is not None:
+                record.update(train_full=tf, train_lite=tl)
+            replace_full = full < best
+            replace_lite = lite < lite_best if separate_lite else replace_full
+            if modern:
+                previous_frontier = copy.deepcopy(frontier)
+                for size, val, train_esr in (("full", full, tf), ("lite", lite, tl)):
+                    if size == "lite" and model.film:
+                        continue
+                    frontier[size] = _select_native(frontier[size], dict(epoch=epoch, val=val, train=train_esr), method, alpha)
+                changed = frontier != previous_frontier
+                best, lite_best = min(best, full), min(lite_best, lite)
+            else:
+                changed = replace_full or replace_lite
+            if changed:
+                if not modern:
+                    best = min(best, full)
+                    if replace_lite:
+                        lite_best = lite
+                payload = model.export()
+                current = read(job / "spec.json", spec)
+                payload["metadata"].update(current["model"].get("metadata", {}))
+                if capture:
+                    export_capture = current["static_captures"][member]
+                    for sub in payload["config"]["submodels"]:
+                        from .trainable_ir import split_nam
+                        wave, _ = split_nam(sub["model"])
+                        weights = wave["weights"]
+                        weights[-1] /= normalization
+                        wave["config"]["head_scale"] = weights[-1]
+                    for m in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:
+                        m["metadata"].update(export_capture.get("metadata", {}), name=export_capture["name"])
+                backend_name = ("Fast CPU (Mike Oliphant)" if audio.gpu is None
+                                else f"Fast CPU with Vulkan A2 ({audio.gpu.device})")
+                training = dict(backend=backend_name, optimizer=optimizer.get("class", "Adam"),
+                    waveform_loss=waveform, mrstft_weight=spectral_weight, validation_reference="full",
+                    validation_esr=full, validation_esr_full=full, validation_esr_lite=lite,
+                    train_esr_full=tf, train_esr_lite=tl, epoch=epoch, epoch_full=epoch, epoch_lite=epoch)
+                if not modern and separate_lite and best_path.exists() and not (replace_full and replace_lite):
+                    previous = read(best_path)
+                    boundary = payload["config"]["submodels"][1]["weight_offset"]
+                    old_training = previous["metadata"]["training"]
+                    if not replace_lite:
+                        payload["weights"][:boundary] = previous["weights"][:boundary]
+                        old_size = "lite"
+                    else:
+                        payload["weights"][boundary:] = previous["weights"][boundary:]
+                        old_size = "full"
+                        for key in ("validation_esr", "epoch"):
+                            training[key] = old_training[key]
+                    for stem in ("validation_esr", "train_esr", "epoch"):
+                        key = f"{stem}_{old_size}"
+                        training[key] = old_training[key]
+                payload["metadata"]["training"] = training
+                if modern:
+                    training.update(checkpoint_method=method, checkpoint_alpha=alpha,
+                                    deterministic_training=deterministic)
+                    save(candidates / f"epoch-{epoch:06d}.json", payload)
+                else:
+                    save(best_path, payload)
+            history = [r for r in history if r["epoch"] < epoch] + [record]
+            state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best,
+                         history=json.dumps(history), normalization=normalization)
+            if modern:
+                state["frontier"] = json.dumps(frontier)
+                state["schedule_step"] = schedule_step
+            if inactive_steps is not None:
+                state["inactive_adam_steps"] = inactive_steps
+            for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
+                state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
+            atomic(checkpoint, lambda stream: np.savez(stream, **state))
+            if modern and changed:
+                save(best_path, _selected_payload(candidates, frontier, method, alpha, model.film))
+                retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
+                for path in candidates.glob("epoch-*.json"):
+                    if path.name not in retained:
+                        path.unlink(missing_ok=True)
+            resume_info = dict(completed_epoch=epoch, restart_epoch=epoch+1,
+                global_step=schedule_step, adam_step=step, best_esr=best)
+            if spec.get("static_captures") is not None:
+                resume_info.update(esr_history=list(history),
+                                   best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
+                                                      default=None))
+            save(job / f"resume-{member}.json", resume_info)
+            timer.add("checkpoint", time.perf_counter()-checkpoint_started)
+            timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
+            progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
+                           best_esr=best,
+                           best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
+                                              default=None),
+                           esr_history=history, esr_history_member=member, resume_available=True,
+                           eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
+                           message="Epoch completed")
+            if os.environ.get("PARANAM_COLAB_LIVE_CHECKPOINT") == "1":
+                from .colab_backend import LIVE_CHECKPOINT
+                from .device_transfer import write_local_checkpoint
+
+                try:
+                    write_local_checkpoint(job, spec, job.parent / LIVE_CHECKPOINT)
+                except (OSError, ValueError, RuntimeError) as error:
+                    print("Colab checkpoint backup unavailable: " + type(error).__name__, flush=True)
+            print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
+                                    timing.iterations_per_second)
+                  + f" | Full={full:.6g} | Lite={lite:.6g}"
+                  + (f" | Train ESR Full={tf:.6g} | Lite={tl:.6g}" if tf is not None else "")
+                  + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
+            completed_epoch = epoch
+
+        def finish_pending():
+            nonlocal pending_epoch
+            if pending_epoch is not None:
+                future, args = pending_epoch
+                started = time.monotonic()
+                metrics = future.result()
+                timing.validation_times.append(time.monotonic()-started)
+                commit_epoch(*args[:6], metrics, *args[6:])
+                pending_epoch = None
+
+        if async_validation:
+            print(f"Vulkan: asynchronous CPU Validation ESR / Train ESR ({validation_workers} threads)", flush=True)
+        with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool, \
+                (ThreadPoolExecutor(validation_workers) if async_validation else nullcontext()) as validation_pool, \
+                (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator:
             while epoch < epoch_limit():
                 seed = learning.get("seed", 938) if modern else 938
                 rng = np.random.default_rng(seed + member + epoch*1009)
@@ -1010,7 +1243,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 skipped = 0
                 gpu_ms_total, gpu_ms_count = {}, {}
                 last_report = 0.
-                progress_write(status="running", member=member, epoch=epoch+1, completed_epoch=epoch,
+                progress_write(status="running", member=member, epoch=epoch+1, completed_epoch=completed_epoch,
                                epochs=epoch_limit(), train_batches=total, batch_fraction=0,
                                batches_completed=0, iterations_per_second=timing.iterations_per_second,
                                message="Training " + label)
@@ -1040,7 +1273,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     now = time.monotonic()
                     if done == 1 or now-last_check >= .25:
                         last_check = now
+                        action = read(job / "command.json", {}).get("action") if pending_epoch is not None else None
+                        if action in ("stop", "pause", "switch_device"):
+                            finish_pending()
+                            if action == "switch_device":
+                                progress_write(status="paused", eta=None, batch_fraction=0,
+                                               message="Device switch: complete native epoch checkpoint saved")
+                                return
                         if interrupted():
+                            finish_pending()
+                            interrupted()
                             return
                     batch_started = time.perf_counter()
                     index = windows[0][0]
@@ -1155,209 +1397,45 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     with (job / "vulkan-gpu-profile.jsonl").open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps(dict(epoch=epoch+1, member=member, mean_ms=averages,
                                                      counts=gpu_ms_count, precision=audio.gpu.precision_report())) + "\n")
-                metrics = {}
-                validation_started = time.monotonic()
-                separate_lite = use_recipe and not model.film
-                for split in ("validation", "train_evaluation"):
-                    if split == "train_evaluation":
-                        lite, full = metrics["validation"]
-                        improved = (full < best or (separate_lite and lite < lite_best)
-                                    or (modern and (not frontier["full"] or (not model.film and not frontier["lite"]))))
-                        if not train_esr_due(train_esr_every, epoch+1, epoch_limit(), method, improved):
-                            continue
-                    split_started = time.perf_counter()
-                    phase = "Validation ESR" if split == "validation" else "Train ESR"
-                    progress_write(message=phase, batch_fraction=1)
-                    print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, phase,
-                                            timing.iterations_per_second), end="", flush=True)
-                    # Every window of every capture is queued at once so all
-                    # workers stay busy; errors are summed afterwards in the
-                    # serial window order, keeping the float64 totals identical.
-                    queued = []
-                    for i, (x, y, p) in enumerate(splits[split]):
-                        if split == "validation" and i in excluded_validation:
-                            continue
-                        if split == "train_evaluation" and not capture and i in synthetic_indices:
-                            # Rows match the train indices; a synthetic mute has no meaningful ESR
-                            # denominator (as paranam.evaluation.TrainEvaluator).
-                            continue
-                        target = y[context:]
-                        power = np.sum(target**2, dtype=np.float64)
-                        if power == 0:
-                            continue
-                        w = model.forward(p)
-                        if audio.gpu is not None:
-                            queued.append((i, power, [(w, x[pos:pos+frames+context], target[pos:pos+frames])
-                                                      for pos in range(0, len(target), frames)]))
-                            continue
-                        queued.append((i, power, [
-                            pool.submit(audio.window, w, x[pos:pos+frames+context], target[pos:pos+frames], False)
-                            for pos in range(0, len(target), frames)]))
-                    if audio.gpu is not None:
-                        # Windows of every capture go to the GPU a batch at a time (weights per window);
-                        # each capture's errors are then summed in window order, as on the CPU.
-                        jobs = [job for _, _, windows in queued for job in windows]
-                        results = []
-                        last_report = 0.
-                        group = 8*batch  # windows per call: both sides stay busy, progress and stop stay responsive
-                        for start in range(0, len(jobs), group):
-                            if interrupted():
-                                return
-                            results.extend(audio.gpu_errors(jobs[start:start+group]))
-                            now = time.monotonic()
-                            if now-last_report >= .5:
-                                message = f"{phase}: {100*len(results)/len(jobs):.0f}%"
-                                progress_write(message=message)
-                                print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, message,
-                                                        timing.iterations_per_second), end="", flush=True)
-                                last_report = now
-                        done = iter(results)
-                        queued = [(i, power, [_Done(next(done)) for _ in windows]) for i, power, windows in queued]
-                    scores = []
-                    last_report = 0.
-                    for i, power, windows in queued:
-                        error = np.zeros(2)
-                        for n, future in enumerate(windows, 1):
-                            # interrupted() reads request files: skip it for results the GPU already computed
-                            # (checked once per group above), as it cost more than the validation forwards.
-                            if not isinstance(future, _Done) and interrupted():
-                                for _, _, pending in queued:
-                                    for f in pending:
-                                        f.cancel()
-                                return
-                            error += future.result()
-                            now = time.monotonic()
-                            if now-last_report >= .5:
-                                message = f"{phase}: capture {i+1}/{len(splits[split])}, {100*n/len(windows):.0f}%"
-                                progress_write(message=message)
-                                print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, message,
-                                                        timing.iterations_per_second), end="", flush=True)
-                                last_report = now
-                        scores.append(error/power)
-                    if not scores:
-                        raise ValueError("Validation requires non-silent audio")
-                    metrics[split] = np.mean(scores, axis=0).tolist()
-                    timer.add(split, time.perf_counter()-split_started)
-                timing.validation_times.append(time.monotonic()-validation_started)
-                checkpoint_started = time.perf_counter()
-                progress_write(message="Saving checkpoint")
-                epoch += 1
-                lite, full = metrics["validation"]
-                tl, tf = metrics.get("train_evaluation", (None, None))
-                record = dict(epoch=epoch, full=full, lite=lite, mean=(lite+full)/2)
-                if tf is not None:
-                    record.update(train_full=tf, train_lite=tl)
-                replace_full = full < best
-                replace_lite = lite < lite_best if separate_lite else replace_full
-                if modern:
-                    previous_frontier = copy.deepcopy(frontier)
-                    for size, val, train_esr in (("full", full, tf), ("lite", lite, tl)):
-                        if size == "lite" and model.film:
-                            continue
-                        frontier[size] = _select_native(frontier[size], dict(epoch=epoch, val=val, train=train_esr), method, alpha)
-                    changed = frontier != previous_frontier
-                    best, lite_best = min(best, full), min(lite_best, lite)
+                # Finalize the previous epoch before deciding this epoch's Train ESR
+                # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
+                finish_pending()
+                limit = epoch_limit()
+                if async_validation:
+                    snapshot = Model(member_template)
+                    for destination, source in zip(snapshot.params, model.params):
+                        destination[:] = source
+                    snapshot_audio = Audio(snapshot, frames)
+                    snapshot_audio.active_sides = audio.active_sides
+                    args = (epoch+1, snapshot, [(m.copy(), v.copy()) for m, v in moments],
+                            step, schedule_step, None if inactive_steps is None else inactive_steps.copy(),
+                            timer, total, skipped)
+                    future = coordinator.submit(evaluate, snapshot, snapshot_audio, validation_pool,
+                                                epoch, limit, timer, True)
+                    pending_epoch = (future, args)
+                    timer = PhaseTimer(enabled=profile)
+                    epoch += 1
                 else:
-                    changed = replace_full or replace_lite
-                if changed:
-                    if not modern:
-                        best = min(best, full)
-                        if replace_lite:
-                            lite_best = lite
-                    payload = model.export()
-                    current = read(job / "spec.json", spec)
-                    payload["metadata"].update(current["model"].get("metadata", {}))
-                    if capture:
-                        capture = current["static_captures"][member]
-                        for sub in payload["config"]["submodels"]:
-                            from .trainable_ir import split_nam
-                            wave, _ = split_nam(sub["model"])
-                            weights = wave["weights"]
-                            weights[-1] /= normalization
-                            wave["config"]["head_scale"] = weights[-1]
-                        for m in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:
-                            m["metadata"].update(capture.get("metadata", {}), name=capture["name"])
-                    backend_name = ("Fast CPU (Mike Oliphant)" if audio.gpu is None
-                                    else f"Fast CPU with Vulkan A2 ({audio.gpu.device})")
-                    training = dict(backend=backend_name, optimizer=optimizer.get("class", "Adam"),
-                        waveform_loss=waveform, mrstft_weight=spectral_weight, validation_reference="full",
-                        validation_esr=full, validation_esr_full=full, validation_esr_lite=lite,
-                        train_esr_full=tf, train_esr_lite=tl, epoch=epoch, epoch_full=epoch, epoch_lite=epoch)
-                    if not modern and separate_lite and best_path.exists() and not (replace_full and replace_lite):
-                        previous = read(best_path)
-                        boundary = payload["config"]["submodels"][1]["weight_offset"]
-                        old_training = previous["metadata"]["training"]
-                        if not replace_lite:
-                            payload["weights"][:boundary] = previous["weights"][:boundary]
-                            old_size = "lite"
-                        else:
-                            payload["weights"][boundary:] = previous["weights"][boundary:]
-                            old_size = "full"
-                            for key in ("validation_esr", "epoch"):
-                                training[key] = old_training[key]
-                        for stem in ("validation_esr", "train_esr", "epoch"):
-                            key = f"{stem}_{old_size}"
-                            training[key] = old_training[key]
-                    payload["metadata"]["training"] = training
-                    if modern:
-                        training.update(checkpoint_method=method, checkpoint_alpha=alpha,
-                                        deterministic_training=deterministic)
-                        save(candidates / f"epoch-{epoch:06d}.json", payload)
-                    else:
-                        save(best_path, payload)
-                history = [r for r in history if r["epoch"] < epoch] + [record]
-                state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best,
-                             history=json.dumps(history), normalization=normalization)
-                if modern:
-                    state["frontier"] = json.dumps(frontier)
-                    state["schedule_step"] = schedule_step
-                if inactive_steps is not None:
-                    state["inactive_adam_steps"] = inactive_steps
-                for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
-                    state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
-                atomic(checkpoint, lambda stream: np.savez(stream, **state))
-                if modern and changed:
-                    save(best_path, _selected_payload(candidates, frontier, method, alpha, model.film))
-                    retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
-                    for path in candidates.glob("epoch-*.json"):
-                        if path.name not in retained:
-                            path.unlink(missing_ok=True)
-                resume_info = dict(completed_epoch=epoch, restart_epoch=epoch+1,
-                    global_step=schedule_step, adam_step=step, best_esr=best)
-                if spec.get("static_captures") is not None:
-                    resume_info.update(esr_history=list(history),
-                                       best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
-                                                          default=None))
-                save(job / f"resume-{member}.json", resume_info)
-                timer.add("checkpoint", time.perf_counter()-checkpoint_started)
-                timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
-                progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
-                               best_esr=best,
-                               best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
-                                                  default=None),
-                               esr_history=history, esr_history_member=member, resume_available=True,
-                               eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
-                               message="Epoch completed")
-                if os.environ.get("PARANAM_COLAB_LIVE_CHECKPOINT") == "1":
-                    from .colab_backend import LIVE_CHECKPOINT
-                    from .device_transfer import write_local_checkpoint
-
-                    try:
-                        write_local_checkpoint(job, spec, job.parent / LIVE_CHECKPOINT)
-                    except (OSError, ValueError, RuntimeError) as error:
-                        print("Colab checkpoint backup unavailable: " + type(error).__name__, flush=True)
-                print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
-                                        timing.iterations_per_second)
-                      + f" | Full={full:.6g} | Lite={lite:.6g}"
-                      + (f" | Train ESR Full={tf:.6g} | Lite={tl:.6g}" if tf is not None else "")
-                      + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
-                if read(job / "command.json", {}).get("action") == "switch_device":
-                    if epoch < epoch_limit():
-                        # Unlike a normal Pause, device migration waits for the
-                        # complete epoch, including validation and atomic saves.
-                        progress_write(status="paused", eta=None, batch_fraction=1,
-                                       message="Device switch: complete native epoch checkpoint saved")
+                    validation_started = time.monotonic()
+                    metrics = evaluate(model, audio, pool, epoch, limit, timer)
+                    if metrics is None:
                         return
+                    timing.validation_times.append(time.monotonic()-validation_started)
+                    epoch += 1
+                    commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps,
+                                 metrics, timer, total, skipped)
+                action = read(job / "command.json", {}).get("action")
+                if action in ("stop", "pause", "switch_device") or epoch >= epoch_limit():
+                    finish_pending()
+                if interrupted():
+                    finish_pending()
+                    interrupted()
+                    return
+                if action == "switch_device" and epoch < epoch_limit():
+                    progress_write(status="paused", eta=None, batch_fraction=1,
+                                   message="Device switch: complete native epoch checkpoint saved")
+                    return
+            finish_pending()
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)

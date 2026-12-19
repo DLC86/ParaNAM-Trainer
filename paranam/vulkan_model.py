@@ -187,7 +187,7 @@ def prepare_resident_spectra(engine, offsets):
 
 
 class VulkanA2:
-    """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
+    """One A2 network for a fixed batch (3/8 channels; 16 for experimental forward/backward)."""
 
     def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU", single_submit=False,
                  floor_dbfs=-300.0, total=None, data=None, peer=None):

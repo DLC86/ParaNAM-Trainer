@@ -713,3 +713,94 @@ def test_residual_fused_and_resident_steps_match(monkeypatch):
     whole = [np.concatenate([p[r] for p in partials]) for r in range(3)]
     result = sum(p.step_finish(whole) for p in parts)
     np.testing.assert_allclose(result, expected, rtol=2e-4, atol=2e-5*np.abs(expected).max())
+
+@pytest.mark.parametrize("channels", [3, 8, 16])
+def test_deferred_weight_gradient_dependencies(monkeypatch, channels):
+    rng = np.random.default_rng(42)
+    monkeypatch.setenv("PARANAM_VULKAN_DEFER_WGRAD", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    ref = vulkan_model.VulkanA2(channels, 257, 2, .01)
+    w = np.stack([_weights(ref.count, channels, rng) for _ in range(2)])
+    x = rng.normal(0, .1, (2, 257+6346)).astype(np.float32)
+    error = rng.normal(0, .1, (2, 257)).astype(np.float32)
+    y = ref.forward(w, x)
+    expected = ref.backward(error)
+    assert np.isfinite(expected).all()
+    monkeypatch.setenv("PARANAM_VULKAN_DEFER_WGRAD", "1")
+    trial = vulkan_model.VulkanA2(channels, 257, 2, .01)
+    np.testing.assert_array_equal(trial.forward(w, x), y)
+    np.testing.assert_array_equal(trial.backward(error), expected)
+
+
+def test_tiled_weight_gradient_rows(monkeypatch):
+    rng = np.random.default_rng(43)
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_SHARED", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_TILE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    ref = vulkan_model.VulkanA2(8, 257, 2, .01)
+    w = np.stack([_weights(ref.count, 8, rng) for _ in range(2)])
+    x = rng.normal(0, .1, (2, 257+6346)).astype(np.float32)
+    error = rng.normal(0, .1, (2, 257)).astype(np.float32)
+    ref.forward(w, x)
+    expected = ref.backward(error)
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_TILE", "1")
+    tiled = vulkan_model.VulkanA2(8, 257, 2, .01)
+    tiled.forward(w, x)
+    np.testing.assert_allclose(tiled.backward(error), expected, rtol=2e-6,
+                               atol=2e-7*np.abs(expected).max())
+
+
+@pytest.mark.parametrize("kind", ["HyperA2", "linear", "static"])
+def test_async_cpu_esr_checkpoint_matches_vulkan(tmp_path, monkeypatch, capsys, kind):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    monkeypatch.setenv("PARANAM_VULKAN_HYPER", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_DATA", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
+    device = _default_device_index()
+    monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{device},{device}")
+    make = _static_job if kind == "static" else lambda *a, **k: _parametric_job(*a, **k, kind=kind)
+    histories, states = [], []
+    for mode in ("0", "1"):
+        monkeypatch.setenv("PARANAM_VULKAN_ASYNC_VALIDATION", mode)
+        job = make(tmp_path / mode, ny=2048, batch=2, epochs=2, vulkan=True)
+        if mode == "0":
+            template = read(job / "fast-cpu-template.json")
+        else:
+            save(job / "fast-cpu-template.json", template)
+        run(job)
+        progress = read(job / "progress.json")
+        assert progress["status"] == "completed"
+        assert progress["completed_epoch"] == 2
+        histories.append(progress["esr_history"])
+        with np.load(job / "resume-0.ckpt", allow_pickle=False) as state:
+            states.append({key: state[key].copy() for key in state.files})
+        assert ("asynchronous CPU Validation ESR / Train ESR" in capsys.readouterr().out) == (mode == "1")
+    for a, b in zip(*histories):
+        assert a["epoch"] == b["epoch"]
+        for key in ("full", "lite", "train_full", "train_lite"):
+            if key in a:
+                assert a[key] == pytest.approx(b[key], rel=2e-3)
+    for key in states[0]:
+        if key.startswith(("w", "m", "v")) or key in ("epoch", "step", "schedule_step"):
+            np.testing.assert_array_equal(states[0][key], states[1][key])
+
+def test_16_channel_gradient_direction(monkeypatch):
+    # No CPU C=16 kernel yet: check the whole native gradient against
+    # a central finite difference of the scalar output-error objective.
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    rng = np.random.default_rng(907)
+    engine = vulkan_model.VulkanA2(16, 97, 1, .01, activation="Fasttanh")
+    w = _weights(engine.count, 16, rng)[None, :]
+    x = rng.normal(0, .1, (1, 97+6346)).astype(np.float32)
+    error = rng.normal(0, .1, (1, 97)).astype(np.float32)
+    engine.forward(w, x)
+    grad = engine.backward(error)
+    assert np.isfinite(grad).all() and np.linalg.norm(grad) > 0
+    direction = grad / np.linalg.norm(grad)
+    eps = .001
+    def objective(weights):
+        return np.sum(engine.forward(weights, x).astype(np.float64) * error)
+    measured = (objective(w + eps*direction) - objective(w - eps*direction))/(2*eps)
+    assert measured == pytest.approx(float(np.sum(grad*direction)), rel=.02)

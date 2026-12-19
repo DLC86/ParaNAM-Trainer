@@ -1,4 +1,4 @@
-"""End-to-end benchmark on two *physical* Vulkan GPUs (Kaggle T4 x2 supported).
+"""End-to-end benchmark on one or two *physical* Vulkan GPUs (Kaggle T4 x2 supported).
 
 Build native libraries first. On Kaggle:
   python scripts/bench_vulkan_multi_gpu.py /kaggle/working/vulkan-bench --notebook
@@ -83,6 +83,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--notebook", action="store_true", help="Configure the NVIDIA notebook Vulkan ICD")
+    parser.add_argument("--pipeline", action="store_true", help="Compare deferred barriers, CPU ESR overlap and both combined")
     parser.add_argument("--residual", action="store_true", help="Also compare cached double-target residual FFT on one/two GPUs")
     parser.add_argument("--baseline", type=Path, help="Optional checkout with its own built native libraries")
     parser.add_argument("--devices", default="0,1")
@@ -93,8 +94,8 @@ def main():
     parser.add_argument("--cache-mb", type=int, default=8, help="Partial cache budget")
     args = parser.parse_args()
     ids = list(map(int, args.devices.split(",")))
-    if len(ids) != 2 or len(set(ids)) != 2 or min(ids) < 0:
-        raise ValueError("Select exactly two distinct Vulkan device indices")
+    if len(ids) not in (1, 2) or len(set(ids)) != len(ids) or min(ids) < 0:
+        raise ValueError("Select one or two distinct Vulkan device indices")
     if args.repeats < 1:
         raise ValueError("At least one repeat required")
     root = Path(__file__).resolve().parents[1]
@@ -129,8 +130,8 @@ def main():
             raise RuntimeError(f"Vulkan device {index} is not a physical GPU")
     # UUIDs reject software aliases / two logical engines on one GPU.
     uuid = [re.search(r"deviceUUID\s*=\s*(\S+)", physical[i]) for i in ids]
-    if not all(uuid) or uuid[0].group(1) == uuid[1].group(1):
-        raise RuntimeError("Two distinguishable physical Vulkan device UUIDs required")
+    if not all(uuid) or (len(uuid) == 2 and uuid[0].group(1) == uuid[1].group(1)):
+        raise RuntimeError("Distinct physical Vulkan device UUIDs required")
     try:
         nvidia = subprocess.check_output(["nvidia-smi", "-L"], env=env, text=True)
         (out / "nvidia-smi.txt").write_text(nvidia)
@@ -141,7 +142,14 @@ def main():
     if args.residual:
         cases += [("one-residual", root, str(ids[0]), None), ("two-shared-residual", root, args.devices, None),
                   ("two-partial-residual", root, args.devices, str(args.cache_mb))]
-    if args.baseline:
+    if len(ids) == 1:
+        cases = [case for case in cases if case[0].startswith("one")]
+    if args.pipeline:
+        configurations = [case for case in cases if case[0] in ("one", "two-shared")]
+        cases += [(label + "-" + variant, repo, devices, cap)
+                  for label, repo, devices, cap in configurations
+                  for variant in ("barriers", "async", "combined")]
+    if args.baseline and len(ids) == 2:
         cases += [("baseline-two", args.baseline.resolve(), args.devices, None)]
     results = {label: [] for label, *_ in cases}
     for repeat in range(args.repeats):
@@ -149,6 +157,8 @@ def main():
         for label, repo, devices, cap in order:
             destination = out / f"{label}-{repeat+1}"
             e = dict(env, PYTHONPATH=str(repo), PARANAM_VULKAN_DEVICES=devices)
+            e["PARANAM_VULKAN_DEFER_WGRAD"] = "1" if label.endswith(("-barriers", "-combined")) else "0"
+            e["PARANAM_VULKAN_ASYNC_VALIDATION"] = "1" if label.endswith(("-async", "-combined")) else "0"
             e["PARANAM_VULKAN_MRSTFT_RESIDUAL"] = "1" if label.endswith("-residual") else "0"
             if cap is not None:
                 e["PARANAM_VULKAN_AUDIO_CACHE_MB"] = cap
@@ -164,6 +174,10 @@ def main():
             cache["residual_cache_enabled"] = "Vulkan MRSTFT target cache:" in output
             cache["residual_cache_fallback"] = "using dual-real FFT" in output
             report = json.loads(output[output.rfind("\n{"):])
+            report["deferred_barriers"] = e["PARANAM_VULKAN_DEFER_WGRAD"] == "1"
+            report["async_cpu_esr"] = "asynchronous CPU Validation ESR / Train ESR" in output
+            if report["async_cpu_esr"] != (e["PARANAM_VULKAN_ASYNC_VALIDATION"] == "1"):
+                raise RuntimeError(f"{label} did not select the requested ESR evaluator")
             report["resident_audio"] = "training audio on Vulkan" in output
             report["resident_optimizer"] = "hypernetwork and Adam on Vulkan" in output
             report["nvidia_gpu_samples"] = peaks

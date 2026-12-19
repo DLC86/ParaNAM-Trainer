@@ -804,11 +804,11 @@ struct Engine : Base {
         for (auto& r : res) n += uint64_t(r.count) * 2;
         return n;
     }
-    int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
+    int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
-    bool fastTanh = false;
+    bool fastTanh = false, deferWgrad = false;
     Region derivative[23]{};
-    Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
+    Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;
     int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
@@ -846,25 +846,28 @@ struct Engine : Base {
 
     void backwardPasses(bool summed) {
         { uint32_t pc[] = {e.base, e.stride, N, dHead.base, dHead.stride, Hn, W.base + headOff, W.stride};
-          dispatch("head_bwd", spec(6), pc, groups(Hn), B, false); }
+          dispatch("head_bwd", spec(6), pc, groups(Hn), B, deferWgrad); }
         { uint32_t pc[] = {e.base, e.stride, N, head.base, head.stride, Hn, part.base, headOff, count, NCH};
-          dispatch("head_wgrad", spec(6), pc, NCH, B); }
+          dispatch("head_wgrad", spec(6), pc, NCH, B, !deferWgrad); }
         int cur_dx = 0;  // dX[cur_dx] receives this layer's input gradient; the other holds dOut
         for (int i = 22; i >= 0; i--) {
             bool last = i == 22;
             layerTag = i;
             Region dOut = dX[1 - cur_dx], dIn = dX[cur_dx];
+            // In deferred mode the previous weight gradient reads the other dPre region.
+            Region pre = deferWgrad && cur_dx ? dPreNext : dPre;
             { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
-                               W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride,
+                               W.base + wOff[i], W.stride, last ? 1u : 0u, pre.base, pre.stride,
                                derivative[i].base, derivative[i].stride};
               dispatch(kernel("layer_dpre", "layer_dpre_h16"), {C, kK[i], S, fastTanh ? 1 : 0}, pc, groups(n[i]), B); }
-            { uint32_t pc[] = {dPre.base, dPre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
+            { uint32_t pc[] = {pre.base, pre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
-              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, false); }
-            { uint32_t pc[] = {dPre.base, dPre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
+              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, deferWgrad); }
+            { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
-              dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], S, wgShared, wgSplit}, pc, wgSplit ? NCH * (kK[i] + 1) : NCH, B); }
+              dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], S, wgShared, wgSplit, wgTile}, pc,
+                       wgTile ? NCH * (kK[i] + 1) * (C / 4) : wgSplit ? NCH * (kK[i] + 1) : NCH, B, !deferWgrad); }
             cur_dx = 1 - cur_dx;
         }
         layerTag = -1;
@@ -1063,12 +1066,13 @@ struct Engine : Base {
            uint64_t samples = 0, Engine* peer = nullptr)
             : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
               total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
-        if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
+        if (C != 3 && C != 8 && C != 16) throw std::runtime_error("A2 channels must be 3, 8 or 16");
+        if (C == 16 && (step || spec)) throw std::runtime_error("A2 16-channel support is currently forward/backward only");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
         if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
         if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
         B = batch; deviceIndex = device;
-        openDevice(C == 8 ? "vk_a2 full" : "vk_a2 lite", peer);
+        openDevice(C >= 8 ? "vk_a2 full" : "vk_a2 lite", peer);
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
         L0 = N + rf + 15; L[0] = L0;
         for (int i = 0; i < 23; i++) { n[i] = L[i] - (kK[i] - 1) * kD[i]; L[i + 1] = n[i]; }
@@ -1083,6 +1087,9 @@ struct Engine : Base {
         if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
         if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
+        wgTile = C == 16;
+        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_TILE")) wgTile = C == 16 || (C == 8 && std::atoi(v) != 0);
+        if (const char* v = std::getenv("PARANAM_VULKAN_DEFER_WGRAD")) deferWgrad = std::atoi(v) != 0;
         // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
         if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
         if (h16 && !half16) throw std::runtime_error(deviceName + ": 16-bit memory needs 16-bit storage buffer access");
@@ -1102,7 +1109,7 @@ struct Engine : Base {
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], act[i]);
         if (fastTanh) for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], derivative[i]);
         alloc(uint64_t(C) * Hn, head); alloc(N, out); alloc(N, e); alloc(uint64_t(C) * Hn, dHead);
-        alloc(uint64_t(C) * L0, dPre); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
+        alloc(uint64_t(C) * L0, dPre); if (deferWgrad) alloc(uint64_t(C) * L0, dPreNext); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
         alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
         sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
         sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;

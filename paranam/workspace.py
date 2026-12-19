@@ -1347,6 +1347,9 @@ class Workspace:
             options["fast_cpu_vulkan_16bit"] = False
         if type(options["fast_cpu_vulkan_mrstft_residual"]) is not bool:
             options["fast_cpu_vulkan_mrstft_residual"] = False
+        for key in ("fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_defer_wgrad"):
+            if type(options[key]) is not bool:
+                options[key] = False
         # Legacy serialized key: runtime residency is automatic; keep new fingerprints canonical.
         options["fast_cpu_vulkan_on_device"] = False
         # Retire the old beta mute objectives without breaking older projects.

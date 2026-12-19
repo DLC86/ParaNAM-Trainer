@@ -1,0 +1,30 @@
+# Experimental Vulkan performance options
+
+In Advanced Training Settings, with a Vulkan device (including Colab/Kaggle Vulkan):
+
+- **Asynchronous CPU ESR (experimental):** calculates both validation ESR and, when due, Train ESR on the native CPU evaluator using a snapshot of the completed epoch while the GPU trains the next one. At most one epoch is pending. Weights, Adam moments, scheduler counters and checkpoint selection remain associated with the same epoch. The worker drains the pending checkpoint before normal completion or a device switch. The CPU evaluator may report slightly different floating-point ESR values; actual overlap depends on CPU throughput and GPU speed.
+- **Deferred Vulkan barriers (experimental):** changes the backward scheduling to overlap each weight-gradient dispatch with preparation of the next layer. A second preactivation-gradient scratch region prevents an overwrite race. The number of synchronization points is not reduced; their placement changes. Both options are off by default until physical GPU measurements are available. They apply to static, HyperA2 and FiLMA2 jobs, including batch-split Vulkan training.
+
+The native A2 forward/backward engine also accepts **16 channels** for experimental kernel evaluation. The weight-gradient kernel tiles four output channels per workgroup to avoid keeping all 256 weights live in registers and to keep shared-memory requirements bounded. This is not a new exportable architecture or a change to the application's 3/8-channel model sizes.
+
+## Benchmarks
+
+Build the native libraries first. From the repository root:
+
+```bash
+# One GPU, compare baseline vs barriers, CPU ESR overlap and both combined
+python scripts/bench_vulkan_multi_gpu.py /tmp/vulkan-one --devices 0 --pipeline
+
+# Two distinct GPUs, includes the single-GPU reference
+python scripts/bench_vulkan_multi_gpu.py /tmp/vulkan-two --devices 0,1 --pipeline
+
+# Kaggle T4 x2 (no account access required by the script)
+python scripts/bench_vulkan_multi_gpu.py /kaggle/working/vulkan-bench --notebook --devices 0,1 --pipeline
+
+# Raw backward timings and gradient comparison for 3, 8 and 16 channels
+python scripts/bench_vulkan_wgrad.py --device 0 --frames 8192 --batch 16
+```
+
+The end-to-end benchmark records median wall time, final ESR, phase timings and sampled NVIDIA VRAM/utilization (when available). It checks distinct physical GPU UUIDs and rejects CPU fallbacks. The kernel benchmark verifies gradient agreement between scheduling variants and reports the 8-channel tiled comparison and raw 16-channel timings. No physical-GPU speedup is assumed before measurement.
+
+Developer environment overrides: `PARANAM_VULKAN_ASYNC_VALIDATION=1`, `PARANAM_VULKAN_DEFER_WGRAD=1`, `PARANAM_VULKAN_VALIDATION_THREADS=4` (capped by the configured training workers), and `PARANAM_VULKAN_WGRAD_TILE=1` (force tiling on 8 channels for comparison; 16 always tiles).
