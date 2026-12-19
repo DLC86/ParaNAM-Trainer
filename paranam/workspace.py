@@ -1337,7 +1337,7 @@ class Workspace:
             options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
         if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
             options["fast_cpu_threads"] = 0
-        if type(options["train_esr_every"]) is not int or options["train_esr_every"] < 1:
+        if type(options["train_esr_every"]) is not int or not 1 <= options["train_esr_every"] <= 10:
             options["train_esr_every"] = 1
         if type(options["fast_cpu_profile"]) is not bool:
             options["fast_cpu_profile"] = False

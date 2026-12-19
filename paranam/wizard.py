@@ -1686,9 +1686,9 @@ class WizardWindow(
         self.advanced_fields["checkpoint_alpha"] = alpha
         advanced_form.addRow("Checkpoint alpha", alpha)
         train_esr = QSpinBox()
-        train_esr.setRange(1, 1000)
+        train_esr.setRange(1, 10)
         train_esr.setToolTip(
-            "Compute Train ESR every N epochs (1 = every epoch), plus on a new best model and on the last epoch. "
+            "Compute Train ESR every N epochs (1 = every epoch), plus on a new best model and on the last epoch; 5 is a good choice. "
             "Validation ESR is always every epoch. Fast CPU and Vulkan only; ignored when checkpoint selection "
             "uses Train ESR."
         )
