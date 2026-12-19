@@ -1479,6 +1479,8 @@ class Workspace:
                 options.pop("a2_activation", None)
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
+            # Only how often a figure is computed: it never changes the weights, so it can change on resume.
+            options.pop("train_esr_every", None)
             from .fast_cpu_options import FAST_CPU_DEFAULTS, uses_native_training
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.

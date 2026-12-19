@@ -858,3 +858,17 @@ def test_train_esr_every_skips_only_the_figure(tmp_path, monkeypatch):
         if due:
             assert (a["train_full"], a["train_lite"]) == (b["train_full"], b["train_lite"])
     assert json.dumps(exports[0]["config"]) == json.dumps(exports[1]["config"])
+
+
+def test_train_esr_every_keeps_checkpoints_resumable(tmp_path):
+    """Jobs from before the option, and jobs whose interval changes, still match the project."""
+    from paranam.workspace import Workspace
+
+    workspace = Workspace.create(tmp_path / "rig", "Rig")
+    fingerprint = workspace.fingerprint()
+    original = workspace.training_options
+    for every in (1, 5):
+        workspace.training_options = lambda *a, **k: dict(original(*a, **k), train_esr_every=every)
+        assert workspace.fingerprint() == fingerprint
+    workspace.training_options = lambda *a, **k: {k_: v for k_, v in original().items() if k_ != "train_esr_every"}
+    assert workspace.fingerprint() == fingerprint
