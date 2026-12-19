@@ -157,6 +157,7 @@ def build():
     run("cmake", "--install", output, "--config", "Release", "--prefix", ROOT / "paranam", env=env)
     shutil.copyfile(source / "LICENSE", output / "LICENSE-nam-cpu-trainer.txt")
     shutil.copyfile(source / "deps/cpugrad/LICENSE", output / "LICENSE-cpugrad.txt")
+    shutil.copyfile(grad / "LICENSE", output / "LICENSE-cpugrad-optimized.txt")
 
 
 if __name__ == "__main__":
