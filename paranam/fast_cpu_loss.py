@@ -60,6 +60,38 @@ def waveform_gradient(pred, target, settings, energies=None, synthetic=False, sc
     return grad
 
 
+def waveform_coefficients(target, settings, energies=None, synthetic=False, scale=1.):
+    """waveform_gradient as per-window factors, for the GPU (vk_a2_step): (windows, 8) float32 with the error
+    factor, the pre-emphasised error factor, the pre-emphasis, 0 (MRSTFT factor), the RMS level factor, the
+    target level in dB, 1 (factor of the whole gradient) and 0."""
+    batch, samples = target.shape
+    out = np.zeros((batch, 8), np.float32)
+    out[:, 6] = 1.
+    mode = settings.get("waveform_loss", "mse")
+    if synthetic or mode == "mse":
+        if synthetic and mode != "mse":
+            scale = 1.
+        out[:, 0] = 2*scale/target.size
+        return out
+    if mode == "segment_esr":
+        power = np.sum(target**2, axis=-1)
+        eligible = power >= samples*10**(settings["segment_esr_min_rms_dbfs"]/10)
+        out[:, 0] = np.where(eligible, 2/(power+1e-12), 0) / max(1, eligible.sum())
+        return out
+    raw, emphasized = energies
+    scale *= waveform_loss_scale(settings)
+    out[:, 0] = 2*settings.get("dual_raw_weight", 1.)*scale/(raw*target.size)
+    out[:, 1] = 2*scale/(emphasized*batch*(samples-1))
+    out[:, 2] = settings.get("dual_pre_emphasis", .85)
+    if mode == "dual_file_esr_level":
+        power = np.mean(target**2, axis=-1) + 1e-14
+        eligible = power >= 10**(settings["rms_level_min_rms_dbfs"]/10)
+        factor = settings["rms_level_weight"]*20/(3*np.log(10)*samples*max(1, eligible.sum()))
+        out[:, 4] = np.where(eligible, factor, 0)
+        out[:, 5] = 10*np.log10(power+1e-14)
+    return out
+
+
 RESOLUTIONS = ((1024, 120, 600), (2048, 240, 1200), (512, 50, 240))
 
 

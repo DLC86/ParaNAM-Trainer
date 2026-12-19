@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
+// Scale of one window's (row's) layer gradients for the packed fp16 kernels: the power of two that
+// vk_a2_backward computes on the CPU from the largest output gradient.
+layout(push_constant) uniform P { uint eB, scB, N; int target; } p;
+shared float peaks[256];
+void main() {
+    uint lid = gl_LocalInvocationID.x, b = gl_WorkGroupID.y;
+    float v = 0.0;
+    for (uint i = lid; i < p.N; i += 256) v = max(v, abs(m[p.eB + b * p.N + i]));
+    peaks[lid] = v;
+    barrier();
+    for (uint w = 128; w > 0; w >>= 1) {
+        if (lid < w) peaks[lid] = max(peaks[lid], peaks[lid + w]);
+        barrier();
+    }
+    if (lid == 0) {
+        float peak = peaks[0];
+        int exponent = 0;
+        if (peak > 0.0 && !isinf(peak)) {
+            int e;
+            frexp(peak, e);  // peak = [0.5, 1) * 2^e
+            exponent = clamp(p.target - e, -100, 100);
+        }
+        m[p.scB + b] = ldexp(1.0, exponent);
+    }
+}

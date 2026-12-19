@@ -19,7 +19,7 @@ from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from .fast_cpu_model import Conditioner, hidden_slope, FilmBranch, HyperBranch, Kernel, Spectral, has_native_mrstft
 from .fast_cpu_options import MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
 from .fast_cpu_profile import PhaseTimer
-from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_gradient
+from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
 from .model_names import model_basename
 from .batch_timing import BatchTiming
 from .training_log import epoch_line
@@ -406,6 +406,15 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
                          timer=PhaseTimer(False)):
     count = len(samples)
+    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
+            and audio.gpu.single_submit and count == audio.gpu.batch):
+        coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
+        if not synthetic:
+            coefficients[:, 3] = spectral_weight*spectral_scale
+        coefficients[:, 6] = reduction
+        with timer("vulkan step"):
+            by_side = audio.gpu.step_single(weights, samples, targets, coefficients)
+        return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if audio.gpu is not None and audio.gpu_spectral is not None:
         def side_loss(side, pred):
             spectral_job = None
@@ -557,13 +566,17 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
         # PARANAM_VULKAN_DEVICES=0,1: one training's batch split across several GPUs (same results as one GPU)
         devices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
         devices = [int(d) for d in devices.split(",")] if devices else None
+        spectral = bool(spectral_weight and frames > 1024 and gpu_mrstft)
         def pair():
             activation = getattr(audio.model, "activation", "LeakyReLU")
             kwargs = {"activation": activation} if activation != "LeakyReLU" else {}
             taps = getattr(audio.model, "ir_taps", 0)
             if taps:
                 kwargs["ir_taps"] = taps
-            return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices, **kwargs)
+            gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices, **kwargs)
+            if spectral:  # here, not later: it may rebuild the engines, which must get the same storage options
+                gpu.attach_spectral(audio.mrstft_floor_dbfs)
+            return gpu
         try:
             with _engine_storage(half):
                 audio.gpu = pair()
@@ -573,8 +586,7 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
             print(f"WARNING: {error}; using 32-bit GPU memory.", flush=True)
             with _engine_storage(False, force_fp32=True):
                 audio.gpu = pair()
-        if spectral_weight and frames > 1024 and gpu_mrstft:
-            audio.gpu.attach_spectral(audio.mrstft_floor_dbfs)
+        if spectral:
             audio.gpu_spectral = audio.gpu.spectral
     except (OSError, RuntimeError, ValueError) as error:
         audio.gpu = audio.gpu_spectral = None

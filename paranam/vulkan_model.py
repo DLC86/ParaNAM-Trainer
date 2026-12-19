@@ -82,6 +82,13 @@ def _library():
             lib.vk_a2_backward_sum.restype = ctypes.c_int
         lib.vk_a2_gpu_ms.argtypes = [handle, np.ctypeslib.ndpointer(np.float64)]
         lib.vk_a2_gpu_ms.restype = None
+        if hasattr(lib, "vk_a2_step"):  # whole training steps in one submission
+            lib.vk_a2_create_step.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                                              ctypes.c_int, ctypes.c_float]
+            lib.vk_a2_create_step.restype = handle
+            lib.vk_a2_step.argtypes = [handle, array, array, array, array, array]
+            lib.vk_a2_step_ms.argtypes = [handle]
+            lib.vk_a2_step_ms.restype = ctypes.c_double
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.vk_mrstft_create.restype = handle
         if hasattr(lib, "vk_mrstft_create_floor"):
@@ -136,12 +143,16 @@ def _library():
 class VulkanA2:
     """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
 
-    def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU"):
+    def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU", single_submit=False,
+                 floor_dbfs=-300.0):
         self.lib = lib = _library()
         self.frames, self.batch = frames, batch
         if activation not in ("LeakyReLU", "Fasttanh"):
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
-        if activation == "Fasttanh":
+        if single_submit:
+            self.handle = lib.vk_a2_create_step(-1 if device is None else device, channels, frames, batch, scale,
+                                                activation == "Fasttanh", floor_dbfs)
+        elif activation == "Fasttanh":
             if not hasattr(lib, "vk_a2_create_activation"):
                 raise RuntimeError("The Vulkan library must be rebuilt for FastTanh")
             self.handle = lib.vk_a2_create_activation(-1 if device is None else device, channels, frames, batch, scale, 1)
@@ -187,6 +198,22 @@ class VulkanA2:
         if self.lib.vk_a2_backward_sum(self.handle, error, result):
             raise RuntimeError(f"Vulkan A2 summed backward failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
+
+    def step(self, weights, inputs, target, coefficients):
+        """forward(), the loss gradient and backward() in one submission (engines made with single_submit);
+        coefficients: (batch, 8), see vk_a2_step. All windows must have the same weights; returns their summed
+        gradient, (count,)."""
+        target = np.ascontiguousarray(target, np.float32)
+        coefficients = np.ascontiguousarray(coefficients, np.float32)
+        if target.shape != (self.batch, self.frames) or coefficients.shape != (self.batch, 8):
+            raise ValueError("Vulkan A2 step batch shape mismatch")
+        result = np.empty(self.count, np.float32)
+        if self.lib.vk_a2_step(self.handle, weights, inputs, target, coefficients, result):
+            raise RuntimeError(f"Vulkan A2 step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return result
+
+    def step_ms(self):
+        return self.lib.vk_a2_step_ms(self.handle)
 
     def gpu_ms(self):
         out = np.zeros(2)
@@ -314,11 +341,14 @@ class VulkanPair:
     MRSTFT norms span the whole batch (SplitSpectral), so the results equal one device running the whole batch.
     """
 
+    single_submit = False  # step_single() available (set by attach_spectral)
+
     def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU", ir_taps=0):
         self.frames, self.batch, self.active_sides = frames, batch, tuple(active_sides)
         self.ir_taps = ir_taps
         self.engine_frames = frames + max(0, ir_taps-1)
         self.ir_state = [None, None]
+        self.scales, self.activation = scales, activation
         self.devices = list(devices) if devices is not None and len(devices) > 1 else None
         if self.devices:
             sizes = shares(batch, len(self.devices))
@@ -332,7 +362,7 @@ class VulkanPair:
             names = [e.device for e in next(p for p in self.parts if p)]
             self.device = " + ".join(names) if len(set(names)) > 1 else f"{len(names)} x {names[0]}"
         else:
-            device = devices[0] if devices else None
+            device = self.device_index = devices[0] if devices else None
             self.engines = [VulkanA2(c, self.engine_frames, batch, s, device, activation) if side in self.active_sides else None
                             for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
@@ -363,6 +393,9 @@ class VulkanPair:
         timings = {}
         for side in self.active_sides:
             label = ("Lite", "Full")[side]
+            if self.single_submit and spectral:
+                timings[f"{label} step"] = float(self.engines[side].step_ms())
+                continue
             values = np.max([engine.gpu_ms() for engine in self._side_engines(side)], axis=0)
             timings[f"{label} forward"] = float(values[0])
             timings[f"{label} backward"] = float(values[1])
@@ -374,6 +407,28 @@ class VulkanPair:
         self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices, floor_dbfs) if self.devices
                           else VulkanSpectral(self.frames, self.batch, floor_dbfs=floor_dbfs)) if side in self.active_sides else None
                          for side in range(2)]
+        # On one device the whole step can run in one submission (PARANAM_VULKAN_SINGLE_SUBMIT=0: three)
+        # The trainable IR filters on the CPU between forward and loss: three submissions.
+        if (not self.devices and not self.ir_taps and self.frames > 1024 and hasattr(_library(), "vk_a2_step")
+                and os.environ.get("PARANAM_VULKAN_SINGLE_SUBMIT") != "0"):
+            device = self.device_index
+            for side in self.active_sides:
+                self.engines[side] = None  # free the device memory before the larger engine
+                self.engines[side] = VulkanA2(CHANNELS[side], self.frames, self.batch, self.scales[side], device,
+                                              self.activation, True, floor_dbfs)
+            self.single_submit = True
+
+    def step_single(self, weights, samples, targets, coefficients):
+        """step() with the loss on the GPU too, one submission per side; only for a whole batch on one device.
+        The batch gradient per side (one weight vector for all windows), (count,); None if inactive."""
+        x = self._inputs(samples)
+        sides = [s for s in (1, 0) if s in self.active_sides]
+        futures = [self._chains.submit(self.engines[s].step, self._weights(s, weights, len(samples)), x,
+                                       targets, coefficients) for s in sides]
+        out = [None, None]
+        for s, f in zip(sides, futures):
+            out[s] = f.result()
+        return out
 
     def start_spectral(self, side, prediction, target):
         """The side's MRSTFT gradient on the GPU while the caller computes the waveform loss on the CPU."""
