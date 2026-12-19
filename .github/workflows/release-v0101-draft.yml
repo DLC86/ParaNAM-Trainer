@@ -7,11 +7,12 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: paranam-v0101-draft-release-${{ github.ref }}
+  # Both branches share one draft; serialize release builds across refs.
+  group: paranam-v0101-draft-release
   cancel-in-progress: false
 jobs:
   prepare-draft:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/0.10.1'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -29,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/main ]]
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.1 ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
@@ -54,7 +55,7 @@ jobs:
           jq '{id,name,tag_name,draft,target_commitish,html_url}' draft.json
   targets:
     needs: prepare-draft
-    if: ${{ !cancelled() && (needs.prepare-draft.result == 'success' || (github.ref == 'refs/heads/dev/0.10.1' && needs.prepare-draft.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.prepare-draft.result == 'success' }}
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -85,7 +86,7 @@ jobs:
           PY
   cloud-runtime:
     needs: prepare-draft
-    if: ${{ !cancelled() && (needs.prepare-draft.result == 'success' || (github.ref == 'refs/heads/dev/0.10.1' && needs.prepare-draft.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.prepare-draft.result == 'success' }}
     uses: ./.github/workflows/build-cloud-vulkan.yml
   build:
     needs: [targets, cloud-runtime]
@@ -299,8 +300,8 @@ jobs:
               --deny-self-hosted-runners
           done
   draft-release:
-    if: github.ref == 'refs/heads/main'
-    needs: [targets, build, prepare-draft]
+    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.build.result == 'success' && needs.prepare-draft.result == 'success' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/dev/0.10.1' && needs.verify-dev-artifacts.result == 'success')) }}
+    needs: [targets, build, prepare-draft, verify-dev-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
@@ -323,13 +324,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/main ]]
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.1 ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           conclusion=""
           for attempt in $(seq 1 240); do
-            conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '[.workflow_runs[] | select(.name == "ParaNAM tests" and .head_branch == "main")][0].conclusion // ""')
+            conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" | jq -r --arg branch "$GITHUB_REF_NAME" '[.workflow_runs[] | select(.name == "ParaNAM tests" and .head_branch == $branch)][0].conclusion // ""')
             if [[ "$conclusion" == "success" ]]; then break; fi
             if [[ -n "$conclusion" && "$conclusion" != "null" ]]; then
               echo "Exact-source tests ended with $conclusion"; exit 1
@@ -358,8 +359,11 @@ jobs:
           endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
           gh api "$endpoint" > before.json
           jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.1" and (.tag_name == "v0.10.1" or (.tag_name | startswith("untagged-")))' before.json
-          old_target=$(jq -er .target_commitish before.json)
-          git merge-base --is-ancestor "$old_target" "$publish_head"
+          # A draft may intentionally be refreshed from either allowed branch.
+          # Recheck the live release before each mutation; never reopen a public release.
+          assert_draft() {
+            gh api "$endpoint" | jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.1" and (.tag_name == "v0.10.1" or (.tag_name | startswith("untagged-")))' >/dev/null
+          }
           declare -A staged original
           asset_api="repos/$GH_REPO/releases/assets"
           for package in "${packages[@]}"; do
@@ -372,6 +376,7 @@ jobs:
             original[$name]=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' assets.json)
             staging_name="$name.staged-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1],safe=""))' "$staging_name")
+            assert_draft
             curl --fail-with-body --silent --show-error \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Content-Type: application/octet-stream" \
@@ -388,13 +393,14 @@ jobs:
              ! publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head") ||
              ! git show "$publish_head:docs/release-0.10.1.md" > release-notes.md; then
             for id in "${staged[@]}"; do
+              assert_draft
               gh api --method DELETE "$asset_api/$id" --silent ||
                 echo "::warning::Could not remove this run's staged asset $id"
             done
             exit 1
           fi
           # Abort if the draft was published while installers were being staged.
-          gh api "$endpoint" | jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.1" and (.tag_name == "v0.10.1" or (.tag_name | startswith("untagged-")))' >/dev/null
+          assert_draft
           # A new installer invalidates the signed manifest. Do not carry an
           # obsolete signature over to rebuilt assets. The local signer must
           # sign the final draft again. Inventory-only changes do not affect it.
@@ -405,6 +411,7 @@ jobs:
                 if [[ -n "${staged[$name]:-}" ]]; then
                   manifest_id=$(gh api "$endpoint/assets?per_page=100" --jq '.[] | select(.name == "release-manifest.json") | .id')
                   if [[ -n "$manifest_id" ]]; then
+                    assert_draft
                     gh api --method DELETE "$asset_api/$manifest_id" --silent
                   fi
                   break
@@ -418,10 +425,13 @@ jobs:
             [[ -n "${staged[$name]:-}" ]] || continue
             existing="${original[$name]}"
             if [ -n "$existing" ]; then
+              assert_draft
               gh api --method PATCH "$asset_api/$existing" -f name="$name.previous-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --silent
             fi
+            assert_draft
             if ! gh api --method PATCH "$asset_api/${staged[$name]}" -f name="$name" --silent; then
               if [ -n "$existing" ]; then
+                assert_draft
                 gh api --method PATCH "$asset_api/$existing" -f name="$name" --silent
               fi
               exit 1
@@ -429,11 +439,13 @@ jobs:
           done
           for existing in "${original[@]}"; do
             if [ -n "$existing" ]; then
+              assert_draft
               gh api --method DELETE "$asset_api/$existing" --silent
             fi
           done
+          assert_draft
           jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
-            '{tag_name:"v0.10.1",target_commitish:$sha,draft:true,body:$notes}' \
+            '{tag_name:"v0.10.1",target_commitish:$sha,body:$notes}' \
             | gh api --method PATCH "$endpoint" --input - > verified.json
           jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.10.1" and (.assets | map(select(.name != "release-manifest.json")) | length == 9)' verified.json
           for package in "${packages[@]}"; do
