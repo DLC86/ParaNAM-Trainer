@@ -2,6 +2,7 @@
 // Native A2 training kernels from Mike Oliphant's nam-cpu-trainer.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <tuple>
@@ -191,12 +192,16 @@ struct Resolution {
         engine.Forward(frame.data(), re.data(), im.data());
     }
 
-    void Forward(const float* pred, const float* target, size_t samples, double* sums) {
-        Pad(target, samples);
-        for (size_t f = 0; f < count; f++) {
-            Transform(f);
-            for (size_t b = 0; b < bins; b++)
-                goal[f * bins + b] = std::max(std::sqrt(re[b] * re[b] + im[b] * im[b]), 1e-4f);
+    void Forward(const float* pred, const float* target, size_t samples, double* sums, bool reuseTarget) {
+        // Lite and Full use the same target window. Keep its exact magnitude
+        // spectra across the two loss evaluations instead of transforming twice.
+        if (!reuseTarget) {
+            Pad(target, samples);
+            for (size_t f = 0; f < count; f++) {
+                Transform(f);
+                for (size_t b = 0; b < bins; b++)
+                    goal[f * bins + b] = std::max(std::sqrt(re[b] * re[b] + im[b] * im[b]), 1e-4f);
+            }
         }
         Pad(pred, samples);
         double error = 0, energy = 0;
@@ -253,6 +258,7 @@ struct Resolution {
 struct Spectral {
     size_t samples;
     std::vector<std::unique_ptr<Resolution>> resolutions;
+    std::vector<float> lastTarget;
 };
 }
 
@@ -278,10 +284,15 @@ PUBLIC void mrstft_destroy(Spectral* s) { delete s; }
 // sums: error and target energy per resolution (6 doubles).
 PUBLIC int mrstft_forward(Spectral* s, const float* pred, const float* target, double* sums) noexcept {
     try {
+        // Compare contents rather than pointers: training may reuse a target
+        // buffer for a different window. Memory is one extra float per sample.
+        const bool same = s->lastTarget.size() == s->samples &&
+            std::memcmp(s->lastTarget.data(), target, s->samples * sizeof(float)) == 0;
         for (size_t r = 0; r < s->resolutions.size(); r++)
-            s->resolutions[r]->Forward(pred, target, s->samples, sums + 2 * r);
+            s->resolutions[r]->Forward(pred, target, s->samples, sums + 2 * r, same);
+        if (!same) s->lastTarget.assign(target, target + s->samples);
         return 0;
-    } catch (...) { return -1; }
+    } catch (...) { s->lastTarget.clear(); return -1; }
 }
 
 // norms: error and target norms per resolution (6 doubles); sizes: the batch

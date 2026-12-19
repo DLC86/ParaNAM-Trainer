@@ -98,6 +98,36 @@ def one(repo, backend, output, experimental=False):
                     outputs[key + "/gradient"] = g
                     print(key, f"{1000*statistics.median(times):.2f} ms", flush=True)
                 del eng
+    if backend == "cpu" and not experimental:
+        from paranam.fast_cpu_model import Spectral
+        for fast in (False, True):
+            rng = np.random.default_rng(128)
+            samples = 8192
+            target = rng.normal(0, .1, (2, samples)).astype(np.float32)
+            prediction = rng.normal(0, .1, (2, 2, samples)).astype(np.float32)
+            state = Spectral(samples, fast)
+            iteration = 0
+
+            def step():
+                nonlocal iteration
+                index = iteration % 2
+                iteration += 1
+                norms, grad = [], []
+                # A new target each step, but identical for Lite and Full.
+                for side in range(2):
+                    sums = state.forward(prediction[index, side], target[index])
+                    g = np.zeros(samples, np.float32)
+                    state.backward(np.sqrt(sums), state.counts, g)
+                    norms.append(sums)
+                    grad.append(g)
+                return np.stack(norms), np.stack(grad)
+
+            key = "cpu/MRSTFT/" + ("PFFFT" if fast else "AudioFFT") + "/8192samples/two-widths"
+            times, y, g = timed(step, 7)
+            result["cases"][key] = {"seconds": times, "windows": 2}
+            outputs[key + "/output"] = y
+            outputs[key + "/gradient"] = g
+            print(key, f"{1000*statistics.median(times):.2f} ms", flush=True)
     output.write_text(json.dumps(result, indent=2))
     np.savez_compressed(output.with_suffix(".npz"), **outputs)
 

@@ -777,3 +777,25 @@ def test_trainable_ir_native_model_and_export():
         exported = init_from_nam(child)
         expected = exported(torch.from_numpy(x)[None], pad_start=False).detach().numpy()[0]
         np.testing.assert_allclose(result, expected, rtol=1e-4, atol=1e-7)
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+@pytest.mark.parametrize("fast", [False, True])
+def test_mrstft_target_cache_reuse_and_invalidation(fast):
+    from paranam.fast_cpu_model import Spectral
+    rng = np.random.default_rng(128)
+    samples = 2048
+    target = rng.normal(0, .1, samples).astype(np.float32)
+    state = Spectral(samples, fast)
+    for i in range(4):
+        pred = rng.normal(0, .1, samples).astype(np.float32)
+        if i == 2:
+            # Mutate in place (same address, different contents).
+            target[:] = rng.normal(0, .1, samples)
+        fresh = Spectral(samples, fast)
+        a, b = [v.forward(pred, target) for v in (state, fresh)]
+        np.testing.assert_array_equal(a, b)
+        ga, gb = [np.zeros(samples, np.float32) for _ in range(2)]
+        state.backward(np.sqrt(a), state.counts, ga)
+        fresh.backward(np.sqrt(b), fresh.counts, gb)
+        np.testing.assert_array_equal(ga, gb)
