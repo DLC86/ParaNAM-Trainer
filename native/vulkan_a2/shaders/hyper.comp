@@ -1,0 +1,75 @@
+// The HyperA2 conditioner (paranam/fast_cpu_model.py: Conditioner and HyperBranch) on the arena: a small MLP from
+// the knob positions to weight deltas, added to the base weights in full or as low-rank products u @ v, and its
+// gradient. One kernel per MODE; all addresses are float indices in push constants.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
+layout(std430, set = 0, binding = 0) buffer ArenaU { uint mu[]; };
+layout(constant_id = 0) const int MODE = 0;
+layout(push_constant) uniform Push { uint a, b, c, d, e, n, k; float slope; } p;
+const uint NONE = 0xffffffffu;
+shared float sums[64];
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (MODE == 0) {  // layer: y[n] = P[n, k] x + bias, through the hidden activation when e != 0
+        if (i >= p.n) return;
+        float v = m[p.b + i];
+        for (uint j = 0; j < p.k; j++) v += m[p.a + i * p.k + j] * m[p.c + j];
+        if (p.e != 0u && v < 0.0) v *= p.slope;
+        m[p.d + i] = v;
+    } else if (MODE == 1) {  // d = a + b
+        if (i >= p.n) return;
+        m[p.d + i] = m[p.a + i] + m[p.b + i];
+    } else if (MODE == 2) {  // weights (d) from base (b), delta (a), anchored delta (c); table e: (x, y, rank, rest)
+        if (i >= p.n) return;
+        uint t = p.e + 4u * i, x = mu[t], y = mu[t + 1u], rank = mu[t + 2u], rest = mu[t + 3u];
+        float v = m[p.b + i];
+        if (rank == 0u) {
+            if (x != NONE) v += m[p.a + x];
+        } else {
+            float s = 0.0;
+            for (uint r = 0; r < rank; r++) s += m[p.c + x + r] * m[p.c + y + r * rest];
+            v += s;
+        }
+        m[p.d + i] = v;
+    } else if (MODE == 3) {  // delta gradient (d) from weight gradient (a), anchored (c); table e: (g, gs, o, os, len)
+        if (i >= p.n) return;
+        uint t = p.e + 5u * i, g = mu[t], gs = mu[t + 1u], o = mu[t + 2u], os_ = mu[t + 3u], len = mu[t + 4u];
+        float s = 0.0;
+        if (o == NONE) s = len == 0u ? 0.0 : m[p.a + g];
+        else for (uint j = 0; j < len; j++) s += m[p.a + g + j * gs] * m[p.c + o + j * os_];
+        m[p.d + i] = s;
+    } else if (MODE == 4) {  // gradient of one layer's weight (d, n x k) and bias (right after it): g (a), input x (c)
+        if (i >= p.n * p.k + p.n) return;
+        m[p.d + i] = i < p.n * p.k ? m[p.a + i / p.k] * m[p.c + i % p.k] : m[p.a + i - p.n * p.k];
+    } else if (MODE == 6) {  // Adam: weights (a), gradient (b), moments (c, d); settings (e), see HyperPart
+        if (i >= p.n || m[p.e] == 0.0) return;
+        float w = m[p.a + i], g = m[p.b + i] * m[p.e + 1u] + m[p.e + 7u] * w;
+        float mv = 0.9 * m[p.c + i] + 0.1 * g, vv = 0.999 * m[p.d + i] + 0.001 * g * g;
+        m[p.c + i] = mv;
+        m[p.d + i] = vv;
+        m[p.a + i] = w * m[p.e + 5u + p.k] - m[p.e + 2u + p.k] * mv / (sqrt(vv / m[p.e + 4u]) + 1e-8);
+    } else if (MODE == 7) {  // e partial sums (d) of the squares of two gradients, a (n) and b (k); the host adds them
+        if (i >= p.e) return;
+        float s = 0.0;
+        for (uint j = i; j < p.n + p.k; j += p.e) {
+            float g = j < p.n ? m[p.a + j] : m[p.b + j - p.n];
+            s += g * g;
+        }
+        m[p.d + i] = s;
+    } else {  // gradient at the layer's input (d[k]) = P^T g (b^T a), times the slope where the activation x (c) <= 0
+        // One workgroup per input: the lanes split the outputs and add up in shared memory.
+        uint input_ = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+        float s = 0.0;
+        for (uint o = lid; o < p.n; o += 64) s += m[p.b + o * p.k + input_] * m[p.a + o];
+        sums[lid] = s;
+        barrier();
+        for (uint w = 32; w > 0; w >>= 1) {
+            if (lid < w) sums[lid] += sums[lid + w];
+            barrier();
+        }
+        if (lid == 0) m[p.d + input_] = sums[0] * (m[p.c + input_] > 0.0 ? 1.0 : p.slope);
+    }
+}
