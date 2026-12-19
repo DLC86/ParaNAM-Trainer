@@ -163,17 +163,22 @@ def _parametric_job(root, ny, batch, epochs, vulkan=False, kind="HyperA2"):
     return job
 
 
-def _static_job(root, ny, batch, epochs, vulkan=False):
+def _static_job(root, ny, batch, epochs, vulkan=False, ir_taps=0):
     import soundfile as sf
     from nam.train.core import _get_packed_model_config
 
     (root / "training").mkdir(parents=True)
     rng = np.random.default_rng(64)
-    x = rng.normal(0, .1, 6346+3*ny+57).astype("float32")
+    x = rng.normal(0, .1, 6346+max(0, ir_taps-1)+3*ny+57).astype("float32")
     sf.write(root / "x.wav", x, 48000, subtype="FLOAT")
     sf.write(root / "y.wav", np.tanh(3*x)*.5, 48000, subtype="FLOAT")
     config = _get_packed_model_config()
+    if ir_taps:
+        config["net"]["config"]["trainable_ir_taps"] = ir_taps
+        config["loss"]["mrstft_weight"] = .0005
     template = build_template(config, {}, 48000)
+    if ir_taps:
+        template["native_recipe_version"] = 2
     template["capture_paths"] = {"test": ["y.wav"]}
     row = dict(x_path="x.wav", y_path="y.wav")
     spec = dict(project=str(root), model=config, static_captures=[dict(id="test", name="Test")],
@@ -186,7 +191,7 @@ def _static_job(root, ny, batch, epochs, vulkan=False):
     return job
 
 
-@pytest.mark.parametrize("kind", ["HyperA2", "neural", "linear", "static"])
+@pytest.mark.parametrize("kind", ["HyperA2", "neural", "linear", "static", "static-ir"])
 def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
@@ -194,7 +199,10 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     results = {}
     for engine in ("cpu", "vulkan"):  # chosen by the job's frozen fast_cpu_vulkan option
-        make = _static_job if kind == "static" else lambda *a, **k: _parametric_job(*a, **k, kind=kind)
+        if kind == "static-ir":
+            make = lambda *a, **k: _static_job(*a, **k, ir_taps=16)
+        else:
+            make = _static_job if kind == "static" else lambda *a, **k: _parametric_job(*a, **k, kind=kind)
         job = make(tmp_path / engine, ny=2048, batch=2, epochs=2, vulkan=engine == "vulkan")
         run(job)
         progress = read(job / "progress.json")
@@ -209,6 +217,15 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
         for key in ("full", "lite", "train_full", "train_lite"):
             assert b[key] == pytest.approx(a[key], rel=2e-3)
     np.testing.assert_allclose(gpu_export["weights"], cpu_export["weights"], rtol=1e-2, atol=1e-4)
+    if kind == "static-ir":
+        from paranam.trainable_ir import split_nam
+        for a, b in zip(cpu_export["config"]["submodels"], gpu_export["config"]["submodels"]):
+            _, cpu_ir = split_nam(a["model"])
+            _, gpu_ir = split_nam(b["model"])
+            assert len(cpu_ir["weights"]) == len(gpu_ir["weights"]) == 16
+            assert cpu_ir["weights"][0] == gpu_ir["weights"][0] == 1.
+            assert np.linalg.norm(cpu_ir["weights"][1:]) > 0
+            np.testing.assert_allclose(gpu_ir["weights"], cpu_ir["weights"], rtol=2e-2, atol=1e-4)
 
 
 def _default_device_index():

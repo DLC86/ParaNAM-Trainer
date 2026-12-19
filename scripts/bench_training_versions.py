@@ -23,7 +23,7 @@ def main(baseline, candidate, directory):
             name = preset.replace(" ", "-") + "-" + version
             output = directory.resolve() / name
             command = [sys.executable, str(repo / "scripts/bench_fast_cpu.py"),
-                       str(output), "--captures", "2", "--seconds", "20",
+                       str(output), "--captures", "2", "--seconds", "30",
                        "--validation", "1", "--epochs", "1", "--threads", "2",
                        "--preset", preset]
             completed = subprocess.run(command, cwd=repo, text=True, stdout=subprocess.PIPE,
@@ -38,7 +38,7 @@ def main(baseline, candidate, directory):
             values[version] = json.loads(completed.stdout[index:])
         results[preset] = values
     summary = ["## End-to-end Fast CPU training (synthetic captures)",
-               "One epoch, two captures of 20 s each, one validation capture, 2 workers.",
+               "One epoch, two captures of 30 s each (11 s training after the reserved sections), one validation capture, 2 workers.",
                "Wall time includes training, validation and checkpoint/export. One run per version.",
                "", "| Preset | 0.10.0 seconds | 0.10.1 seconds | Speedup | 0.10.0 val ESR Full | 0.10.1 val ESR Full |",
                "|---|---:|---:|---:|---:|---:|"]
