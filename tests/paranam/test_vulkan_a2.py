@@ -217,7 +217,9 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
     (cpu_history, cpu_export), (gpu_history, gpu_export) = results["cpu"], results["vulkan"]
     assert "Vulkan" in gpu_export["metadata"]["training"]["backend"]
     for a, b in zip(cpu_history, gpu_history):
-        for key in ("full", "lite", "train_full", "train_lite"):
+        if kind.startswith("static"):
+            assert "train_full" not in a and "train_full" not in b
+        for key in ("full", "lite") if kind.startswith("static") else ("full", "lite", "train_full", "train_lite"):
             assert b[key] == pytest.approx(a[key], rel=2e-3)
     np.testing.assert_allclose(gpu_export["weights"], cpu_export["weights"], rtol=1e-2, atol=1e-4)
     if kind == "static-ir":
@@ -776,7 +778,8 @@ def test_async_cpu_esr_checkpoint_matches_vulkan(tmp_path, monkeypatch, capsys, 
         histories.append(progress["esr_history"])
         with np.load(job / "resume-0.ckpt", allow_pickle=False) as state:
             states.append({key: state[key].copy() for key in state.files})
-        assert ("asynchronous CPU Validation ESR / Train ESR" in capsys.readouterr().out) == (mode == "1")
+        expected_log = "asynchronous CPU Validation ESR" if kind == "static" else "asynchronous CPU Validation ESR / Train ESR"
+        assert (expected_log in capsys.readouterr().out) == (mode == "1")
     for a, b in zip(*histories):
         assert a["epoch"] == b["epoch"]
         for key in ("full", "lite", "train_full", "train_lite"):
@@ -851,3 +854,26 @@ def test_adaptive_esr_gpu_fallback_keeps_epoch_checkpoints(tmp_path, monkeypatch
     assert "Validation + Train ESR -> GPU probe" in capsys.readouterr().out
     with np.load(job / "resume-0.ckpt", allow_pickle=False) as state:
         assert int(state["epoch"]) == 3
+
+def test_residual_host_cache_shared_and_no_stale_spectra(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB", "128")
+    rng = np.random.default_rng(180875)
+    target = rng.normal(0, .1, (2, 2048)).astype(np.float32)
+    pred = target + rng.normal(0, .001, target.shape).astype(np.float32)
+    first = vulkan_model.VulkanSpectral(2048, 2)
+    second = vulkan_model.VulkanSpectral(2048, 2)
+    assert first.residual_enabled and second.residual_enabled
+    expected = first.gradient(pred, target)
+    assert first.cache_counters() == (0, 2, 0, 2)
+    np.testing.assert_array_equal(second.gradient(pred, target), expected)
+    assert second.cache_counters() == (0, 2, 2, 0)
+    np.testing.assert_array_equal(second.gradient(pred, target), expected)
+    assert second.cache_counters() == (2, 2, 2, 0)
+    # A different target must neither reuse old GPU indices nor host spectra.
+    changed = target.copy()
+    changed[0] *= .9
+    result = second.gradient(pred, changed)
+    assert second.cache_counters() == (3, 3, 2, 1)
+    np.testing.assert_array_equal(first.gradient(pred, changed), result)

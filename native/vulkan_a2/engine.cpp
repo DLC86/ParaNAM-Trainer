@@ -6,6 +6,10 @@
 // Sums run in a fixed order without atomics, so results repeat bit for bit on one device.
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <future>
+#include <unordered_map>
 #include <cmath>
 #include <complex>
 #include <limits>
@@ -16,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <string>
 #include <vector>
 
@@ -143,6 +148,95 @@ struct DeviceContext {
 struct AudioStorage {
     VkDevice dev{}; VkBuffer buffer{}; VkDeviceMemory memory{}; uint64_t samples = 0;
     ~AudioStorage() { if (buffer) vkDestroyBuffer(dev, buffer, nullptr); if (memory) vkFreeMemory(dev, memory, nullptr); }
+};
+// Shared host cache, independent of GPU, width and model. Exact sample comparison
+// protects against hash collisions; identical rounded target audio has the same
+// spectra at every width/device. Sharding lets unrelated windows compute in parallel.
+struct HostTargetCache {
+    struct Entry {
+        std::vector<float> samples;
+        std::shared_ptr<std::vector<float>> spectra;
+        uint64_t age = 0;
+    };
+    struct Shard {
+        std::mutex mutex;
+        std::unordered_map<uint64_t, Entry> entries;
+        uint64_t bytes = 0, clock = 0;
+    };
+    std::array<Shard, 16> shards;
+    static uint64_t hash(const float* samples, size_t count) {
+        uint64_t h = 1469598103934665603ull ^ count;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t bits; std::memcpy(&bits, samples+i, 4);
+            h = (h ^ bits) * 1099511628211ull;
+        }
+        return h;
+    }
+    template<class Compute>
+    std::shared_ptr<std::vector<float>> get(uint64_t hash, const float* t, size_t n,
+                                            size_t stride, uint64_t budget, bool& hit, Compute compute) {
+        hit = false;
+        auto& shard = shards[(hash ^ (hash >> 32)) % shards.size()];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.entries.find(hash);
+        if (it != shard.entries.end() && it->second.samples.size() == n &&
+            it->second.spectra->size() == stride && !std::memcmp(it->second.samples.data(), t, n*4)) {
+            it->second.age = ++shard.clock;
+            hit = true;
+            return it->second.spectra;
+        }
+        auto spectra = std::make_shared<std::vector<float>>(stride);
+        compute(spectra->data());
+        // Keep independently computed collisions out of the cache; never return
+        // spectra for different samples. A zero budget still computes accurately.
+        uint64_t bytes = (uint64_t(n)+stride)*4, maxBytes = budget/shards.size();
+        if (it != shard.entries.end() || bytes > maxBytes) return spectra;
+        while (shard.bytes + bytes > maxBytes && !shard.entries.empty()) {
+            auto oldest = std::min_element(shard.entries.begin(), shard.entries.end(),
+                [](const auto& a, const auto& b) { return a.second.age < b.second.age; });
+            shard.bytes -= (oldest->second.samples.size()+oldest->second.spectra->size())*4;
+            shard.entries.erase(oldest);
+        }
+        shard.entries.emplace(hash, Entry{std::vector<float>(t,t+n), spectra, ++shard.clock});
+        shard.bytes += bytes;
+        return spectra;
+    }
+};
+static HostTargetCache hostTargetCache;
+
+// Double complex FFT with cached twiddles and bit-reversal indices. Real input
+// packs two samples into one complex transform of half the original size.
+struct TargetRealFFT {
+    int n;
+    std::vector<int> reverse;
+    std::vector<std::complex<double>> roots;
+    explicit TargetRealFFT(int size) : n(size), reverse(size/2), roots(size/2+1) {
+        for (int k = 0; k <= n/2; ++k)
+            roots[k] = std::polar(1., -2. * M_PI * k / n);
+        for (int i = 1, j = 0; i < n/2; ++i) {
+            int bit = n/4;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit; reverse[i] = j;
+        }
+    }
+    void transform(std::vector<std::complex<double>>& a, float* dst) const {
+        const int half = n/2;
+        for (int i = 1; i < half; ++i) if (i < reverse[i]) std::swap(a[i], a[reverse[i]]);
+        for (int len = 2; len <= half; len <<= 1)
+            for (int i = 0; i < half; i += len)
+                for (int j = 0; j < len/2; ++j) {
+                    const auto u = a[i+j], v = a[i+j+len/2] * roots[j*(n/len)];
+                    a[i+j] = u+v; a[i+j+len/2] = u-v;
+                }
+        // Reconstruct X[k] = E[k] + W[k] O[k]. DC/Nyquist are real.
+        dst[0] = float(a[0].real()+a[0].imag()); dst[1] = 0.f;
+        for (int k = 1; k < half; ++k) {
+            const auto v = a[k], u = std::conj(a[half-k]);
+            const auto x = .5 * ((v+u) + std::complex<double>(0.,-1.) * roots[k] * (v-u));
+            dst[2*k] = float(x.real()); dst[2*k+1] = float(x.imag());
+        }
+        dst[n] = float(a[0].real()-a[0].imag()); dst[n+1] = 0.f;
+    }
 };
 struct Base {
     std::shared_ptr<DeviceContext> context;
@@ -375,6 +469,10 @@ struct Base {
     }
 
     virtual ~Base() {
+        if (targetGpuHits || targetGpuMisses)
+            std::fprintf(stderr, "Vulkan MRSTFT target cache summary (%s): GPU hits %llu, misses %llu; RAM hits %llu, FP64 calculations %llu\\n",
+                         deviceName.c_str(), (unsigned long long)targetGpuHits, (unsigned long long)targetGpuMisses,
+                         (unsigned long long)targetHostHits.load(), (unsigned long long)targetHostMisses.load());
         if (!dev) { if (inst) vkDestroyInstance(inst, nullptr); return; }
         if (context) {
             std::lock_guard<std::mutex> lock(context->queueMutex);
@@ -425,12 +523,16 @@ struct Base {
     uint32_t constBase = 0;
     // Experimental double-precision target spectra, cached in a bounded device-local LRU.
     // The host retains only the original window for exact cache-key comparison.
-    struct CachedTarget { std::vector<float> samples; uint64_t age = 0; };
+    struct CachedTarget { std::vector<float> samples; uint64_t age = 0, hash = 0; };
     std::vector<CachedTarget> targetCache;
     uint64_t cacheClock = 0, cacheStride = 0, sCacheIndex = 0, sCacheData = 0;
     uint32_t cacheBase = 0, cacheIndex = 0, cacheSamples = 0;
     int cacheCommand = -1;
-    bool residentSpectraPrepared = false;
+    bool residentSpectraPrepared = false, cacheUploadPending = false;
+    uint64_t hostCacheBudget = 512ull << 20;
+    unsigned targetThreads = 4;
+    uint64_t targetGpuHits = 0, targetGpuMisses = 0;
+    std::atomic<uint64_t> targetHostHits{0}, targetHostMisses{0};
     bool residualEnabled() const { return cacheCommand >= 0; }
 
     void layoutTargetCache(int& commands) {
@@ -443,9 +545,15 @@ struct Base {
         for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
             if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
                 heap = std::max(heap, uint64_t(mp.memoryHeaps[i].size));
-        // Per engine, at most 64 MiB by default, and at most 1/64 of a local heap.
+        // Per engine, at most 256 MiB by default, and at most 1/64 of a local heap.
         // Leave headroom for the other width, audio, optimizer and model arenas.
-        uint64_t budget = 64ull << 20;
+        uint64_t budget = 256ull << 20;
+        if (const char* value = std::getenv("PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB")) {
+            double mb = std::atof(value);
+            if (std::isfinite(mb) && mb >= 0.) hostCacheBudget = uint64_t(std::min(mb, 4096.) * (1ull << 20));
+        }
+        if (const char* value = std::getenv("PARANAM_VULKAN_MRSTFT_THREADS"))
+            targetThreads = unsigned(std::max(1, std::min(16, std::atoi(value))));
         if (const char* value = std::getenv("PARANAM_VULKAN_MRSTFT_CACHE_MB")) {
             double mb = std::atof(value);
             if (!std::isfinite(mb) || mb <= 0.) return;
@@ -470,71 +578,90 @@ struct Base {
         targetCache.clear(); cacheCommand = -1;
         arenaFloats = oldArena; stagingFloats = oldStaging;
     }
-    // Radix-2 double FFT of exactly the padded, Hann-windowed target that the GPU sees.
+    // FP64 windowing and real FFT, with reusable plans per worker.
     void computeTargetSpectra(const float* target, float* dst) {
+        static const std::map<int, TargetRealFFT> plans = {
+            {512, TargetRealFFT(512)}, {1024, TargetRealFFT(1024)}, {2048, TargetRealFFT(2048)}};
         for (auto& r : res) {
-            std::vector<std::complex<double>> a(r.fft), roots(r.fft / 2);
-            for (int k = 0; k < r.fft / 2; ++k)
-                roots[k] = std::polar(1., -2. * M_PI * k / r.fft);
+            const auto& fft = plans.at(r.fft);
+            std::vector<std::complex<double>> a(r.fft/2);
             const int pad = r.fft / 2;
+            auto sample = [&](uint32_t f, int j) {
+                const int q = int(f * r.hop) + j, n = int(cacheSamples);
+                const int i = q < pad ? pad-q : (q < n+pad ? q-pad : 2*n+pad-2-q);
+                return double(target[i]) * constants[r.win-constBase+j];
+            };
             for (uint32_t f = 0; f < r.count; ++f) {
-                for (int j = 0; j < r.fft; ++j) {
-                    const int q = int(f * r.hop) + j, n = int(cacheSamples);
-                    const int i = q < pad ? pad-q : (q < n+pad ? q-pad : 2*n+pad-2-q);
-                    a[j] = double(target[i]) * constants[r.win-constBase+j];
-                }
-                for (int i = 1, j = 0; i < r.fft; ++i) {
-                    int bit = r.fft >> 1;
-                    for (; j & bit; bit >>= 1) j ^= bit;
-                    j ^= bit;
-                    if (i < j) std::swap(a[i], a[j]);
-                }
-                for (int len = 2; len <= r.fft; len <<= 1)
-                    for (int i = 0; i < r.fft; i += len)
-                        for (int j = 0; j < len/2; ++j) {
-                            auto u = a[i+j], v = a[i+j+len/2] * roots[j*(r.fft/len)];
-                            a[i+j] = u+v; a[i+j+len/2] = u-v;
-                        }
-                for (uint32_t k = 0; k < r.bins; ++k) {
-                    *dst++ = float(a[k].real()); *dst++ = float(a[k].imag());
-                }
+                for (int j = 0; j < r.fft/2; ++j)
+                    a[j] = {sample(f,2*j), sample(f,2*j+1)};
+                fft.transform(a, dst);
+                dst += 2*r.bins;
             }
         }
     }
     void prepareSpectra(const float* targets) {
         if (!residualEnabled()) return;
-        // A missing target (e.g. an older native caller of the resident API) uses
-        // the original dual-real FFT, never stale cache contents.
+        // A caller may prepare twice before a step; flush the first upload before
+        // overwriting its staging region. Normal training submits upload + step together.
+        if (cacheUploadPending) run(cacheCommand, "target spectra cache");
         const uint32_t invalid = UINT32_MAX;
         auto put = [&](int b, uint32_t value) { std::memcpy(mapped+sCacheIndex+b, &value, 4); };
         if (!targets) { for (int b = 0; b < B; ++b) put(b, invalid); return; }
         const uint64_t epoch = ++cacheClock;
-        bool upload = false;
-        int nmiss = 0;
+        std::vector<size_t> misses;
         for (int b = 0; b < B; ++b) {
             const float* t = targets + size_t(b)*cacheSamples;
+            const auto hash = HostTargetCache::hash(t, cacheSamples);
             size_t slot = targetCache.size(), oldest = slot;
             for (size_t i = 0; i < targetCache.size(); ++i) {
                 auto& item = targetCache[i];
-                if (!item.samples.empty() && !std::memcmp(item.samples.data(), t, size_t(cacheSamples)*4)) {
+                if (item.hash == hash && !item.samples.empty() &&
+                    !std::memcmp(item.samples.data(), t, size_t(cacheSamples)*4)) {
                     slot = i; break;
                 }
                 if (item.age != epoch && (oldest == targetCache.size() || item.age < targetCache[oldest].age))
                     oldest = i;
             }
             if (slot == targetCache.size()) {
-                slot = oldest; // at least B slots; never evict a window used in this batch
+                slot = oldest;
                 auto& item = targetCache[slot];
                 item.samples.assign(t, t+cacheSamples);
-                const uint64_t src = sCacheData + uint64_t(nmiss++)*cacheStride;
-                computeTargetSpectra(t, mapped+src);
-                if (!upload) { begin(cacheCommand); upload = true; }
-                copy(src, cacheBase+slot*cacheStride, cacheStride, true);
+                item.hash = hash;
+                misses.push_back(slot);
             }
             targetCache[slot].age = epoch;
             put(b, uint32_t(slot));
         }
-        if (upload) { barrier(); end(); run(cacheCommand, "target spectra cache"); }
+        targetGpuMisses += misses.size();
+        targetGpuHits += uint64_t(B)-misses.size();
+        if (misses.empty()) return;
+        // Parallelize new target windows. A shared, bounded host LRU prevents
+        // redoing the same FP64 transform for every width/GPU or epoch.
+        std::atomic<size_t> next{0};
+        auto work = [&]() {
+            for (;;) {
+                size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= misses.size()) return;
+                const auto& item = targetCache[misses[i]];
+                bool hit = false;
+                auto spectra = hostTargetCache.get(item.hash, item.samples.data(), cacheSamples,
+                    size_t(cacheStride), hostCacheBudget, hit, [&](float* dst) { computeTargetSpectra(item.samples.data(), dst); });
+                (hit ? targetHostHits : targetHostMisses).fetch_add(1, std::memory_order_relaxed);
+                std::memcpy(mapped+sCacheData+i*cacheStride, spectra->data(), size_t(cacheStride)*4);
+            }
+        };
+        std::vector<std::future<void>> workers;
+        for (size_t i = 1; i < std::min<size_t>(targetThreads, misses.size()); ++i) {
+            try { workers.push_back(std::async(std::launch::async, work)); }
+            catch (const std::system_error&) { break; } // limited CPU/process quota
+        }
+        work();
+        for (auto& task : workers) task.get();
+        begin(cacheCommand);
+        for (size_t i = 0; i < misses.size(); ++i)
+            copy(sCacheData+i*cacheStride, cacheBase+misses[i]*cacheStride, cacheStride, true);
+        barrier(); end();
+        cacheUploadPending = true;
     }
     void copyTargetIndices() {
         if (residualEnabled()) copy(sCacheIndex, cacheIndex, B, true);
@@ -671,13 +798,19 @@ struct Base {
         CHECK(vkEndCommandBuffer(cur));
     }
     void run(int idx, const char* label) {
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmds[idx];
+        VkCommandBuffer submission[2] = {cmds[idx], VK_NULL_HANDLE};
+        uint32_t count = 1;
+        if (cacheUploadPending && idx != cacheCommand) {
+            submission[1] = submission[0]; submission[0] = cmds[cacheCommand]; count = 2;
+        }
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = count; si.pCommandBuffers = submission;
         CHECK(vkResetFences(dev, 1, &fence));
         {
             std::lock_guard<std::mutex> lock(context->queueMutex);
             CHECK(vkQueueSubmit(queue, 1, &si, fence));
         }
         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        cacheUploadPending = false;
         auto& names = qnames[idx];
         std::vector<uint64_t> ts(names.size());
         CHECK(vkGetQueryPoolResults(dev, qpool, idx * kQueries, uint32_t(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
@@ -1581,6 +1714,10 @@ PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* contr
 
 PUBLIC int vk_a2_residual_enabled(Engine* e) noexcept { return e->residualEnabled(); }
 PUBLIC int vk_mrstft_residual_enabled(Mrstft* e) noexcept { return e->residualEnabled(); }
+PUBLIC void vk_mrstft_cache_counters(Mrstft* e, uint64_t* out) noexcept {
+    out[0] = e->targetGpuHits; out[1] = e->targetGpuMisses;
+    out[2] = e->targetHostHits.load(); out[3] = e->targetHostMisses.load();
+}
 // A resident target is passed as float32 after the same fp16 rounding as gather.comp.
 PUBLIC int vk_a2_prepare_resident_spectra(Engine* e, const float* target) noexcept {
     try {

@@ -633,10 +633,24 @@ def _requested_residual_mrstft(options):
     Restore the worker's previous environment on exit (also after errors or pause).
     """
     keys = {"PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual"}
-    previous = {key: os.environ.get(key) for key in keys}
+    extra = ("PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB", "PARANAM_VULKAN_MRSTFT_THREADS")
+    previous = {key: os.environ.get(key) for key in (*keys, *extra)}
     for key, option in keys.items():
         if options.get(option) is True:
             os.environ.setdefault(key, "1")
+    if os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL") == "1":
+        try:
+            import psutil
+            available = psutil.virtual_memory().available // (1 << 20)
+            os.environ.setdefault(extra[0], str(max(0, min(4096, available // 8))))
+        except (ImportError, OSError):
+            pass  # native bounded default
+        devices = max(1, len(os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",")))
+        try:
+            cpus = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            cpus = os.cpu_count() or 1
+        os.environ.setdefault(extra[1], str(max(1, min(4, cpus // (2*devices)))))
     try:
         yield
     finally:
@@ -836,7 +850,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         params = model.payload["config"].get("params", [])
         splits = {}
         train_rows = []
-        for split in ("train", "validation", "train_evaluation"):
+        for split in (("train", "validation") if model.static else ("train", "validation", "train_evaluation")):
             rows = spec["data"][split]
             if capture:
                 paths = template["capture_paths"][capture["id"]]
@@ -940,7 +954,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if spec.get("static_captures") is not None:
             # Publish the restored member's history before its first epoch.
             # Otherwise the queue can briefly show the preceding member's ESR.
-            train_scores = [r["train_full"] for r in history if r.get("train_full") is not None]
+            train_scores = []  # static jobs no longer calculate Train ESR
             progress_write(member=member, epoch=epoch, completed_epoch=epoch,
                            esr_history=history, esr_history_member=member,
                            best_esr=best if np.isfinite(best) else None,
@@ -1020,7 +1034,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             def cancelled():
                 return not background and interrupted()
             metrics = {}
-            for split in (("train_evaluation",) if train_only else ("validation", "train_evaluation")):
+            for split in (("validation",) if model.static else
+                          ("train_evaluation",) if train_only else ("validation", "train_evaluation")):
                 if split == "train_evaluation" and not train_only:
                     if not train_esr_due(train_esr_every, epoch+1, limit, method):
                         continue
@@ -1184,14 +1199,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 global_step=schedule_step, adam_step=step, best_esr=best)
             if spec.get("static_captures") is not None:
                 resume_info.update(esr_history=list(history),
-                                   best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
+                                   best_train_esr=min((r["train_full"] for r in history if not model.static and "train_full" in r),
                                                       default=None))
             save(job / f"resume-{member}.json", resume_info)
             timer.add("checkpoint", time.perf_counter()-checkpoint_started)
             timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
             progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
                            best_esr=best,
-                           best_train_esr=min((r["train_full"] for r in history if "train_full" in r),
+                           best_train_esr=min((r["train_full"] for r in history if not model.static and "train_full" in r),
                                               default=None),
                            esr_history=history, esr_history_member=member, resume_available=True,
                            eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
@@ -1232,7 +1247,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 pending_epoch = None
 
         if async_validation:
-            print(f"Vulkan: asynchronous CPU Validation ESR / Train ESR ({validation_workers} threads)", flush=True)
+            label_esr = "Validation ESR" if model.static else "Validation ESR / Train ESR"
+            print(f"Vulkan: asynchronous CPU {label_esr} ({validation_workers} threads)", flush=True)
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool, \
                 (ThreadPoolExecutor(validation_workers) if async_validation else nullcontext()) as validation_pool, \
                 (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator:
@@ -1410,7 +1426,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
                 finish_pending(time.monotonic()-epoch_started)
                 limit = epoch_limit()
-                train_due = train_esr_due(train_esr_every, epoch+1, limit, method)
+                train_due = not model.static and train_esr_due(train_esr_every, epoch+1, limit, method)
                 if async_validation and placement.use_cpu(train_due) and epoch+1 < limit:
                     snapshot = Model(member_template)
                     for destination, source in zip(snapshot.params, model.params):
@@ -1454,12 +1470,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             # combine Lite and Full from different epochs; evaluate both together.
             selected = read(best_path)
             training = selected["metadata"]["training"]
-            if any(training.get(f"train_esr_{side}") is None for side in ("full", "lite")):
+            if model.static:
+                # Old best checkpoints can contain Train ESR; no new static export needs it.
+                training.update(train_esr_full=None, train_esr_lite=None)
+                save(best_path, selected)
+            elif any(training.get(f"train_esr_{side}") is None for side in ("full", "lite")):
                 selected_model = Model({**member_template, "model": selected})
-                if capture:
-                    # Static exports undo target normalization; evaluation uses
-                    # normalized captures and the original training head scales.
-                    selected_model.scales[:] = model.scales
                 selected_audio = Audio(selected_model, frames)
                 selected_audio.active_sides = audio.active_sides
                 selected_audio.gpu = audio.gpu

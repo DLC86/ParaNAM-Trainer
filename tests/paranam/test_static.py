@@ -357,8 +357,8 @@ def test_real_static_batch_pause_resume_and_metadata(
     training.run_job(job)
     progress = training.job_progress(job)
     assert progress["status"] == "completed", progress
-    assert progress["train_esr_full"] is not None
-    assert progress["best_train_esr"] <= progress["train_esr_full"]
+    assert progress.get("train_esr_full") is None
+    assert progress.get("best_train_esr") is None
     assert len(progress["exports"]) == 2
     for path, name in zip(progress["exports"], ("Capture 1", "Lead")):
         model = read_json(Path(path))

@@ -1473,7 +1473,7 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
 
             current_reference = data.get("validation_reference") == "full"
             self.best = data.get("best_esr") if current_reference else None
-            self.best_train = data.get("best_train_esr") if current_reference else None
+            self.best_train = data.get("best_train_esr") if current_reference and not spec.get("static_captures") else None
             self.best_metrics = (
                 data.get("best_validation") if current_reference else None
             )
@@ -1659,7 +1659,7 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
             data = (
                 evaluation_data if evaluation_data is not None else spec.get("data", {})
             )
-            if data.get("train_evaluation"):
+            if not spec.get("static_captures") and data.get("train_evaluation"):
                 from .chunk_signals import chunks_enabled
                 from .evaluation import TrainEvaluator
 
@@ -1694,9 +1694,9 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
             details = (
                 f"Lite={display(lite)} | Full (checkpoint)={display(full)} | Mean={display(esr)}"
                 + (f" | ESR_worst | Lite={display(worst_lite)} | Full={display(worst_full)} | Combined={display(worst)}" if worst is not None else "")
-                + f" | Train ESR | Lite={display(train_lite)} | Full={display(train_full)}"
+                + (f" | Train ESR | Lite={display(train_lite)} | Full={display(train_full)}" if not spec.get("static_captures") else "")
                 if flavor == "packed"
-                else f"{flavor.title()}={display(full)} | Train ESR={display(train_full)}"
+                else f"{flavor.title()}={display(full)}" + (f" | Train ESR={display(train_full)}" if not spec.get("static_captures") else "")
             )
             print(
                 "\r"

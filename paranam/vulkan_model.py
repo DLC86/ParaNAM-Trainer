@@ -117,6 +117,9 @@ def _library():
             lib.vk_a2_residual_enabled.restype = lib.vk_mrstft_residual_enabled.restype = ctypes.c_int
             lib.vk_a2_prepare_resident_spectra.argtypes = [handle, array]
             lib.vk_a2_prepare_resident_spectra.restype = ctypes.c_int
+        if hasattr(lib, "vk_mrstft_cache_counters"):
+            lib.vk_mrstft_cache_counters.argtypes = [handle, np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS")]
+            lib.vk_mrstft_cache_counters.restype = None
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.vk_mrstft_create.restype = handle
         if hasattr(lib, "vk_mrstft_create_floor"):
@@ -371,6 +374,12 @@ class VulkanSpectral:
         if self.lib.vk_mrstft_gradient(self.handle, pred, target, grad):
             raise RuntimeError(f"Vulkan MRSTFT failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return grad
+
+    def cache_counters(self):
+        """GPU and host cache hit/miss counters (per engine)."""
+        counters = np.zeros(4, np.uint64)
+        self.lib.vk_mrstft_cache_counters(self.handle, counters)
+        return tuple(int(v) for v in counters)
 
     def gpu_ms(self):
         return self.lib.vk_mrstft_gpu_ms(self.handle)

@@ -30,3 +30,9 @@ The end-to-end benchmark records median wall time, final ESR, phase timings and 
 Train ESR follows the requested cadence (first, multiples of N, final; every epoch only for checkpoint selection using Train ESR). If the exported best model was selected at an unscheduled epoch, measure its Train ESR once during final export.
 
 Developer environment overrides: `PARANAM_VULKAN_ASYNC_VALIDATION=1`, `PARANAM_VULKAN_DEFER_WGRAD=0` (benchmark legacy scheduling only), `PARANAM_VULKAN_VALIDATION_THREADS=4` (capped by the configured training workers), and `PARANAM_VULKAN_WGRAD_TILE=1` (force tiling on 8 channels for comparison; 16 always tiles).
+
+## Residual FFT cache
+
+The optional MRSTFT residual FFT uses FP64 real FFTs with cached twiddle and bit-reversal plans, parallel target preparation, a bounded shared RAM cache across all widths/devices, and per-engine adaptive device caches (up to 256 MiB or 1/64 of the device-local heap by default). Host budget is set to up to 1/8 of available RAM, capped at 4 GiB; the native fallback budget is 512 MiB. Cache uploads and the dependent training step are submitted together rather than waiting on a separate fence. On very large datasets cache misses still incur transfers or fresh transforms. Cache summaries report GPU hits/misses, RAM hits and actual FP64 calculations. Developer overrides: `PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB`, `PARANAM_VULKAN_MRSTFT_CACHE_MB`, `PARANAM_VULKAN_MRSTFT_THREADS`.
+
+Static jobs now compute only Validation ESR (including asynchronous evaluation when enabled). The frozen training/validation audio split is unchanged; no Train ESR tail is evaluated. Parametric jobs retain the requested Train ESR cadence.

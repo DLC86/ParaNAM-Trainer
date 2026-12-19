@@ -96,7 +96,8 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
         epoch = training.get("epoch_full", training["epoch"])
         metrics = dict(full=full, lite=lite, mean=(full+lite)/2, epoch=epoch,
                        epoch_full=epoch, epoch_lite=training.get("epoch_lite", epoch),
-                       train_full=training.get("train_esr_full"), train_lite=training.get("train_esr_lite"))
+                       train_full=None if static else training.get("train_esr_full"),
+                       train_lite=None if static else training.get("train_esr_lite"))
         advanced = None if static else deepcopy(spec.get("preferences", {}).get("advanced_training", {}))
         if advanced is not None:
             # Legacy native jobs may have used a different effective recipe.

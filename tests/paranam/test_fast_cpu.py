@@ -810,8 +810,8 @@ def test_train_esr_due():
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
-def test_train_esr_every_skips_only_the_figure(tmp_path, monkeypatch):
-    """Same weights, validation and model as every epoch; Train ESR is missing only where it was not due."""
+def test_static_never_evaluates_train_esr(tmp_path, monkeypatch):
+    """Static jobs need only training and validation audio, regardless of old ESR cadence."""
     import json
     from pathlib import Path
     import soundfile as sf
@@ -832,7 +832,7 @@ def test_train_esr_every_skips_only_the_figure(tmp_path, monkeypatch):
         template["capture_paths"] = {"test": ["y.wav"]}
         row = dict(x_path="x.wav", y_path="y.wav")
         spec = dict(project=str(root), model=config, static_captures=[dict(id="test", name="Test")],
-                    data={key: [row] for key in ("train", "validation", "train_evaluation")},
+                    data={key: [row] for key in ("train", "validation")},
                     preferences=dict(device="fast_cpu", batch_size=1, epochs=6,
                                      advanced_training=dict(ny=2048, learning_rate=.001, train_esr_every=every)))
         job = root / "job"
@@ -850,14 +850,13 @@ def test_train_esr_every_skips_only_the_figure(tmp_path, monkeypatch):
     full, sparse = histories
     for a, b in zip(full, sparse):
         assert (a["full"], a["lite"]) == (b["full"], b["lite"])
-        due = a["epoch"] in (1, 6)
-        assert ("train_full" in b) == ("train_lite" in b) == due
-        if due:
-            assert (a["train_full"], a["train_lite"]) == (b["train_full"], b["train_lite"])
+        assert "train_full" not in a and "train_lite" not in a
+        assert "train_full" not in b and "train_lite" not in b
     assert json.dumps(exports[0]["config"]) == json.dumps(exports[1]["config"])
     for side in ("full", "lite"):
         key = "train_esr_" + side
-        assert exports[1]["metadata"]["training"][key] == pytest.approx(exports[0]["metadata"]["training"][key], rel=1e-6)
+        assert exports[0]["metadata"]["training"][key] is None
+        assert exports[1]["metadata"]["training"][key] is None
 
 
 def test_train_esr_every_keeps_checkpoints_resumable(tmp_path):

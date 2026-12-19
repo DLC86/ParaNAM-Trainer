@@ -2348,7 +2348,8 @@ class WizardWindow(
             self.advanced_fields["checkpoint_alpha"],
             parametric and method == "combined",
         )
-        self.advanced_fields["train_esr_every"].setEnabled(not parametric or method == "validation")
+        form.setRowVisible(self.advanced_fields["train_esr_every"], parametric)
+        self.advanced_fields["train_esr_every"].setEnabled(parametric and method == "validation")
         self.advanced_fields["checkpoint_method"].setEnabled(parametric)
         self.advanced_fields["checkpoint_alpha"].setEnabled(
             parametric and method == "combined"
@@ -4846,7 +4847,7 @@ class WizardWindow(
         counted = self.workspace.training_capture_entries()
         completed = sum(e.status == "captured" for e in counted)
         self.capture_summary.setText(
-            f"{len(entries)} static model(s) · {completed} of {len(counted)} required signals captured. Validation uses the first 9 seconds; Train ESR uses the final 9 seconds."
+            f"{len(entries)} static model(s) · {completed} of {len(counted)} required signals captured. Validation uses the first 9 seconds."
             if static
             else f"{completed} of {len(counted)} captured · {len(counted) - completed} remaining · "
             f"{sum(e.synthetic_mute for e in project.entries)} Mute captures / "
@@ -5449,6 +5450,8 @@ class WizardWindow(
             else {}
         )
         total_epochs = spec.get("preferences", {}).get("epochs")
+        static_job = bool(spec.get("static_captures"))
+        self.queue_metric_cards[2].setVisible(not static_job)
         member = self._selected_static_member()
         member_active = True
         if member is not None:
@@ -5474,7 +5477,10 @@ class WizardWindow(
             self.update_enabled()
             return
         from .a2_flavors import flavor_for
-        self.esr_chart.set_history(progress.get("esr_history", []), total_epochs, flavor_for(spec))
+        history = progress.get("esr_history", [])
+        if static_job:
+            history = [{k: v for k, v in row.items() if k not in ("train_full", "train_lite")} for row in history]
+        self.esr_chart.set_history(history, total_epochs, flavor_for(spec))
         status = progress.get("status", "starting")
         selected = (
             self.queue_controller.store.get(self.selected_job_id)
