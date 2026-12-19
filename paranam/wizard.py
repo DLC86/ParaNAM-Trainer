@@ -1634,6 +1634,13 @@ class WizardWindow(
         optimizer.setToolTip(
             "New training defaults to Adam. Resume requires the same optimizer as the saved checkpoint."
         )
+        activation = QComboBox()
+        activation.addItem("LeakyReLU (standard A2)", "LeakyReLU")
+        activation.addItem("FastTanh (experimental)", "Fasttanh")
+        activation.setToolTip("Smooth NAM Fasttanh acoustic activation; may reduce zippering on fading notes. Requires a compatible player and can be slower. Does not change the hypernetwork activation.")
+        self.advanced_fields["a2_activation"] = activation
+        advanced_form.addRow("A2 activation", activation)
+        activation.currentIndexChanged.connect(self.save_preferences)
         self.advanced_fields["optimizer"] = optimizer
         advanced_form.insertRow(0, "Optimizer", optimizer)
         optimizer.currentIndexChanged.connect(self.save_preferences)

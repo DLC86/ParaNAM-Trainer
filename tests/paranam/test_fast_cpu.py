@@ -145,9 +145,12 @@ def test_parametric_lr_groups_advance_at_their_frozen_boundaries():
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+@pytest.mark.parametrize("activation", ["LeakyReLU", "Fasttanh"])
 @pytest.mark.parametrize("kind", ["HyperA2", "HyperA2 LeakyReLU", "linear", "neural"])
-def test_native_conditioned_training(kind):
+def test_native_conditioned_training(kind, activation):
     config = dict(params=[dict(name="Drive", min=0, max=10, default=5)], head_scale=.01)
+    if activation != "LeakyReLU":
+        config["activation"] = activation
     if not kind.startswith("HyperA2"):
         config["conditioning"] = kind
     elif kind == "HyperA2":
@@ -165,7 +168,8 @@ def test_native_conditioned_training(kind):
     reference.import_weights(native.export()["weights"])
     x = rng.normal(0, .2, 6346+73).astype("float32")
     outputs = reference.forward_sizes(torch.tensor(x[None]), torch.tensor([[2.5]]))
-    kernels = [Kernel(c, 73, .01) for c in (3, 8)]
+    assert native.activation == activation
+    kernels = [Kernel(c, 73, .01, activation) for c in (3, 8)]
     weights = native.forward(np.array([-.5], np.float32))
     gradients = []
     for i, (k,w) in enumerate(zip(kernels,weights)):

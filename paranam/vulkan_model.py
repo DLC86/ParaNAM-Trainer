@@ -64,6 +64,9 @@ def _library():
         array = np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
         lib.vk_a2_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
         lib.vk_a2_create.restype = handle
+        if hasattr(lib, "vk_a2_create_activation"):
+            lib.vk_a2_create_activation.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int]
+            lib.vk_a2_create_activation.restype = handle
         lib.vk_a2_error.argtypes = []
         lib.vk_a2_error.restype = ctypes.c_char_p
         lib.vk_a2_device_name.argtypes = [handle]
@@ -133,11 +136,17 @@ def _library():
 class VulkanA2:
     """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
 
-    def __init__(self, channels, frames, batch, scale, device=None):
+    def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU"):
         self.lib = lib = _library()
         self.frames, self.batch = frames, batch
-        self.handle = (lib.vk_a2_create(channels, frames, batch, scale) if device is None
-                       else _require_devices(lib).vk_a2_create_on(device, channels, frames, batch, scale))
+        from nam._a2_options import a2_activation
+        if a2_activation(activation) == "Fasttanh":
+            if not hasattr(lib, "vk_a2_create_activation"):
+                raise RuntimeError("The Vulkan library must be rebuilt for FastTanh")
+            self.handle = lib.vk_a2_create_activation(-1 if device is None else device, channels, frames, batch, scale, 1)
+        else:
+            self.handle = (lib.vk_a2_create(channels, frames, batch, scale) if device is None
+                           else _require_devices(lib).vk_a2_create_on(device, channels, frames, batch, scale))
         if not self.handle:
             raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
         self.precision_flags = (lib.vk_a2_precision_flags(self.handle)
@@ -304,7 +313,7 @@ class VulkanPair:
     MRSTFT norms span the whole batch (SplitSpectral), so the results equal one device running the whole batch.
     """
 
-    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None):
+    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU"):
         self.frames, self.batch, self.active_sides = frames, batch, tuple(active_sides)
         self.devices = list(devices) if devices is not None and len(devices) > 1 else None
         if self.devices:
@@ -312,7 +321,7 @@ class VulkanPair:
             if min(sizes) < 1:
                 raise ValueError("More Vulkan devices than windows in the batch")
             self.bounds = list(zip(np.cumsum([0, *sizes[:-1]]), np.cumsum(sizes)))
-            self.parts = [[VulkanA2(c, frames, n, s, d) for n, d in zip(sizes, self.devices)]
+            self.parts = [[VulkanA2(c, frames, n, s, d, activation) for n, d in zip(sizes, self.devices)]
                           if side in self.active_sides else None for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.engines = [p[0] if p else None for p in self.parts]  # count and device name
             self._devices = ThreadPoolExecutor(2 * len(self.devices), thread_name_prefix="vulkan-device")
@@ -320,7 +329,7 @@ class VulkanPair:
             self.device = " + ".join(names) if len(set(names)) > 1 else f"{len(names)} x {names[0]}"
         else:
             device = devices[0] if devices else None
-            self.engines = [VulkanA2(c, frames, batch, s, device) if side in self.active_sides else None
+            self.engines = [VulkanA2(c, frames, batch, s, device, activation) if side in self.active_sides else None
                             for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
         self.driver = next(e.driver for e in self.engines if e is not None)

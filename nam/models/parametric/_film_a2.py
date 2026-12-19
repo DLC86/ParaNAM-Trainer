@@ -14,6 +14,7 @@ from ..wavenet._packed_conv import PackedConv1dBase
 from ..wavenet._wavenet import WaveNet as WaveNetCore
 from ._hyper_a2 import SlimmableA2, _CHANNELS, _KERNELS, _template_config
 from ._spec import ParamSpec
+from nam._a2_options import a2_activation, acoustic_activation
 
 
 class FiLMA2(SlimmableA2):
@@ -22,7 +23,7 @@ class FiLMA2(SlimmableA2):
     pad_start_default = True
 
     def __init__(self, *, param_specs, conditioning="neural", head_scale=0.01,
-                 size="full", sample_rate=None, sizes=("lite", "full")):
+                 size="full", sample_rate=None, sizes=("lite", "full"), activation="LeakyReLU"):
         self._available_sizes = tuple(sizes)
         if self.sizes not in (("lite", "full"), ("lite",), ("full",)):
             raise ValueError("Choose lite, full, or both A2 sizes")
@@ -31,10 +32,11 @@ class FiLMA2(SlimmableA2):
             raise ValueError(f"Unknown FiLMA2 conditioning: {conditioning!r}")
         self._conditioning = conditioning
         self.set_size(size if size in self.sizes else self.sizes[-1])
-        self._template = self._make_core(8, head_scale)
+        self._activation = a2_activation(activation)
+        self._template = self._make_core(8, head_scale, self._activation)
         # The Lite template supplies structure only. Every parameter is replaced by
         # a differentiable view of Full for functional_call.
-        self._lite = (self._make_core(3, head_scale),)
+        self._lite = (self._make_core(3, head_scale, self._activation),)
         self._layers = tuple(
             f"_layer_arrays.0._layers.{i}" for i in range(len(_KERNELS))
         )
@@ -74,9 +76,9 @@ class FiLMA2(SlimmableA2):
         self._packed_execution_cache = None
 
     @staticmethod
-    def _make_core(channels, head_scale):
+    def _make_core(channels, head_scale, activation="LeakyReLU"):
         return WaveNetCore.init_from_config(
-            convert_nam_wavenet_config(_template_config(channels, head_scale))
+            convert_nam_wavenet_config(_template_config(channels, head_scale, activation))
         )
 
     @classmethod
@@ -89,7 +91,8 @@ class FiLMA2(SlimmableA2):
             size = "lite" if channels == 3 else "full"
             options = dict(param_specs=tuple(ParamSpec.from_dict(p) for p in config["params"]),
                            conditioning=config["film"]["conditioning"], size=size, sizes=(size,),
-                           head_scale=config["head_scale"], sample_rate=config.get("sample_rate"))
+                           head_scale=config["head_scale"], sample_rate=config.get("sample_rate"),
+                           activation=acoustic_activation(config))
             expected = cls(**options)._branch_config(size)
             if {k: v for k, v in expected.items() if k != "sample_rate"} != {k: v for k, v in config.items() if k != "sample_rate"}:
                 raise ValueError("Invalid standalone FiLMA2 topology")
@@ -266,6 +269,7 @@ class FiLMA2(SlimmableA2):
 
     def _export_inner_config(self):
         return {
+            **({"activation": self._activation} if self._activation != "LeakyReLU" else {}),
             **({"sizes": list(self.sizes)} if len(self.sizes) == 1 else {}),
             "size": self.size,
             "head_scale": self._template._head_scale,

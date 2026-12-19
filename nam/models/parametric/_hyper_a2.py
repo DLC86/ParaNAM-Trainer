@@ -21,7 +21,11 @@ _KERNELS = (6,) * 14 + (15, 15) + (6,) * 7
 _DILATIONS = (1, 3, 7, 17, 41, 101, 239) * 2 + (1, 13) + (1, 3, 7, 17, 41, 101, 239)
 
 
-def _template_config(channels, head_scale):
+from nam._a2_options import a2_activation, acoustic_activation
+
+
+def _template_config(channels, head_scale, activation="LeakyReLU"):
+    activation = a2_activation(activation)
     return {
         "layers": [
             {
@@ -31,7 +35,7 @@ def _template_config(channels, head_scale):
                 "bottleneck": channels,
                 "kernel_sizes": list(_KERNELS),
                 "dilations": list(_DILATIONS),
-                "activation": "LeakyReLU",
+                "activation": activation,
                 "gated": False,
                 "head": {"out_channels": 1, "kernel_size": 16, "bias": True},
             }
@@ -121,6 +125,7 @@ class HyperA2(SlimmableA2):
         specs = tuple(_ParamSpec.from_dict(spec) for spec in raw_specs)
         hypernet = config.pop("hypernet", {})
         head_scale = config.pop("head_scale", 0.01)
+        activation = a2_activation(config.pop("activation", "LeakyReLU"))
         exported_submodels = config.pop("submodels", None)
         sizes = tuple(config.pop("sizes", ("lite", "full")))
         if sizes not in (("lite", "full"), ("lite",), ("full",)):
@@ -131,7 +136,7 @@ class HyperA2(SlimmableA2):
         for name, channels in _CHANNELS.items():
             if name not in sizes:
                 continue
-            branch_config = _template_config(channels, head_scale)
+            branch_config = _template_config(channels, head_scale, activation)
             branch_config.update(
                 params=[spec.to_dict() for spec in specs],
                 hypernet=_deepcopy(hypernet),
@@ -207,7 +212,9 @@ class HyperA2(SlimmableA2):
 
     def _export_inner_config(self):
         branch = self.branch(self.sizes[-1])
+        activation = acoustic_activation(branch._template.export_config())
         return {
+            **({"activation": activation} if activation != "LeakyReLU" else {}),
             **({"sizes": list(self.sizes)} if len(self.sizes) == 1 else {}),
             "size": self.size,
             "head_scale": branch._template._head_scale,

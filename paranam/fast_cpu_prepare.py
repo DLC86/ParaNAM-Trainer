@@ -15,7 +15,12 @@ def build_template(model, metadata, sample_rate, seed=938):
     config["size"] = "full"
     if kind == "PackedWaveNet":
         from nam.train.core import _get_packed_model_config
+        from nam._a2_options import acoustic_activation, set_acoustic_activation
+        activation = acoustic_activation(config["submodels"][0]["config"])
         config = _get_packed_model_config()["net"]["config"]
+        if activation != "LeakyReLU":
+            for child in config["submodels"]:
+                set_acoustic_activation(child["config"], activation)
     cls = PackedWaveNet if kind == "PackedWaveNet" else (
         FiLMA2 if "conditioning" in config else HyperA2)
     with torch.random.fork_rng(devices=[]), torch.no_grad():

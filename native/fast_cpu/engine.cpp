@@ -42,22 +42,23 @@ struct Kernel : cpugrad::TrainingContextT<float> {
     }
 };
 
-template<int C>
+template<int C, template<typename, int> class Activation = cpugrad::LeakyReLUT>
 Kernel* make(size_t frames, float scale) {
-    auto net = std::make_unique<A2BackpropT<float, 1, C, A2KernelSizes, A2Dilations>>();
+    auto net = std::make_unique<A2BackpropT<float, 1, C, A2KernelSizes, A2Dilations, Activation>>();
     net->SetHeadScale(scale);
     return new Kernel(std::move(net), frames);
 }
 }
 
-PUBLIC Kernel* a2_create(int channels, int frames, float scale) noexcept {
+PUBLIC Kernel* a2_create_activation(int channels, int frames, float scale, int fastTanh) noexcept {
     try {
         if (frames < 1 || !std::isfinite(scale)) return nullptr;
-        if (channels == 3) return make<3>(frames, scale);
-        if (channels == 8) return make<8>(frames, scale);
+        if (channels == 3) return fastTanh ? make<3, cpugrad::FastTanhT>(frames, scale) : make<3>(frames, scale);
+        if (channels == 8) return fastTanh ? make<8, cpugrad::FastTanhT>(frames, scale) : make<8>(frames, scale);
     } catch (...) {}
     return nullptr;
 }
+PUBLIC Kernel* a2_create(int channels, int frames, float scale) noexcept { return a2_create_activation(channels, frames, scale, 0); }
 PUBLIC void a2_destroy(Kernel* k) { delete k; }
 PUBLIC size_t a2_count(Kernel* k) { return k->serialized.size(); }
 

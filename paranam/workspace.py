@@ -1319,6 +1319,7 @@ class Workspace:
             check_nonfinite_gradients=(kind == "parametric"),
             hypernetwork_recipe="HyperA2",
             a2_flavor="packed",
+            a2_activation="LeakyReLU",
             synthetic_mute_reference_rms=False,
         )
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
@@ -1466,6 +1467,8 @@ class Workspace:
             options = self.training_options()
             if not options["fit_mrstft"] or options.get("mrstft_floor_dbfs") == -300.0:
                 options.pop("mrstft_floor_dbfs", None)
+            if options.get("a2_activation") == "LeakyReLU":
+                options.pop("a2_activation", None)
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
             from .fast_cpu_options import FAST_CPU_DEFAULTS, uses_native_training

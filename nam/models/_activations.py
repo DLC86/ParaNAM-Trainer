@@ -27,6 +27,19 @@ class _GeneralizedActivation(_nn.Module, _abc.ABC):
         pass
 
 
+class _FastTanh(_GeneralizedActivation):
+    """NAM Core's rational Fasttanh, not torch.tanh."""
+
+    def forward(self, x: _torch.Tensor) -> _torch.Tensor:
+        ax, x2 = x.abs(), x.square()
+        a, b, c = 2.45550750702956, 0.893229853513558, 0.821226666969744
+        e, f = 2.44506634652299, 0.814642734961073
+        return x * (a + a * ax + (b + c * ax) * x2) / (e + (e + x2) * (ax + f * x2))
+
+    def export_config(self):
+        return {"type": "Fasttanh"}
+
+
 class _Softsign(_GeneralizedActivation):
     def forward(self, x: _torch.Tensor) -> _torch.Tensor:
         return x / (1.0 + _torch.abs(x))
@@ -184,6 +197,7 @@ class _BasicActivationConfig(_BaseModel):
             "LeakyHardtanh": _LeakyHardtanh,
             "Softsigmoid": _Softsigmoid,
             "Softsign": _Softsign,
+            "Fasttanh": _FastTanh,
         }
         if name in special:
             return special[name](**kwargs)

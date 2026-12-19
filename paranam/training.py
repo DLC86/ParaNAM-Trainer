@@ -344,6 +344,7 @@ def job_can_resume(workspace, job):
             and (not legacy_safety or same_safety)
             and (not legacy_generation or same_generation)
             and options["optimizer"] == legacy_optimizer
+            and options.get("a2_activation", "LeakyReLU") == "LeakyReLU"
             and model.get("optimizer", {}).get("lr") == options["learning_rate"]
             and model.get("optimizer", {}).get("weight_decay")
             == options["weight_decay"]
@@ -628,6 +629,14 @@ def make_job(workspace, resume=False, job_directory=None):
             model["hypernet_lr_scale"] = (
                 options["hypernetwork_learning_rate"] / options["learning_rate"]
             )
+        from nam._a2_options import a2_activation, set_acoustic_activation
+        activation = a2_activation(options.get("a2_activation", "LeakyReLU"))
+        if activation != "LeakyReLU":
+            if is_static:
+                for child in model["net"]["config"]["submodels"]:
+                    set_acoustic_activation(child["config"], activation)
+            else:
+                model["net"]["config"]["activation"] = activation
         model["optimizer"].update(
             **{"class": options["optimizer"]},
             lr=options["learning_rate"],

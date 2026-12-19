@@ -1,7 +1,8 @@
 #version 450
 #include "common.glsl"
+layout(constant_id = 3) const bool FASTTANH = false;
 // Gradient at the pre-activation: 1x1 transposed of dOut, plus the head gradient on the tail, through LeakyReLU.
-layout(push_constant) uniform P { uint dOB, dOS, actB, actS, n, dhB, dhS, Hn, wB, wS, last, dpB, dpS; } p;
+layout(push_constant) uniform P { uint dOB, dOS, actB, actS, n, dhB, dhS, Hn, wB, wS, last, dpB, dpS, derivB, derivS; } p;
 const int W1 = C * C * K + 2 * C;
 shared float w[C * C];
 void main() {
@@ -22,5 +23,9 @@ void main() {
         for (int j = 0; j < C; j++) s[j] += m[p.dhB + b * p.dhS + j * p.Hn + h];
     }
     uint ab = p.actB + b * p.actS, db = p.dpB + b * p.dpS;
-    for (int j = 0; j < C; j++) stG(db, j * p.n + t, ldA(ab, j * p.n + t) < 0.0 ? 0.01 * s[j] : s[j]);
+    for (int j = 0; j < C; j++) {
+        float value = FASTTANH ? s[j] * m[p.derivB + b * p.derivS + j * p.n + t]
+                    : (ldA(ab, j * p.n + t) < 0.0 ? 0.01 * s[j] : s[j]);
+        stG(db, j * p.n + t, value);
+    }
 }

@@ -60,6 +60,12 @@ class Model:
         self.payload = copy.deepcopy(template["model"])
         self.children = self.payload["config"]["submodels"]
         self.static = self.payload["architecture"] == "SlimmableContainer"
+        from nam._a2_options import acoustic_activation
+        activations = {acoustic_activation(sub["model"]["config"] if self.static else sub["config"])
+                       for sub in self.children}
+        if len(activations) != 1:
+            raise ValueError("Full and Lite must use the same acoustic activation")
+        self.activation = activations.pop()
         self.film = bool(template["layout"])
         self.bases, self.scales, self.groups, self.branches = [], [], [], []
         packed = np.asarray(self.payload["weights"], np.float32)
@@ -189,7 +195,7 @@ class Audio:
         """One Lite/Full kernel pair per batch window, so a backward reuses
         the state of that window's forward whichever thread runs it."""
         while len(self.batch) < count:
-            self.batch.append([Kernel(c, self.frames, scale) for c, scale in zip((3, 8), self.model.scales)])
+            self.batch.append([Kernel(c, self.frames, scale, getattr(self.model, "activation", "LeakyReLU")) for c, scale in zip((3, 8), self.model.scales)])
         return self.batch[:count]
 
     def spectral_states(self, count):
@@ -243,7 +249,7 @@ class Audio:
         if size not in cache:
             if len(cache) >= 2:
                 cache.pop(next(n for n in cache if n != self.frames))
-            cache[size] = [Kernel(c, size, scale) for c, scale in zip((3, 8), self.model.scales)]
+            cache[size] = [Kernel(c, size, scale, getattr(self.model, "activation", "LeakyReLU")) for c, scale in zip((3, 8), self.model.scales)]
         result = []
         for i, (k, w) in enumerate(zip(cache[size], weights)):
             if i not in self.active_sides:
@@ -524,7 +530,8 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
         devices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
         devices = [int(d) for d in devices.split(",")] if devices else None
         def pair():
-            return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices)
+            return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices,
+                                           activation=getattr(audio.model, "activation", "LeakyReLU"))
         try:
             with _engine_storage(half):
                 audio.gpu = pair()

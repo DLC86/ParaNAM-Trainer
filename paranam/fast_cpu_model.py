@@ -30,7 +30,7 @@ def available():
 
 
 class Kernel:
-    def __init__(self, channels, frames, scale):
+    def __init__(self, channels, frames, scale, activation="LeakyReLU"):
         self.frames = frames
         self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
         handle = ctypes.c_void_p
@@ -43,7 +43,15 @@ class Kernel:
         lib.a2_count.restype = ctypes.c_size_t
         lib.a2_forward.argtypes = [handle, array, array, array]
         lib.a2_backward.argtypes = [handle, array, array]
-        self.handle = lib.a2_create(channels, frames, scale)
+        from nam._a2_options import a2_activation
+        if a2_activation(activation) == "Fasttanh":
+            if not hasattr(lib, "a2_create_activation"):
+                raise RuntimeError("The Fast CPU library must be rebuilt for FastTanh")
+            lib.a2_create_activation.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int]
+            lib.a2_create_activation.restype = handle
+            self.handle = lib.a2_create_activation(channels, frames, scale, 1)
+        else:
+            self.handle = lib.a2_create(channels, frames, scale)
         if not self.handle:
             raise RuntimeError("Could not allocate the native A2 network")
         self.count = lib.a2_count(self.handle)

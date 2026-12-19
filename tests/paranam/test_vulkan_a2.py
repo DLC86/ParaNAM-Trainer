@@ -38,12 +38,13 @@ def _weights(count, channels, rng):
     return (rng.standard_normal(count)*scale).astype(np.float32)
 
 
+@pytest.mark.parametrize("activation", ["LeakyReLU", "Fasttanh"])
 @pytest.mark.parametrize("channels", [3, 8])
-def test_batch_matches_fast_cpu_windows(channels):
+def test_batch_matches_fast_cpu_windows(channels, activation):
     rng = np.random.default_rng(5)
     frames, batch = 300, 3
-    engine = vulkan_model.VulkanA2(channels, frames, batch, .01)
-    cpu = Kernel(channels, frames, .01)
+    engine = vulkan_model.VulkanA2(channels, frames, batch, .01, activation=activation)
+    cpu = Kernel(channels, frames, .01, activation)
     assert engine.count == cpu.count
     w = np.stack([_weights(cpu.count, channels, rng) for _ in range(batch)])
     x = (.3*rng.standard_normal((batch, frames+6346))).astype(np.float32)

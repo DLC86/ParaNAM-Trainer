@@ -415,6 +415,8 @@ uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size;
 struct Engine : Base {
     int C, S = 16, wgShared = 0, wgSplit = 1, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
+    bool fastTanh = false;
+    Region derivative[23]{};
     Region in, x[23], act[23], head, out, e, dHead, dPre, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;
     int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
@@ -434,9 +436,10 @@ struct Engine : Base {
             bool last = i == 22;
             uint32_t pc[] = {x[i].base, x[i].stride, L[i], act[i].base, act[i].stride, n[i],
                              last ? 0u : x[i + 1].base, last ? 0u : x[i + 1].stride, in.base, in.stride, L0,
-                             W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u};
+                             W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u,
+                             derivative[i].base, derivative[i].stride};
             layerTag = i;
-            dispatch(packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"), spec(kK[i]), pc, groups(n[i]), B);
+            dispatch(packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"), {C, kK[i], S, fastTanh ? 1 : 0}, pc, groups(n[i]), B);
         }
         layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
@@ -461,8 +464,9 @@ struct Engine : Base {
             layerTag = i;
             Region dOut = dX[1 - cur_dx], dIn = dX[cur_dx];
             { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
-                               W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride};
-              dispatch(kernel("layer_dpre", "layer_dpre_h16"), spec(kK[i]), pc, groups(n[i]), B); }
+                               W.base + wOff[i], W.stride, last ? 1u : 0u, dPre.base, dPre.stride,
+                               derivative[i].base, derivative[i].stride};
+              dispatch(kernel("layer_dpre", "layer_dpre_h16"), {C, kK[i], S, fastTanh ? 1 : 0}, pc, groups(n[i]), B); }
             { uint32_t pc[] = {dPre.base, dPre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
               dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, false); }
@@ -482,7 +486,7 @@ struct Engine : Base {
         end();
     }
 
-    Engine(int channels, int frames, int batch, float headScale, int device = -1) : C(channels), N(frames), scale(headScale) {
+    Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false) : C(channels), N(frames), scale(headScale), fastTanh(smooth) {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
         B = batch; deviceIndex = device;
@@ -518,6 +522,7 @@ struct Engine : Base {
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], act[i]);
+        if (fastTanh) for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], derivative[i]);
         alloc(uint64_t(C) * Hn, head); alloc(N, out); alloc(N, e); alloc(uint64_t(C) * Hn, dHead);
         alloc(uint64_t(C) * L0, dPre); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
         alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
@@ -679,6 +684,10 @@ PUBLIC Engine* vk_a2_create(int channels, int frames, int batch, float scale) no
 // As vk_a2_create on Vulkan device `device` (index in the instance's device list; -1 as vk_a2_create)
 PUBLIC Engine* vk_a2_create_on(int device, int channels, int frames, int batch, float scale) noexcept {
     try { lastError.clear(); return new Engine(channels, frames, batch, scale, device); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC Engine* vk_a2_create_activation(int device, int channels, int frames, int batch, float scale, int fastTanh) noexcept {
+    try { lastError.clear(); return new Engine(channels, frames, batch, scale, device, fastTanh != 0); }
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 PUBLIC const char* vk_a2_device_name(Engine* e) { return e->deviceName.c_str(); }
