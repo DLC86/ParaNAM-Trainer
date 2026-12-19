@@ -111,6 +111,12 @@ def _library():
                 lib.vk_a2_shares_audio.argtypes = [handle, handle]
                 lib.vk_a2_shares_audio.restype = ctypes.c_int
             lib.vk_a2_set_data.argtypes = [handle, np.ctypeslib.ndpointer(np.uint16, flags="C_CONTIGUOUS"), ctypes.c_uint64]
+        if hasattr(lib, "vk_a2_residual_enabled"):
+            lib.vk_a2_residual_enabled.argtypes = [handle]
+            lib.vk_mrstft_residual_enabled.argtypes = [handle]
+            lib.vk_a2_residual_enabled.restype = lib.vk_mrstft_residual_enabled.restype = ctypes.c_int
+            lib.vk_a2_prepare_resident_spectra.argtypes = [handle, array]
+            lib.vk_a2_prepare_resident_spectra.restype = ctypes.c_int
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.vk_mrstft_create.restype = handle
         if hasattr(lib, "vk_mrstft_create_floor"):
@@ -162,6 +168,24 @@ def _library():
     return _lib
 
 
+def prepare_resident_spectra(engine, offsets):
+    """Use exactly the rounded targets uploaded to the resident audio buffer.
+
+    Retain the shared NumPy allocation only while the experimental cache is active.
+    The native LRU uploads only misses; the usual GPU gather remains unchanged.
+    """
+    if not engine.residual_enabled or engine.spectral_data is None:
+        return
+    offsets = np.asarray(offsets, dtype=np.uint32)
+    starts = offsets[:, 1].astype(np.int64)
+    if np.any(starts + engine.frames > engine.spectral_data.size):
+        raise ValueError("Vulkan target window outside resident audio")
+    targets = np.ascontiguousarray(
+        np.stack([engine.spectral_data[i:i+engine.frames] for i in starts]), dtype=np.float32)
+    if engine.lib.vk_a2_prepare_resident_spectra(engine.handle, targets):
+        raise RuntimeError(f"Vulkan target spectra failed: {engine.lib.vk_a2_error().decode(errors='replace')}")
+
+
 class VulkanA2:
     """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
 
@@ -199,6 +223,8 @@ class VulkanA2:
             raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
         if data is not None and peer is None and lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size):
             raise RuntimeError(f"Vulkan training audio upload failed: {lib.vk_a2_error().decode(errors='replace')}")
+        self.residual_enabled = bool(hasattr(lib, "vk_a2_residual_enabled") and lib.vk_a2_residual_enabled(self.handle))
+        self.spectral_data = data if self.residual_enabled else None
         self.precision_flags = (lib.vk_a2_precision_flags(self.handle)
                                 if hasattr(lib, "vk_a2_precision_flags") else None)
         self.count = lib.vk_a2_count(self.handle)
@@ -258,6 +284,7 @@ class VulkanA2:
             raise ValueError("Vulkan resident step batch shape mismatch")
         sizes = self.step_partial_sizes() if self.total != self.batch else None
         result = np.empty(self.batch*sum(sizes) if sizes else self.count, np.float32)
+        prepare_resident_spectra(self, offsets)
         if self.lib.vk_a2_resident_step(self.handle, weights, offsets, coefficients, result):
             raise RuntimeError(f"Vulkan resident step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         if sizes:
@@ -329,6 +356,7 @@ class VulkanSpectral:
                                                                      self.total))
         if not self.handle:
             raise RuntimeError(f"Vulkan MRSTFT unavailable: {lib.vk_a2_error().decode(errors='replace')}")
+        self.residual_enabled = bool(hasattr(lib, "vk_mrstft_residual_enabled") and lib.vk_mrstft_residual_enabled(self.handle))
 
     def __del__(self):
         if getattr(self, "handle", None):

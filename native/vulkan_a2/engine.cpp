@@ -7,6 +7,8 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <cmath>
+#include <complex>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -306,13 +308,33 @@ struct Base {
 
     // Buffers, descriptor set, pipeline layout, command buffers; after the arena layout is known.
     void openBuffers(int commandBuffers) {
+        const uint64_t originalArena = arenaFloats, originalStaging = stagingFloats;
+        layoutTargetCache(commandBuffers);
         if (arenaFloats >= (1ull << 32)) throw std::runtime_error("arena too large");
         if (arenaFloats * 4 > limits.maxStorageBufferRange)
             throw std::runtime_error(deviceName + ": a " + std::to_string(arenaFloats * 4 / 1000000) + " MB storage buffer exceeds the device limit; reduce NY or batch size");
-        makeBuffer(arenaFloats * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, arena, arenaMem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        makeBuffer(stagingFloats * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, staging, stagingMem);
+        auto allocateBuffers = [&]() {
+            makeBuffer(arenaFloats * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, arena, arenaMem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            makeBuffer(stagingFloats * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, staging, stagingMem);
+        };
+        try { allocateBuffers(); }
+        catch (const std::runtime_error&) {
+            if (!residualEnabled()) throw;
+            if (staging) vkDestroyBuffer(dev, staging, nullptr);
+            if (stagingMem) vkFreeMemory(dev, stagingMem, nullptr);
+            if (arena) vkDestroyBuffer(dev, arena, nullptr);
+            if (arenaMem) vkFreeMemory(dev, arenaMem, nullptr);
+            staging = arena = VK_NULL_HANDLE; stagingMem = arenaMem = VK_NULL_HANDLE;
+            disableTargetCache(originalArena, originalStaging);
+            --commandBuffers;
+            std::fprintf(stderr, "WARNING: MRSTFT target cache allocation failed; using dual-real FFT.\n");
+            allocateBuffers();
+        }
+        if (residualEnabled())
+            std::fprintf(stderr, "Vulkan MRSTFT target cache: %zu windows (%llu MiB) on %s\n",
+                         targetCache.size(), (unsigned long long)(targetCache.size()*cacheStride*4/(1ull<<20)), deviceName.c_str());
         CHECK(vkMapMemory(dev, stagingMem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&mapped)));
 
         VkDescriptorSetLayoutBinding bindings[] = {
@@ -401,10 +423,132 @@ struct Base {
     struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all, floorBits; } res[3];
     std::vector<float> constants;
     uint32_t constBase = 0;
+    // Experimental double-precision target spectra, cached in a bounded device-local LRU.
+    // The host retains only the original window for exact cache-key comparison.
+    struct CachedTarget { std::vector<float> samples; uint64_t age = 0; };
+    std::vector<CachedTarget> targetCache;
+    uint64_t cacheClock = 0, cacheStride = 0, sCacheIndex = 0, sCacheData = 0;
+    uint32_t cacheBase = 0, cacheIndex = 0, cacheSamples = 0;
+    int cacheCommand = -1;
+    bool residentSpectraPrepared = false;
+    bool residualEnabled() const { return cacheCommand >= 0; }
+
+    void layoutTargetCache(int& commands) {
+        const char* mode = std::getenv("PARANAM_VULKAN_MRSTFT_RESIDUAL");
+        if (!cacheSamples || !mode || std::string(mode) != "1") return;
+        for (auto& r : res) cacheStride += uint64_t(r.count) * r.bins * 2;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        uint64_t heap = 0;
+        for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
+            if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                heap = std::max(heap, uint64_t(mp.memoryHeaps[i].size));
+        // Per engine, at most 64 MiB by default, and at most 1/64 of a local heap.
+        // Leave headroom for the other width, audio, optimizer and model arenas.
+        uint64_t budget = 64ull << 20;
+        if (const char* value = std::getenv("PARANAM_VULKAN_MRSTFT_CACHE_MB")) {
+            double mb = std::atof(value);
+            if (!std::isfinite(mb) || mb <= 0.) return;
+            budget = uint64_t(std::min(mb, 512.) * (1ull << 20));
+        }
+        budget = std::min(budget, heap / 64);
+        const uint64_t limit = limits.maxStorageBufferRange / 4;
+        if (arenaFloats + B >= limit) return;
+        uint64_t slots = std::min(budget / (4 * cacheStride), (limit - arenaFloats - B) / cacheStride);
+        if (slots < uint64_t(B)) {
+            std::fprintf(stderr, "WARNING: MRSTFT target cache budget too small; using dual-real FFT.\n");
+            return;
+        }
+        targetCache.resize(size_t(slots));
+        cacheIndex = allocOnce(B);
+        cacheBase = allocOnce(slots * cacheStride);
+        sCacheIndex = stagingFloats; stagingFloats += B;
+        sCacheData = stagingFloats; stagingFloats += uint64_t(B) * cacheStride;
+        cacheCommand = commands++;
+    }
+    void disableTargetCache(uint64_t oldArena, uint64_t oldStaging) {
+        targetCache.clear(); cacheCommand = -1;
+        arenaFloats = oldArena; stagingFloats = oldStaging;
+    }
+    // Radix-2 double FFT of exactly the padded, Hann-windowed target that the GPU sees.
+    void computeTargetSpectra(const float* target, float* dst) {
+        for (auto& r : res) {
+            std::vector<std::complex<double>> a(r.fft), roots(r.fft / 2);
+            for (int k = 0; k < r.fft / 2; ++k)
+                roots[k] = std::polar(1., -2. * M_PI * k / r.fft);
+            const int pad = r.fft / 2;
+            for (uint32_t f = 0; f < r.count; ++f) {
+                for (int j = 0; j < r.fft; ++j) {
+                    const int q = int(f * r.hop) + j, n = int(cacheSamples);
+                    const int i = q < pad ? pad-q : (q < n+pad ? q-pad : 2*n+pad-2-q);
+                    a[j] = double(target[i]) * constants[r.win-constBase+j];
+                }
+                for (int i = 1, j = 0; i < r.fft; ++i) {
+                    int bit = r.fft >> 1;
+                    for (; j & bit; bit >>= 1) j ^= bit;
+                    j ^= bit;
+                    if (i < j) std::swap(a[i], a[j]);
+                }
+                for (int len = 2; len <= r.fft; len <<= 1)
+                    for (int i = 0; i < r.fft; i += len)
+                        for (int j = 0; j < len/2; ++j) {
+                            auto u = a[i+j], v = a[i+j+len/2] * roots[j*(r.fft/len)];
+                            a[i+j] = u+v; a[i+j+len/2] = u-v;
+                        }
+                for (uint32_t k = 0; k < r.bins; ++k) {
+                    *dst++ = float(a[k].real()); *dst++ = float(a[k].imag());
+                }
+            }
+        }
+    }
+    void prepareSpectra(const float* targets) {
+        if (!residualEnabled()) return;
+        // A missing target (e.g. an older native caller of the resident API) uses
+        // the original dual-real FFT, never stale cache contents.
+        const uint32_t invalid = UINT32_MAX;
+        auto put = [&](int b, uint32_t value) { std::memcpy(mapped+sCacheIndex+b, &value, 4); };
+        if (!targets) { for (int b = 0; b < B; ++b) put(b, invalid); return; }
+        const uint64_t epoch = ++cacheClock;
+        bool upload = false;
+        int nmiss = 0;
+        for (int b = 0; b < B; ++b) {
+            const float* t = targets + size_t(b)*cacheSamples;
+            size_t slot = targetCache.size(), oldest = slot;
+            for (size_t i = 0; i < targetCache.size(); ++i) {
+                auto& item = targetCache[i];
+                if (!item.samples.empty() && !std::memcmp(item.samples.data(), t, size_t(cacheSamples)*4)) {
+                    slot = i; break;
+                }
+                if (item.age != epoch && (oldest == targetCache.size() || item.age < targetCache[oldest].age))
+                    oldest = i;
+            }
+            if (slot == targetCache.size()) {
+                slot = oldest; // at least B slots; never evict a window used in this batch
+                auto& item = targetCache[slot];
+                item.samples.assign(t, t+cacheSamples);
+                const uint64_t src = sCacheData + uint64_t(nmiss++)*cacheStride;
+                computeTargetSpectra(t, mapped+src);
+                if (!upload) { begin(cacheCommand); upload = true; }
+                copy(src, cacheBase+slot*cacheStride, cacheStride, true);
+            }
+            targetCache[slot].age = epoch;
+            put(b, uint32_t(slot));
+        }
+        if (upload) { barrier(); end(); run(cacheCommand, "target spectra cache"); }
+    }
+    void copyTargetIndices() {
+        if (residualEnabled()) copy(sCacheIndex, cacheIndex, B, true);
+    }
+    void prepareResidentSpectra() {
+        if (!residentSpectraPrepared) prepareSpectra(nullptr);
+        residentSpectraPrepared = false;
+    }
+
     // Windows, twiddles and buffers for `samples` per window; `total`: windows of the whole batch when this device
     // runs a share of it
     void spectralLayout(uint32_t samples, uint32_t total, float floorDbfs) {
         if (!std::isfinite(floorDbfs) || floorDbfs < -300.f || floorDbfs > 0.f) throw std::runtime_error("invalid MRSTFT soft floor");
+        cacheSamples = samples;
         for (int i = 0; i < 3; i++) {
             Res& r = res[i];
             r.fft = kRes[i][0]; r.hop = kRes[i][1]; r.length = kRes[i][2];
@@ -442,9 +586,12 @@ struct Base {
     }
     void spectralForward(Region pred, Region tgt) {
         const uint32_t N = pred.stride;  // samples per window
+        uint32_t shift = 0;
         for (auto& r : res) {
-            uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part};
+            uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part,
+                             residualEnabled() ? cacheIndex : UINT32_MAX, cacheBase, uint32_t(cacheStride), shift};
             dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
+            shift += r.count * r.bins * 2;
         }
         barrier(); stamp("spectra");
     }
@@ -455,7 +602,7 @@ struct Base {
         }
         barrier(); stamp("norms");
         for (auto& r : res) {
-            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, total, r.floorBits};
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, total, r.floorBits, residualEnabled() ? cacheIndex : UINT32_MAX};
             dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
@@ -749,6 +896,7 @@ struct Engine : Base {
             copy(sIn, in.base, uint64_t(B) * L0, true);
             copy(sTgt, tgt.base, uint64_t(B) * N, true);
         }
+        copyTargetIndices();
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         barrier(); stamp("upload");
         if (fromData) {
@@ -803,6 +951,7 @@ struct Engine : Base {
             copy(sIn, in.base, uint64_t(B) * L0, true);
             copy(sTgt, tgt.base, uint64_t(B) * N, true);
         }
+        copyTargetIndices();
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         copy(sCtl, h.h[0].base, h.size[0], true);
         copy(sHp, h.hp.base, HyperPart::kSettings, true);
@@ -1027,12 +1176,9 @@ struct Mrstft : Base {
         begin(0);
         copy(sPred, pred.base, uint64_t(B) * N, true);
         copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        copyTargetIndices();
         barrier(); stamp("upload");
-        for (auto& r : res) {
-            uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part};
-            dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
-        }
-        barrier(); stamp("spectra");
+        spectralForward(pred, tgt);
         uint64_t o = sPart;
         for (auto& r : res) { copy(r.part, o, uint64_t(B) * r.count * 2, false); o += uint64_t(B) * r.count * 2; }
         end();
@@ -1046,7 +1192,7 @@ struct Mrstft : Base {
         }
         barrier(); stamp("norms");
         for (auto& r : res) {
-            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T, r.floorBits};
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T, r.floorBits, residualEnabled() ? cacheIndex : UINT32_MAX};
             dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
@@ -1064,6 +1210,7 @@ struct Mrstft : Base {
         begin(0);
         copy(sPred, pred.base, uint64_t(B) * N, true);
         copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        copyTargetIndices();
         barrier(); stamp("upload");
         spectralPasses(pred, tgt, grad);
         copy(grad.base, sGrad, uint64_t(B) * N, false);
@@ -1222,6 +1369,7 @@ PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
         std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
         std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        e->prepareSpectra(target);
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;  // head scale, as vk_a2_backward
@@ -1249,6 +1397,7 @@ PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* inp
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
         std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
         std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        e->prepareSpectra(target);
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
@@ -1296,6 +1445,7 @@ PUBLIC int vk_mrstft_gradient(Mrstft* m, const float* pred, const float* target,
     try {
         std::memcpy(m->mapped + m->sPred, pred, size_t(m->B) * m->N * 4);
         std::memcpy(m->mapped + m->sTgt, target, size_t(m->B) * m->N * 4);
+        m->prepareSpectra(target);
         m->run(0, "gradient");
         std::memcpy(grad, m->mapped + m->sGrad, size_t(m->B) * m->N * 4);
         return 0;
@@ -1310,6 +1460,7 @@ PUBLIC int vk_mrstft_partials(Mrstft* m, const float* pred, const float* target,
         if (!m->split()) throw std::runtime_error("vk_mrstft_partials needs a share of a larger batch (vk_mrstft_create_on)");
         std::memcpy(m->mapped + m->sPred, pred, size_t(m->B) * m->N * 4);
         std::memcpy(m->mapped + m->sTgt, target, size_t(m->B) * m->N * 4);
+        m->prepareSpectra(target);
         m->run(0, "partials");
         std::memcpy(partials, m->mapped + m->sPart, size_t(m->B) * m->partialFloats() * 4);
         return 0;
@@ -1409,6 +1560,7 @@ PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* contr
         std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
         std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
         std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        e->prepareSpectra(target);
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
@@ -1420,6 +1572,17 @@ PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* contr
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
 
+PUBLIC int vk_a2_residual_enabled(Engine* e) noexcept { return e->residualEnabled(); }
+PUBLIC int vk_mrstft_residual_enabled(Mrstft* e) noexcept { return e->residualEnabled(); }
+// A resident target is passed as float32 after the same fp16 rounding as gather.comp.
+PUBLIC int vk_a2_prepare_resident_spectra(Engine* e, const float* target) noexcept {
+    try {
+        e->residentSpectraPrepared = false;
+        e->prepareSpectra(target);
+        e->residentSpectraPrepared = true;
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
 PUBLIC int vk_a2_set_data(Engine* e, const uint16_t* values, uint64_t samples) noexcept {
     try { e->setData(values, samples); return 0; }
     catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -1436,6 +1599,7 @@ PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* 
         std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
         std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
         std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
+        e->prepareResidentSpectra();
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
@@ -1463,10 +1627,12 @@ PUBLIC int vk_a2_hyper_partials(Engine* e, const float* settings, const float* c
                     uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
                     throw std::runtime_error("window outside the training data");
             std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
+            e->prepareResidentSpectra();
         } else {
             if (!input || !target) throw std::runtime_error("missing batch audio");
             std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
             std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+            e->prepareSpectra(target);
         }
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
@@ -1516,6 +1682,7 @@ PUBLIC int vk_a2_resident_step(Engine* e, const float* weights, const uint32_t* 
                 throw std::runtime_error("window outside the training data");
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
         std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
+        e->prepareResidentSpectra();
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;

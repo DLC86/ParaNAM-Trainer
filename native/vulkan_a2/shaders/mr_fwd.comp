@@ -1,8 +1,8 @@
 #version 450
 #include "fft.glsl"
 // One frame of one window: spectra of target and prediction (reflect padding, Hann window), the bins the backward
-// needs (re, im, goal) and the frame's share of the batch norms (sum of squared differences, sum of squared goals).
-layout(push_constant) uniform P { uint predB, tgtB, N, hop, count, winB, twB, specB, partB; } p;
+// needs (re, im, target magnitude or stable magnitude difference) and the frame's share of the batch norms (sum of squared differences, sum of squared goals).
+layout(push_constant) uniform P { uint predB, tgtB, N, hop, count, winB, twB, specB, partB, indexB, cacheB, stride, shift; } p;
 float padded(uint base, int q) {
     int n = int(p.N), pad = NF / 2;
     int s = q < pad ? pad - q : (q < n + pad ? q - pad : 2 * n + pad - 2 - q);
@@ -15,22 +15,36 @@ void main() {
     uint sb = p.specB + (b * p.count + f) * bins * 3;
     // Both real signals in one complex FFT, target as the real part and prediction as the imaginary part, then
     // split by Hermitian symmetry: T[k] = (Z[k] + conj Z[NF-k]) / 2, P[k] = (Z[k] - conj Z[NF-k]) / 2i.
+    uint slot = p.indexB == 0xffffffffu ? 0xffffffffu : floatBitsToUint(m[p.indexB+b]);
+    bool residual = slot != 0xffffffffu;
+    uint targetSpec = residual ? p.cacheB + slot*p.stride + p.shift + f*bins*2 : 0u;
     uint tsrc = p.tgtB + b * p.N, psrc = p.predB + b * p.N;
     for (uint j = lid; j < uint(NF); j += 256) {
         float w = m[p.winB + j];
         int q = int(f * p.hop + j);
-        buf[j] = vec2(padded(tsrc, q) * w, padded(psrc, q) * w);
+        float t = padded(tsrc, q), y = padded(psrc, q);
+        buf[j] = residual ? vec2((y-t)*w, 0.0) : vec2(t*w, y*w);
     }
     fft();
     vec2 acc = vec2(0.0);
     for (uint k = lid; k < bins; k += 256) {
         vec2 z = buf[k], y = buf[(uint(NF) - k) & uint(NF - 1)];
         vec2 t = 0.5 * vec2(z.x + y.x, z.y - y.y), c = 0.5 * vec2(z.y + y.y, y.x - z.x);
+        vec2 delta = z;
+        if (residual) {
+            t = vec2(m[targetSpec + 2*k], m[targetSpec + 2*k + 1]);
+            if (k == 0 || k == bins-1) delta.y = 0.0;
+            c = t + delta;
+        }
         float goal = max(length(t), 1e-4);
         float mag = sqrt(max(c.x * c.x + c.y * c.y, 1e-8));
         float d = mag - goal;
+        // Avoid cancellation of nearly equal magnitudes. If either magnitude is
+        // clamped, retain the exact floor semantics of the original loss.
+        if (residual && length(t) >= 1e-4 && dot(c,c) >= 1e-8)
+            d = (2.0 * dot(t,delta) + dot(delta,delta)) / (mag + goal);
         acc += vec2(d * d, goal * goal);
-        m[sb + 3 * k] = c.x; m[sb + 3 * k + 1] = c.y; m[sb + 3 * k + 2] = goal;
+        m[sb + 3 * k] = c.x; m[sb + 3 * k + 1] = c.y; m[sb + 3 * k + 2] = residual ? d : goal;
     }
     acc = reduce2(acc);
     if (lid == 0) { m[p.partB + 2 * (b * p.count + f)] = acc.x; m[p.partB + 2 * (b * p.count + f) + 1] = acc.y; }

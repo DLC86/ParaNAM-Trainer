@@ -2,13 +2,13 @@
 #include "fft.glsl"
 // Gradient of two frames (2g and 2g+1): the derivative per bin times the spectrum, inverse real FFT, times the scaled
 // window. Both real inverse FFTs in one complex one: IFFT(A + iB) = a + ib.
-layout(push_constant) uniform P { uint count, twB, winB, specB, normB, frameB, batch; float floorPower; } p;
+layout(push_constant) uniform P { uint count, twB, winB, specB, normB, frameB, batch; float floorPower; uint indexB; } p;
 float norm, gnorm, size;
-vec2 bin(uint sb, uint k, uint bins) {  // dLoss/dSpectrum of one bin, as irfft wants it
-    float re = m[sb + 3 * k], im = m[sb + 3 * k + 1], goal = m[sb + 3 * k + 2];
+vec2 bin(uint sb, uint k, uint bins, bool residual) {  // dLoss/dSpectrum of one bin, as irfft wants it
+    float re = m[sb + 3 * k], im = m[sb + 3 * k + 1], goalOrDiff = m[sb + 3 * k + 2];
     float energy = re * re + im * im;
     float mag = sqrt(max(energy, 1e-8));
-    float diff = mag - goal;
+    float diff = residual ? goalOrDiff : mag-goalOrDiff;
     float d = sign(diff) / mag * (1.0 / size);
     if (p.floorPower > 0.0) {
         float power = mag * mag;
@@ -24,13 +24,14 @@ vec2 bin(uint sb, uint k, uint bins) {  // dLoss/dSpectrum of one bin, as irfft 
 void main() {
     uint f = 2 * gl_WorkGroupID.x, b = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
     bool two = f + 1 < p.count;
+    bool residual = p.indexB != 0xffffffffu && floatBitsToUint(m[p.indexB+b]) != 0xffffffffu;
     const uint bins = uint(NF) / 2 + 1;
     load_twiddles(p.twB);
     norm = m[p.normB]; gnorm = m[p.normB + 1];
     size = float(p.batch * p.count * bins);
     uint sa = p.specB + (b * p.count + f) * bins * 3, sb = sa + bins * 3;
     for (uint k = lid; k < bins; k += 256) {
-        vec2 a = bin(sa, k, bins), c = two ? bin(sb, k, bins) : vec2(0.0);
+        vec2 a = bin(sa, k, bins, residual), c = two ? bin(sb, k, bins, residual) : vec2(0.0);
         // Inverse FFT as conj(FFT(conj(Z))), Z = A + iC with A and C Hermitian.
         buf[k] = vec2(a.x - c.y, -a.y - c.x);
         if (k > 0 && k < bins - 1) buf[NF - k] = vec2(a.x + c.y, a.y - c.x);

@@ -5,7 +5,7 @@ import os
 
 import numpy as np
 
-from .vulkan_model import _library
+from .vulkan_model import _library, prepare_resident_spectra
 
 NONE = 0xFFFFFFFF
 
@@ -159,6 +159,8 @@ class VulkanHyperEngine:
             raise RuntimeError(f"Vulkan conditioner unavailable: {lib.vk_a2_error().decode(errors='replace')}")
         self.precision_flags = lib.vk_a2_precision_flags(self.handle)
         self.batch, self.frames = batch, frames
+        self.residual_enabled = bool(hasattr(lib, "vk_a2_residual_enabled") and lib.vk_a2_residual_enabled(self.handle))
+        self.spectral_data = data if self.residual_enabled else None
         self.state = np.zeros(lib.vk_a2_hyper_state_size(self.handle), np.float32)
         if data is not None and peer is None:
             self._check(lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size))
@@ -206,6 +208,8 @@ class VulkanHyperEngine:
         out = np.empty(self.batch * sum(sizes), np.float32)
         def ptr(value):
             return None if value is None else value.ctypes.data
+        if offsets is not None:
+            prepare_resident_spectra(self, offsets)
         self._check(self.lib.vk_a2_hyper_partials(self.handle, settings, controls, ptr(inputs), ptr(targets),
                                                    ptr(offsets), coefficients, out))
         bounds = np.cumsum([0] + [self.batch*n for n in sizes])
@@ -224,6 +228,7 @@ class VulkanHyperEngine:
 
     def step_data(self, settings, controls, offsets, coefficients):
         squares = ctypes.c_double()
+        prepare_resident_spectra(self, offsets)
         self._check(self.lib.vk_a2_hyper_step_data(self.handle, settings, controls, offsets, coefficients,
                                                    ctypes.byref(squares)))
         return squares.value

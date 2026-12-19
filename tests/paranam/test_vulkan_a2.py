@@ -596,3 +596,120 @@ def test_calibrated_shares_measure_per_window_rate():
     sizes, rates = calibrate_shares([Device(2.), Device(6.)], 16, 2048)
     assert sizes == [12, 4]
     assert rates == [4., 8/6]
+
+
+def _spectral_gradient64(pred, target, floor_dbfs):
+    """Independent double-precision reference, including reflect-padding adjoint."""
+    from paranam.fast_cpu_loss import RESOLUTIONS, hann
+    batch, samples = pred.shape
+    grad = np.zeros_like(pred, dtype=np.float64)
+    for fft, hop, length in RESOLUTIONS:
+        pad = fft//2
+        win = hann(fft, length).astype(np.float64)
+        def spec(x):
+            padded = np.pad(x.astype(np.float64), ((0, 0), (pad, pad)), mode="reflect")
+            frames = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[:, ::hop]
+            return np.fft.rfft(frames*win)
+        p, t = spec(pred), spec(target)
+        energy = np.abs(p)**2
+        mag, goal = np.sqrt(np.maximum(energy, 1e-8)), np.maximum(np.abs(t), 1e-4)
+        diff = mag - goal
+        d = np.sign(diff)/mag/diff.size
+        if floor_dbfs > -300:
+            power = (win.sum()*.5*10**(floor_dbfs/20))**2
+            d *= mag**2/(mag**2+power)
+        norm = np.linalg.norm(diff)
+        if norm:
+            d += diff/(norm*np.linalg.norm(goal))
+        adj = np.where(energy >= 1e-8, p*d/mag, 0)
+        adj[:, :, 0] *= 2
+        adj[:, :, -1] *= 2
+        frames = np.fft.irfft(adj, n=fft)*win*(fft/2)
+        padded = np.zeros((batch, samples+2*pad))
+        for i in range(frames.shape[1]):
+            padded[:, i*hop:i*hop+fft] += frames[:, i]
+        grad += padded[:, pad:-pad]
+        grad[:, 1:pad+1] += padded[:, :pad][:, ::-1]
+        grad[:, -pad-1:-1] += padded[:, -pad:][:, ::-1]
+    return grad/len(RESOLUTIONS)
+
+
+@pytest.mark.parametrize("floor", [-300., -55.])
+def test_residual_spectrum_precision_and_split(monkeypatch, floor):
+    from concurrent.futures import ThreadPoolExecutor
+    rng = np.random.default_rng(2026)
+    samples, batch = 2048, 3
+    target = rng.normal(0, .1, (batch, samples)).astype(np.float32)
+    target[1] *= .001
+    pred = (target + rng.normal(0, 1e-7, target.shape)).astype(np.float32)
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "0")
+    legacy = vulkan_model.VulkanSpectral(samples, batch, floor_dbfs=floor)
+    before = legacy.gradient(pred, target)
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
+    gpu = vulkan_model.VulkanSpectral(samples, batch, floor_dbfs=floor)
+    assert gpu.residual_enabled, "experimental MRSTFT cache did not activate"
+    actual = gpu.gradient(pred, target)
+    reference = _spectral_gradient64(pred, target, floor)
+    assert np.linalg.norm(actual-reference) < .02*np.linalg.norm(reference)
+    assert np.linalg.norm(actual-reference) < np.linalg.norm(before-reference)
+    np.testing.assert_array_equal(gpu.gradient(pred, target), actual)
+    np.testing.assert_array_equal(gpu.gradient(target, target), np.zeros_like(target))
+    # Separate engines on the same physical device exercise the split protocol
+    # in software-Vulkan CI. The physical-device benchmark is separate.
+    device = _default_device_index()
+    with ThreadPoolExecutor(2) as pool:
+        split = vulkan_model.SplitSpectral(samples, batch, [device, device], pool, floor)
+        assert all(p.residual_enabled for p in split.parts)
+        np.testing.assert_allclose(split.gradient(pred, target), actual, rtol=2e-5,
+                                   atol=2e-6*np.abs(actual).max())
+
+
+def test_residual_spectrum_cache_eviction_and_budget_fallback(monkeypatch):
+    rng = np.random.default_rng(620)
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "1")
+    gpu = vulkan_model.VulkanSpectral(2048, 2)
+    assert gpu.residual_enabled
+    target = rng.normal(0, .1, (2, 2048)).astype(np.float32)
+    pred = target*.8
+    first = gpu.gradient(pred, target)
+    for _ in range(4):
+        other = rng.normal(0, .1, target.shape).astype(np.float32)
+        gpu.gradient(pred, other)
+    np.testing.assert_array_equal(gpu.gradient(pred, target), first)
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", ".001")
+    fallback = vulkan_model.VulkanSpectral(2048, 2)
+    assert not fallback.residual_enabled
+    from paranam.fast_cpu_loss import spectral_gradient
+    reference = spectral_gradient(pred, target)
+    np.testing.assert_allclose(fallback.gradient(pred, target), reference, rtol=1e-3,
+                               atol=1e-3*np.abs(reference).max())
+
+
+def test_residual_fused_and_resident_steps_match(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    device = _default_device_index()
+    rng = np.random.default_rng(42)
+    frames, batch = 2048, 3
+    x = rng.normal(0, .1, (batch, frames+vulkan_model.RECEPTIVE_FIELD)).astype(np.float16)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float16)
+    block = np.concatenate((x.ravel(), y.ravel()))
+    offsets = np.array([(i*x.shape[1], x.size+i*frames) for i in range(batch)], np.uint32)
+    one = vulkan_model.VulkanA2(3, frames, batch, .01, device, single_submit=True)
+    assert one.residual_enabled
+    w = np.repeat(_weights(one.count, 3, rng)[None], batch, axis=0)
+    co = np.zeros((batch, 8), np.float32)
+    co[:, 3] = .0005
+    co[:, 6] = 1.
+    expected = one.step(w, x.astype(np.float32), y.astype(np.float32), co)
+    parts = [vulkan_model.VulkanA2(3, frames, n, .01, device, single_submit=True, total=batch, data=block)
+             for n in (2, 1)]
+    assert all(p.residual_enabled for p in parts)
+    partials = [p.resident_step(w[c], offsets[c], co[c])
+                for p, c in zip(parts, (slice(0, 2), slice(2, 3)))]
+    whole = [np.concatenate([p[r] for p in partials]) for r in range(3)]
+    result = sum(p.step_finish(whole) for p in parts)
+    np.testing.assert_allclose(result, expected, rtol=2e-4, atol=2e-5*np.abs(expected).max())

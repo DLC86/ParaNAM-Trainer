@@ -72,9 +72,9 @@ def validate_run(label, output, devices):
     if not cache:
         raise RuntimeError(f"{label} did not enable shared resident audio; see log")
     count, total = map(int, cache.groups())
-    if label == "two-partial" and not 0 < count < total:
+    if label.removesuffix("-residual") == "two-partial" and not 0 < count < total:
         raise RuntimeError("Partial cache did not cache a strict subset; adjust --cache-mb")
-    if label != "two-partial" and count != total:
+    if label.removesuffix("-residual") != "two-partial" and count != total:
         raise RuntimeError(f"{label} did not cache the whole dataset; see log")
     return {"cached_captures": count, "total_captures": total}
 
@@ -83,6 +83,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--notebook", action="store_true", help="Configure the NVIDIA notebook Vulkan ICD")
+    parser.add_argument("--residual", action="store_true", help="Also compare cached double-target residual FFT on one/two GPUs")
     parser.add_argument("--baseline", type=Path, help="Optional checkout with its own built native libraries")
     parser.add_argument("--devices", default="0,1")
     parser.add_argument("--repeats", type=int, default=3)
@@ -137,6 +138,9 @@ def main():
         pass
     cases = [("one", root, str(ids[0]), None), ("two-shared", root, args.devices, None),
              ("two-partial", root, args.devices, str(args.cache_mb))]
+    if args.residual:
+        cases += [("one-residual", root, str(ids[0]), None), ("two-shared-residual", root, args.devices, None),
+                  ("two-partial-residual", root, args.devices, str(args.cache_mb))]
     if args.baseline:
         cases += [("baseline-two", args.baseline.resolve(), args.devices, None)]
     results = {label: [] for label, *_ in cases}
@@ -145,6 +149,7 @@ def main():
         for label, repo, devices, cap in order:
             destination = out / f"{label}-{repeat+1}"
             e = dict(env, PYTHONPATH=str(repo), PARANAM_VULKAN_DEVICES=devices)
+            e["PARANAM_VULKAN_MRSTFT_RESIDUAL"] = "1" if label.endswith("-residual") else "0"
             if cap is not None:
                 e["PARANAM_VULKAN_AUDIO_CACHE_MB"] = cap
             else:
@@ -154,6 +159,10 @@ def main():
                        "--epochs", str(args.epochs), "--threads", "4", "--preset", "HyperA2"]
             output, peaks = run_measured(command, repo, e, out / f"{label}-{repeat+1}.log")
             cache = validate_run(label, output, devices)
+            if label.endswith("-residual") and "Vulkan MRSTFT target cache:" not in output:
+                raise RuntimeError(f"{label} did not activate the residual FFT cache; see log")
+            cache["residual_cache_enabled"] = "Vulkan MRSTFT target cache:" in output
+            cache["residual_cache_fallback"] = "using dual-real FFT" in output
             report = json.loads(output[output.rfind("\n{"):])
             report["resident_audio"] = "training audio on Vulkan" in output
             report["resident_optimizer"] = "hypernetwork and Adam on Vulkan" in output
