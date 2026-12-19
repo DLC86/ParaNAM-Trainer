@@ -345,6 +345,7 @@ def job_can_resume(workspace, job):
             and (not legacy_generation or same_generation)
             and options["optimizer"] == legacy_optimizer
             and options.get("a2_activation", "LeakyReLU") == "LeakyReLU"
+            and not options.get("trainable_ir_taps")
             and model.get("optimizer", {}).get("lr") == options["learning_rate"]
             and model.get("optimizer", {}).get("weight_decay")
             == options["weight_decay"]
@@ -637,6 +638,12 @@ def make_job(workspace, resume=False, job_directory=None):
                     set_acoustic_activation(child["config"], activation)
             else:
                 model["net"]["config"]["activation"] = activation
+        from .trainable_ir import validate_taps
+        ir_taps = validate_taps(options.get("trainable_ir_taps", 0))
+        if ir_taps:
+            if not is_static:
+                raise ValueError("Trainable IR is supported for static A2 models only")
+            model["net"]["config"]["trainable_ir_taps"] = ir_taps
         model["optimizer"].update(
             **{"class": options["optimizer"]},
             lr=options["learning_rate"],

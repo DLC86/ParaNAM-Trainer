@@ -697,3 +697,83 @@ def test_vulkan_precision_report_and_timings_are_native_state(monkeypatch):
         "Lite forward": 1., "Lite backward": 2., "Full forward": 3., "Full backward": 4., "Full MRSTFT": 5.}
     pair.engines[1].precision_flags = None
     assert pair.precision_report()[1]["storage16"] is None
+
+
+def test_trainable_ir_gradient_and_packed_export(monkeypatch):
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    from paranam.trainable_ir import forward, backward
+    from nam.train.core import _get_packed_model_config
+    from nam.models.wavenet import PackedWaveNet
+    from nam.models._from_nam import init_from_nam
+    from paranam.native_checkpoint_layout import NativeLayout
+
+    rng = np.random.default_rng(128)
+    raw = rng.normal(0, .1, 200).astype(np.float32)
+    tail = rng.normal(0, .1, 15).astype(np.float32)
+    dx = torch.tensor(raw, requires_grad=True)
+    dh = torch.tensor(tail, requires_grad=True)
+    expected = torch.nn.functional.conv1d(dx[None, None], torch.cat((dh.flip(-1), torch.ones(1)))[None, None]).flatten()
+    error = rng.normal(0, .1, len(expected)).astype(np.float32)
+    (expected*torch.from_numpy(error)).sum().backward()
+    np.testing.assert_allclose(forward(raw, tail), expected.detach().numpy(), atol=1e-6)
+    ndx, ndh = backward(raw, tail, error)
+    np.testing.assert_allclose(ndx, dx.grad.numpy(), atol=1e-6)
+    np.testing.assert_allclose(ndh, dh.grad.numpy(), atol=1e-6)
+
+    config = _get_packed_model_config()
+    config["net"]["config"].update(trainable_ir_taps=16, sample_rate=48000.)
+    net = PackedWaveNet.init_from_config(config["net"]["config"])
+    assert net.receptive_field == 6347+15
+    with torch.no_grad():
+        net._ir_tail[0].copy_(torch.from_numpy(tail))
+        net._ir_tail[1].copy_(torch.from_numpy(tail)*.5)
+    x = torch.linspace(-.2, .2, net.receptive_field+63)[None]
+    y = net(x, pad_start=False)
+    assert y.shape == (1, 2, 64)
+    clone = PackedWaveNet.init_from_config(net._export_config())
+    for i in range(2):
+        child = net.extract_submodel(i)
+        clone.import_submodel(i, child)
+        exported = child._get_export_dict()
+        assert exported["architecture"] == "Sequential"
+        assert exported["config"]["models"][1]["weights"][0] == 1.
+        imported = init_from_nam(exported)
+        torch.testing.assert_close(imported(x, pad_start=False), y[:, i], atol=1e-6, rtol=1e-4)
+    torch.testing.assert_close(clone(x, pad_start=False), y)
+    layout = NativeLayout(net)
+    arrays = layout.pack({p: p.detach() for p in layout.parameters})
+    for i in range(2):
+        np.testing.assert_array_equal(arrays[i][-15:], net._ir_tail[i].detach().numpy())
+    restored = layout.unpack(arrays)
+    for parameter in layout.parameters:
+        torch.testing.assert_close(restored[parameter], parameter)
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_trainable_ir_native_model_and_export():
+    from nam.train.core import _get_packed_model_config
+    from nam.models._from_nam import init_from_nam
+    from paranam.fast_cpu_training import Audio
+    from paranam.trainable_ir import split_nam
+    config = _get_packed_model_config()
+    config["net"]["config"]["trainable_ir_taps"] = 16
+    model = Model(build_template(config, {}, 48000))
+    assert model.context == 6346+15
+    rng = np.random.default_rng(64)
+    frames = 100
+    x = rng.normal(0, .1, model.context+frames).astype(np.float32)
+    error = rng.normal(0, .1, frames).astype(np.float32)
+    audio = Audio(model, frames)
+    for i, kernel in enumerate(audio.batch_kernels(1)[0]):
+        weights = model.bases[i]
+        weights[-15:] = rng.normal(0, .1, 15)
+        result = kernel.forward(weights, x)
+        gradient = kernel.backward(error)
+        assert gradient.shape == weights.shape and np.linalg.norm(gradient[-15:]) > 0
+        child = model.export()["config"]["submodels"][i]["model"]
+        _, ir = split_nam(child)
+        assert ir["weights"][0] == 1.
+        exported = init_from_nam(child)
+        expected = exported(torch.from_numpy(x)[None], pad_start=False).detach().numpy()[0]
+        np.testing.assert_allclose(result, expected, rtol=1e-4, atol=1e-7)

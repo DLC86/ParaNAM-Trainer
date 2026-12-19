@@ -1641,6 +1641,14 @@ class WizardWindow(
         self.advanced_fields["a2_activation"] = activation
         advanced_form.addRow("A2 activation", activation)
         activation.currentIndexChanged.connect(self.save_preferences)
+        ir = QComboBox()
+        ir.addItem("Off", 0)
+        for taps in (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+            ir.addItem(f"{taps} taps", taps)
+        ir.setToolTip("Experimental: jointly train a causal impulse response after each static A2 width. Exports a Sequential NAM containing WaveNet and Linear; requires a compatible player. Vulkan runs the IR on the CPU.")
+        self.advanced_fields["trainable_ir_taps"] = ir
+        advanced_form.addRow("Trainable impulse response (static)", ir)
+        ir.currentIndexChanged.connect(self.save_preferences)
         self.advanced_fields["optimizer"] = optimizer
         advanced_form.insertRow(0, "Optimizer", optimizer)
         optimizer.currentIndexChanged.connect(self.save_preferences)
@@ -2210,6 +2218,7 @@ class WizardWindow(
             kind or self.workspace.preferences["capture_type"]
         ) == "parametric"
         self.refresh_loss_normalization_controls(parametric)
+        self.advanced_fields["trainable_ir_taps"].setEnabled(not parametric)
         self.advanced_fields["hypernetwork_recipe"].setEnabled(parametric)
         self.advanced_fields["hypernetwork_learning_rate"].setEnabled(parametric)
         self.advanced_fields["cudnn_benchmark"].setEnabled(

@@ -17,7 +17,10 @@ def build_template(model, metadata, sample_rate, seed=938):
         from nam.train.core import _get_packed_model_config
         from nam._a2_options import acoustic_activation, set_acoustic_activation
         activation = acoustic_activation(config["submodels"][0]["config"])
+        ir_taps = config.get("trainable_ir_taps", 0)
         config = _get_packed_model_config()["net"]["config"]
+        if ir_taps:
+            config["trainable_ir_taps"] = ir_taps
         if activation != "LeakyReLU":
             for child in config["submodels"]:
                 set_acoustic_activation(child["config"], activation)
@@ -34,11 +37,14 @@ def build_template(model, metadata, sample_rate, seed=938):
         if cls is PackedWaveNet:
             children = []
             for i, threshold in enumerate((0.5, 1.0)):
-                sub = net.extract_submodel(i)
-                children.append(dict(max_value=threshold, model=dict(
-                    version=sub._get_export_version(), architecture="WaveNet",
-                    metadata=dict(metadata), sample_rate=sample_rate,
-                    config=sub._export_config(), weights=sub._export_weights().tolist())))
+                from .trainable_ir import wrap_nam
+                sub = net.extract_submodel(i, include_ir=False)
+                child = dict(version=sub._get_export_version(), architecture="WaveNet",
+                             metadata=dict(metadata), sample_rate=sample_rate,
+                             config=sub._export_config(), weights=sub._export_weights().tolist())
+                if net.ir_taps:
+                    child = wrap_nam(child, net._ir_tail[i].detach().cpu().numpy())
+                children.append(dict(max_value=threshold, model=child))
             payload.update(architecture="SlimmableContainer", config=dict(submodels=children))
         else:
             payload.update(architecture=net._get_export_architecture(), config=net._export_config(),

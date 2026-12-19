@@ -61,8 +61,14 @@ class Model:
         self.children = self.payload["config"]["submodels"]
         self.static = self.payload["architecture"] == "SlimmableContainer"
         from nam._a2_options import acoustic_activation
-        activations = {acoustic_activation(sub["model"]["config"] if self.static else sub["config"])
-                       for sub in self.children}
+        from .trainable_ir import split_nam, validate_taps
+        children = [split_nam(sub["model"]) if self.static else (sub, None) for sub in self.children]
+        tap_counts = {len(ir["weights"]) if ir else 0 for _, ir in children}
+        if len(tap_counts) != 1:
+            raise ValueError("Both A2 widths must have the same IR length")
+        self.ir_taps = validate_taps(tap_counts.pop())
+        self.context = 6346 + max(0, self.ir_taps-1)
+        activations = {acoustic_activation(wave["config"]) for wave, _ in children}
         if len(activations) != 1:
             raise ValueError("Full and Lite must use the same acoustic activation")
         self.activation = activations.pop()
@@ -71,13 +77,18 @@ class Model:
         packed = np.asarray(self.payload["weights"], np.float32)
         for i, sub in enumerate(self.children):
             if self.static:
-                flat = np.asarray(sub["model"]["weights"], np.float32)
+                wave, ir = children[i]
+                flat = np.asarray(wave["weights"], np.float32)
                 count = len(flat)
             else:
                 start = sub["weight_offset"]
                 flat = packed[start:start + sub["weight_count"]]
                 count = sub["base_weight_count"]
             base = flat[:count-1].copy()
+            if self.static and ir is not None:
+                if ir["weights"][0] != 1.0 or ir["config"]["receptive_field"] != self.ir_taps or ir["config"].get("bias"):
+                    raise ValueError("Invalid trainable IR")
+                base = np.concatenate((base, np.asarray(ir["weights"][1:], np.float32)))
             self.scales.append(float(flat[count-1]))
             self.bases.append(base)
             if self.film and i == 0:
@@ -112,8 +123,14 @@ class Model:
     def export(self):
         payload = copy.deepcopy(self.payload)
         if self.static:
+            from .trainable_ir import split_nam
             for sub, base in zip(payload["config"]["submodels"], self.bases):
-                sub["model"]["weights"][:-1] = base.tolist()
+                wave, ir = split_nam(sub["model"])
+                if ir is None:
+                    wave["weights"][:-1] = base.tolist()
+                else:
+                    wave["weights"][:-1] = base[:-(self.ir_taps-1)].tolist()
+                    ir["weights"][1:] = base[-(self.ir_taps-1):].tolist()
             return payload
         chunks = []
         for i, c in enumerate((3, 8)):
@@ -151,7 +168,7 @@ def controls(row, specs):
     return np.asarray(values, np.float32)
 
 
-def load_capture(root, row, specs, rate):
+def load_capture(root, row, specs, rate, context=6346):
     x, xr = sf.read(root / row["x_path"], dtype="float32")
     y, yr = sf.read(root / row["y_path"], dtype="float32")
     if xr != rate or yr != rate or x.ndim != 1 or y.shape != x.shape:
@@ -171,7 +188,7 @@ def load_capture(root, row, specs, rate):
         x, y = x[:-d], y[d:]
     elif d < 0:
         x, y = x[-d:], y[:d]
-    if len(x) <= 6346 or not np.isfinite(x).all() or not np.isfinite(y).all():
+    if len(x) <= context or not np.isfinite(x).all() or not np.isfinite(y).all():
         raise ValueError("Capture is too short or contains nonfinite samples")
     if row.get("require_unclipped_raw_output") and np.max(np.abs(y)) >= 1:
         raise ValueError("Output clipped before calibration compensation")
@@ -191,11 +208,19 @@ class Audio:
         self.gpu = None  # VulkanPair when the A2 runs on a Vulkan GPU (PARANAM_FAST_CPU_ENGINE=vulkan)
         self.gpu_spectral = None  # VulkanSpectral for the training batches' MRSTFT on that GPU
 
+    def kernel(self, channels, frames, scale):
+        activation = getattr(self.model, "activation", "LeakyReLU")
+        taps = getattr(self.model, "ir_taps", 0)
+        if taps:
+            from .trainable_ir import IRKernel
+            return IRKernel(channels, frames, scale, activation, taps)
+        return Kernel(channels, frames, scale, activation)
+
     def batch_kernels(self, count):
         """One Lite/Full kernel pair per batch window, so a backward reuses
         the state of that window's forward whichever thread runs it."""
         while len(self.batch) < count:
-            self.batch.append([Kernel(c, self.frames, scale, getattr(self.model, "activation", "LeakyReLU")) for c, scale in zip((3, 8), self.model.scales)])
+            self.batch.append([self.kernel(c, self.frames, scale) for c, scale in zip((3, 8), self.model.scales)])
         return self.batch[:count]
 
     def spectral_states(self, count):
@@ -249,7 +274,7 @@ class Audio:
         if size not in cache:
             if len(cache) >= 2:
                 cache.pop(next(n for n in cache if n != self.frames))
-            cache[size] = [Kernel(c, size, scale, getattr(self.model, "activation", "LeakyReLU")) for c, scale in zip((3, 8), self.model.scales)]
+            cache[size] = [self.kernel(c, size, scale) for c, scale in zip((3, 8), self.model.scales)]
         result = []
         for i, (k, w) in enumerate(zip(cache[size], weights)):
             if i not in self.active_sides:
@@ -532,6 +557,9 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
         def pair():
             activation = getattr(audio.model, "activation", "LeakyReLU")
             kwargs = {"activation": activation} if activation != "LeakyReLU" else {}
+            taps = getattr(audio.model, "ir_taps", 0)
+            if taps:
+                kwargs["ir_taps"] = taps
             return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices, **kwargs)
         try:
             with _engine_storage(half):
@@ -724,6 +752,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         member_template = read(job / f"member-{member}" / "native-template.json", template)
         model = Model(member_template)
         audio = Audio(model, frames)
+        context = model.context
+        if model.ir_taps:
+            print(f"Trainable IR: {model.ir_taps} taps (CPU FIR, first tap fixed)", flush=True)
         if flavor != "packed":
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
@@ -760,8 +791,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if interrupted():
                     return
                 if split == "train_evaluation" and chunked:
-                    row = chunk_esr_with_context(row, 6347, model.payload["sample_rate"])
-                splits[split].append(load_capture(project, row, params, model.payload["sample_rate"]))
+                    row = chunk_esr_with_context(row, context+1, model.payload["sample_rate"])
+                splits[split].append(load_capture(project, row, params, model.payload["sample_rate"], context))
                 now = time.monotonic()
                 if now-last_report >= .5 or index == len(rows):
                     message = f"Loading {split} captures: {index}/{len(rows)}"
@@ -804,7 +835,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             scales = [(reference / max(10**(-58/10), mean_power(y)))**exponent
                       if i not in synthetic_indices or not learning.get("synthetic_mute_reference_rms")
                       else 1. for i, (_, y, _) in enumerate(train)]
-        chunks = [[(i, offset) for offset in range(0, len(x)-6346-frames+1, frames)]
+        chunks = [[(i, offset) for offset in range(0, len(x)-context-frames+1, frames)]
                   for i, (x, _, _) in enumerate(train)]
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
@@ -920,8 +951,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     x, y, p = train[index]
                     with timer("conditioner forward"):
                         weights = model.forward(p)
-                    samples = [x[pos:pos+frames+6346] for _, pos in windows]
-                    targets = np.stack([y[pos+6346:pos+6346+frames] for _, pos in windows])
+                    samples = [x[pos:pos+frames+context] for _, pos in windows]
+                    targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
                     if modern and (waveform == "mse" or index in synthetic_indices) and (
                         not spectral_weight or index in synthetic_indices
                     ):
@@ -1002,17 +1033,17 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             # Rows match the train indices; a synthetic mute has no meaningful ESR
                             # denominator (as paranam.evaluation.TrainEvaluator).
                             continue
-                        target = y[6346:]
+                        target = y[context:]
                         power = np.sum(target**2, dtype=np.float64)
                         if power == 0:
                             continue
                         w = model.forward(p)
                         if audio.gpu is not None:
-                            queued.append((i, power, [(w, x[pos:pos+frames+6346], target[pos:pos+frames])
+                            queued.append((i, power, [(w, x[pos:pos+frames+context], target[pos:pos+frames])
                                                       for pos in range(0, len(target), frames)]))
                             continue
                         queued.append((i, power, [
-                            pool.submit(audio.window, w, x[pos:pos+frames+6346], target[pos:pos+frames], False)
+                            pool.submit(audio.window, w, x[pos:pos+frames+context], target[pos:pos+frames], False)
                             for pos in range(0, len(target), frames)]))
                     if audio.gpu is not None:
                         # Windows of every capture go to the GPU a batch at a time (weights per window);
@@ -1090,9 +1121,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if capture:
                         capture = current["static_captures"][member]
                         for sub in payload["config"]["submodels"]:
-                            weights = sub["model"]["weights"]
+                            from .trainable_ir import split_nam
+                            wave, _ = split_nam(sub["model"])
+                            weights = wave["weights"]
                             weights[-1] /= normalization
-                            sub["model"]["config"]["head_scale"] = weights[-1]
+                            wave["config"]["head_scale"] = weights[-1]
                         for m in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:
                             m["metadata"].update(capture.get("metadata", {}), name=capture["name"])
                     backend_name = ("Fast CPU (Mike Oliphant)" if audio.gpu is None

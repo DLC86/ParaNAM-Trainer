@@ -1320,9 +1320,12 @@ class Workspace:
             hypernetwork_recipe="HyperA2",
             a2_flavor="packed",
             a2_activation="LeakyReLU",
+            trainable_ir_taps=0,
             synthetic_mute_reference_rms=False,
         )
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
+        if kind != "static":
+            options["trainable_ir_taps"] = 0
         from .recipes import default_parametric_weight_decay, normalize_training_architecture
 
         options.setdefault("weight_decay", (
@@ -1467,6 +1470,8 @@ class Workspace:
             options = self.training_options()
             if not options["fit_mrstft"] or options.get("mrstft_floor_dbfs") == -300.0:
                 options.pop("mrstft_floor_dbfs", None)
+            if not options.get("trainable_ir_taps"):
+                options.pop("trainable_ir_taps", None)
             if options.get("a2_activation") == "LeakyReLU":
                 options.pop("a2_activation", None)
             if options.get("a2_flavor") == "packed":

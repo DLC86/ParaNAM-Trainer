@@ -57,6 +57,8 @@ class NativeLayout:
                     block.append(Piece(conv.weight, (out, inp, slice(None))))
                     if conv.bias is not None:
                         block.append(Piece(conv.bias, (out,)))
+                if net.ir_taps:
+                    block.append(Piece(net._ir_tail, (side, slice(None))))
                 groups.append([block])
         elif isinstance(net, HyperA2):
             if tuple(net.sizes) != ("lite", "full"):

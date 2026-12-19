@@ -31,10 +31,15 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
         wavenet: _InternalWaveNet,
         spec: _PackedWaveNetSpec,
         sample_rate: _Optional[float] = None,
+        trainable_ir_taps: int = 0,
     ):
         super().__init__(sample_rate=sample_rate)
         self._net = wavenet
         self._spec = spec
+        from paranam.trainable_ir import validate_taps
+        self.ir_taps = validate_taps(trainable_ir_taps)
+        if self.ir_taps:
+            self._ir_tail = _torch.nn.Parameter(_torch.zeros(self.num_submodels, self.ir_taps-1))
         self.apply_mask()
 
     @classmethod
@@ -43,11 +48,12 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
         sample_rate = config.pop("sample_rate", None)
         submodels = config.pop("submodels")
         export_config = config.pop("export", {})
+        ir_taps = config.pop("trainable_ir_taps", 0)
         if config:
             raise ValueError(f"Unexpected PackedWaveNet config keys: {sorted(config)}")
         spec = _validate_and_build_packed_spec(submodels, export_config=export_config)
         wavenet = _InternalWaveNet.init_from_config(_build_packed_wavenet_config(spec))
-        return {"sample_rate": sample_rate, "wavenet": wavenet, "spec": spec}
+        return {"sample_rate": sample_rate, "wavenet": wavenet, "spec": spec, "trainable_ir_taps": ir_taps}
 
     @property
     def pad_start_default(self) -> bool:
@@ -55,7 +61,7 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
 
     @property
     def receptive_field(self) -> int:
-        return self._net.receptive_field
+        return self._net.receptive_field + max(0, self.ir_taps-1)
 
     @property
     def num_submodels(self) -> int:
@@ -78,10 +84,25 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
             weights if isinstance(weights, _torch.Tensor) else _torch.Tensor(weights)
         )
         i = self._net.import_weights(weights_tensor, i)
+        if self.ir_taps:
+            n = self._ir_tail.numel()
+            with _torch.no_grad():
+                self._ir_tail.copy_(weights_tensor[i:i+n].reshape_as(self._ir_tail))
+            i += n
         self.apply_mask()
         return i
 
     def import_submodel(self, submodel_index: int, submodel: _PublicWaveNet) -> None:
+        if self.ir_taps:
+            from ..sequential import Sequential
+            if not isinstance(submodel, Sequential):
+                raise ValueError("Expected A2 with a trainable IR")
+            submodel, ir = submodel._models
+            weights = ir._export_weights()
+            if len(weights) != self.ir_taps or weights[0] != 1.0:
+                raise ValueError("Incompatible trainable IR")
+            with _torch.no_grad():
+                self._ir_tail[submodel_index].copy_(_torch.as_tensor(weights[1:]))
         packed_convs = list(_iter_wavenet_convs(self._net))
         ordinary_convs = list(_iter_wavenet_convs(submodel._net))
         if len(packed_convs) != len(ordinary_convs):
@@ -90,7 +111,7 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
             _copy_ordinary_conv_to_packed(packed_conv, ordinary_conv, submodel_index)
         self.apply_mask()
 
-    def extract_submodel(self, submodel_index: int) -> _PublicWaveNet:
+    def extract_submodel(self, submodel_index: int, *, include_ir=True) -> _BaseNet:
         if submodel_index < 0 or submodel_index >= self.num_submodels:
             raise IndexError(submodel_index)
         self.apply_mask()
@@ -108,6 +129,16 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
         for packed_conv, ordinary_conv in zip(packed_convs, ordinary_convs):
             _copy_packed_conv_to_ordinary(packed_conv, ordinary_conv, submodel_index)
         submodel.train(self.training)
+        if self.ir_taps and include_ir:
+            from ..linear import Linear
+            from ..sequential import Sequential
+            ir = Linear(receptive_field=self.ir_taps, bias=False, sample_rate=self.sample_rate)
+            if self.device is not None:
+                ir.to(self.device)
+            with _torch.no_grad():
+                ir._net.weight.copy_(_torch.cat((self._ir_tail[submodel_index].flip(-1), self._ir_tail.new_ones((1,)))).view(1, 1, -1))
+            submodel = Sequential(models=[submodel, ir])
+            submodel.train(self.training)
         return submodel
 
     def export(
@@ -191,11 +222,17 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
                 module._assert_masked()
 
     def _export_config(self):
-        return self._spec.to_init_config(sample_rate=self.sample_rate)
+        config = self._spec.to_init_config(sample_rate=self.sample_rate)
+        if self.ir_taps:
+            config["trainable_ir_taps"] = self.ir_taps
+        return config
 
     def _export_weights(self) -> _np.ndarray:
         self.apply_mask()
-        return self._net.export_weights()
+        weights = self._net.export_weights()
+        if self.ir_taps:
+            weights = _np.concatenate((weights, self._ir_tail.detach().cpu().numpy().ravel()))
+        return weights
 
     def _forward(self, x, **kwargs):
         if len(kwargs) > 0:
@@ -204,6 +241,9 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
             x = x[:, None, :]
         y = self._net(x)
         assert y.shape[1] == self.num_submodels
+        if self.ir_taps:
+            taps = _torch.cat((self._ir_tail.flip(-1), self._ir_tail.new_ones((self.num_submodels, 1))), dim=-1)
+            y = _torch.nn.functional.conv1d(y, taps[:, None], groups=self.num_submodels)
         return y
 
     def _container_max_values(self) -> list[float]:
@@ -256,9 +296,9 @@ class PackedWaveNet(_BaseNet, _ImportsWeights):
             if isinstance(checkpoint, _Mapping) and "sample_rate" in checkpoint
             else None
         )
-        packed = self.__class__.init_from_config(
-            self._spec.to_init_config(sample_rate=sample_rate)
-        )
+        config = self._export_config()
+        config["sample_rate"] = sample_rate
+        packed = self.__class__.init_from_config(config)
         state_dict = _extract_checkpoint_state_dict(checkpoint, checkpoint_path)
         state_dict = _normalize_packed_checkpoint_state_dict(
             state_dict, packed.state_dict().keys(), checkpoint_path

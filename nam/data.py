@@ -348,6 +348,7 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
             strategy = {
                 "WaveNet": self._apply_wavenet,
                 "SlimmableContainer": self._apply_slimmable_container,
+                "Sequential": self._apply_sequential,
             }
             architecture = model_dict["architecture"]
             if architecture not in strategy:
@@ -362,6 +363,13 @@ class Dataset(AbstractDataset, _InitializableFromConfig):
         def _apply_wavenet(self, model_dict: dict):
             model_dict["config"]["head_scale"] *= self._scale
             model_dict["weights"][-1] *= self._scale
+            self._adjust_metadata_loudness(model_dict)
+
+        def _apply_sequential(self, model_dict: dict):
+            # Our trainable-IR sequence is linear in the A2 head scale.
+            from paranam.trainable_ir import split_nam
+            wave, _ = split_nam(model_dict)
+            self.apply(wave)
             self._adjust_metadata_loudness(model_dict)
 
         def _apply_slimmable_container(self, model_dict: dict):

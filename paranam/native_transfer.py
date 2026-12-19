@@ -107,9 +107,13 @@ def _raw_payload(template, net):
     payload = deepcopy(template["model"])
     if payload["architecture"] == "SlimmableContainer":
         for i, sub in enumerate(payload["config"]["submodels"]):
-            child = net.extract_submodel(i)
-            sub["model"]["weights"] = child._export_weights().tolist()
-            sub["model"]["config"]["head_scale"] = sub["model"]["weights"][-1]
+            from .trainable_ir import split_nam
+            child = net.extract_submodel(i, include_ir=False)
+            wave, ir = split_nam(sub["model"])
+            wave["weights"] = child._export_weights().tolist()
+            wave["config"]["head_scale"] = wave["weights"][-1]
+            if ir is not None:
+                ir["weights"][1:] = net._ir_tail[i].detach().cpu().numpy().tolist()
     else:
         payload["weights"] = net._export_weights().tolist()
         for sub in payload["config"]["submodels"]:
@@ -123,6 +127,17 @@ def _import_payload(spec, payload, *, raw_template=None):
     net.sample_rate = payload["sample_rate"]
     if spec.get("static_captures"):
         for i, sub in enumerate(payload["config"]["submodels"]):
+            from .trainable_ir import split_nam
+            if net.ir_taps:
+                from nam.models._from_nam import init_from_nam
+                exported = deepcopy(sub["model"])
+                wave, _ = split_nam(exported)
+                if raw_template is not None:
+                    fixed, _ = split_nam(raw_template["config"]["submodels"][i]["model"])
+                    wave["weights"][-1] = fixed["weights"][-1]
+                    wave["config"]["head_scale"] = fixed["weights"][-1]
+                net.import_submodel(i, init_from_nam(exported))
+                continue
             child = net.extract_submodel(i)
             values = list(sub["model"]["weights"])
             if raw_template is not None:
@@ -143,7 +158,8 @@ def _candidate_payload(spec, member, template, net, row, scale):
     if spec.get("static_captures"):
         capture = spec["static_captures"][member]
         for sub in payload["config"]["submodels"]:
-            child = sub["model"]
+            from .trainable_ir import split_nam
+            child, _ = split_nam(sub["model"])
             child["weights"][-1] /= scale
             child["config"]["head_scale"] = child["weights"][-1]
         for m in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:

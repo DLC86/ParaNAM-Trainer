@@ -314,15 +314,18 @@ class VulkanPair:
     MRSTFT norms span the whole batch (SplitSpectral), so the results equal one device running the whole batch.
     """
 
-    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU"):
+    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU", ir_taps=0):
         self.frames, self.batch, self.active_sides = frames, batch, tuple(active_sides)
+        self.ir_taps = ir_taps
+        self.engine_frames = frames + max(0, ir_taps-1)
+        self.ir_state = [None, None]
         self.devices = list(devices) if devices is not None and len(devices) > 1 else None
         if self.devices:
             sizes = shares(batch, len(self.devices))
             if min(sizes) < 1:
                 raise ValueError("More Vulkan devices than windows in the batch")
             self.bounds = list(zip(np.cumsum([0, *sizes[:-1]]), np.cumsum(sizes)))
-            self.parts = [[VulkanA2(c, frames, n, s, d, activation) for n, d in zip(sizes, self.devices)]
+            self.parts = [[VulkanA2(c, self.engine_frames, n, s, d, activation) for n, d in zip(sizes, self.devices)]
                           if side in self.active_sides else None for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.engines = [p[0] if p else None for p in self.parts]  # count and device name
             self._devices = ThreadPoolExecutor(2 * len(self.devices), thread_name_prefix="vulkan-device")
@@ -330,7 +333,7 @@ class VulkanPair:
             self.device = " + ".join(names) if len(set(names)) > 1 else f"{len(names)} x {names[0]}"
         else:
             device = devices[0] if devices else None
-            self.engines = [VulkanA2(c, frames, batch, s, device, activation) if side in self.active_sides else None
+            self.engines = [VulkanA2(c, self.engine_frames, batch, s, device, activation) if side in self.active_sides else None
                             for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
         self.driver = next(e.driver for e in self.engines if e is not None)
@@ -383,7 +386,7 @@ class VulkanPair:
     def _inputs(self, samples):
         if len(samples) > self.batch:
             raise ValueError("More windows than the Vulkan batch")
-        x = np.zeros((self.batch, self.frames + RECEPTIVE_FIELD), np.float32)
+        x = np.zeros((self.batch, self.engine_frames + RECEPTIVE_FIELD), np.float32)
         for i, s in enumerate(samples):
             x[i, :len(s)] = s
         return x
@@ -392,8 +395,38 @@ class VulkanPair:
         """weights[side] is one vector for every window, or one vector per window."""
         w = np.asarray(weights[side], np.float32)
         out = np.zeros((self.batch, self.engines[side].count), np.float32)
+        if self.ir_taps:
+            w = w[..., :self.engines[side].count]
         out[:count] = w if w.ndim == 2 else w[None, :]
         return out
+
+    def _forward_side(self, side, weights, count, x):
+        raw = self._run(side, "forward", self._weights(side, weights, count), x)
+        if not self.ir_taps:
+            return raw
+        from .trainable_ir import forward
+        tail = np.asarray(weights[side], np.float32)[..., self.engines[side].count:]
+        tails = np.zeros((self.batch, self.ir_taps-1), np.float32)
+        tails[:count] = tail if tail.ndim == 2 else tail[None, :]
+        self.ir_state[side] = (raw, tails)
+        return np.stack([forward(y, h) for y, h in zip(raw, tails)])
+
+    def _backward_side(self, side, error, count, summed):
+        e = np.zeros((self.batch, self.engine_frames), np.float32)
+        ir_grads = None
+        if self.ir_taps:
+            from .trainable_ir import backward
+            raw, tails = self.ir_state[side]
+            values = [backward(raw[i], tails[i], error[i]) for i in range(count)]
+            e[:count] = np.stack([dx for dx, _ in values])
+            ir_grads = np.stack([dh for _, dh in values])
+        else:
+            e[:count] = error
+        grad = (self._backward_sum(side, e, count) if summed
+                else self._run(side, "backward", e)[:count])
+        if ir_grads is not None:
+            grad = np.concatenate((grad, ir_grads.sum(axis=0) if summed else ir_grads), axis=-1)
+        return grad
 
     def _both(self, run, pool):
         sides = [s for s in (1, 0) if s in self.active_sides]  # Full first: the longer job
@@ -420,12 +453,8 @@ class VulkanPair:
         count = len(samples)
 
         def chain(side):
-            prediction = self._run(side, "forward", self._weights(side, weights, count), x)[:count]
-            e = np.zeros((self.batch, self.frames), np.float32)
-            e[:count] = loss(side, prediction)
-            if summed:
-                return self._backward_sum(side, e, count)
-            return self._run(side, "backward", e)[:count]
+            prediction = self._forward_side(side, weights, count, x)[:count]
+            return self._backward_side(side, loss(side, prediction), count, summed)
 
         sides = [s for s in (1, 0) if s in self.active_sides]  # Full first: the longer chain
         futures = [self._chains.submit(chain, s) for s in sides]
@@ -446,8 +475,8 @@ class VulkanPair:
         def chain(side):
             for start in range(0, n, self.batch):
                 stop = min(n, start + self.batch)
-                prediction = self._run(side, "forward", self._weights(side, {side: weights[side][start:stop]}, stop - start),
-                                       self._inputs(samples[start:stop]))
+                prediction = self._forward_side(side, {side: weights[side][start:stop]}, stop-start,
+                                                self._inputs(samples[start:stop]))
                 for i in range(stop - start):
                     target = targets[start + i]
                     diff = prediction[i, :len(target)] - target
@@ -464,14 +493,10 @@ class VulkanPair:
         """Predictions per side, each (batch, frames); None for an inactive side."""
         x = self._inputs(samples)
         count = len(samples)
-        return self._both(lambda side: self._run(side, "forward", self._weights(side, weights, count), x), pool)
+        return self._both(lambda side: self._forward_side(side, weights, count, x), pool)
 
     def backward(self, errors, pool=None, *, summed=False):
         """errors[side]: (windows, frames). Per-window gradients per side, each (windows, count)."""
         def run(side):
-            e = np.zeros((self.batch, self.frames), np.float32)
-            e[:len(errors[side])] = errors[side]
-            if summed:
-                return self._backward_sum(side, e, len(errors[side]))
-            return self._run(side, "backward", e)[:len(errors[side])]
+            return self._backward_side(side, errors[side], len(errors[side]), summed)
         return self._both(run, pool)

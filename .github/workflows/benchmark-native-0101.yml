@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/benchmark-native-0101.yml'
       - 'scripts/bench_native_versions.py'
+      - 'scripts/bench_training_versions.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -64,10 +65,25 @@ jobs:
           python candidate/packaging/build_vulkan_a2.py
       - name: Compare both revisions on the same runner
         run: python candidate/scripts/bench_native_versions.py --compare baseline candidate --backend ${{ matrix.backend }} --output results
+      - if: matrix.backend == 'cpu' && runner.os == 'Linux'
+        name: Install end-to-end training dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 install -y libportaudio2 libegl1 libopengl0
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "numpy==1.26.4" "PySide6==6.12.1" -e candidate
+      - if: matrix.backend == 'cpu' && runner.os == 'Linux'
+        name: End-to-end synthetic training (HyperA2 and FiLMA2 Linear)
+        run: python candidate/scripts/bench_training_versions.py baseline candidate results/training
       - name: Preserve timings and numerical results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: native-benchmark-${{ matrix.os }}-${{ matrix.backend }}
-          path: results/
+          path: |
+            results/*.json
+            results/*.md
+            results/*.npz
+            results/training/*.log
+            results/training/*.json
+            results/training/*.md
           if-no-files-found: warn

@@ -380,3 +380,31 @@ def test_native_fp32_reports_no_active_half_precision(monkeypatch):
     engine = vulkan_model.VulkanA2(8, 64, 1, .01)
     assert engine.precision_flags is not None
     assert not engine.precision_flags & 12
+
+
+def test_trainable_ir_vulkan_gradient_and_partial_batch():
+    from paranam.trainable_ir import IRKernel
+    rng = np.random.default_rng(64)
+    frames, batch, taps = 128, 3, 16
+    pair = vulkan_model.VulkanPair(frames, batch, (.01, .01), ir_taps=taps)
+    weights = [np.concatenate((_weights(pair.engines[i].count, c, rng),
+                               rng.normal(0, .1, taps-1).astype(np.float32)))
+               for i, c in enumerate((3, 8))]
+    x = rng.normal(0, .1, (batch, frames+6346+taps-1)).astype(np.float32)
+    error = rng.normal(0, .1, (2, batch, frames)).astype(np.float32)
+    outputs = pair.forward(weights, list(x))
+    by_side = pair.backward(error, summed=True)
+    for side, c in enumerate((3, 8)):
+        cpu = IRKernel(c, frames, .01, "LeakyReLU", taps)
+        expected = []
+        for i in range(batch):
+            np.testing.assert_allclose(outputs[side][i], cpu.forward(weights[side], x[i]),
+                                       rtol=1e-4, atol=5e-7)
+            expected.append(cpu.backward(error[side, i]))
+        np.testing.assert_allclose(by_side[side], np.sum(expected, axis=0), rtol=1e-3, atol=3e-5)
+    short = x[0, :-19].copy()
+    outputs = pair.forward(weights, [short])
+    for side, c in enumerate((3, 8)):
+        cpu = IRKernel(c, frames-19, .01, "LeakyReLU", taps)
+        np.testing.assert_allclose(outputs[side][0, :frames-19], cpu.forward(weights[side], short),
+                                   rtol=1e-4, atol=5e-7)
