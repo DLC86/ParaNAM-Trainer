@@ -2,22 +2,23 @@ name: ParaNAM 0.10.1 draft release
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, dev/0.10.1]
     paths-ignore: ['docs/**']
 permissions:
   contents: read
 concurrency:
-  group: paranam-v0101-draft-release
+  group: paranam-v0101-draft-release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   prepare-draft:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Create or locate only the 0.10.1 draft
@@ -53,6 +54,7 @@ jobs:
           jq '{id,name,tag_name,draft,target_commitish,html_url}' draft.json
   targets:
     needs: prepare-draft
+    if: ${{ !cancelled() && (needs.prepare-draft.result == 'success' || (github.ref == 'refs/heads/dev/0.10.1' && needs.prepare-draft.result == 'skipped')) }}
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -61,7 +63,7 @@ jobs:
       matrix: ${{ steps.select.outputs.matrix }}
       reuse_previous: ${{ steps.select.outputs.reuse_previous }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Check release version
@@ -83,9 +85,11 @@ jobs:
           PY
   cloud-runtime:
     needs: prepare-draft
+    if: ${{ !cancelled() && (needs.prepare-draft.result == 'success' || (github.ref == 'refs/heads/dev/0.10.1' && needs.prepare-draft.result == 'skipped')) }}
     uses: ./.github/workflows/build-cloud-vulkan.yml
   build:
     needs: [targets, cloud-runtime]
+    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.cloud-runtime.result == 'success' }}
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -107,12 +111,12 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.id == 'macos-intel' && '12.0' || '' }}
       PARANAM_QT_VERSION: ${{ matrix.id == 'macos-intel' && '6.8.3' || '6.12.1' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           name: cloud-vulkan-linux
           path: build/cloud-vulkan
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Free space for Linux bundle
@@ -241,18 +245,61 @@ jobs:
       - name: Record frozen bundle inventory
         run: python packaging/build_inventory.py installers/${{ matrix.id }}-build-inventory.cdx.json
       - name: Attest installer and inventory provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v3
         with:
           subject-path: installers/*
       - name: Upload installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ParaNAM-${{ matrix.id }}
           path: installers/*
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
+  # Validate the same artifact aggregation and the local signer's provenance
+  # policy on the development branch, without touching any GitHub release.
+  verify-dev-artifacts:
+    if: ${{ !cancelled() && github.ref == 'refs/heads/dev/0.10.1' && needs.targets.result == 'success' && needs.build.result == 'success' }}
+    needs: [targets, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: ParaNAM-*
+          path: installers
+          merge-multiple: true
+      - name: Verify all installers and inventories against the exact-source attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" = refs/heads/dev/0.10.1 ]]
+          packages=(
+            installers/ParaNAM-Trainer-0.10.1-Windows-x64-Setup.exe
+            installers/ParaNAM-Trainer-0.10.1-Linux-amd64.deb
+            installers/ParaNAM-Trainer-0.10.1-Linux-x86_64.tar.gz
+            installers/ParaNAM-Trainer-0.10.1-macOS-arm64.dmg
+            installers/ParaNAM-Trainer-0.10.1-macOS-x86_64.dmg
+            installers/windows-build-inventory.cdx.json
+            installers/linux-build-inventory.cdx.json
+            installers/macos-arm64-build-inventory.cdx.json
+            installers/macos-intel-build-inventory.cdx.json
+          )
+          for package in "${packages[@]}"; do
+            test -s "$package"
+            gh attestation verify "$package" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-v0101-draft.yml" \
+              --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
   draft-release:
+    if: github.ref == 'refs/heads/main'
     needs: [targets, build, prepare-draft]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -260,10 +307,10 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: ParaNAM-*
           path: installers
@@ -282,7 +329,7 @@ jobs:
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           conclusion=""
           for attempt in $(seq 1 240); do
-            conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '[.workflow_runs[] | select(.name == "ParaNAM tests")][0].conclusion // ""')
+            conclusion=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '[.workflow_runs[] | select(.name == "ParaNAM tests" and .head_branch == "main")][0].conclusion // ""')
             if [[ "$conclusion" == "success" ]]; then break; fi
             if [[ -n "$conclusion" && "$conclusion" != "null" ]]; then
               echo "Exact-source tests ended with $conclusion"; exit 1
