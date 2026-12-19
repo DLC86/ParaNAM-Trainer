@@ -404,7 +404,7 @@ _cpu_spectral_lock = threading.Lock()
 
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
-                         timer=PhaseTimer(False)):
+                         timer=PhaseTimer(False), device_offsets=None):
     count = len(samples)
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
             and (audio.gpu.single_submit or getattr(audio.gpu, "split_submit", False)) and count == audio.gpu.batch):
@@ -414,7 +414,8 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         coefficients[:, 6] = reduction
         with timer("vulkan step"):
             fused_step = audio.gpu.step_split if getattr(audio.gpu, "split_submit", False) else audio.gpu.step_single
-            by_side = fused_step(weights, samples, targets, coefficients)
+            by_side = (audio.gpu.step_resident(weights, device_offsets, coefficients)
+                       if device_offsets is not None else fused_step(weights, samples, targets, coefficients))
         return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if audio.gpu is not None and audio.gpu_spectral is not None:
         def side_loss(side, pred):
@@ -742,7 +743,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     members = spec.get("static_captures") or [None]
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
-    train_esr_every = options.get("train_esr_every", 1)
+    train_esr_every = options.get("train_esr_every", 5)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     backend, workers, profile = effective_native_options(options, batch, deterministic)
     from .fast_cpu_options import uses_cloud_vulkan
@@ -927,6 +928,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         # HyperA2 conditioner and Adam, and the training audio, on the Vulkan device as well (experimental option;
         # PARANAM_VULKAN_HYPER and PARANAM_VULKAN_DATA override it)
         device_net = None
+        resident_data = None
         wanted = "1"  # Automatic for old and new jobs; environment overrides are for diagnostics.
         hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
         eligible = (hyper_on_device and (audio.gpu.single_submit or audio.gpu.split_submit) and not model.film and not model.static
@@ -940,6 +942,21 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 train if os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1" else None)
             if device_net is not None:
                 print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
+        # Audio residency is useful even when the conditioner/optimizer cannot
+        # run on the device (FiLM, heterogeneous GPUs, or memory fallback).
+        if (device_net is None and audio.gpu is not None
+                and (audio.gpu.single_submit or audio.gpu.split_submit)
+                and os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1"):
+            from .vulkan_hyper import training_data
+            try:
+                block, inputs, targets = training_data(train)
+                audio.gpu.attach_data(block)
+                resident_data = inputs, targets
+                print(f"Fast CPU: training audio on Vulkan ({block.nbytes/1e9:.2f} GB per width, CPU optimizer)", flush=True)
+            except (RuntimeError, MemoryError) as error:
+                print(f"WARNING: training audio stays in system memory ({error})", flush=True)
+            finally:
+                block = None
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
             while epoch < epoch_limit():
                 seed = learning.get("seed", 938) if modern else 938
@@ -1010,6 +1027,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 offsets = np.array([(device_data[0][index]+pos, device_data[1][index]+pos+context)
                                                     for _, pos in windows], np.uint32)
                                 squares = device_net.step_data(p, offsets, coefficients)
+                        if profile:
+                            for phase, ms in device_net.timings(device_data is not None).items():
+                                gpu_ms_total[phase] = gpu_ms_total.get(phase, 0.) + ms
+                                gpu_ms_count[phase] = gpu_ms_count.get(phase, 0) + 1
                         if model_config.get("check_nonfinite_gradients") and not np.isfinite(squares):
                             if modern:
                                 schedule_step += 1
@@ -1042,10 +1063,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                     weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
                                 acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
                     elif use_recipe:
+                        offsets = None
+                        if resident_data is not None and len(windows) == batch and index not in synthetic_indices:
+                            offsets = np.array([(resident_data[0][index]+pos, resident_data[1][index]+pos+context)
+                                                for _, pos in windows], np.uint32)
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
                             index in synthetic_indices, scales[index], spectral_weight, reduction, spectral_scales[index],
-                            timer=timer)
+                            timer=timer, device_offsets=offsets)
                     else:
                         with timer("native forward + backward (mse)"):
                             if audio.gpu is not None:

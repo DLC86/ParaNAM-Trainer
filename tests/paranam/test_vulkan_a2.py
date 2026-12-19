@@ -199,6 +199,7 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     monkeypatch.setenv("PARANAM_VULKAN_HYPER", "0")  # reference CPU conditioner parity
+    monkeypatch.setenv("PARANAM_VULKAN_DATA", "0")
     results = {}
     for engine in ("cpu", "vulkan"):  # chosen by the job's frozen fast_cpu_vulkan option
         if kind == "static-ir":

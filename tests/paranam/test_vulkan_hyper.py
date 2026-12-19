@@ -122,6 +122,10 @@ def test_device_training_falls_back(tmp_path, monkeypatch, capsys, failing):
         create(self, engine_args, branch, data)
 
     monkeypatch.setattr(vulkan_hyper.VulkanHyperEngine, "__init__", no_room)
+    # Simulate resident-audio allocation failure too, independently of Hyper.
+    def no_data(self, block):
+        raise RuntimeError("not enough device memory")
+    monkeypatch.setattr(vulkan_model.VulkanPair, "attach_data", no_data)
     result = _train(tmp_path / "failing", monkeypatch, device=True, data=True)
     out = capsys.readouterr().out
     assert "training audio stays in system memory" in out
@@ -182,3 +186,18 @@ def test_split_device_conditioner_resume(tmp_path, monkeypatch):
     straight = _train(tmp_path / "straight", monkeypatch, device=True, data=True, batch=3)
     resumed = _train(tmp_path / "resume", monkeypatch, device=True, data=True, batch=3, resume_after=1)
     _equal(straight, resumed)
+
+@pytest.mark.parametrize("split", [False, True])
+def test_audio_residency_without_device_optimizer(tmp_path, monkeypatch, capsys, split):
+    from tests.paranam.test_vulkan_a2 import _default_device_index
+
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    if split:
+        index = _default_device_index()
+        monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{index},{index}")
+    reference = _train(tmp_path / "reference", monkeypatch, device=False, data=False, batch=3, epochs=1)
+    resident = _train(tmp_path / "resident", monkeypatch, device=False, data=True, batch=3, epochs=1)
+    out = capsys.readouterr().out
+    assert "training audio on Vulkan" in out and "CPU optimizer" in out
+    assert "hypernetwork and Adam on Vulkan" not in out
+    _close(reference, resident)

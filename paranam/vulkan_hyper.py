@@ -116,6 +116,9 @@ def _declare(lib):
     lib.vk_a2_hyper_upload.argtypes = [handle, floats]
     lib.vk_a2_hyper_flush.argtypes = [handle, floats, floats]
     lib.vk_a2_hyper_step.argtypes = [handle, floats, floats, floats, floats, floats, ctypes.POINTER(ctypes.c_double)]
+    if hasattr(lib, "vk_a2_hyper_training_ms"):
+        lib.vk_a2_hyper_training_ms.argtypes = [handle, ctypes.c_int]
+        lib.vk_a2_hyper_training_ms.restype = ctypes.c_double
     if hasattr(lib, "vk_a2_create_split_hyper"):
         lib.vk_a2_create_split_hyper.argtypes = [ctypes.c_int]*5 + [ctypes.c_float, ctypes.c_int, ctypes.c_float] + [
             ctypes.c_int]*2 + [np.ctypeslib.ndpointer(np.int32), ctypes.c_float, uints, uints, floats, ctypes.c_uint64]
@@ -365,6 +368,12 @@ class DeviceConditioner:
         squares = sum(f.result() for f in futures)
         self.pending[:] = 0
         return squares
+
+    def timings(self, from_data):
+        return {f"{('Lite', 'Full')[side]} GPU {i} resident step":
+                engine.lib.vk_a2_hyper_training_ms(engine.handle, int(from_data))
+                for side in (0, 1) for i, engine in enumerate(self.replicas[side])
+                if hasattr(engine.lib, "vk_a2_hyper_training_ms")}
 
     def update(self, squares, step, base_lr, net_lr):
         """Schedule Adam for the gradients of the last step (the float operations of optimize())."""

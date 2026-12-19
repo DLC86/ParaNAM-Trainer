@@ -99,6 +99,13 @@ def _library():
             lib.vk_a2_step_partials.restype = ctypes.c_int
             lib.vk_a2_step_finish.argtypes = [handle, array, array]
             lib.vk_a2_step_finish.restype = ctypes.c_int
+        if hasattr(lib, "vk_a2_create_resident_step"):
+            lib.vk_a2_create_resident_step.argtypes = [ctypes.c_int]*5 + [
+                ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_uint64]
+            lib.vk_a2_create_resident_step.restype = handle
+            uints = np.ctypeslib.ndpointer(np.uint32, flags="C_CONTIGUOUS")
+            lib.vk_a2_resident_step.argtypes = [handle, array, uints, array, array]
+            lib.vk_a2_set_data.argtypes = [handle, np.ctypeslib.ndpointer(np.uint16, flags="C_CONTIGUOUS"), ctypes.c_uint64]
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.vk_mrstft_create.restype = handle
         if hasattr(lib, "vk_mrstft_create_floor"):
@@ -154,12 +161,17 @@ class VulkanA2:
     """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
 
     def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU", single_submit=False,
-                 floor_dbfs=-300.0, total=None):
+                 floor_dbfs=-300.0, total=None, data=None):
         self.lib = lib = _library()
         self.frames, self.batch, self.total = frames, batch, total or batch
         if activation not in ("LeakyReLU", "Fasttanh"):
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
-        if single_submit and self.total != batch:
+        if data is not None:
+            if not single_submit or not hasattr(lib, "vk_a2_create_resident_step"):
+                raise RuntimeError("Rebuild Vulkan library for resident audio")
+            self.handle = lib.vk_a2_create_resident_step(-1 if device is None else device, channels, frames,
+                       batch, self.total, scale, activation == "Fasttanh", floor_dbfs, data.size)
+        elif single_submit and self.total != batch:
             self.handle = lib.vk_a2_create_split_step(-1 if device is None else device, channels, frames,
                                                       batch, self.total, scale, activation == "Fasttanh", floor_dbfs)
         elif single_submit:
@@ -174,6 +186,8 @@ class VulkanA2:
                            else _require_devices(lib).vk_a2_create_on(device, channels, frames, batch, scale))
         if not self.handle:
             raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
+        if data is not None and lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size):
+            raise RuntimeError(f"Vulkan training audio upload failed: {lib.vk_a2_error().decode(errors='replace')}")
         self.precision_flags = (lib.vk_a2_precision_flags(self.handle)
                                 if hasattr(lib, "vk_a2_precision_flags") else None)
         self.count = lib.vk_a2_count(self.handle)
@@ -223,6 +237,21 @@ class VulkanA2:
         result = np.empty(self.count, np.float32)
         if self.lib.vk_a2_step(self.handle, weights, inputs, target, coefficients, result):
             raise RuntimeError(f"Vulkan A2 step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return result
+
+    def resident_step(self, weights, offsets, coefficients):
+        weights = np.ascontiguousarray(weights, np.float32)
+        offsets = np.ascontiguousarray(offsets, np.uint32)
+        coefficients = np.ascontiguousarray(coefficients, np.float32)
+        if weights.shape != (self.batch, self.count) or offsets.shape != (self.batch, 2) or coefficients.shape != (self.batch, 8):
+            raise ValueError("Vulkan resident step batch shape mismatch")
+        sizes = self.step_partial_sizes() if self.total != self.batch else None
+        result = np.empty(self.batch*sum(sizes) if sizes else self.count, np.float32)
+        if self.lib.vk_a2_resident_step(self.handle, weights, offsets, coefficients, result):
+            raise RuntimeError(f"Vulkan resident step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        if sizes:
+            bounds = np.cumsum([0] + [self.batch*n for n in sizes])
+            return [result[a:b].reshape(self.batch, n) for a, b, n in zip(bounds, bounds[1:], sizes)]
         return result
 
     def step_partial_sizes(self):
@@ -452,7 +481,11 @@ class VulkanPair:
         for side in self.active_sides:
             label = ("Lite", "Full")[side]
             if (self.single_submit or self.split_submit) and spectral:
-                timings[f"{label} step"] = max(float(e.step_ms()) for e in self._side_engines(side))
+                devices = self._side_engines(side)
+                timings[f"{label} step"] = max(float(e.step_ms()) for e in devices)
+                if self.devices:
+                    for i, engine in enumerate(devices):
+                        timings[f"{label} GPU {i} step"] = float(engine.step_ms())
                 continue
             values = np.max([engine.gpu_ms() for engine in self._side_engines(side)], axis=0)
             timings[f"{label} forward"] = float(values[0])
@@ -462,6 +495,7 @@ class VulkanPair:
         return timings
 
     def attach_spectral(self, floor_dbfs=-300.0):
+        self.floor_dbfs = floor_dbfs
         split_candidate = bool(self.devices and not self.ir_taps and self.frames > 1024
                                and hasattr(_library(), "vk_a2_create_split_step")
                                and os.environ.get("PARANAM_VULKAN_SINGLE_SUBMIT") != "0"
@@ -503,6 +537,50 @@ class VulkanPair:
                                                 self.activation) for n, d in zip(sizes, self.devices)]
                     self.spectral[side].parts  # verify the fallback spectral engine too
             self.engines = [p[0] if p else None for p in self.parts]
+
+    def attach_data(self, block):
+        """Install fused engines with resident audio, keeping old engines intact if allocation fails."""
+        if not (self.single_submit or self.split_submit):
+            raise RuntimeError("Resident audio requires a fused Vulkan step")
+        new_parts = [None, None]
+        for side in self.active_sides:
+            new_parts[side] = []
+            for i, original in enumerate(self._side_engines(side)):
+                flags = original.precision_flags or 0
+                wanted = {"PARANAM_VULKAN_FP16": "1" if flags & 4 else "0",
+                          "PARANAM_VULKAN_PACKED": "2" if flags & 8 else "0"}
+                previous = {k: os.environ.get(k) for k in wanted}
+                os.environ.update(wanted)
+                try:
+                    device = self.devices[i] if self.devices else self.device_index
+                    engine = VulkanA2(CHANNELS[side], self.frames, original.batch, self.scales[side],
+                                      device, self.activation, True, self.floor_dbfs, total=self.batch, data=block)
+                finally:
+                    for key, value in previous.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
+                if engine.precision_flags != flags:
+                    raise RuntimeError("Resident audio engine precision mismatch")
+                new_parts[side].append(engine)
+        if self.devices:
+            self.parts = new_parts
+        self.engines = [p[0] if p else None for p in new_parts]
+
+    def step_resident(self, weights, offsets, coefficients):
+        def chain(side):
+            w = self._weights(side, weights, self.batch)
+            if not self.devices:
+                return self.engines[side].resident_step(w, offsets, coefficients)
+            parts = self.parts[side]
+            partials = list(self._devices.map(
+                lambda i: parts[i].resident_step(*(a[slice(*self.bounds[i])] for a in (w, offsets, coefficients))),
+                range(len(parts))))
+            whole = [np.concatenate([p[r] for p in partials], axis=0) for r in range(3)]
+            grads = list(self._devices.map(lambda part: part.step_finish(whole), parts))
+            return np.sum(grads, axis=0)
+        return self._both(chain, self._chains)
 
     def step_split(self, weights, samples, targets, coefficients):
         """Two submissions per device, sharing whole-batch MRSTFT partials per width."""

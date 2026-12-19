@@ -1672,8 +1672,6 @@ class WizardWindow(
         )
         self.advanced_fields["checkpoint_method"] = selection
         advanced_form.addRow("Checkpoint selection", selection)
-        selection.currentIndexChanged.connect(self.save_preferences)
-        selection.currentIndexChanged.connect(self.refresh_checkpoint_controls)
         alpha = QDoubleSpinBox()
         alpha.setDecimals(3)
         alpha.setRange(0, 1)
@@ -1687,6 +1685,7 @@ class WizardWindow(
         advanced_form.addRow("Checkpoint alpha", alpha)
         train_esr = QSpinBox()
         train_esr.setRange(1, 10)
+        train_esr.setValue(5)
         train_esr.setToolTip(
             "Compute Train ESR every N epochs (1 = every epoch), plus on a new best model and on the last epoch; 5 is a good choice. "
             "Validation ESR is always every epoch. Fast CPU and Vulkan only; ignored when checkpoint selection "
@@ -1695,6 +1694,7 @@ class WizardWindow(
         self.advanced_fields["train_esr_every"] = train_esr
         advanced_form.addRow("Train ESR every N epochs", train_esr)
         train_esr.valueChanged.connect(self.save_preferences)
+        selection.currentIndexChanged.connect(self.checkpoint_method_changed)
         preset = QComboBox()
         preset.addItem("HyperWavenet A2", "HyperA2")
         preset.addItem("FiLMA2 Neural (experimental)", "FiLMA2 Neural")
@@ -2303,6 +2303,15 @@ class WizardWindow(
         )
         exponent.setEnabled(capture_rms and rms.isChecked())
 
+    def checkpoint_method_changed(self, *_):
+        method = self.advanced_fields["checkpoint_method"].currentData()
+        interval = self.advanced_fields["train_esr_every"]
+        previous = interval.blockSignals(True)
+        interval.setValue(5 if method == "validation" else 1)
+        interval.blockSignals(previous)
+        self.save_preferences()
+        self.refresh_checkpoint_controls()
+
     def refresh_checkpoint_controls(self, *_):
         if not self.workspace:
             return
@@ -2316,6 +2325,7 @@ class WizardWindow(
             self.advanced_fields["checkpoint_alpha"],
             parametric and method == "combined",
         )
+        self.advanced_fields["train_esr_every"].setEnabled(not parametric or method == "validation")
         self.advanced_fields["checkpoint_method"].setEnabled(parametric)
         self.advanced_fields["checkpoint_alpha"].setEnabled(
             parametric and method == "combined"

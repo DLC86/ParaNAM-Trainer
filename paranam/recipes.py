@@ -102,7 +102,7 @@ def training_preset(name):
         optimizer="Adam",
         checkpoint_method="validation",
         checkpoint_alpha=0.75,
-        train_esr_every=1,
+        train_esr_every=5,
         learning_rate=0.004 if not film else 0.002,
         hypernetwork_learning_rate=0.001 if not film else 0.002,
         lr_decay=0.95 if film else 0.994,

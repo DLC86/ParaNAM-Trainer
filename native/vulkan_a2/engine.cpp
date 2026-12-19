@@ -700,13 +700,23 @@ struct Engine : Base {
 
     // A whole training step in one submission: forward, the batch MRSTFT gradient, the waveform loss gradient
     // (loss.comp, from per-window coefficients) and backward.
-    void recordStep() {
-        begin(3);
+    void recordStep(bool fromData = false) {
+        begin(fromData ? 6 : 3);
         copy(sW, W.base, uint64_t(B) * count, true);
-        copy(sIn, in.base, uint64_t(B) * L0, true);
-        copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        if (fromData) {
+            copy(sOffs, offs.base, uint64_t(B) * 2, true);
+        } else {
+            copy(sIn, in.base, uint64_t(B) * L0, true);
+            copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        }
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         barrier(); stamp("upload");
+        if (fromData) {
+            { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
+              dispatch("gather", {}, pc, groups(L0, 256), B, false); }
+            { uint32_t pc[] = {offs.base, 1, data.base, tgt.base, N, N};
+              dispatch("gather", {}, pc, groups(N, 256), B); }
+        }
         forwardPasses();
         spectralForward(out, tgt);
         if (splitStep()) {
@@ -924,7 +934,6 @@ struct Engine : Base {
                 stagingFloats = sHyper + hyper->constants.size();
             }
             if (samples) {
-                if (!spec) throw std::runtime_error("training data on the device needs the conditioner there");
                 if (samples >= (1ull << 32)) throw std::runtime_error("training data too large");
                 dataSamples = samples;
                 data.base = allocOnce((samples + 1) / 2); offs.base = allocOnce(uint64_t(B) * 2);
@@ -940,6 +949,7 @@ struct Engine : Base {
             run(4, "constants");
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
             if (!spec || !splitStep()) recordStep();
+            if (samples && !spec) recordStep(true);
             if (spec) recordHyper();
         } else {
             openBuffers(3);
@@ -1432,4 +1442,44 @@ PUBLIC int vk_a2_hyper_global(Engine* e, const float* gradient, double* squares)
         *squares = sum;
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+
+PUBLIC Engine* vk_a2_create_resident_step(int device, int channels, int frames, int batch, int total,
+                                          float scale, int fastTanh, float floorDbfs, uint64_t samples) noexcept {
+    try {
+        lastError.clear();
+        if (!samples) throw std::runtime_error("missing training audio");
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, nullptr, samples);
+    } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+// For a whole batch return a summed gradient; for a share return MRSTFT partials.
+PUBLIC int vk_a2_resident_step(Engine* e, const float* weights, const uint32_t* offsets,
+                               const float* coeffs, float* result) noexcept {
+    try {
+        if (!e->dataSamples || e->hyper) throw std::runtime_error("resident audio step engine required");
+        for (int b = 0; b < e->B; b++)
+            if (uint64_t(offsets[2 * b]) + e->L0 > e->dataSamples ||
+                uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
+                throw std::runtime_error("window outside the training data");
+        std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
+        std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
+        float* co = e->mapped + e->sCo;
+        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        e->run(6, "resident audio step");
+        if (e->splitStep()) {
+            e->lastMs[3] = e->lastMs[6];
+            std::memcpy(result, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
+        } else {
+            e->lastMs[3] = e->lastMs[6];
+            std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
+        }
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+
+PUBLIC double vk_a2_hyper_training_ms(Engine* e, int fromData) noexcept {
+    if (!e->hyper) return 0.;
+    return e->lastMs[fromData ? 8 : 6] +
+           (e->splitStep() ? e->lastMs[10] + e->lastMs[11] : 0.);
 }
