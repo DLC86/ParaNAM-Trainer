@@ -16,7 +16,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             backend: cpu
-          - os: windows-latest
+          - os: windows-2022
             backend: cpu
           - os: macos-15
             backend: cpu

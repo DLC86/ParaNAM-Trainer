@@ -530,8 +530,9 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
         devices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
         devices = [int(d) for d in devices.split(",")] if devices else None
         def pair():
-            return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices,
-                                           activation=getattr(audio.model, "activation", "LeakyReLU"))
+            activation = getattr(audio.model, "activation", "LeakyReLU")
+            kwargs = {"activation": activation} if activation != "LeakyReLU" else {}
+            return vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices, **kwargs)
         try:
             with _engine_storage(half):
                 audio.gpu = pair()
