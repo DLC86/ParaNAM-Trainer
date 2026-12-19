@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -78,6 +79,12 @@ SHADER(loss_level)
 SHADER(loss_peak)
 #include "loss_peak.inc"
 ;
+SHADER(hyper)
+#include "hyper.inc"
+;
+SHADER(gather)
+#include "gather.inc"
+;
 SHADER(layer_fwd_p16)
 #include "layer_fwd_p16.inc"
 ;
@@ -109,7 +116,7 @@ const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), E
                           ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16), ENTRY(layer_dx_p16),
                           ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
                           ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16),
-                          ENTRY(loss), ENTRY(loss_level), ENTRY(loss_peak)};
+                          ENTRY(loss), ENTRY(loss_level), ENTRY(loss_peak), ENTRY(hyper), ENTRY(gather)};
 
 thread_local std::string lastError;  // per thread: Full and Lite run on two threads
 
@@ -304,6 +311,7 @@ struct Base {
         qpi.queryCount = kQueries * commandBuffers;
         CHECK(vkCreateQueryPool(dev, &qpi, nullptr, &qpool));
         VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; cpi.queueFamilyIndex = family;
+        cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         CHECK(vkCreateCommandPool(dev, &cpi, nullptr, &cpool));
         cmds.resize(commandBuffers); qnames.resize(commandBuffers); lastMs.assign(commandBuffers, 0);
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cai.commandPool = cpool; cai.commandBufferCount = commandBuffers;
@@ -500,9 +508,106 @@ struct Base {
 const int kK[23] = {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6};
 const int kD[23] = {1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239};
 
+// The HyperA2 conditioner of one A2 width (shaders/hyper.comp): MLP forward, weights from base and deltas, the
+// gradient of the trained tensors from the weight gradient, and their Adam update. Parameters are one block in
+// serialized order (weight and bias of each layer). The passes are recorded into the owner's command buffers.
+struct HyperSpec {
+    int weights, layers; const int* sizes; float slope; const uint32_t *fwd, *bwd; const float* anchor;
+};
+struct HyperPart {
+    static constexpr uint32_t kSums = 2048;
+    // Adam settings, uploaded with each step: apply (0: none), clip factor, lr/(1-0.9^t) of the base and of the MLP,
+    // 1-0.999^t, weight multiplier of each (AdamW decay), L2 decay.
+    static constexpr uint32_t kSettings = 8;
+    std::vector<uint32_t> size;       // inputs, hidden..., outputs
+    std::vector<uint32_t> at;         // offset of each layer's weight in the parameter block
+    uint32_t count = 0, nParams = 0;
+    float slope = 0;
+    Region P, anchor, base, anchored, gDelta, gP, fwdT, bwdT, mB, vB, mP, vP, hp, sums;
+    std::vector<Region> h, gh;        // h[0]: the controls, h[L]: the deltas
+    std::vector<float> constants;     // anchor and tables, as floats
+
+    void allocate(Base& o, const HyperSpec& spec) {
+        if (spec.weights < 1 || spec.layers < 1 || spec.layers > 8) throw std::runtime_error("invalid conditioner");
+        count = spec.weights; slope = spec.slope;
+        for (int i = 0; i <= spec.layers; i++) {
+            if (spec.sizes[i] < 1 || spec.sizes[i] > 65536) throw std::runtime_error("invalid conditioner layer size");
+            size.push_back(spec.sizes[i]);
+        }
+        for (int l = 0; l < spec.layers; l++) { at.push_back(nParams); nParams += size[l] * size[l + 1] + size[l + 1]; }
+        const uint32_t out = size.back();
+        h.resize(spec.layers + 1); gh.resize(spec.layers);
+        auto once = [&](Region& r, uint64_t n) { r.base = o.allocOnce(n); r.stride = 0; };
+        for (int l = 0; l <= spec.layers; l++) once(h[l], size[l]);
+        for (int l = 1; l < spec.layers; l++) once(gh[l], size[l]);
+        for (Region* r : {&P, &gP, &mP, &vP}) once(*r, nParams);
+        for (Region* r : {&base, &mB, &vB}) once(*r, count);
+        for (Region* r : {&anchor, &anchored, &gDelta}) once(*r, out);
+        once(fwdT, uint64_t(count) * 4); once(bwdT, uint64_t(out) * 5); once(hp, kSettings); once(sums, kSums);
+        constants.resize(out + size_t(count) * 4 + size_t(out) * 5);
+        std::memcpy(constants.data(), spec.anchor, size_t(out) * 4);
+        std::memcpy(constants.data() + out, spec.fwd, size_t(count) * 16);
+        std::memcpy(constants.data() + out + size_t(count) * 4, spec.bwd, size_t(out) * 20);
+    }
+    void copyConstants(Base& o, uint64_t from) {  // anchor and tables from the staging buffer
+        const uint32_t out = size.back();
+        o.copy(from, anchor.base, out, true);
+        o.copy(from + out, fwdT.base, uint64_t(count) * 4, true);
+        o.copy(from + out + uint64_t(count) * 4, bwdT.base, uint64_t(out) * 5, true);
+    }
+
+    static uint32_t bits(float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; }
+    void pass(Base& o, int mode, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t n, uint32_t k,
+              uint32_t items, bool bar = true) {
+        uint32_t pc[] = {a, b, c, d, e, n, k, bits(slope)};
+        o.dispatch("hyper", {mode}, pc, groups(items), 1, bar);
+    }
+    void forward(Base& o, uint32_t W) {
+        const int L = int(size.size()) - 1;
+        for (int l = 0; l < L; l++)
+            pass(o, 0, P.base + at[l], P.base + at[l] + size[l] * size[l + 1], h[l].base, h[l + 1].base, l + 1 < L ? 1 : 0,
+                 size[l + 1], size[l], size[l + 1]);
+        pass(o, 1, h[L].base, anchor.base, 0, anchored.base, 0, size[L], 0, size[L]);
+        pass(o, 2, h[L].base, base.base, anchored.base, W, fwdT.base, count, 0, count);
+    }
+    void backward(Base& o, uint32_t G) {
+        const int L = int(size.size()) - 1;
+        pass(o, 3, G, 0, anchored.base, gDelta.base, bwdT.base, size[L], 0, size[L]);
+        for (int l = L - 1; l >= 0; l--) {
+            Region g = l + 1 == L ? gDelta : gh[l + 1];
+            pass(o, 4, g.base, 0, h[l].base, gP.base + at[l], 0, size[l + 1], size[l], size[l] * size[l + 1] + size[l + 1]);
+            if (l > 0) {
+                uint32_t pc[] = {g.base, P.base + at[l], h[l].base, gh[l].base, 0, size[l + 1], size[l], bits(slope)};
+                o.dispatch("hyper", {5}, pc, 1, size[l]);
+            }
+        }
+    }
+    void adam(Base& o, uint32_t G) {
+        pass(o, 6, base.base, G, mB.base, vB.base, hp.base, count, 0, count, false);
+        pass(o, 6, P.base, gP.base, mP.base, vP.base, hp.base, nParams, 1, nParams);
+    }
+    void squares(Base& o, uint32_t G) { pass(o, 7, G, gP.base, 0, sums.base, kSums, count, nParams, kSums); }
+    // The trained state in the staging buffer: base, parameters, their first and second moments
+    uint64_t stateFloats() const { return 3ull * (count + nParams); }
+    void copyState(Base& o, uint64_t staged, bool toArena) {
+        const Region* r[] = {&base, &P, &mB, &vB, &mP, &vP};
+        const uint32_t n[] = {count, nParams, count, count, nParams, nParams};
+        for (int i = 0; i < 6; i++) {
+            o.copy(toArena ? staged : r[i]->base, toArena ? r[i]->base : staged, n[i], toArena);
+            staged += n[i];
+        }
+    }
+};
+
 struct Engine : Base {
     static constexpr uint32_t kCoeffs = 8;  // per window: see vk_a2_step
     bool hasStep = false;
+    std::unique_ptr<HyperPart> hyper;  // conditioner on the device (vk_a2_hyper_*)
+    uint64_t sCtl = 0, sHp = 0, sSums = 0, sState = 0, sHyper = 0;
+    // Training data on the device (vk_a2_set_data): 16-bit samples; each step uploads where its windows start.
+    static constexpr uint64_t kChunk = 1 << 22;  // floats per upload
+    uint64_t dataSamples = 0, sOffs = 0, sData = 0;
+    Region data, offs;
     Region tgt, mrg, co;
     uint64_t sTgt = 0, sCo = 0, sPart = 0, sAll = 0;
     uint32_t total = 0;
@@ -635,8 +740,80 @@ struct Engine : Base {
         end();
     }
 
+    // The step with the conditioner on the device: first Adam from the previous step's gradients (the host gives the
+    // clip factor, which needs both widths), then the weights, forward, loss, backward down to the conditioner.
+    void recordHyperStep(bool fromData = false) {
+        HyperPart& h = *hyper;
+        const uint32_t stride = W.stride;
+        W.stride = 0;  // every window reads the one weight vector the conditioner writes
+        begin(fromData ? 8 : 6);
+        if (fromData) {
+            copy(sOffs, offs.base, uint64_t(B) * 2, true);
+        } else {
+            copy(sIn, in.base, uint64_t(B) * L0, true);
+            copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        }
+        copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
+        copy(sCtl, h.h[0].base, h.size[0], true);
+        copy(sHp, h.hp.base, HyperPart::kSettings, true);
+        barrier(); stamp("upload");
+        if (fromData) {
+            { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
+              dispatch("gather", {}, pc, groups(L0, 256), B, false); }
+            uint32_t pc[] = {offs.base, 1, data.base, tgt.base, N, N};
+            dispatch("gather", {}, pc, groups(N, 256), B);
+        }
+        h.adam(*this, G.base);
+        h.forward(*this, W.base);
+        forwardPasses();
+        spectralPasses(out, tgt, mrg);
+        { uint32_t pc[] = {out.base, co.base, N};
+          dispatch("loss_level", {}, pc, 1, B); }
+        { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
+          dispatch("loss", {}, pc, groups(N), B); }
+        if (packed) {
+            uint32_t pc[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
+            dispatch("loss_peak", {}, pc, 1, B);
+        }
+        backwardPasses(true);
+        h.backward(*this, G.base);
+        h.squares(*this, G.base);
+        copy(h.sums.base, sSums, HyperPart::kSums, false);
+        end();
+        W.stride = stride;
+    }
+
+    void recordHyper() {
+        begin(5);
+        hyper->copyState(*this, sState, true);
+        end();
+        begin(7);  // the pending Adam update, if any, and the state back to the host
+        copy(sHp, hyper->hp.base, HyperPart::kSettings, true);
+        barrier(); stamp("upload");
+        hyper->adam(*this, G.base);
+        hyper->copyState(*this, sState, false);
+        end();
+        recordHyperStep();
+        if (dataSamples) recordHyperStep(true);
+    }
+
+    // Upload the training data (IEEE 16-bit floats) in chunks through the staging buffer
+    void setData(const uint16_t* values, uint64_t samples) {
+        if (!dataSamples || samples > dataSamples) throw std::runtime_error("engine without room for this data");
+        for (uint64_t at = 0; at < samples; at += 2 * kChunk) {
+            const uint64_t n = std::min<uint64_t>(2 * kChunk, samples - at);
+            mapped[sData + (n - 1) / 2] = 0;  // an odd count leaves half a float
+            std::memcpy(mapped + sData, values + at, size_t(n) * 2);
+            begin(9);
+            copy(sData, data.base + at / 2, (n + 1) / 2, true);
+            end();
+            run(9, "data");
+        }
+    }
+
     Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
-           bool step = false, float floorDbfs = -300.f, int wholeBatch = 0)
+           bool step = false, float floorDbfs = -300.f, int wholeBatch = 0, const HyperSpec* spec = nullptr,
+           uint64_t samples = 0)
             : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
               total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
@@ -689,16 +866,35 @@ struct Engine : Base {
             uint64_t sConst = sCo + uint64_t(B) * kCoeffs;
             stagingFloats = sConst + constants.size();
             if (splitStep()) {
+                if (spec) throw std::runtime_error("the conditioner needs the whole batch on one device");
                 sPart = stagingFloats; stagingFloats += uint64_t(B) * partialFloats();
                 sAll = stagingFloats; stagingFloats += uint64_t(total) * partialFloats();
             }
-            openBuffers(splitStep() ? 6 : 5);
+            if (spec) {
+                if (uint32_t(spec->weights) != count) throw std::runtime_error("conditioner and A2 weight counts differ");
+                hyper.reset(new HyperPart);
+                hyper->allocate(*this, *spec);
+                sCtl = stagingFloats; sHp = sCtl + hyper->size[0]; sSums = sHp + HyperPart::kSettings;
+                sState = sSums + HyperPart::kSums; sHyper = sState + hyper->stateFloats();
+                stagingFloats = sHyper + hyper->constants.size();
+            }
+            if (samples) {
+                if (!spec) throw std::runtime_error("training data on the device needs the conditioner there");
+                if (samples >= (1ull << 32)) throw std::runtime_error("training data too large");
+                dataSamples = samples;
+                data.base = allocOnce((samples + 1) / 2); offs.base = allocOnce(uint64_t(B) * 2);
+                sOffs = stagingFloats; sData = sOffs + uint64_t(B) * 2; stagingFloats = sData + kChunk;
+            }
+            openBuffers(samples ? 10 : spec ? 8 : splitStep() ? 6 : 5);
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
+            if (spec) std::memcpy(mapped + sHyper, hyper->constants.data(), hyper->constants.size() * 4);
             begin(4);
             copy(sConst, constBase, constants.size(), true);
+            if (spec) hyper->copyConstants(*this, sHyper);
             end();
             run(4, "constants");
             recordStep();
+            if (spec) recordHyper();
         } else {
             openBuffers(3);
         }
@@ -787,6 +983,50 @@ struct Mrstft : Base {
         end();
         run(1, "constants");
         record();
+    }
+};
+// The conditioner alone on its own device, to compare it with the NumPy one.
+struct Hyper : Base {
+    HyperPart h;
+    Region W, G;
+    uint64_t sP, sW, sG, sGP, sCtl, sState;
+
+    Hyper(int device, const HyperSpec& spec) {
+        deviceIndex = device; B = 1;
+        openDevice("vk_hyper");
+        h.allocate(*this, spec);
+        alloc(h.count, W); alloc(h.count, G);
+        sP = 0; sW = sP + h.nParams + h.count; sG = sW + h.count; sGP = sG + h.count; sCtl = sGP + h.nParams;
+        const uint64_t sConst = sCtl + h.size[0];
+        stagingFloats = sConst + h.constants.size();
+        openBuffers(4);
+        std::memcpy(mapped + sConst, h.constants.data(), h.constants.size() * 4);
+        begin(2);
+        h.copyConstants(*this, sConst);
+        end();
+        run(2, "constants");
+        begin(3);
+        copy(sP, h.P.base, h.nParams, true);
+        copy(sP + h.nParams, h.base.base, h.count, true);
+        end();
+        begin(0);
+        copy(sCtl, h.h[0].base, h.size[0], true);
+        barrier(); stamp("upload");
+        h.forward(*this, W.base);
+        copy(W.base, sW, h.count, false);
+        end();
+        begin(1);
+        copy(sG, G.base, h.count, true);
+        barrier(); stamp("upload");
+        h.backward(*this, G.base);
+        copy(h.gP.base, sGP, h.nParams, false);
+        end();
+    }
+    // Upload the trained tensors (parameter block and base weights)
+    void set(const float* params, const float* baseWeights) {
+        std::memcpy(mapped + sP, params, size_t(h.nParams) * 4);
+        std::memcpy(mapped + sP + h.nParams, baseWeights, size_t(h.count) * 4);
+        run(3, "parameters");
     }
 };
 }
@@ -976,6 +1216,113 @@ PUBLIC int vk_mrstft_finish(Mrstft* m, const float* all, float* grad) noexcept {
         std::memcpy(m->mapped + m->sAll, all, size_t(m->T) * m->partialFloats() * 4);
         m->run(2, "finish");
         std::memcpy(grad, m->mapped + m->sGrad, size_t(m->B) * m->N * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+
+PUBLIC Hyper* vk_hyper_create(int device, int weights, int layers, const int* sizes, float slope,
+                              const uint32_t* fwdTable, const uint32_t* bwdTable, const float* anchor) noexcept {
+    try { lastError.clear(); return new Hyper(device, {weights, layers, sizes, slope, fwdTable, bwdTable, anchor}); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC void vk_hyper_destroy(Hyper* h) { delete h; }
+PUBLIC int vk_hyper_set(Hyper* h, const float* params, const float* base) noexcept {
+    try { h->set(params, base); return 0; }
+    catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_hyper_forward(Hyper* h, const float* controls, float* weights) noexcept {
+    try {
+        std::memcpy(h->mapped + h->sCtl, controls, size_t(h->h.size[0]) * 4);
+        h->run(0, "forward");
+        std::memcpy(weights, h->mapped + h->sW, size_t(h->h.count) * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+// gradient: d loss / d weights; params: gradient of the parameter block (the base gradient is `gradient` itself)
+PUBLIC int vk_hyper_backward(Hyper* h, const float* gradient, float* params) noexcept {
+    try {
+        std::memcpy(h->mapped + h->sG, gradient, size_t(h->h.count) * 4);
+        h->run(1, "backward");
+        std::memcpy(params, h->mapped + h->sGP, size_t(h->h.nParams) * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC void vk_hyper_gpu_ms(Hyper* h, double* out) { out[0] = h->lastMs[0]; out[1] = h->lastMs[1]; }
+
+// A training-step engine with its conditioner (and the conditioner's Adam) on the device
+PUBLIC Engine* vk_a2_create_hyper(int device, int channels, int frames, int batch, float scale, int fastTanh,
+                                  float floorDbfs, int weights, int layers, const int* sizes, float slope,
+                                  const uint32_t* fwdTable, const uint32_t* bwdTable, const float* anchor,
+                                  uint64_t dataSamples) noexcept {
+    try {
+        lastError.clear();
+        const HyperSpec spec{weights, layers, sizes, slope, fwdTable, bwdTable, anchor};
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, 0, &spec, dataSamples);
+    } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+// state: base, parameters, base moments m and v, parameter moments m and v (vk_a2_hyper_state_size floats)
+PUBLIC size_t vk_a2_hyper_state_size(Engine* e) { return e->hyper ? size_t(e->hyper->stateFloats()) : 0; }
+PUBLIC int vk_a2_hyper_upload(Engine* e, const float* state) noexcept {
+    try {
+        if (!e->hyper) throw std::runtime_error("engine without a conditioner");
+        std::memcpy(e->mapped + e->sState, state, size_t(e->hyper->stateFloats()) * 4);
+        e->run(5, "upload-state");
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+// The pending Adam update (settings[0] != 0), then the state back to the host
+PUBLIC int vk_a2_hyper_flush(Engine* e, const float* settings, float* state) noexcept {
+    try {
+        if (!e->hyper) throw std::runtime_error("engine without a conditioner");
+        std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
+        e->run(7, "flush");
+        std::memcpy(state, e->mapped + e->sState, size_t(e->hyper->stateFloats()) * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+// As vk_a2_step, with the knob positions in place of the weights. squares: the squared gradient norm of this width.
+PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* controls, const float* input,
+                            const float* target, const float* coeffs, double* squares) noexcept {
+    try {
+        if (!e->hyper) throw std::runtime_error("engine without a conditioner");
+        std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
+        std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
+        std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+        std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        float* co = e->mapped + e->sCo;
+        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        e->run(6, "hyper-step");
+        double sum = 0;
+        for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
+        *squares = sum;
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+
+PUBLIC int vk_a2_set_data(Engine* e, const uint16_t* values, uint64_t samples) noexcept {
+    try { e->setData(values, samples); return 0; }
+    catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+// As vk_a2_hyper_step with the windows taken from the data on the device. offsets: batch x 2, the first sample of
+// each window's input and of its target.
+PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* controls, const uint32_t* offsets,
+                                 const float* coeffs, double* squares) noexcept {
+    try {
+        if (!e->hyper || !e->dataSamples) throw std::runtime_error("engine without training data");
+        for (int b = 0; b < e->B; b++)
+            if (uint64_t(offsets[2 * b]) + e->L0 > e->dataSamples || uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
+                throw std::runtime_error("window outside the training data");
+        std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
+        std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
+        std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
+        float* co = e->mapped + e->sCo;
+        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        e->run(8, "hyper-step");
+        double sum = 0;
+        for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
+        *squares = sum;
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }

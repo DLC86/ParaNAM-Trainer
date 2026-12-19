@@ -638,13 +638,14 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
-    keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit"}
+    keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit", "fast_cpu_vulkan_on_device"}
     for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
     for key in keys:
         assert form.isRowVisible(fields[key])
     assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
+    assert not form.isRowVisible(fields["fast_cpu_vulkan_on_device"])
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)

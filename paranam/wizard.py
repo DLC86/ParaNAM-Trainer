@@ -1848,7 +1848,17 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_vulkan_16bit"] = half
         advanced_form.addRow(half)
         half.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit"):
+        on_device = QCheckBox("Keep optimizer and audio on the GPU (experimental)")
+        on_device.setToolTip(
+            "Vulkan, HyperA2 on one GPU. The hypernetwork and Adam also run on the GPU and the training audio "
+            "stays there in 16 bits. Faster; uses a few GB more video memory, and falls back with a warning when it "
+            "does not fit. Off by default; results may differ slightly."
+        )
+        self.advanced_fields["fast_cpu_vulkan_on_device"] = on_device
+        advanced_form.addRow(on_device)
+        on_device.toggled.connect(self.save_preferences)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
+                    "fast_cpu_vulkan_on_device"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -2179,7 +2189,8 @@ class WizardWindow(
         vulkan = (device in VULKAN_TRAINING_DEVICES
                   or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
                   or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
-        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_vulkan_16bit"], vulkan)
+        for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_on_device"):
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 

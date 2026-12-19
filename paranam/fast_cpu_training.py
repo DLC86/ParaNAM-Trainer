@@ -924,6 +924,22 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             from threadpoolctl import threadpool_limits
         timing = BatchTiming()
         timer = PhaseTimer(enabled=profile)
+        # HyperA2 conditioner and Adam, and the training audio, on the Vulkan device as well (experimental option;
+        # PARANAM_VULKAN_HYPER and PARANAM_VULKAN_DATA override it)
+        device_net = None
+        wanted = "1" if options.get("fast_cpu_vulkan_on_device") is True else "0"
+        hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
+        eligible = (hyper_on_device and audio.gpu.single_submit and not model.film and not model.static
+                    and active_views is None and len(audio.active_sides) == 2)
+        if hyper_on_device and not eligible:
+            print("Fast CPU: optimizer and audio stay on the CPU (needs HyperA2 on one GPU).", flush=True)
+        if eligible:
+            from .vulkan_hyper import device_conditioner
+            device_net, device_data = device_conditioner(
+                audio.gpu, model, moments, optimizer, clip, audio.mrstft_floor_dbfs,
+                train if os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1" else None)
+            if device_net is not None:
+                print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
             while epoch < epoch_limit():
                 seed = learning.get("seed", 938) if modern else 938
@@ -975,6 +991,39 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     batch_started = time.perf_counter()
                     index = windows[0][0]
                     x, y, p = train[index]
+                    if (device_net is not None and use_recipe and spectral_weight and index not in synthetic_indices
+                            and len(windows) == batch):
+                        # The whole step on the device: conditioner, A2, losses, and Adam for the previous step
+                        # Only the per-window terms read the targets' values on the CPU
+                        if device_data is None or waveform in ("segment_esr", "dual_file_esr_level"):
+                            targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
+                        else:
+                            targets = np.broadcast_to(np.float32(0), (len(windows), frames))
+                        coefficients = waveform_coefficients(targets, learning, energies[index], False, scales[index])
+                        coefficients[:, 3] = spectral_weight*spectral_scales[index]
+                        coefficients[:, 6] = reduction
+                        with timer("vulkan step"):
+                            if device_data is None:
+                                samples = [x[pos:pos+frames+context] for _, pos in windows]
+                                squares = device_net.step(p, samples, targets, coefficients)
+                            else:
+                                offsets = np.array([(device_data[0][index]+pos, device_data[1][index]+pos+context)
+                                                    for _, pos in windows], np.uint32)
+                                squares = device_net.step_data(p, offsets, coefficients)
+                        if model_config.get("check_nonfinite_gradients") and not np.isfinite(squares):
+                            if modern:
+                                schedule_step += 1
+                            skipped += 1
+                            report_batch(done, batch_started)
+                            continue
+                        audio_lr, hyper_lr = rates_for_update(model_config.get("lr_scheduler"), base_rates, epoch, schedule_step if modern else step)
+                        step += 1
+                        schedule_step += 1
+                        device_net.update(squares, step, audio_lr, hyper_lr)
+                        report_batch(done, batch_started)
+                        continue
+                    if device_net is not None:
+                        device_net.release()
                     with timer("conditioner forward"):
                         weights = model.forward(p)
                     samples = [x[pos:pos+frames+context] for _, pos in windows]
@@ -1033,6 +1082,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         optimize(model.params, gradients, moments, step, rates, optimizer, clip,
                                  validate=not modern, active_views=active_views)
                     report_batch(done, batch_started)
+                if device_net is not None:
+                    device_net.release()
                 if gpu_ms_count:
                     averages = {phase: gpu_ms_total[phase] / count for phase, count in gpu_ms_count.items()}
                     print(f"\nVulkan GPU profile epoch {epoch+1} (mean ms/submission, overlapping phases): "
