@@ -116,10 +116,10 @@ def test_device_training_falls_back(tmp_path, monkeypatch, capsys, failing):
 
     create = vulkan_hyper.VulkanHyperEngine.__init__
 
-    def no_room(self, engine_args, branch, data=None):
+    def no_room(self, engine_args, branch, data=None, peer=None):
         if failing == "everything" or data is not None:
             raise RuntimeError("not enough device memory")
-        create(self, engine_args, branch, data)
+        create(self, engine_args, branch, data, peer=peer)
 
     monkeypatch.setattr(vulkan_hyper.VulkanHyperEngine, "__init__", no_room)
     # Simulate resident-audio allocation failure too, independently of Hyper.
@@ -201,3 +201,40 @@ def test_audio_residency_without_device_optimizer(tmp_path, monkeypatch, capsys,
     assert "training audio on Vulkan" in out and "CPU optimizer" in out
     assert "hypernetwork and Adam on Vulkan" not in out
     _close(reference, resident)
+
+def test_partial_audio_cache_keeps_complete_capture_pairs(monkeypatch):
+    from paranam.vulkan_hyper import training_data, cache_offsets, audio_cache_candidates
+    x = np.arange(20, dtype=np.float32)
+    y = np.arange(10, dtype=np.float32)
+    captures = [(x, y), (x, y+1), (x+1, y+2)]
+    block, inputs, targets = training_data(captures, max_samples=40)
+    assert block.size == 40
+    np.testing.assert_array_equal(inputs, [0, 0, -1])
+    np.testing.assert_array_equal(targets, [20, 30, -1])
+    np.testing.assert_array_equal(cache_offsets((inputs, targets), 1, [(1, 2)], 3), [[2, 35]])
+    assert cache_offsets((inputs, targets), 2, [(2, 0)], 3) is None
+    monkeypatch.delenv("PARANAM_VULKAN_AUDIO_CACHE_MB", raising=False)
+    candidates = list(audio_cache_candidates(captures))
+    assert candidates[0][0].size == 70
+    assert candidates[1][0].size == 30
+
+
+def test_resident_widths_share_physical_audio_allocation():
+    from paranam.vulkan_model import VulkanA2, RECEPTIVE_FIELD
+    frames = 2048
+    block = np.linspace(-.1, .1, frames+RECEPTIVE_FIELD+frames, dtype=np.float16)
+    first = VulkanA2(3, frames, 1, .01, single_submit=True, data=block)
+    second = VulkanA2(8, frames, 1, .01, single_submit=True, data=block, peer=first)
+    assert second.lib.vk_a2_shares_audio(first.handle, second.handle)
+    del first
+    # The physical allocation and logical device must survive destruction of the owner.
+    weights = np.zeros((1, second.count), np.float32)
+    offsets = np.array([[0, frames+RECEPTIVE_FIELD]], np.uint32)
+    coefficients = np.zeros((1, 8), np.float32)
+    coefficients[:, 0] = 1.
+    coefficients[:, 6] = 1.
+    got = second.resident_step(weights, offsets, coefficients)
+    target = block[frames+RECEPTIVE_FIELD:].astype(np.float32)[None, :]
+    inputs = block[:frames+RECEPTIVE_FIELD].astype(np.float32)[None, :]
+    expected = second.step(weights, inputs, target, coefficients)
+    np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-7)

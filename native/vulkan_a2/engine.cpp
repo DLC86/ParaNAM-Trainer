@@ -12,6 +12,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -131,7 +132,19 @@ uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size;
 
 // One device, one storage buffer ("arena") holding every array, a host-visible staging buffer, and command
 // buffers recorded once and resubmitted. Kernels address the arena by float index (push constants).
+// A resident audio allocation is shared by the two widths of one physical GPU.
+// They use the same logical device and queue, with external host synchronization.
+struct DeviceContext {
+    VkInstance inst{}; VkDevice dev{}; std::mutex queueMutex;
+    ~DeviceContext() { if (dev) vkDestroyDevice(dev, nullptr); if (inst) vkDestroyInstance(inst, nullptr); }
+};
+struct AudioStorage {
+    VkDevice dev{}; VkBuffer buffer{}; VkDeviceMemory memory{}; uint64_t samples = 0;
+    ~AudioStorage() { if (buffer) vkDestroyBuffer(dev, buffer, nullptr); if (memory) vkFreeMemory(dev, memory, nullptr); }
+};
 struct Base {
+    std::shared_ptr<DeviceContext> context;
+    std::shared_ptr<AudioStorage> audioStorage;
     VkInstance inst{}; VkPhysicalDevice phys{}; VkDevice dev{}; VkQueue queue{}; uint32_t family = 0;
     VkBuffer arena{}, staging{}; VkDeviceMemory arenaMem{}, stagingMem{}; float* mapped = nullptr;
     VkDescriptorSetLayout dsl{}; VkDescriptorPool pool{}; VkDescriptorSet set{}; VkPipelineLayout layout{};
@@ -165,10 +178,19 @@ struct Base {
     uint32_t allocOnce(uint64_t floats) { uint32_t b = uint32_t(arenaFloats); arenaFloats += floats; return b; }
 
     // Instance, device and queue; call before laying out the arena (limits are needed to check it).
-    void openDevice(const char* name) {
+    void openDevice(const char* name, Base* peer = nullptr) {
         tag = name;
         profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
         profileLayers = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers";
+        if (peer) {
+            if (!peer->context || !peer->audioStorage) throw std::runtime_error("invalid resident audio owner");
+            context = peer->context; audioStorage = peer->audioStorage;
+            inst = peer->inst; phys = peer->phys; dev = peer->dev; queue = peer->queue; family = peer->family;
+            limits = peer->limits; tsPeriod = peer->tsPeriod; deviceName = peer->deviceName;
+            driver = peer->driver; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
+            half16 = peer->half16; float16 = peer->float16;
+            return;
+        }
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "paranam_vulkan_a2";
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
         // The Vulkan loader hides portability devices (including MoltenVK)
@@ -257,6 +279,8 @@ struct Base {
             }
         CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
         vkGetDeviceQueue(dev, family, 0, &queue);
+        context = std::make_shared<DeviceContext>();
+        context->inst = inst; context->dev = dev;
     }
 
     uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid = 0) {
@@ -290,18 +314,26 @@ struct Base {
                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, staging, stagingMem);
         CHECK(vkMapMemory(dev, stagingMem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&mapped)));
 
-        VkDescriptorSetLayoutBinding bind{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; dli.bindingCount = 1; dli.pBindings = &bind;
+        VkDescriptorSetLayoutBinding bindings[] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dli.bindingCount = 2; dli.pBindings = bindings;
         CHECK(vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl));
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
         CHECK(vkCreateDescriptorPool(dev, &dpi, nullptr, &pool));
         VkDescriptorSetAllocateInfo dsa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; dsa.descriptorPool = pool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &dsl;
         CHECK(vkAllocateDescriptorSets(dev, &dsa, &set));
-        VkDescriptorBufferInfo dbi{arena, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr.dstSet = set; wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr.pBufferInfo = &dbi;
-        vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
+        VkDescriptorBufferInfo dbi[] = {{arena, 0, VK_WHOLE_SIZE},
+            {audioStorage ? audioStorage->buffer : arena, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet wr[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = set;
+            wr[i].dstBinding = i; wr[i].descriptorCount = 1;
+            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
+        }
+        vkUpdateDescriptorSets(dev, 2, wr, 0, nullptr);
         VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 1; pli.pSetLayouts = &dsl;
         pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
@@ -321,7 +353,10 @@ struct Base {
 
     virtual ~Base() {
         if (!dev) { if (inst) vkDestroyInstance(inst, nullptr); return; }
-        vkDeviceWaitIdle(dev);
+        if (context) {
+            std::lock_guard<std::mutex> lock(context->queueMutex);
+            vkDeviceWaitIdle(dev);
+        } else vkDeviceWaitIdle(dev);
         for (auto& p : pipes) vkDestroyPipeline(dev, p.second, nullptr);
         for (auto& m : modules) vkDestroyShaderModule(dev, m.second, nullptr);
         if (fence) vkDestroyFence(dev, fence, nullptr);
@@ -334,7 +369,8 @@ struct Base {
         if (arenaMem) vkFreeMemory(dev, arenaMem, nullptr);
         if (staging) vkDestroyBuffer(dev, staging, nullptr);
         if (stagingMem) vkFreeMemory(dev, stagingMem, nullptr);
-        vkDestroyDevice(dev, nullptr); vkDestroyInstance(inst, nullptr);
+        audioStorage.reset();
+        if (!context) { vkDestroyDevice(dev, nullptr); vkDestroyInstance(inst, nullptr); }
     }
 
     // Pipeline of a shader with specialization constants 0..n-1
@@ -489,7 +525,10 @@ struct Base {
     void run(int idx, const char* label) {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmds[idx];
         CHECK(vkResetFences(dev, 1, &fence));
-        CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        {
+            std::lock_guard<std::mutex> lock(context->queueMutex);
+            CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        }
         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         auto& names = qnames[idx];
         std::vector<uint64_t> ts(names.size());
@@ -861,7 +900,9 @@ struct Engine : Base {
             mapped[sData + (n - 1) / 2] = 0;  // an odd count leaves half a float
             std::memcpy(mapped + sData, values + at, size_t(n) * 2);
             begin(9);
-            copy(sData, data.base + at / 2, (n + 1) / 2, true);
+            VkBufferCopy upload{sData * 4, (at / 2) * 4, ((n + 1) / 2) * 4};
+            vkCmdCopyBuffer(cur, staging, audioStorage->buffer, 1, &upload);
+            barrier();
             end();
             run(9, "data");
         }
@@ -869,7 +910,7 @@ struct Engine : Base {
 
     Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
            bool step = false, float floorDbfs = -300.f, int wholeBatch = 0, const HyperSpec* spec = nullptr,
-           uint64_t samples = 0)
+           uint64_t samples = 0, Engine* peer = nullptr)
             : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
               total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
         if (C != 3 && C != 8) throw std::runtime_error("A2 channels must be 3 or 8");
@@ -877,7 +918,7 @@ struct Engine : Base {
         if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
         if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
         B = batch; deviceIndex = device;
-        openDevice(C == 8 ? "vk_a2 full" : "vk_a2 lite");
+        openDevice(C == 8 ? "vk_a2 full" : "vk_a2 lite", peer);
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
         L0 = N + rf + 15; L[0] = L0;
         for (int i = 0; i < 23; i++) { n[i] = L[i] - (kK[i] - 1) * kD[i]; L[i + 1] = n[i]; }
@@ -936,7 +977,18 @@ struct Engine : Base {
             if (samples) {
                 if (samples >= (1ull << 32)) throw std::runtime_error("training data too large");
                 dataSamples = samples;
-                data.base = allocOnce((samples + 1) / 2); offs.base = allocOnce(uint64_t(B) * 2);
+                if (peer) {
+                    if (audioStorage->samples != samples) throw std::runtime_error("shared audio capacity mismatch");
+                } else {
+                    if (((samples + 1) / 2) * 4 > limits.maxStorageBufferRange)
+                        throw std::runtime_error("resident audio exceeds storage buffer range");
+                    audioStorage = std::make_shared<AudioStorage>();
+                    audioStorage->dev = dev; audioStorage->samples = samples;
+                    makeBuffer(((samples + 1) / 2) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, audioStorage->buffer, audioStorage->memory,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+                }
+                data.base = 0; offs.base = allocOnce(uint64_t(B) * 2);
                 sOffs = stagingFloats; sData = sOffs + uint64_t(B) * 2; stagingFloats = sData + kChunk;
             }
             openBuffers(spec && splitStep() ? 12 : samples ? 10 : spec ? 8 : splitStep() ? 6 : 5);
@@ -1482,4 +1534,28 @@ PUBLIC double vk_a2_hyper_training_ms(Engine* e, int fromData) noexcept {
     if (!e->hyper) return 0.;
     return e->lastMs[fromData ? 8 : 6] +
            (e->splitStep() ? e->lastMs[10] + e->lastMs[11] : 0.);
+}
+
+PUBLIC Engine* vk_a2_create_shared_resident_step(Engine* peer, int device, int channels, int frames, int batch,
+                                                 int total, float scale, int fastTanh, float floorDbfs,
+                                                 uint64_t samples) noexcept {
+    try {
+        lastError.clear();
+        if (!peer || !samples) throw std::runtime_error("shared resident audio owner required");
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, nullptr, samples, peer);
+    } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC Engine* vk_a2_create_shared_hyper(Engine* peer, int device, int channels, int frames, int batch, int total,
+                                         float scale, int fastTanh, float floorDbfs, int weights, int layers,
+                                         const int* sizes, float slope, const uint32_t* fwdTable,
+                                         const uint32_t* bwdTable, const float* anchor, uint64_t samples) noexcept {
+    try {
+        lastError.clear();
+        if (!peer || !samples) throw std::runtime_error("shared resident audio owner required");
+        const HyperSpec spec{weights, layers, sizes, slope, fwdTable, bwdTable, anchor};
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, &spec, samples, peer);
+    } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC int vk_a2_shares_audio(Engine* a, Engine* b) noexcept {
+    return a && b && a->audioStorage && a->audioStorage == b->audioStorage;
 }

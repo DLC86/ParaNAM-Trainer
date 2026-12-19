@@ -4,10 +4,11 @@
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
 layout(std430, set = 0, binding = 0) buffer ArenaU { uint mu[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Audio { uint samples[]; };
 layout(push_constant) uniform Push { uint offsets, which, data, dst, stride, n; } p;
 void main() {
     uint i = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
     if (i >= p.n) return;
     uint s = mu[p.offsets + 2u * b + p.which] + i;  // in 16-bit samples from the start of the data
-    m[p.dst + b * p.stride + i] = unpackHalf2x16(mu[p.data + (s >> 1)])[s & 1u];
+    m[p.dst + b * p.stride + i] = unpackHalf2x16(samples[p.data + (s >> 1)])[s & 1u];
 }

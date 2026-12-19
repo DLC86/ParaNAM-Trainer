@@ -123,6 +123,9 @@ def _declare(lib):
         lib.vk_a2_create_split_hyper.argtypes = [ctypes.c_int]*5 + [ctypes.c_float, ctypes.c_int, ctypes.c_float] + [
             ctypes.c_int]*2 + [np.ctypeslib.ndpointer(np.int32), ctypes.c_float, uints, uints, floats, ctypes.c_uint64]
         lib.vk_a2_create_split_hyper.restype = handle
+        if hasattr(lib, "vk_a2_create_shared_hyper"):
+            lib.vk_a2_create_shared_hyper.argtypes = [handle] + lib.vk_a2_create_split_hyper.argtypes
+            lib.vk_a2_create_shared_hyper.restype = handle
         lib.vk_a2_hyper_partials.argtypes = [handle, floats, floats, handle, handle, handle, floats, floats]
         lib.vk_a2_hyper_finish.argtypes = [handle, floats, floats]
         lib.vk_a2_hyper_global.argtypes = [handle, floats, ctypes.POINTER(ctypes.c_double)]
@@ -131,7 +134,7 @@ def _declare(lib):
 class VulkanHyperEngine:
     """One width's training-step engine with its conditioner and Adam state on the device."""
 
-    def __init__(self, engine_args, branch, data=None):
+    def __init__(self, engine_args, branch, data=None, peer=None):
         channels, frames, batch, scale, device, fast_tanh, floor_dbfs, *whole = engine_args
         self.lib = lib = _library()
         _declare(lib)
@@ -140,7 +143,12 @@ class VulkanHyperEngine:
         fwd, bwd = tables(branch)
         tail = (scale, fast_tanh, floor_dbfs, branch.base.size, len(sizes) - 1, sizes, float(net.slope),
                 fwd, bwd, np.ascontiguousarray(net.anchor, np.float32), 0 if data is None else data.size)
-        if whole:
+        if peer is not None:
+            if not hasattr(lib, "vk_a2_create_shared_hyper"):
+                raise RuntimeError("Rebuild Vulkan library for shared resident audio")
+            self.handle = lib.vk_a2_create_shared_hyper(peer.handle, device, channels, frames, batch,
+                                                        whole[0] if whole else batch, *tail)
+        elif whole:
             if not hasattr(lib, "vk_a2_create_split_hyper"):
                 raise RuntimeError("Rebuild Vulkan library for split conditioner")
             self.handle = lib.vk_a2_create_split_hyper(device, channels, frames, batch, whole[0], *tail)
@@ -152,7 +160,7 @@ class VulkanHyperEngine:
         self.precision_flags = lib.vk_a2_precision_flags(self.handle)
         self.batch, self.frames = batch, frames
         self.state = np.zeros(lib.vk_a2_hyper_state_size(self.handle), np.float32)
-        if data is not None:
+        if data is not None and peer is None:
             self._check(lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size))
 
     def __del__(self):
@@ -227,12 +235,16 @@ def device_conditioner(pair, model, moments, optimizer, clip, floor_dbfs, captur
     """
     if captures is not None:
         try:
-            block, inputs, targets = training_data(captures)
-            conditioner = DeviceConditioner(pair, model, moments, optimizer, clip, floor_dbfs, block)
-            print(f"Fast CPU: training audio on Vulkan ({block.nbytes/1e9:.2f} GB per width)", flush=True)
-            return conditioner, (inputs, targets)
+            for block, inputs, targets in audio_cache_candidates(captures):
+                try:
+                    conditioner = DeviceConditioner(pair, model, moments, optimizer, clip, floor_dbfs, block)
+                    print_audio_cache(block, inputs, "GPU optimizer")
+                    return conditioner, (inputs, targets)
+                except (RuntimeError, MemoryError) as error:
+                    print(f"WARNING: resident audio allocation failed ({error}); trying a smaller cache", flush=True)
         except (RuntimeError, MemoryError) as error:
-            print(f"WARNING: training audio stays in system memory ({error})", flush=True)
+            print(f"WARNING: resident audio cache unavailable ({error})", flush=True)
+        print("WARNING: training audio stays in system memory", flush=True)
     try:
         return DeviceConditioner(pair, model, moments, optimizer, clip, floor_dbfs), None
     except (RuntimeError, MemoryError) as error:
@@ -240,14 +252,18 @@ def device_conditioner(pair, model, moments, optimizer, clip, floor_dbfs, captur
         return None, None
 
 
-def training_data(captures):
-    """One 16-bit block with every capture's audio, and where each input and target starts in it.
-
-    captures: (x, y, ...) per capture. Captures with the same input share one copy of it.
+def training_data(captures, max_samples=None):
+    """Deduplicate inputs, cache complete capture pairs up to a sample budget.
+    Excluded captures have offset -1 and use the ordinary streaming path.
     """
     parts, seen, inputs, targets, at = [], {}, [], [], 0
     for x, y, *_ in captures:
         key = (x.size, hashlib.sha1(np.ascontiguousarray(x).data).digest())
+        needed = (0 if key in seen else x.size) + y.size
+        if max_samples is not None and at + needed > max_samples:
+            inputs.append(-1)
+            targets.append(-1)
+            continue
         if key not in seen:
             seen[key] = at
             parts.append(x.astype(np.float16))
@@ -256,7 +272,43 @@ def training_data(captures):
         targets.append(at)
         parts.append(y.astype(np.float16))
         at += y.size
-    return np.concatenate(parts), np.array(inputs, np.int64), np.array(targets, np.int64)
+    block = np.concatenate(parts) if parts else np.empty(0, np.float16)
+    return block, np.array(inputs, np.int64), np.array(targets, np.int64)
+
+
+def audio_cache_candidates(captures):
+    """Try the full dataset, then successively smaller complete-capture caches.
+    A diagnostic MB ceiling also allows reproducible partial-cache tests.
+    """
+    limit = os.environ.get("PARANAM_VULKAN_AUDIO_CACHE_MB")
+    budget = min((1 << 32)-1, int(float(limit)*1024**2/2)) if limit else (1 << 32)-1
+    for _ in range(8):
+        if budget <= 0:
+            return
+        block, inputs, targets = training_data(captures, budget)
+        if not block.size:
+            return
+        yield block, inputs, targets
+        budget = block.size // 2
+        del block
+
+
+def print_audio_cache(block, inputs, mode):
+    cached = int(np.count_nonzero(inputs >= 0))
+    print(f"Fast CPU: training audio on Vulkan ({block.nbytes/1e9:.2f} GB per GPU, shared Lite/Full; "
+          f"{cached}/{len(inputs)} captures; {mode})", flush=True)
+
+
+def cache_offsets(data, index, windows, context):
+    if data is None or data[0][index] < 0 or data[1][index] < 0:
+        return None
+    return np.array([(data[0][index]+pos, data[1][index]+pos+context)
+                     for _, pos in windows], np.uint32)
+
+
+def rounded_audio(value):
+    """Keep uncached streamed windows in the same precision as resident audio."""
+    return np.asarray(value, np.float16).astype(np.float32)
 
 
 class DeviceConditioner:
@@ -282,6 +334,7 @@ class DeviceConditioner:
         self.split = bool(pair.devices)
         self.engines = []
         self.replicas = [[], []]
+        owners = {}
         if self.split and any(len({e.device for e in pair.parts[side]}) != 1 for side in (0, 1)):
             raise RuntimeError("Resident optimizer requires matching Vulkan devices")
         for side in (0, 1):
@@ -301,7 +354,9 @@ class DeviceConditioner:
                             -1 if device is None else device, pair.activation == "Fasttanh", floor_dbfs)
                     if self.split:
                         args += (pair.batch,)
-                    engine = VulkanHyperEngine(args, model.branches[side], data)
+                    peer = owners.get(idx) if data is not None else None
+                    engine = VulkanHyperEngine(args, model.branches[side], data, peer=peer)
+                    owners.setdefault(idx, engine)
                 finally:
                     for key, value in previous.items():
                         if value is None:

@@ -404,7 +404,7 @@ _cpu_spectral_lock = threading.Lock()
 
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
-                         timer=PhaseTimer(False), device_offsets=None):
+                         timer=PhaseTimer(False), device_offsets=None, round_streamed_audio=False):
     count = len(samples)
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
             and (audio.gpu.single_submit or getattr(audio.gpu, "split_submit", False)) and count == audio.gpu.batch):
@@ -414,8 +414,14 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         coefficients[:, 6] = reduction
         with timer("vulkan step"):
             fused_step = audio.gpu.step_split if getattr(audio.gpu, "split_submit", False) else audio.gpu.step_single
-            by_side = (audio.gpu.step_resident(weights, device_offsets, coefficients)
-                       if device_offsets is not None else fused_step(weights, samples, targets, coefficients))
+            if device_offsets is not None:
+                by_side = audio.gpu.step_resident(weights, device_offsets, coefficients)
+            else:
+                if round_streamed_audio:
+                    from .vulkan_hyper import rounded_audio
+                    samples = rounded_audio(samples)
+                    targets = rounded_audio(targets)
+                by_side = fused_step(weights, samples, targets, coefficients)
         return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if audio.gpu is not None and audio.gpu_spectral is not None:
         def side_loss(side, pred):
@@ -947,12 +953,18 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if (device_net is None and audio.gpu is not None
                 and (audio.gpu.single_submit or audio.gpu.split_submit)
                 and os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1"):
-            from .vulkan_hyper import training_data
+            from .vulkan_hyper import audio_cache_candidates, print_audio_cache
             try:
-                block, inputs, targets = training_data(train)
-                audio.gpu.attach_data(block)
-                resident_data = inputs, targets
-                print(f"Fast CPU: training audio on Vulkan ({block.nbytes/1e9:.2f} GB per width, CPU optimizer)", flush=True)
+                for block, inputs, targets in audio_cache_candidates(train):
+                    try:
+                        audio.gpu.attach_data(block)
+                        resident_data = inputs, targets
+                        print_audio_cache(block, inputs, "CPU optimizer")
+                        break
+                    except (RuntimeError, MemoryError) as error:
+                        print(f"WARNING: resident audio allocation failed ({error}); trying a smaller cache", flush=True)
+                if resident_data is None:
+                    print("WARNING: training audio stays in system memory", flush=True)
             except (RuntimeError, MemoryError) as error:
                 print(f"WARNING: training audio stays in system memory ({error})", flush=True)
             finally:
@@ -1012,7 +1024,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             and len(windows) == batch):
                         # The whole step on the device: conditioner, A2, losses, and Adam for the previous step
                         # Only the per-window terms read the targets' values on the CPU
-                        if device_data is None or waveform in ("segment_esr", "dual_file_esr_level"):
+                        from .vulkan_hyper import cache_offsets, rounded_audio
+                        offsets = cache_offsets(device_data, index, windows, context)
+                        if offsets is None or waveform in ("segment_esr", "dual_file_esr_level"):
                             targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
                         else:
                             targets = np.broadcast_to(np.float32(0), (len(windows), frames))
@@ -1020,15 +1034,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         coefficients[:, 3] = spectral_weight*spectral_scales[index]
                         coefficients[:, 6] = reduction
                         with timer("vulkan step"):
-                            if device_data is None:
+                            if offsets is None:
                                 samples = [x[pos:pos+frames+context] for _, pos in windows]
+                                if device_data is not None:
+                                    samples, targets = rounded_audio(samples), rounded_audio(targets)
                                 squares = device_net.step(p, samples, targets, coefficients)
                             else:
-                                offsets = np.array([(device_data[0][index]+pos, device_data[1][index]+pos+context)
-                                                    for _, pos in windows], np.uint32)
                                 squares = device_net.step_data(p, offsets, coefficients)
                         if profile:
-                            for phase, ms in device_net.timings(device_data is not None).items():
+                            for phase, ms in device_net.timings(offsets is not None).items():
                                 gpu_ms_total[phase] = gpu_ms_total.get(phase, 0.) + ms
                                 gpu_ms_count[phase] = gpu_ms_count.get(phase, 0) + 1
                         if model_config.get("check_nonfinite_gradients") and not np.isfinite(squares):
@@ -1065,12 +1079,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     elif use_recipe:
                         offsets = None
                         if resident_data is not None and len(windows) == batch and index not in synthetic_indices:
-                            offsets = np.array([(resident_data[0][index]+pos, resident_data[1][index]+pos+context)
-                                                for _, pos in windows], np.uint32)
+                            from .vulkan_hyper import cache_offsets
+                            offsets = cache_offsets(resident_data, index, windows, context)
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
                             index in synthetic_indices, scales[index], spectral_weight, reduction, spectral_scales[index],
-                            timer=timer, device_offsets=offsets)
+                            timer=timer, device_offsets=offsets, round_streamed_audio=resident_data is not None)
                     else:
                         with timer("native forward + backward (mse)"):
                             if audio.gpu is not None:

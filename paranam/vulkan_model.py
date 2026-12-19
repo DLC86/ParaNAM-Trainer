@@ -105,6 +105,11 @@ def _library():
             lib.vk_a2_create_resident_step.restype = handle
             uints = np.ctypeslib.ndpointer(np.uint32, flags="C_CONTIGUOUS")
             lib.vk_a2_resident_step.argtypes = [handle, array, uints, array, array]
+            if hasattr(lib, "vk_a2_create_shared_resident_step"):
+                lib.vk_a2_create_shared_resident_step.argtypes = [handle] + lib.vk_a2_create_resident_step.argtypes
+                lib.vk_a2_create_shared_resident_step.restype = handle
+                lib.vk_a2_shares_audio.argtypes = [handle, handle]
+                lib.vk_a2_shares_audio.restype = ctypes.c_int
             lib.vk_a2_set_data.argtypes = [handle, np.ctypeslib.ndpointer(np.uint16, flags="C_CONTIGUOUS"), ctypes.c_uint64]
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.vk_mrstft_create.restype = handle
@@ -161,7 +166,7 @@ class VulkanA2:
     """One A2 network (3 or 8 channels) for a fixed batch of windows of `frames` samples."""
 
     def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU", single_submit=False,
-                 floor_dbfs=-300.0, total=None, data=None):
+                 floor_dbfs=-300.0, total=None, data=None, peer=None):
         self.lib = lib = _library()
         self.frames, self.batch, self.total = frames, batch, total or batch
         if activation not in ("LeakyReLU", "Fasttanh"):
@@ -169,8 +174,14 @@ class VulkanA2:
         if data is not None:
             if not single_submit or not hasattr(lib, "vk_a2_create_resident_step"):
                 raise RuntimeError("Rebuild Vulkan library for resident audio")
-            self.handle = lib.vk_a2_create_resident_step(-1 if device is None else device, channels, frames,
-                       batch, self.total, scale, activation == "Fasttanh", floor_dbfs, data.size)
+            args = (-1 if device is None else device, channels, frames, batch, self.total, scale,
+                    activation == "Fasttanh", floor_dbfs, data.size)
+            if peer is not None:
+                if not hasattr(lib, "vk_a2_create_shared_resident_step"):
+                    raise RuntimeError("Rebuild Vulkan library for shared resident audio")
+                self.handle = lib.vk_a2_create_shared_resident_step(peer.handle, *args)
+            else:
+                self.handle = lib.vk_a2_create_resident_step(*args)
         elif single_submit and self.total != batch:
             self.handle = lib.vk_a2_create_split_step(-1 if device is None else device, channels, frames,
                                                       batch, self.total, scale, activation == "Fasttanh", floor_dbfs)
@@ -186,7 +197,7 @@ class VulkanA2:
                            else _require_devices(lib).vk_a2_create_on(device, channels, frames, batch, scale))
         if not self.handle:
             raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
-        if data is not None and lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size):
+        if data is not None and peer is None and lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size):
             raise RuntimeError(f"Vulkan training audio upload failed: {lib.vk_a2_error().decode(errors='replace')}")
         self.precision_flags = (lib.vk_a2_precision_flags(self.handle)
                                 if hasattr(lib, "vk_a2_precision_flags") else None)
@@ -372,9 +383,40 @@ def _require_devices(lib):
     return lib
 
 
-def shares(batch, devices):
-    """Windows of a batch per device, in order: as even as possible, the first devices taking one more."""
-    return [batch // devices + (i < batch % devices) for i in range(devices)]
+def shares(batch, devices, rates=None):
+    """Distribute whole windows to minimize predicted finish time, with at least one per GPU."""
+    if rates is None or batch < devices:
+        return [batch // devices + (i < batch % devices) for i in range(devices)]
+    if len(rates) != devices or not all(np.isfinite(rates)) or min(rates) <= 0:
+        raise ValueError("Invalid Vulkan device rates")
+    result = [1] * devices
+    for _ in range(batch-devices):
+        i = min(range(devices), key=lambda i: (result[i]+1)/rates[i])
+        result[i] += 1
+    return result
+
+
+def calibrate_shares(parts, batch, frames):
+    """Measure actual forward/backward throughput with the selected precision and NY.
+    No optimizer state is touched; the partition stays fixed for the job/checkpoints.
+    """
+    rates = []
+    for engine in parts:
+        n = engine.batch
+        weights = np.zeros((n, engine.count), np.float32)
+        samples = np.zeros((n, frames+RECEPTIVE_FIELD), np.float32)
+        error = np.full((n, frames), .001, np.float32)
+        times = []
+        for attempt in range(3):
+            engine.forward(weights, samples)
+            engine.backward_sum(error)
+            if attempt:
+                times.append(sum(engine.gpu_ms()))
+        elapsed = float(np.median(times))
+        if not np.isfinite(elapsed) or elapsed <= 0:
+            raise RuntimeError("Invalid Vulkan calibration timestamp")
+        rates.append(n / elapsed)
+    return shares(batch, len(parts), rates), rates
 
 
 class SplitSpectral:
@@ -384,10 +426,10 @@ class SplitSpectral:
     the same whole-batch partials to the same norms as one device would, then backpropagates its own windows.
     """
 
-    def __init__(self, samples, batch, devices, pool, floor_dbfs=-300.0, lazy=False):
+    def __init__(self, samples, batch, devices, pool, floor_dbfs=-300.0, lazy=False, sizes=None):
         self.samples, self.batch, self.pool = samples, batch, pool
         self.devices, self.floor_dbfs = devices, floor_dbfs
-        self.sizes = shares(batch, len(devices))
+        self.sizes = list(sizes) if sizes is not None else shares(batch, len(devices))
         self.bounds = np.cumsum([0, *self.sizes])
         self._parts = None
         if not lazy:
@@ -441,13 +483,31 @@ class VulkanPair:
             sizes = shares(batch, len(self.devices))
             if min(sizes) < 1:
                 raise ValueError("More Vulkan devices than windows in the batch")
-            self.bounds = list(zip(np.cumsum([0, *sizes[:-1]]), np.cumsum(sizes)))
-            self.parts = [[VulkanA2(c, self.engine_frames, n, s, d, activation) for n, d in zip(sizes, self.devices)]
-                          if side in self.active_sides else None for side, (c, s) in enumerate(zip(CHANNELS, scales))]
-            self.engines = [p[0] if p else None for p in self.parts]  # count and device name
-            self._devices = ThreadPoolExecutor(2 * len(self.devices), thread_name_prefix="vulkan-device")
+            def build_parts(sizes):
+                return [[VulkanA2(c, self.engine_frames, n, s, d, activation) for n, d in zip(sizes, self.devices)]
+                        if side in self.active_sides else None for side, (c, s) in enumerate(zip(CHANNELS, scales))]
+            self.parts = build_parts(sizes)
             names = [e.device for e in next(p for p in self.parts if p)]
+            if len(set(names)) > 1 and os.environ.get("PARANAM_VULKAN_BALANCE", "1") != "0":
+                try:
+                    candidate, rates = calibrate_shares(self.parts[max(self.active_sides)], batch, self.engine_frames)
+                    print(f"Vulkan device calibration: windows/ms {rates}; proposed shares {candidate}", flush=True)
+                    if candidate != sizes:
+                        # Keep the initial allocation until successfully replaced; OOM keeps equal shares.
+                        try:
+                            parts = build_parts(candidate)
+                            self.parts = parts
+                            sizes = candidate
+                        except (RuntimeError, MemoryError) as error:
+                            print(f"WARNING: balanced Vulkan allocation unavailable ({error}); equal shares", flush=True)
+                except (RuntimeError, ValueError, MemoryError) as error:
+                    print(f"WARNING: Vulkan calibration unavailable ({error}); equal shares", flush=True)
+            self.sizes = sizes
+            self.bounds = list(zip(np.cumsum([0, *sizes[:-1]]), np.cumsum(sizes)))
+            self.engines = [p[0] if p else None for p in self.parts]
+            self._devices = ThreadPoolExecutor(2 * len(self.devices), thread_name_prefix="vulkan-device")
             self.device = " + ".join(names) if len(set(names)) > 1 else f"{len(names)} x {names[0]}"
+            print(f"Vulkan batch partition: {self.sizes}", flush=True)
         else:
             device = self.device_index = devices[0] if devices else None
             self.engines = [VulkanA2(c, self.engine_frames, batch, s, device, activation) if side in self.active_sides else None
@@ -503,7 +563,7 @@ class VulkanPair:
         # The fused split path has its own spectral buffers. Allocate the separate
         # ones only if requested by a caller or needed for a fallback.
         self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices, floor_dbfs,
-                                        lazy=split_candidate) if self.devices
+                                        lazy=split_candidate, sizes=self.sizes) if self.devices
                           else VulkanSpectral(self.frames, self.batch, device=self.device_index, floor_dbfs=floor_dbfs)) if side in self.active_sides else None
                          for side in range(2)]
         # On one device the whole step can run in one submission (PARANAM_VULKAN_SINGLE_SUBMIT=0: three)
@@ -521,7 +581,7 @@ class VulkanPair:
             # If a driver/storage limit prevents fusion, rebuild the established path.
             self.engines = [None, None]
             self.parts = [None, None]
-            sizes = shares(self.batch, len(self.devices))
+            sizes = self.sizes
             try:
                 for side in self.active_sides:
                     self.parts[side] = [VulkanA2(CHANNELS[side], self.frames, n, self.scales[side], d,
@@ -543,6 +603,7 @@ class VulkanPair:
         if not (self.single_submit or self.split_submit):
             raise RuntimeError("Resident audio requires a fused Vulkan step")
         new_parts = [None, None]
+        owners = {}
         for side in self.active_sides:
             new_parts[side] = []
             for i, original in enumerate(self._side_engines(side)):
@@ -554,7 +615,8 @@ class VulkanPair:
                 try:
                     device = self.devices[i] if self.devices else self.device_index
                     engine = VulkanA2(CHANNELS[side], self.frames, original.batch, self.scales[side],
-                                      device, self.activation, True, self.floor_dbfs, total=self.batch, data=block)
+                                      device, self.activation, True, self.floor_dbfs, total=self.batch, data=block, peer=owners.get(i))
+                    owners.setdefault(i, engine)
                 finally:
                     for key, value in previous.items():
                         if value is None:

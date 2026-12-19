@@ -575,3 +575,24 @@ def test_split_step_allocation_failure_falls_back(monkeypatch):
     assert not pair.split_submit
     assert all(len(pair.parts[side]) == 2 for side in pair.active_sides)
     assert all(pair.spectral[side] is not None for side in pair.active_sides)
+
+def test_weighted_shares_preserve_batch_size_and_nonempty_devices():
+    from paranam.vulkan_model import shares
+    assert shares(16, 2, [3., 1.]) == [12, 4]
+    assert shares(3, 2, [100., 1.]) == [2, 1]
+    assert shares(16, 2) == [8, 8]
+    assert sum(shares(19, 3, [1., 2., 4.])) == 19
+
+
+def test_calibrated_shares_measure_per_window_rate():
+    from paranam.vulkan_model import calibrate_shares
+    class Device:
+        batch = 8
+        count = 1
+        def __init__(self, elapsed): self.elapsed = elapsed
+        def forward(self, weights, samples): pass
+        def backward_sum(self, error): pass
+        def gpu_ms(self): return [self.elapsed/2, self.elapsed/2]
+    sizes, rates = calibrate_shares([Device(2.), Device(6.)], 16, 2048)
+    assert sizes == [12, 4]
+    assert rates == [4., 8/6]
