@@ -52,14 +52,10 @@ Con il target in silenzio digitale l'errore è sotto 1e-7.
 Nessuna modifica per ora: errori di questa taglia dovrebbero perdersi nel rumore tra un batch e l'altro (non
 verificato con un addestramento).
 
-Se si passa a un solo invio forward → loss → backward (come fa `gpugrad`), valutare insieme:
+Il passo in un solo invio (forward, MRSTFT, loss sulla forma d'onda e backward; `loss.comp`) è stato aggiunto
+dopo questa misura e usa lo stesso MRSTFT. Restano possibili, se servirà più precisione o velocità:
 
 1. spettri del target calcolati una volta sola (in doppia precisione) e tenuti sulla scheda;
-2. FFT in float32 del solo residuo;
-3. la loss sulla forma d'onda sulla scheda.
-
-La spectral convergence, che `gpugrad` non calcola, usa norme su tutto il batch. Il guadagno di tempo atteso dal solo
-invio unico è limitato: nella traccia del 2026-12-18 la GPU è ferma circa 0,9 ms su un passo di circa 11 ms, dentro
-il passo.
+2. FFT in float32 del solo residuo.
 
 Script (fuori dal repo): `vstomp_lavoro/vulkan_a2/mrstft64/` (`check.py`, `worst.py`, `culprit.py`, `packed.py`).
