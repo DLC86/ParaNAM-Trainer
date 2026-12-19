@@ -129,3 +129,18 @@ def test_device_training_falls_back(tmp_path, monkeypatch, capsys, failing):
     monkeypatch.setattr(vulkan_hyper.VulkanHyperEngine, "__init__", create)
     _equal(result, _train(tmp_path / "plain", monkeypatch, device=failing == "data"))
 
+
+def test_job_option_turns_the_device_path_on(tmp_path, monkeypatch, capsys):
+    from paranam import fast_cpu_training as T
+    from tests.paranam.test_vulkan_a2 import _parametric_job, read, save
+
+    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
+    monkeypatch.delenv("PARANAM_VULKAN_HYPER", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_DATA", raising=False)
+    job = _parametric_job(tmp_path, ny=2048, batch=1, epochs=1, vulkan=True)
+    spec = read(job / "spec.json")
+    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_on_device"] = True
+    save(job / "spec.json", spec)
+    T.run(job, require_vulkan=True)
+    out = capsys.readouterr().out
+    assert "hypernetwork and Adam on Vulkan" in out and "training audio on Vulkan" in out

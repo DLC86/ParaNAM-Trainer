@@ -924,15 +924,20 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             from threadpoolctl import threadpool_limits
         timing = BatchTiming()
         timer = PhaseTimer(enabled=profile)
-        # Prototype (PARANAM_VULKAN_HYPER=1): HyperA2 conditioner and Adam on the Vulkan device as well
+        # HyperA2 conditioner and Adam, and the training audio, on the Vulkan device as well (experimental option;
+        # PARANAM_VULKAN_HYPER and PARANAM_VULKAN_DATA override it)
         device_net = None
-        if (os.environ.get("PARANAM_VULKAN_HYPER") == "1" and audio.gpu is not None and audio.gpu.single_submit
-                and not model.film and not model.static and active_views is None and len(audio.active_sides) == 2):
+        wanted = "1" if options.get("fast_cpu_vulkan_on_device") is True else "0"
+        hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
+        eligible = (hyper_on_device and audio.gpu.single_submit and not model.film and not model.static
+                    and active_views is None and len(audio.active_sides) == 2)
+        if hyper_on_device and not eligible:
+            print("Fast CPU: optimizer and audio stay on the CPU (needs HyperA2 on one GPU).", flush=True)
+        if eligible:
             from .vulkan_hyper import device_conditioner
-            # PARANAM_VULKAN_DATA=1: the training audio stays on the device too, in 16 bits
             device_net, device_data = device_conditioner(
                 audio.gpu, model, moments, optimizer, clip, audio.mrstft_floor_dbfs,
-                train if os.environ.get("PARANAM_VULKAN_DATA") == "1" else None)
+                train if os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1" else None)
             if device_net is not None:
                 print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
