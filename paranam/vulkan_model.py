@@ -81,6 +81,9 @@ def _library():
         lib.vk_a2_gpu_ms.restype = None
         lib.vk_mrstft_create.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.vk_mrstft_create.restype = handle
+        if hasattr(lib, "vk_mrstft_create_floor"):
+            lib.vk_mrstft_create_floor.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+            lib.vk_mrstft_create_floor.restype = handle
         lib.vk_mrstft_destroy.argtypes = [handle]
         lib.vk_mrstft_destroy.restype = None
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
@@ -187,14 +190,19 @@ class VulkanSpectral:
     Fewer windows than the batch are not allowed: the spectral convergence norms span the whole batch.
     """
 
-    def __init__(self, samples, batch, total=None, device=None):
+    def __init__(self, samples, batch, total=None, device=None, floor_dbfs=-300.0):
         """total: windows of the whole batch when this is a share of it on one of several devices
         (partials and finish); None for a whole batch on one device (gradient)."""
         self.lib = lib = _library()
         self.samples, self.batch, self.total = samples, batch, total or batch
-        self.handle = (lib.vk_mrstft_create(samples, batch) if total is None and device is None else
-                       _require_devices(lib).vk_mrstft_create_on(-1 if device is None else device, samples, batch,
-                                                                 self.total))
+        if floor_dbfs > -300.0:
+            if not hasattr(lib, "vk_mrstft_create_floor"):
+                raise RuntimeError("The Vulkan library must be rebuilt for the MRSTFT soft floor")
+            self.handle = lib.vk_mrstft_create_floor(-1 if device is None else device, samples, batch, self.total, floor_dbfs)
+        else:
+            self.handle = (lib.vk_mrstft_create(samples, batch) if total is None and device is None else
+                           _require_devices(lib).vk_mrstft_create_on(-1 if device is None else device, samples, batch,
+                                                                     self.total))
         if not self.handle:
             raise RuntimeError(f"Vulkan MRSTFT unavailable: {lib.vk_a2_error().decode(errors='replace')}")
 
@@ -263,11 +271,11 @@ class SplitSpectral:
     the same whole-batch partials to the same norms as one device would, then backpropagates its own windows.
     """
 
-    def __init__(self, samples, batch, devices, pool):
+    def __init__(self, samples, batch, devices, pool, floor_dbfs=-300.0):
         self.samples, self.batch, self.pool = samples, batch, pool
         sizes = shares(batch, len(devices))
         self.bounds = np.cumsum([0, *sizes])
-        self.parts = [VulkanSpectral(samples, n, batch, d) for n, d in zip(sizes, devices)]
+        self.parts = [VulkanSpectral(samples, n, batch, d, floor_dbfs) for n, d in zip(sizes, devices)]
 
     def gradient(self, pred, target):
         pred = np.ascontiguousarray(pred, np.float32)
@@ -348,9 +356,9 @@ class VulkanPair:
                 timings[f"{label} MRSTFT"] = float(self.spectral[side].gpu_ms())
         return timings
 
-    def attach_spectral(self):
-        self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices) if self.devices
-                          else VulkanSpectral(self.frames, self.batch)) if side in self.active_sides else None
+    def attach_spectral(self, floor_dbfs=-300.0):
+        self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices, floor_dbfs) if self.devices
+                          else VulkanSpectral(self.frames, self.batch, floor_dbfs=floor_dbfs)) if side in self.active_sides else None
                          for side in range(2)]
 
     def _run(self, side, method, *arrays):

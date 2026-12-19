@@ -129,6 +129,7 @@ class STFTLoss(torch.nn.Module):
         reduction: str = "mean",
         mag_distance: str = "L1",
         device: Any = None,
+        mrstft_floor_dbfs: float = -300.0,
         **kwargs,
     ):
         super().__init__()
@@ -136,6 +137,9 @@ class STFTLoss(torch.nn.Module):
         self.hop_size = hop_size
         self.win_length = win_length
         self.window = get_window(window, win_length)
+        # In a full-scale, bin-centered sine, the positive-frequency peak is
+        # half the coherent window gain. Only the log-magnitude term uses the floor.
+        self.log_floor_power = (float(self.window.sum()) * .5 * 10.0 ** (mrstft_floor_dbfs / 20.0)) ** 2 if mrstft_floor_dbfs > -300.0 else 0.0
         self.w_sc = w_sc
         self.w_log_mag = w_log_mag
         self.w_lin_mag = w_lin_mag
@@ -263,7 +267,13 @@ class STFTLoss(torch.nn.Module):
 
         # compute loss terms
         sc_mag_loss = self.spectralconv(x_mag, y_mag) if self.w_sc else 0.0
-        log_mag_loss = self.logstft(x_mag, y_mag) if self.w_log_mag else 0.0
+        if self.w_log_mag and self.log_floor_power:
+            log_mag_loss = self.logstft(
+                torch.sqrt(x_mag.square() + self.log_floor_power),
+                torch.sqrt(y_mag.square() + self.log_floor_power),
+            )
+        else:
+            log_mag_loss = self.logstft(x_mag, y_mag) if self.w_log_mag else 0.0
         lin_mag_loss = self.linstft(x_mag, y_mag) if self.w_lin_mag else 0.0
         phs_loss = torch.nn.functional.mse_loss(x_phs, y_phs) if self.phs_used else 0.0
 

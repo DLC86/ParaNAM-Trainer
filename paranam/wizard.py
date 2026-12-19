@@ -1615,6 +1615,18 @@ class WizardWindow(
         self.advanced_fields["fit_mrstft"] = fit
         advanced_form.insertRow(5, fit)
         fit.toggled.connect(self.advanced_fields["mrstft_weight"].setEnabled)
+        floor = QDoubleSpinBox()
+        floor.setRange(-300.0, 0.0)
+        floor.setDecimals(1)
+        floor.setValue(-300.0)
+        floor.setSpecialValueText("Off")
+        floor.setSuffix(" dBFS")
+        floor.setFixedWidth(260)
+        floor.setToolTip("Experimental: soften the MRSTFT log-magnitude penalty in quiet bins, relative to a full-scale sine. Spectral convergence is unchanged. Off preserves the current loss.")
+        self.advanced_fields["mrstft_floor_dbfs"] = floor
+        advanced_form.addRow("MRSTFT log-magnitude soft floor", floor)
+        floor.valueChanged.connect(self.save_preferences)
+        fit.toggled.connect(floor.setEnabled)
         fit.toggled.connect(self.save_preferences)
         optimizer = QComboBox()
         optimizer.addItem("Adam", "Adam")
@@ -2183,6 +2195,7 @@ class WizardWindow(
         for key in ("lr_decay", "hypernetwork_lr_decay"):
             self._update_decay_exponent(key)
         self.advanced_fields["mrstft_weight"].setEnabled(options["fit_mrstft"])
+        self.advanced_fields["mrstft_floor_dbfs"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["gradient_clip_val"].setEnabled(
             options["gradient_clipping"]
         )

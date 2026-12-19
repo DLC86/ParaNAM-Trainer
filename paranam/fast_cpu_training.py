@@ -180,6 +180,7 @@ class Audio:
         self.local = threading.local()
         self.batch = []
         self.spectral = []
+        self.mrstft_floor_dbfs = -300.0
         self.active_sides = (0, 1)
         self.gpu = None  # VulkanPair when the A2 runs on a Vulkan GPU (PARANAM_FAST_CPU_ENGINE=vulkan)
         self.gpu_spectral = None  # VulkanSpectral for the training batches' MRSTFT on that GPU
@@ -213,7 +214,7 @@ class Audio:
                 self.warned_mrstft = True
             return None
         while len(self.spectral) < count:
-            self.spectral.append(Spectral(self.frames, choice == "native-pffft"))
+            self.spectral.append(Spectral(self.frames, choice == "native-pffft", getattr(self, "mrstft_floor_dbfs", -300.0)))
         return self.spectral[:count]
 
     def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
@@ -382,7 +383,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                     spectral = audio.gpu.spectral[side].gradient(pred, targets)
                 else:  # incomplete batch: CPU MRSTFT, whose buffers the two sides must not share at once
                     with _cpu_spectral_lock:
-                        spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count))
+                        spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs)
                 gradient += spectral_weight*spectral_scale*spectral
             return gradient * reduction
         with timer("vulkan step"):
@@ -417,7 +418,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 if audio.gpu_spectral is not None and count == audio.gpu_spectral.batch:
                     spectral = audio.gpu_spectral.gradient(pred, targets)
                 else:
-                    spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count))
+                    spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs)
                 gradient += spectral_weight*spectral_scale*spectral
         gradients[:, i] = gradient * reduction
 
@@ -534,7 +535,7 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
             with _engine_storage(False, force_fp32=True):
                 audio.gpu = pair()
         if spectral_weight and frames > 1024 and gpu_mrstft:
-            audio.gpu.attach_spectral()
+            audio.gpu.attach_spectral(audio.mrstft_floor_dbfs)
             audio.gpu_spectral = audio.gpu.spectral
     except (OSError, RuntimeError, ValueError) as error:
         audio.gpu = audio.gpu_spectral = None
@@ -718,6 +719,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if flavor != "packed":
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend
+        from nam._training_defaults import mrstft_floor_dbfs
+        audio.mrstft_floor_dbfs = mrstft_floor_dbfs(loss_config)
         if engine == "vulkan":
             if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan or require_vulkan,
                              half=options.get("fast_cpu_vulkan_16bit") is True):

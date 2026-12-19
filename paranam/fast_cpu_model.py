@@ -83,7 +83,7 @@ class Spectral:
     """
     RESOLUTIONS = 3
 
-    def __init__(self, samples, fast=False):
+    def __init__(self, samples, fast=False, floor_dbfs=-300.0):
         self.samples = samples
         self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
         handle = ctypes.c_void_p
@@ -96,7 +96,14 @@ class Spectral:
         lib.mrstft_count.argtypes = [handle, ctypes.c_int]
         lib.mrstft_forward.argtypes = [handle, floats, floats, doubles]
         lib.mrstft_backward.argtypes = [handle, doubles, doubles, floats]
-        self.handle = lib.mrstft_create(samples, int(fast))
+        if floor_dbfs > -300.0:
+            if not hasattr(lib, "mrstft_create_floor"):
+                raise RuntimeError("The Fast CPU library must be rebuilt for the MRSTFT soft floor")
+            lib.mrstft_create_floor.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float]
+            lib.mrstft_create_floor.restype = handle
+            self.handle = lib.mrstft_create_floor(samples, int(fast), floor_dbfs)
+        else:
+            self.handle = lib.mrstft_create(samples, int(fast))
         if not self.handle:
             raise RuntimeError("Could not allocate the native MRSTFT state")
         # Spectrum elements per window and resolution, for the batch mean.

@@ -114,6 +114,18 @@ def test_mrstft_gradient_matches_spectral_gradient(samples):
     np.testing.assert_array_equal(gpu.gradient(pred, target), result)
 
 
+@pytest.mark.parametrize("floor_dbfs", [-90.0, -55.0])
+def test_vulkan_mrstft_soft_floor(floor_dbfs):
+    from paranam.fast_cpu_loss import spectral_gradient
+    rng = np.random.default_rng(133)
+    target = rng.normal(0, .002, (2, 2048)).astype(np.float32)
+    pred = (target * .8 + rng.normal(0, .0001, target.shape)).astype(np.float32)
+    gpu = vulkan_model.VulkanSpectral(2048, 2, floor_dbfs=floor_dbfs)
+    actual = gpu.gradient(pred, target)
+    expected = spectral_gradient(pred, target, floor_dbfs=floor_dbfs)
+    np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=2e-3 * np.abs(expected).max())
+
+
 def _parametric_job(root, ny, batch, epochs, vulkan=False, kind="HyperA2"):
     import soundfile as sf
     from paranam.recipes import training_preset

@@ -21,3 +21,15 @@ def waveform_loss_scale(settings):
         raise ValueError(f"Waveform loss scale must be between {low:g} and {high:g}")
     return float(value)
 
+
+
+MRSTFT_FLOOR_OFF_DBFS = -300.0
+
+
+def mrstft_floor_dbfs(settings):
+    """Soft log-magnitude floor relative to a full-scale sine; -300 disables it."""
+    value = settings.get("mrstft_floor_dbfs", MRSTFT_FLOOR_OFF_DBFS)
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not isfinite(value) or not MRSTFT_FLOOR_OFF_DBFS <= value <= 0):
+        raise ValueError("MRSTFT soft floor must be between -300 and 0 dBFS")
+    return float(value)

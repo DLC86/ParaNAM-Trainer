@@ -160,6 +160,7 @@ struct Resolution {
     size_t fft, hop, pad, count, bins;
     std::vector<float> window, scaled, padded, frame, re, im, spectrumRe, spectrumIm, goal, centered;
     RealFft engine;
+    float floorPower = 0.f;
 
     Resolution(size_t samples, size_t n, size_t step, size_t length, bool fast)
         // Frames: (samples + 2 * pad - n) / step + 1, and 2 * pad == n.
@@ -225,6 +226,10 @@ struct Resolution {
                 float magnitude = std::sqrt(std::max(energy, 1e-8f));
                 float difference = magnitude - goal[i];
                 float derivative = float((difference > 0) - (difference < 0)) / magnitude * inverseSize;
+                if (floorPower > 0.f) {
+                    const float power = magnitude * magnitude;
+                    derivative *= power / (power + floorPower);
+                }
                 if (norm) derivative += difference * convergence;
                 derivative = energy < 1e-8f ? 0.f : derivative / magnitude;
                 // A one-sided real DFT has one DC/Nyquist term and pairs elsewhere.
@@ -251,15 +256,22 @@ struct Spectral {
 }
 
 // fast: 0 for AudioFFT (double precision), 1 for PFFFT (float32 SIMD).
-PUBLIC Spectral* mrstft_create(int samples, int fast) noexcept {
+PUBLIC Spectral* mrstft_create_floor(int samples, int fast, float floorDbfs) noexcept {
     try {
-        if (samples <= 1024) return nullptr;
-        auto s = new Spectral{size_t(samples), {}};
-        for (auto& r : kResolutions)
-            s->resolutions.push_back(std::make_unique<Resolution>(size_t(samples), r[0], r[1], r[2], fast != 0));
-        return s;
+        if (samples <= 1024 || !std::isfinite(floorDbfs) || floorDbfs < -300.f || floorDbfs > 0.f) return nullptr;
+        auto s = std::make_unique<Spectral>(Spectral{size_t(samples), {}});
+        for (auto& r : kResolutions) {
+            auto resolution = std::make_unique<Resolution>(size_t(samples), r[0], r[1], r[2], fast != 0);
+            if (floorDbfs > -300.f) {
+                const double magnitude = r[2] * .25 * std::pow(10., double(floorDbfs) / 20.);
+                resolution->floorPower = static_cast<float>(magnitude * magnitude);
+            }
+            s->resolutions.push_back(std::move(resolution));
+        }
+        return s.release();
     } catch (...) { return nullptr; }
 }
+PUBLIC Spectral* mrstft_create(int samples, int fast) noexcept { return mrstft_create_floor(samples, fast, -300.f); }
 PUBLIC void mrstft_destroy(Spectral* s) { delete s; }
 
 // sums: error and target energy per resolution (6 doubles).

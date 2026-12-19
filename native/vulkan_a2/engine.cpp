@@ -538,7 +538,7 @@ constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}}
 struct Mrstft : Base {
     uint32_t N, T;  // T: windows of the whole batch (B of them on this device)
     Region pred, tgt, grad;
-    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all; } res[3];
+    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all; uint32_t floorBits = 0; } res[3];
     uint64_t sPred, sTgt, sGrad, sConst, sPart = 0, sAll = 0;
     std::vector<float> constants;  // windows and twiddles, uploaded once
     bool split() const { return T != uint32_t(B); }
@@ -567,7 +567,7 @@ struct Mrstft : Base {
         }
         barrier(); stamp("norms");
         for (auto& r : res) {
-            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T};
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T, r.floorBits};
             dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
@@ -597,7 +597,7 @@ struct Mrstft : Base {
         }
         barrier(); stamp("norms");
         for (auto& r : res) {
-            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B)};
+            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, uint32_t(B), r.floorBits};
             dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
@@ -610,8 +610,9 @@ struct Mrstft : Base {
         end();
     }
 
-    Mrstft(int samples, int batch, int total = 0, int device = -1) : N(samples), T(total > 0 ? total : batch) {
+    Mrstft(int samples, int batch, int total = 0, int device = -1, float floorDbfs = -300.f) : N(samples), T(total > 0 ? total : batch) {
         if (samples <= 1024 || batch < 1 || batch > 4096) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
+        if (!std::isfinite(floorDbfs) || floorDbfs < -300.f || floorDbfs > 0.f) throw std::runtime_error("invalid MRSTFT soft floor");
         if (T < uint32_t(batch) || T > 4096) throw std::runtime_error("MRSTFT share larger than its whole batch");
         B = batch; deviceIndex = device;
         openDevice("vk_mrstft");
@@ -619,6 +620,12 @@ struct Mrstft : Base {
         for (int i = 0; i < 3; i++) {
             Res& r = res[i];
             r.fft = kRes[i][0]; r.hop = kRes[i][1]; r.length = kRes[i][2];
+            float floorPower = 0.f;
+            if (floorDbfs > -300.f) {
+                const double magnitude = r.length * .25 * std::pow(10., double(floorDbfs) / 20.);
+                floorPower = static_cast<float>(magnitude * magnitude);
+            }
+            std::memcpy(&r.floorBits, &floorPower, sizeof(float));
             r.log = 0; while ((1 << r.log) < r.fft) r.log++;
             r.count = (N + r.fft - r.fft) / r.hop + 1;  // (samples + 2*pad - fft)//hop + 1
             r.bins = r.fft / 2 + 1;
@@ -734,6 +741,10 @@ PUBLIC Mrstft* vk_mrstft_create(int samples, int batch) noexcept {
 // total == batch is the whole batch, as vk_mrstft_create.
 PUBLIC Mrstft* vk_mrstft_create_on(int device, int samples, int batch, int total) noexcept {
     try { lastError.clear(); return new Mrstft(samples, batch, total, device); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC Mrstft* vk_mrstft_create_floor(int device, int samples, int batch, int total, float floorDbfs) noexcept {
+    try { lastError.clear(); return new Mrstft(samples, batch, total, device, floorDbfs); }
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 // Partial sums per window and resolution: out[3] = floats per window of each resolution (layout of the partials below)

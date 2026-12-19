@@ -1313,6 +1313,7 @@ class Workspace:
             segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
+            mrstft_floor_dbfs=-300.0,
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
             check_nonfinite_gradients=(kind == "parametric"),
@@ -1463,6 +1464,8 @@ class Workspace:
         data["settings"]["batch_size"] = self.training_batch_size()
         if include_advanced:
             options = self.training_options()
+            if not options["fit_mrstft"] or options.get("mrstft_floor_dbfs") == -300.0:
+                options.pop("mrstft_floor_dbfs", None)
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
             from .fast_cpu_options import FAST_CPU_DEFAULTS, uses_native_training

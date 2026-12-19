@@ -122,12 +122,16 @@ class _Resolution:
         np.multiply(goal, goal, out=work)
         return error, float(work.sum(dtype=np.float64))
 
-    def backward(self, norm, goal_norm, size, grad):
+    def backward(self, norm, goal_norm, size, grad, floor_dbfs=-300.0):
         pad, hop, fft = self.pad, self.hop, self.fft
         derivative, magnitude = self.work, self.magnitude
         np.sign(self.difference, out=derivative)
         derivative /= magnitude
         derivative *= 1/size
+        if floor_dbfs > -300.0:
+            floor_power = (float(self.window.sum()) * .5 * 10.0**(floor_dbfs/20.0))**2
+            power = magnitude*magnitude
+            derivative *= power/(power+floor_power)
         if norm:
             np.multiply(self.difference, 1/(norm*goal_norm), out=self.goal)
             derivative += self.goal
@@ -154,7 +158,7 @@ class _Resolution:
 _workspaces = {}
 
 
-def spectral_gradient(pred, target, map=map, native=None):
+def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
     """Gradient of the mean MRSTFT loss over a batch of windows.
 
     Spectral convergence uses norms over the whole batch, so each window
@@ -184,7 +188,7 @@ def spectral_gradient(pred, target, map=map, native=None):
 
     def backward(i):
         for r, (norm, goal_norm) in zip(spaces[i], norms):
-            r.backward(norm, goal_norm, batch*r.magnitude.size, result[i])
+            r.backward(norm, goal_norm, batch*r.magnitude.size, result[i], floor_dbfs)
 
     list(map(backward, rows))
     result /= len(RESOLUTIONS)

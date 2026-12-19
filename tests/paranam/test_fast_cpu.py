@@ -114,6 +114,27 @@ def test_windowed_spectral_gradient_matches_batch_formula_on_any_pool(samples):
         np.testing.assert_allclose(native, expected, rtol=1e-3, atol=1e-3*np.abs(expected).max())
 
 
+@pytest.mark.parametrize("floor_dbfs", [-90.0, -55.0])
+def test_mrstft_soft_floor_matches_pytorch(floor_dbfs):
+    from nam._dependencies.auraloss.freq import MultiResolutionSTFTLoss
+    from paranam.fast_cpu_model import Spectral
+    rng = np.random.default_rng(133)
+    target = rng.normal(0, .002, (2, 2048)).astype(np.float32)
+    pred = (target * .8 + rng.normal(0, .0001, target.shape)).astype(np.float32)
+    torch_pred = torch.tensor(pred[:, None, :], requires_grad=True)
+    loss = MultiResolutionSTFTLoss(mrstft_floor_dbfs=floor_dbfs)
+    loss(torch_pred, torch.tensor(target[:, None, :])).backward()
+    expected = torch_pred.grad[:, 0].numpy()
+    actual = spectral_gradient(pred, target, floor_dbfs=floor_dbfs)
+    np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=2e-3 * np.abs(expected).max())
+    assert not np.array_equal(actual, spectral_gradient(pred, target))
+    if library_path().exists():
+        for fast in (True, False):
+            states = [Spectral(pred.shape[1], fast, floor_dbfs) for _ in pred]
+            native = spectral_gradient(pred, target, native=states, floor_dbfs=floor_dbfs)
+            np.testing.assert_allclose(native, expected, rtol=2e-3, atol=2e-3 * np.abs(expected).max())
+
+
 def test_parametric_lr_groups_advance_at_their_frozen_boundaries():
     config = dict(**{"class": "IndependentGroupLR"}, kwargs=dict(
         audio=dict(interval="step", step_size=62, gamma=.994),

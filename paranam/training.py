@@ -349,6 +349,8 @@ def job_can_resume(workspace, job):
             == options["weight_decay"]
             and model.get("lr_scheduler", {}).get("kwargs", {}).get("gamma")
             == effective_lr_decay(options)
+            and model.get("loss", {}).get("mrstft_floor_dbfs", -300.0)
+            == (options["mrstft_floor_dbfs"] if options["fit_mrstft"] else -300.0)
             and model.get("loss", {}).get("mrstft_weight")
             == (options["mrstft_weight"] if options["fit_mrstft"] else None)
             and all(
@@ -638,6 +640,10 @@ def make_job(workspace, resume=False, job_directory=None):
         model["loss"]["mrstft_weight"] = (
             options["mrstft_weight"] if options["fit_mrstft"] else None
         )
+        from nam._training_defaults import mrstft_floor_dbfs
+        floor_dbfs = mrstft_floor_dbfs(options)
+        if options["fit_mrstft"] and floor_dbfs > -300.0:
+            model["loss"]["mrstft_floor_dbfs"] = floor_dbfs
         for entry in data["train"]:
             entry["ny"] = options["ny"]
         for entry in data["validation"]:

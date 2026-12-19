@@ -28,7 +28,7 @@ import pytorch_lightning as _pl
 import torch as _torch
 import torch.nn as _nn
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, mrstft_floor_dbfs
 from .._core import InitializableFromConfig as _InitializableFromConfig
 from .._dependencies import auraloss as _auraloss
 from ..models.base import BaseNet as _BaseNet
@@ -94,6 +94,7 @@ class LossConfig(_InitializableFromConfig):
 
     mse_weight: _Optional[float] = 1.0
     mrstft_weight: _Optional[float] = None
+    mrstft_floor_dbfs: float = -300.0
     fourier: bool = False
     mask_first: int = 0
     dc_weight: float = None
@@ -165,6 +166,7 @@ class LossConfig(_InitializableFromConfig):
             "pre_emph_coef": config.get("pre_emph_coef"),
             "pre_emph_weight": config.get("pre_emph_weight"),
             "mrstft_weight": mrstft_weight,
+            "mrstft_floor_dbfs": mrstft_floor_dbfs(config),
             "pre_emph_mrstft_weight": config.get("pre_emph_mrstft_weight"),
             "pre_emph_mrstft_coef": config.get("pre_emph_mrstft_coef"),
             "custom_losses": custom_losses,
@@ -502,7 +504,9 @@ class LightningModule(_pl.LightningModule, _InitializableFromConfig):
         :return: ()
         """
         if self._mrstft is None:
-            self._mrstft = _auraloss.freq.MultiResolutionSTFTLoss()
+            self._mrstft = _auraloss.freq.MultiResolutionSTFTLoss(
+                mrstft_floor_dbfs=self._loss_config.mrstft_floor_dbfs
+            )
         backup_device = "cpu"
 
         if pre_emph_coef is not None:
