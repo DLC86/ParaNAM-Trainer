@@ -1,5 +1,6 @@
 """Prototype: the HyperA2 conditioner of one A2 width on the Vulkan GPU, compared with the NumPy HyperBranch."""
 import ctypes
+import hashlib
 import os
 
 import numpy as np
@@ -101,10 +102,14 @@ class VulkanHyper:
 
 
 def _declare(lib):
+    if not hasattr(lib, "vk_a2_hyper_step_data"):
+        raise RuntimeError("The Vulkan library must be rebuilt for the conditioner")
     handle, floats = ctypes.c_void_p, np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
     uints = np.ctypeslib.ndpointer(np.uint32, flags="C_CONTIGUOUS")
     lib.vk_a2_create_hyper.argtypes = [ctypes.c_int]*4 + [ctypes.c_float, ctypes.c_int, ctypes.c_float] + [
-        ctypes.c_int]*2 + [np.ctypeslib.ndpointer(np.int32), ctypes.c_float, uints, uints, floats]
+        ctypes.c_int]*2 + [np.ctypeslib.ndpointer(np.int32), ctypes.c_float, uints, uints, floats, ctypes.c_uint64]
+    lib.vk_a2_set_data.argtypes = [handle, np.ctypeslib.ndpointer(np.uint16, flags="C_CONTIGUOUS"), ctypes.c_uint64]
+    lib.vk_a2_hyper_step_data.argtypes = [handle, floats, floats, uints, floats, ctypes.POINTER(ctypes.c_double)]
     lib.vk_a2_create_hyper.restype = handle
     lib.vk_a2_hyper_state_size.argtypes = [handle]
     lib.vk_a2_hyper_state_size.restype = ctypes.c_size_t
@@ -116,7 +121,7 @@ def _declare(lib):
 class VulkanHyperEngine:
     """One width's training-step engine with its conditioner and Adam state on the device."""
 
-    def __init__(self, engine_args, branch):
+    def __init__(self, engine_args, branch, data=None):
         channels, frames, batch, scale, device, fast_tanh, floor_dbfs = engine_args
         self.lib = lib = _library()
         _declare(lib)
@@ -125,12 +130,15 @@ class VulkanHyperEngine:
         fwd, bwd = tables(branch)
         self.handle = lib.vk_a2_create_hyper(device, channels, frames, batch, scale, fast_tanh, floor_dbfs,
                                              branch.base.size, len(sizes) - 1, sizes, float(net.slope), fwd, bwd,
-                                             np.ascontiguousarray(net.anchor, np.float32))
+                                             np.ascontiguousarray(net.anchor, np.float32),
+                                             0 if data is None else data.size)
         if not self.handle:
             raise RuntimeError(f"Vulkan conditioner unavailable: {lib.vk_a2_error().decode(errors='replace')}")
         self.precision_flags = lib.vk_a2_precision_flags(self.handle)
         self.batch, self.frames = batch, frames
         self.state = np.zeros(lib.vk_a2_hyper_state_size(self.handle), np.float32)
+        if data is not None:
+            self._check(lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size))
 
     def __del__(self):
         if getattr(self, "handle", None):
@@ -168,6 +176,51 @@ class VulkanHyperEngine:
         return squares.value
 
 
+    def step_data(self, settings, controls, offsets, coefficients):
+        squares = ctypes.c_double()
+        self._check(self.lib.vk_a2_hyper_step_data(self.handle, settings, controls, offsets, coefficients,
+                                                   ctypes.byref(squares)))
+        return squares.value
+
+
+def device_conditioner(pair, model, moments, optimizer, clip, floor_dbfs, captures=None):
+    """The conditioner and Adam on the device, as far as it goes: with the training audio too (captures), without
+    it, or not at all. Returns (DeviceConditioner or None, data offsets or None); each step down is a warning.
+    """
+    if captures is not None:
+        try:
+            block, inputs, targets = training_data(captures)
+            conditioner = DeviceConditioner(pair, model, moments, optimizer, clip, floor_dbfs, block)
+            print(f"Fast CPU: training audio on Vulkan ({block.nbytes/1e9:.2f} GB per width)", flush=True)
+            return conditioner, (inputs, targets)
+        except (RuntimeError, MemoryError) as error:
+            print(f"WARNING: training audio stays in system memory ({error})", flush=True)
+    try:
+        return DeviceConditioner(pair, model, moments, optimizer, clip, floor_dbfs), None
+    except (RuntimeError, MemoryError) as error:
+        print(f"WARNING: hypernetwork and Adam stay on the CPU ({error})", flush=True)
+        return None, None
+
+
+def training_data(captures):
+    """One 16-bit block with every capture's audio, and where each input and target starts in it.
+
+    captures: (x, y, ...) per capture. Captures with the same input share one copy of it.
+    """
+    parts, seen, inputs, targets, at = [], {}, [], [], 0
+    for x, y, *_ in captures:
+        key = (x.size, hashlib.sha1(np.ascontiguousarray(x).data).digest())
+        if key not in seen:
+            seen[key] = at
+            parts.append(x.astype(np.float16))
+            at += x.size
+        inputs.append(seen[key])
+        targets.append(at)
+        parts.append(y.astype(np.float16))
+        at += y.size
+    return np.concatenate(parts), np.array(inputs, np.int64), np.array(targets, np.int64)
+
+
 class DeviceConditioner:
     """The training loop's view: Lite and Full conditioners, their Adam and the joint clipping.
 
@@ -176,7 +229,7 @@ class DeviceConditioner:
     CPU reads them: validation, checkpoint, a batch the device step cannot run).
     """
 
-    def __init__(self, pair, model, moments, optimizer, clip, floor_dbfs):
+    def __init__(self, pair, model, moments, optimizer, clip, floor_dbfs, data=None):
         self.pair, self.model, self.moments = pair, model, moments
         self.optimizer, self.clip = optimizer, clip
         self.resident = False
@@ -198,7 +251,7 @@ class DeviceConditioner:
             try:
                 engine = VulkanHyperEngine(((3, 8)[side], pair.frames, pair.batch, pair.scales[side],
                                             -1 if device is None else device, pair.activation == "Fasttanh",
-                                            floor_dbfs), model.branches[side])
+                                            floor_dbfs), model.branches[side], data)
             finally:
                 for key, value in previous.items():
                     if value is None:
@@ -209,18 +262,31 @@ class DeviceConditioner:
                 raise RuntimeError("The conditioner engine's precision differs from the training engine's")
             self.engines.append(engine)
 
-    def step(self, controls, samples, targets, coefficients):
-        """One step; returns the squared gradient norm of both widths together."""
+    def _resident(self):
         if not self.resident:
             for side in (0, 1):
                 s = self.spans[side]
                 self.engines[side].upload(self.model.params[s], self.moments[s])
             self.pending[:] = 0
             self.resident = True
+
+    def step(self, controls, samples, targets, coefficients):
+        """One step; returns the squared gradient norm of both widths together."""
+        self._resident()
         x = self.pair._inputs(samples)
         controls = np.ascontiguousarray(controls, np.float32)
         futures = [self.pair._chains.submit(self.engines[side].step, self.pending, controls, x, targets, coefficients)
                    for side in (1, 0)]
+        squares = sum(f.result() for f in futures)
+        self.pending[:] = 0
+        return squares
+
+    def step_data(self, controls, offsets, coefficients):
+        """step() with the windows already on the device (training_data)."""
+        self._resident()
+        controls = np.ascontiguousarray(controls, np.float32)
+        futures = [self.pair._chains.submit(self.engines[side].step_data, self.pending, controls, offsets,
+                                            coefficients) for side in (1, 0)]
         squares = sum(f.result() for f in futures)
         self.pending[:] = 0
         return squares

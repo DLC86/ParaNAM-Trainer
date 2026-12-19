@@ -1,4 +1,7 @@
 """The Vulkan conditioner prototype against the NumPy HyperBranch (needs the library and a Vulkan device)."""
+import json
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -38,3 +41,91 @@ def test_conditioner_matches_numpy(slope):
         for p in branch.net.params:  # new parameters reach the device
             p += .01
         gpu.update()
+
+
+def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False):
+    """A small HyperA2 job through the real worker; returns the checkpoint arrays."""
+    from paranam import fast_cpu_training as T
+    from tests.paranam.test_vulkan_a2 import _parametric_job, read, save
+
+    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
+    monkeypatch.setenv("PARANAM_VULKAN_HYPER", "1" if device else "0")
+    monkeypatch.setenv("PARANAM_VULKAN_DATA", "1" if data else "0")
+    job = _parametric_job(root, ny=2048, batch=1, epochs=resume_after or epochs, vulkan=True)
+    spec = read(job / "spec.json")
+    spec["model"]["optimizer"]["class"] = optimizer
+    if mute:  # a second capture that the device step leaves to the CPU path, in the middle of the epoch
+        spec["data"]["train"] = spec["data"]["train"]*2
+        spec["data"]["train_evaluation"] = spec["data"]["train_evaluation"]*2
+        spec["learning"]["synthetic_mute_train_indices"] = [1]
+    save(job / "spec.json", spec)
+    T.run(job, require_vulkan=True)
+    if resume_after:
+        spec["preferences"]["epochs"] = epochs
+        save(job / "spec.json", spec)
+        T.run(job, require_vulkan=True)
+    with np.load(job / "resume-0.ckpt", allow_pickle=False) as state:
+        return {key: state[key] for key in state.files}
+
+
+def _close(a, b):
+    """Same training: step count, Adam moments and validation error (the weights of the first Adam steps flip on
+    rounding, so they are not compared one by one)."""
+    assert int(a["step"]) == int(b["step"])
+    for key in a:
+        if key[0] in "mv" and key[1:].isdigit():
+            np.testing.assert_allclose(a[key], b[key], rtol=0, atol=1e-1*max(np.abs(a[key]).max(), 1e-12))
+    first, second = (json.loads(str(s["history"]))[-1] for s in (a, b))
+    assert first["full"] == pytest.approx(second["full"], rel=1e-2)
+    assert first["lite"] == pytest.approx(second["lite"], rel=1e-2)
+
+
+def _equal(a, b):
+    for key in a:
+        if key[0] in "wmv" and key[1:].isdigit():
+            np.testing.assert_array_equal(a[key], b[key])
+
+
+@pytest.mark.parametrize("data", [False, True])
+@pytest.mark.parametrize("optimizer", ["Adam", "AdamW"])
+def test_device_training_matches_cpu(tmp_path, monkeypatch, capsys, data, optimizer):
+    cpu = _train(tmp_path / "cpu", monkeypatch, device=False, optimizer=optimizer)
+    device = _train(tmp_path / "device", monkeypatch, device=True, data=data, optimizer=optimizer)
+    out = capsys.readouterr().out
+    assert "hypernetwork and Adam on Vulkan" in out
+    assert ("training audio on Vulkan" in out) is data
+    _close(cpu, device)
+
+
+@pytest.mark.parametrize("data", [False, True])
+def test_device_training_resumes(tmp_path, monkeypatch, data):
+    straight = _train(tmp_path / "straight", monkeypatch, device=True, data=data)
+    resumed = _train(tmp_path / "resumed", monkeypatch, device=True, data=data, resume_after=1)
+    _equal(straight, resumed)
+
+
+def test_batches_left_to_the_cpu_in_the_middle_of_an_epoch(tmp_path, monkeypatch):
+    cpu = _train(tmp_path / "cpu", monkeypatch, device=False, mute=True)
+    device = _train(tmp_path / "device", monkeypatch, device=True, data=True, mute=True)
+    _close(cpu, device)
+
+
+@pytest.mark.parametrize("failing", ["data", "everything"])
+def test_device_training_falls_back(tmp_path, monkeypatch, capsys, failing):
+    from paranam import vulkan_hyper
+
+    create = vulkan_hyper.VulkanHyperEngine.__init__
+
+    def no_room(self, engine_args, branch, data=None):
+        if failing == "everything" or data is not None:
+            raise RuntimeError("not enough device memory")
+        create(self, engine_args, branch, data)
+
+    monkeypatch.setattr(vulkan_hyper.VulkanHyperEngine, "__init__", no_room)
+    result = _train(tmp_path / "failing", monkeypatch, device=True, data=True)
+    out = capsys.readouterr().out
+    assert "training audio stays in system memory" in out
+    assert ("hypernetwork and Adam stay on the CPU" in out) is (failing == "everything")
+    monkeypatch.setattr(vulkan_hyper.VulkanHyperEngine, "__init__", create)
+    _equal(result, _train(tmp_path / "plain", monkeypatch, device=failing == "data"))
+

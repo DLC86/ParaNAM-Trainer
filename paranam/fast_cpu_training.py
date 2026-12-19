@@ -928,9 +928,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         device_net = None
         if (os.environ.get("PARANAM_VULKAN_HYPER") == "1" and audio.gpu is not None and audio.gpu.single_submit
                 and not model.film and not model.static and active_views is None and len(audio.active_sides) == 2):
-            from .vulkan_hyper import DeviceConditioner
-            device_net = DeviceConditioner(audio.gpu, model, moments, optimizer, clip, audio.mrstft_floor_dbfs)
-            print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
+            from .vulkan_hyper import device_conditioner
+            # PARANAM_VULKAN_DATA=1: the training audio stays on the device too, in 16 bits
+            device_net, device_data = device_conditioner(
+                audio.gpu, model, moments, optimizer, clip, audio.mrstft_floor_dbfs,
+                train if os.environ.get("PARANAM_VULKAN_DATA") == "1" else None)
+            if device_net is not None:
+                print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool:
             while epoch < epoch_limit():
                 seed = learning.get("seed", 938) if modern else 938
@@ -985,13 +989,22 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if (device_net is not None and use_recipe and spectral_weight and index not in synthetic_indices
                             and len(windows) == batch):
                         # The whole step on the device: conditioner, A2, losses, and Adam for the previous step
-                        samples = [x[pos:pos+frames+context] for _, pos in windows]
-                        targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
+                        # Only the per-window terms read the targets' values on the CPU
+                        if device_data is None or waveform in ("segment_esr", "dual_file_esr_level"):
+                            targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
+                        else:
+                            targets = np.broadcast_to(np.float32(0), (len(windows), frames))
                         coefficients = waveform_coefficients(targets, learning, energies[index], False, scales[index])
                         coefficients[:, 3] = spectral_weight*spectral_scales[index]
                         coefficients[:, 6] = reduction
                         with timer("vulkan step"):
-                            squares = device_net.step(p, samples, targets, coefficients)
+                            if device_data is None:
+                                samples = [x[pos:pos+frames+context] for _, pos in windows]
+                                squares = device_net.step(p, samples, targets, coefficients)
+                            else:
+                                offsets = np.array([(device_data[0][index]+pos, device_data[1][index]+pos+context)
+                                                    for _, pos in windows], np.uint32)
+                                squares = device_net.step_data(p, offsets, coefficients)
                         if model_config.get("check_nonfinite_gradients") and not np.isfinite(squares):
                             if modern:
                                 schedule_step += 1
