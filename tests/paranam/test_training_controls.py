@@ -502,11 +502,19 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
     assert form.isRowVisible(rank)
     assert rank.value() == 3
     for preset in ("HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"):
+        fields["a2_activation"].setCurrentIndex(fields["a2_activation"].findData("Fasttanh"))
+        fields["mrstft_floor_dbfs"].setValue(-80.0)
+        changed = Workspace(workspace.directory).training_options()
+        assert changed["a2_activation"] == "Fasttanh"
+        assert changed["mrstft_floor_dbfs"] == -80.0
         fields["hypernetwork_recipe"].setCurrentIndex(
             fields["hypernetwork_recipe"].findData(preset)
         )
         window.apply_training_preset()
         assert workspace.training_options() == training_preset(preset)
+        assert fields["a2_activation"].currentData() == "LeakyReLU"
+        assert fields["mrstft_floor_dbfs"].value() == -300.0
+        assert fields["trainable_ir_taps"].currentData() == 0
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
     for key in (
         "hypernetwork_mode",

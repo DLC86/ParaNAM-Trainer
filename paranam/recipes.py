@@ -7,6 +7,7 @@ from nam._training_defaults import (
     DEFAULT_PARAMETRIC_WEIGHT_DECAY,
     DEFAULT_WAVEFORM_LOSS_SCALE,
     DEFAULT_WEIGHT_DECAY,
+    MRSTFT_FLOOR_OFF_DBFS,
 )
 from nam.models.losses import (
     DEFAULT_RMS_LEVEL_WEIGHT,
@@ -83,6 +84,8 @@ def training_preset(name):
     film = name in FILM_PRESETS
     return dict(
         a2_flavor="packed",
+        a2_activation="LeakyReLU",
+        trainable_ir_taps=0,
         rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         cudnn_benchmark=True,
         deterministic_training=False,
@@ -116,6 +119,7 @@ def training_preset(name):
         segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         snr_weighted_loss_normalization=False,
         mrstft_weight=0.0005,
+        mrstft_floor_dbfs=MRSTFT_FLOOR_OFF_DBFS,
         weight_decay=default_parametric_weight_decay("dual_file_esr"),
         gradient_clipping=True,
         gradient_clip_val=1.0,
