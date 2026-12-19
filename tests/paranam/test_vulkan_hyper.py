@@ -43,7 +43,7 @@ def test_conditioner_matches_numpy(slope):
         gpu.update()
 
 
-def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False, batch=1, residual=False):
+def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False, batch=1, residual=False, flavor="packed"):
     """A small HyperA2 job through the real worker; returns the checkpoint arrays."""
     from paranam import fast_cpu_training as T
     from tests.paranam.test_vulkan_a2 import _parametric_job, read, save
@@ -54,6 +54,7 @@ def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None
     job = _parametric_job(root, ny=2048, batch=batch, epochs=resume_after or epochs, vulkan=True)
     spec = read(job / "spec.json")
     spec["model"]["optimizer"]["class"] = optimizer
+    spec["preferences"]["advanced_training"]["a2_flavor"] = flavor
     spec["preferences"]["advanced_training"]["fast_cpu_vulkan_mrstft_residual"] = residual
     if mute:  # a second capture that the device step leaves to the CPU path, in the middle of the epoch
         spec["data"]["train"] = spec["data"]["train"]*2
@@ -251,3 +252,41 @@ def test_split_device_conditioner_residual_fft(tmp_path, monkeypatch, capsys, da
     monkeypatch.delenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", raising=False)
     monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
     test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, "Adam", residual=True)
+
+
+@pytest.mark.parametrize("flavor", ["full", "lite"])
+@pytest.mark.parametrize("data", [False, True])
+def test_single_width_device_conditioner(tmp_path, monkeypatch, capsys, flavor, data):
+    from paranam.fast_cpu_training import Model, read
+    from tests.paranam.test_vulkan_a2 import _default_device_index
+
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_SINGLE_SUBMIT", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_SPLIT_SUBMIT", raising=False)
+    kwargs = dict(flavor=flavor, data=data, batch=3, epochs=1, optimizer="AdamW")
+    reference = _train(tmp_path / "cpu", monkeypatch, device=False, **kwargs)
+    one = _train(tmp_path / "one", monkeypatch, device=True, **kwargs)
+    index = _default_device_index()
+    monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{index},{index}")
+    split = _train(tmp_path / "split", monkeypatch, device=True, **kwargs)
+    out = capsys.readouterr().out
+    assert out.count("hypernetwork and Adam on Vulkan") == 2
+    assert "two submissions per device" in out
+    _close(reference, one)
+    _close(one, split)
+    for name, result in (("cpu", reference), ("one", one), ("split", split)):
+        initial = Model(read(tmp_path / name / "job" / "fast-cpu-template.json"))
+        boundary = len(initial.groups[0])
+        inactive = range(boundary) if flavor == "full" else range(boundary, len(initial.params))
+        for i in inactive:
+            np.testing.assert_array_equal(result[f"w{i}"], initial.params[i])
+            assert not np.any(result[f"m{i}"])
+            assert not np.any(result[f"v{i}"])
+
+
+@pytest.mark.parametrize("flavor", ["full", "lite"])
+def test_single_width_device_resume_with_fallback(tmp_path, monkeypatch, flavor):
+    kwargs = dict(device=True, data=True, mute=True, flavor=flavor, optimizer="AdamW")
+    straight = _train(tmp_path / "straight", monkeypatch, **kwargs)
+    resumed = _train(tmp_path / "resumed", monkeypatch, resume_after=1, **kwargs)
+    _equal(straight, resumed)

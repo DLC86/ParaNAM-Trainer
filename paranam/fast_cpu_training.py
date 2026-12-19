@@ -921,6 +921,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if inactive_count:
             active_views = active_adam_views(model.params, member_template["inactive_adam_spans"])
             inactive_steps = np.full(inactive_count, -1, dtype=np.int64)
+        # Independent HyperA2 widths must stay frozen when not selected, also
+        # during CPU fallback batches (including AdamW decay and old moments).
+        optimizer_views = active_views
+        if not model.static and not model.film and len(audio.active_sides) == 1:
+            side = audio.active_sides[0]
+            start = sum(len(group) for group in model.groups[:side])
+            optimizer_views = [(i, slice(None)) for i in range(start, start + len(model.groups[side]))]
         epoch = step = schedule_step = 0
         best = float("inf")
         lite_best = float("inf")
@@ -980,7 +987,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         wanted = "1"  # Automatic for old and new jobs; environment overrides are for diagnostics.
         hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
         eligible = (hyper_on_device and (audio.gpu.single_submit or audio.gpu.split_submit) and not model.film and not model.static
-                    and active_views is None and len(audio.active_sides) == 2)
+                    and active_views is None)
         if hyper_on_device and not eligible:
             print("Fast CPU: optimizer and audio stay on the CPU (needs compatible fused HyperA2 training).", flush=True)
         if eligible:
@@ -1411,7 +1418,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     schedule_step += 1
                     with timer("adam"):
                         optimize(model.params, gradients, moments, step, rates, optimizer, clip,
-                                 validate=not modern, active_views=active_views)
+                                 validate=not modern, active_views=optimizer_views)
                     report_batch(done, batch_started)
                 if device_net is not None:
                     device_net.release()

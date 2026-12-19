@@ -317,9 +317,9 @@ def rounded_audio(value):
 
 
 class DeviceConditioner:
-    """The training loop's view: Lite and Full conditioners, their Adam and the joint clipping.
+    """The training loop's view: active conditioners, their Adam and joint clipping.
 
-    The update of a step runs at the start of the next submission, once both widths' gradient norms are known.
+    The update of a step runs at the start of the next submission, once the active widths' gradient norms are known.
     release() applies the pending update and copies the state back to the NumPy arrays (before anything on the
     CPU reads them: validation, checkpoint, a batch the device step cannot run).
     """
@@ -337,12 +337,13 @@ class DeviceConditioner:
         # A2 gradient before conditioning and Adam. Use homogeneous devices for replicated
         # optimizer state; heterogeneous machines retain the existing safe CPU conditioner.
         self.split = bool(pair.devices)
-        self.engines = []
+        self.active_sides = tuple(pair.active_sides)
+        self.engines = [None, None]
         self.replicas = [[], []]
         owners = {}
-        if self.split and any(len({e.device for e in pair.parts[side]}) != 1 for side in (0, 1)):
+        if self.split and any(len({e.device for e in pair.parts[side]}) != 1 for side in self.active_sides):
             raise RuntimeError("Resident optimizer requires matching Vulkan devices")
-        for side in (0, 1):
+        for side in self.active_sides:
             sources = pair.parts[side] if self.split else [pair.engines[side]]
             if self.split and len({e.precision_flags for e in sources}) != 1:
                 raise RuntimeError("Resident optimizer requires matching GPU precision")
@@ -371,7 +372,7 @@ class DeviceConditioner:
                 if engine.precision_flags != flags:
                     raise RuntimeError("The conditioner engine's precision differs from the training engine's")
                 self.replicas[side].append(engine)
-            self.engines.append(self.replicas[side][0])
+            self.engines[side] = self.replicas[side][0]
 
     def _split_step(self, controls, inputs, targets, offsets, coefficients):
         def chain(side):
@@ -390,14 +391,14 @@ class DeviceConditioner:
             # Each replica represents the same global gradient, so count only one
             # norm per width, never one per GPU. Skip the update on all if nonfinite.
             return norms[0] if all(np.isfinite(norms)) else float("nan")
-        futures = [self.pair._chains.submit(chain, side) for side in (1, 0)]
+        futures = [self.pair._chains.submit(chain, side) for side in reversed(self.active_sides)]
         squares = sum(f.result() for f in futures)
         self.pending[:] = 0
         return squares
 
     def _resident(self):
         if not self.resident:
-            for side in (0, 1):
+            for side in self.active_sides:
                 s = self.spans[side]
                 for engine in self.replicas[side]:
                     engine.upload(self.model.params[s], self.moments[s])
@@ -405,14 +406,14 @@ class DeviceConditioner:
             self.resident = True
 
     def step(self, controls, samples, targets, coefficients):
-        """One step; returns the squared gradient norm of both widths together."""
+        """One step; returns the squared gradient norm of all active widths together."""
         self._resident()
         x = self.pair._inputs(samples)
         controls = np.ascontiguousarray(controls, np.float32)
         if self.split:
             return self._split_step(controls, x, targets, None, coefficients)
         futures = [self.pair._chains.submit(self.engines[side].step, self.pending, controls, x, targets, coefficients)
-                   for side in (1, 0)]
+                   for side in reversed(self.active_sides)]
         squares = sum(f.result() for f in futures)
         self.pending[:] = 0
         return squares
@@ -424,7 +425,7 @@ class DeviceConditioner:
         if self.split:
             return self._split_step(controls, None, None, offsets, coefficients)
         futures = [self.pair._chains.submit(self.engines[side].step_data, self.pending, controls, offsets,
-                                            coefficients) for side in (1, 0)]
+                                            coefficients) for side in reversed(self.active_sides)]
         squares = sum(f.result() for f in futures)
         self.pending[:] = 0
         return squares
@@ -432,7 +433,7 @@ class DeviceConditioner:
     def timings(self, from_data):
         return {f"{('Lite', 'Full')[side]} GPU {i} resident step":
                 engine.lib.vk_a2_hyper_training_ms(engine.handle, int(from_data))
-                for side in (0, 1) for i, engine in enumerate(self.replicas[side])
+                for side in self.active_sides for i, engine in enumerate(self.replicas[side])
                 if hasattr(engine.lib, "vk_a2_hyper_training_ms")}
 
     def update(self, squares, step, base_lr, net_lr):
@@ -450,7 +451,7 @@ class DeviceConditioner:
     def release(self):
         if not self.resident:
             return
-        for side in (0, 1):
+        for side in self.active_sides:
             s = self.spans[side]
             self.engines[side].flush(self.pending, self.model.params[s], self.moments[s])
         self.pending[:] = 0
