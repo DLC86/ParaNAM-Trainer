@@ -240,3 +240,11 @@ def test_resident_widths_share_physical_audio_allocation():
     inputs = block[:frames+RECEPTIVE_FIELD].astype(np.float32)[None, :]
     expected = second.step(weights, inputs, target, coefficients)
     np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("data", [False, True])
+def test_split_device_conditioner_residual_fft(tmp_path, monkeypatch, capsys, data):
+    """Exercise the actual device Adam/conditioner with cached spectra, both streamed and resident."""
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
+    test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, "Adam")
