@@ -525,6 +525,23 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
         assert not fields[key].isEnabled()
 
 
+def test_mrstft_soft_floor_steps_save_without_capture_plan_refresh(window, workspace, monkeypatch):
+    window._attach(workspace)
+    floor = window.advanced_fields["mrstft_floor_dbfs"]
+    floor.setValue(-80.0)
+    refreshes = []
+    monkeypatch.setattr(window, "refresh_recommendation", lambda *a, **kw: refreshes.append(True))
+    step = floor.singleStep()
+
+    floor.stepUp()
+    assert floor.value() == pytest.approx(-80.0 + step)
+    assert Workspace(workspace.directory).training_options()["mrstft_floor_dbfs"] == pytest.approx(-80.0 + step)
+    floor.stepDown()
+    assert floor.value() == pytest.approx(-80.0)
+    assert Workspace(workspace.directory).training_options()["mrstft_floor_dbfs"] == pytest.approx(-80.0)
+    assert refreshes == []
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_existing_044_job_resumes_only_with_matching_generation(workspace, legacy):
     from tests.paranam.legacy_recipes import legacy_hyperwavenet_preset

@@ -1625,7 +1625,7 @@ class WizardWindow(
         floor.setToolTip("Experimental: soften the MRSTFT log-magnitude penalty in quiet bins, relative to a full-scale sine. Spectral convergence is unchanged. Off preserves the current loss.")
         self.advanced_fields["mrstft_floor_dbfs"] = floor
         advanced_form.addRow("MRSTFT log-magnitude soft floor", floor)
-        floor.valueChanged.connect(self.save_preferences)
+        # Numeric advanced fields are connected once below, avoiding a capture-plan refresh.
         fit.toggled.connect(floor.setEnabled)
         fit.toggled.connect(self.save_preferences)
         optimizer = QComboBox()
