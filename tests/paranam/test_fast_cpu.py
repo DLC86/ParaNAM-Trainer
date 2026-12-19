@@ -799,3 +799,62 @@ def test_mrstft_target_cache_reuse_and_invalidation(fast):
         state.backward(np.sqrt(a), state.counts, ga)
         fresh.backward(np.sqrt(b), fresh.counts, gb)
         np.testing.assert_array_equal(ga, gb)
+
+
+def test_train_esr_due():
+    from paranam.fast_cpu_training import train_esr_due
+    assert all(train_esr_due(1, e, 20, "validation", False) for e in range(1, 21))
+    assert [e for e in range(1, 18) if train_esr_due(5, e, 17, "validation", False)] == [1, 5, 10, 15, 17]
+    assert train_esr_due(5, 3, 17, "validation", True)
+    assert train_esr_due(5, 3, 17, "combined", False) and train_esr_due(5, 3, 17, "tolerance", False)
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_train_esr_every_skips_only_the_figure(tmp_path, monkeypatch):
+    """Same weights, validation and model as every epoch; Train ESR is missing only where it was not due."""
+    import json
+    from pathlib import Path
+    import soundfile as sf
+    from nam.train.core import _get_packed_model_config
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    histories, exports = [], []
+    for every in (1, 100):
+        root = tmp_path / str(every)
+        (root / "training").mkdir(parents=True)
+        rng = np.random.default_rng(128)
+        x = rng.normal(0, .1, 6346+2*2048+57).astype("float32")
+        sf.write(root / "x.wav", x, 48000, subtype="FLOAT")
+        sf.write(root / "y.wav", x*.8, 48000, subtype="FLOAT")
+        config = _get_packed_model_config()
+        template = build_template(config, {}, 48000)
+        template["native_recipe_version"] = 2  # as jobs queued by the app: Lite and Full keep their own best
+        template["capture_paths"] = {"test": ["y.wav"]}
+        row = dict(x_path="x.wav", y_path="y.wav")
+        spec = dict(project=str(root), model=config, static_captures=[dict(id="test", name="Test")],
+                    data={key: [row] for key in ("train", "validation", "train_evaluation")},
+                    preferences=dict(device="fast_cpu", batch_size=1, epochs=6,
+                                     advanced_training=dict(ny=2048, learning_rate=.001, train_esr_every=every)))
+        job = root / "job"
+        save(job / "spec.json", spec)
+        save(job / "fast-cpu-template.json", template)
+        run(job)
+        progress = read(job / "progress.json")
+        assert progress["status"] == "completed"
+        histories.append(progress["esr_history"])
+        export = read(Path(progress["export"]))
+        export["metadata"].pop("date", None)
+        for child in export["config"]["submodels"]:
+            child["model"]["metadata"].pop("date", None)
+        exports.append(export)
+    full, sparse = histories
+    best = [float("inf"), float("inf")]
+    for a, b in zip(full, sparse):
+        improved = a["full"] < best[0] or a["lite"] < best[1]
+        best = [min(best[0], a["full"]), min(best[1], a["lite"])]
+        assert (a["full"], a["lite"]) == (b["full"], b["lite"])
+        due = improved or a["epoch"] in (1, 6)
+        assert ("train_full" in b) == ("train_lite" in b) == due
+        if due:
+            assert (a["train_full"], a["train_lite"]) == (b["train_full"], b["train_lite"])
+    assert json.dumps(exports[0]["config"]) == json.dumps(exports[1]["config"])

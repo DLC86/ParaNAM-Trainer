@@ -84,7 +84,9 @@ def _history(state):
 def _row(history, epoch):
     for row in history:
         if row["epoch"] == epoch:
-            if all(math.isfinite(float(row[k])) for k in ("full", "lite", "train_full", "train_lite")):
+            # Train ESR may be skipped on some epochs (train_esr_every).
+            if all(math.isfinite(float(row[k])) for k in ("full", "lite", "train_full", "train_lite")
+                   if k in ("full", "lite") or row.get(k) is not None):
                 return row
     raise ValueError(f"Missing validated checkpoint metrics at epoch {epoch}")
 
@@ -168,7 +170,7 @@ def _candidate_payload(spec, member, template, net, row, scale):
     payload["metadata"]["training"] = dict(
         validation_reference="full", validation_esr=row["full"],
         validation_esr_full=row["full"], validation_esr_lite=row["lite"],
-        train_esr_full=row["train_full"], train_esr_lite=row["train_lite"],
+        train_esr_full=row.get("train_full"), train_esr_lite=row.get("train_lite"),
         epoch=row["epoch"], epoch_full=row["epoch"], epoch_lite=row["epoch"],
         optimizer=spec["model"]["optimizer"].get("class", "Adam"),
         checkpoint_method=method, checkpoint_alpha=alpha,
@@ -315,7 +317,7 @@ def _checkpoint(module, epoch, step, row, scale):
     if row:
         result.update(validation_reference="full", validation_esr=row["full"],
                       validation_esr_full=row["full"], validation_esr_lite=row["lite"],
-                      train_esr_full=row["train_full"], train_esr_lite=row["train_lite"])
+                      train_esr_full=row.get("train_full"), train_esr_lite=row.get("train_lite"))
     return result
 
 
@@ -323,7 +325,7 @@ def _candidate_row(payload):
     md = payload["metadata"]["training"]
     full, lite = md["validation_esr_full"], md["validation_esr_lite"]
     return dict(epoch=int(md["epoch"]), full=full, lite=lite, mean=(full+lite)/2,
-                train_full=md["train_esr_full"], train_lite=md["train_esr_lite"])
+                train_full=md.get("train_esr_full"), train_lite=md.get("train_esr_lite"))
 
 
 def _best_callback_state(callback, output, item):
@@ -400,7 +402,8 @@ def _to_torch(job, stage, spec, member, path, template):
     callback_state = dict(validation_reference="full", best_validation=best_full,
                           last_validation=last, best_lite_validation=best_lite,
                           best_esr=best_full["full"] if best_full else None,
-                          best_train_esr=min((x["train_full"] for x in history), default=None),
+                          best_train_esr=min((x["train_full"] for x in history if x.get("train_full") is not None),
+                                              default=None),
                           esr_history=history)
     callbacks = {progress.state_key: callback_state}
     if spec.get("static_captures"):
@@ -431,7 +434,7 @@ def _to_torch(job, stage, spec, member, path, template):
         if method != "validation":
             if film:
                 frontier["lite"] = [dict(epoch=i["epoch"], val=candidates[i["epoch"]]["lite"],
-                                         train=candidates[i["epoch"]]["train_lite"], path=i["path"])
+                                         train=candidates[i["epoch"]].get("train_lite"), path=i["path"])
                                     for i in frontier["full"]]
             callbacks["ParametricCheckpointSelector"] = dict(kind="checkpoint_selection",
                 method=method, alpha=alpha, frontier=frontier)

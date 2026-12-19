@@ -1294,6 +1294,7 @@ class Workspace:
             optimizer="Adam",
             checkpoint_method="validation",
             checkpoint_alpha=0.75,
+            train_esr_every=1,
             learning_rate=0.004,
             lr_decay=0.994,
             ny=self.project.train_window.ny or 8192,
@@ -1336,6 +1337,8 @@ class Workspace:
             options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
         if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
             options["fast_cpu_threads"] = 0
+        if type(options["train_esr_every"]) is not int or options["train_esr_every"] < 1:
+            options["train_esr_every"] = 1
         if type(options["fast_cpu_profile"]) is not bool:
             options["fast_cpu_profile"] = False
         if type(options["fast_cpu_vulkan"]) is not bool:

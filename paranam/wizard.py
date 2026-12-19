@@ -1685,6 +1685,16 @@ class WizardWindow(
         )
         self.advanced_fields["checkpoint_alpha"] = alpha
         advanced_form.addRow("Checkpoint alpha", alpha)
+        train_esr = QSpinBox()
+        train_esr.setRange(1, 1000)
+        train_esr.setToolTip(
+            "Compute Train ESR every N epochs (1 = every epoch), plus on a new best model and on the last epoch. "
+            "Validation ESR is always every epoch. Fast CPU and Vulkan only; ignored when checkpoint selection "
+            "uses Train ESR."
+        )
+        self.advanced_fields["train_esr_every"] = train_esr
+        advanced_form.addRow("Train ESR every N epochs", train_esr)
+        train_esr.valueChanged.connect(self.save_preferences)
         preset = QComboBox()
         preset.addItem("HyperWavenet A2", "HyperA2")
         preset.addItem("FiLMA2 Neural (experimental)", "FiLMA2 Neural")
