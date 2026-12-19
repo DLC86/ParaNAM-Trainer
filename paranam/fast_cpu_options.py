@@ -10,7 +10,7 @@ NATIVE_TRAINING_DEVICES = ("fast_cpu", *VULKAN_TRAINING_DEVICES)
 
 FAST_CPU_DEFAULTS = dict(fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False,
                          fast_cpu_vulkan=False, fast_cpu_vulkan_16bit=False,
-                         fast_cpu_vulkan_on_device=False)
+                         fast_cpu_vulkan_mrstft_residual=False, fast_cpu_vulkan_on_device=False)
 FAST_CPU_MRSTFT_CHOICES = ("native-audiofft", "native-pffft", "numpy")
 
 CLOUD_TRAINING_DEVICES = ("kaggle", "colab", "colab_auto")

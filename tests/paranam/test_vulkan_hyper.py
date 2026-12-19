@@ -43,7 +43,7 @@ def test_conditioner_matches_numpy(slope):
         gpu.update()
 
 
-def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False, batch=1):
+def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False, batch=1, residual=False):
     """A small HyperA2 job through the real worker; returns the checkpoint arrays."""
     from paranam import fast_cpu_training as T
     from tests.paranam.test_vulkan_a2 import _parametric_job, read, save
@@ -54,6 +54,7 @@ def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None
     job = _parametric_job(root, ny=2048, batch=batch, epochs=resume_after or epochs, vulkan=True)
     spec = read(job / "spec.json")
     spec["model"]["optimizer"]["class"] = optimizer
+    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_mrstft_residual"] = residual
     if mute:  # a second capture that the device step leaves to the CPU path, in the middle of the epoch
         spec["data"]["train"] = spec["data"]["train"]*2
         spec["data"]["train_evaluation"] = spec["data"]["train_evaluation"]*2
@@ -155,24 +156,26 @@ def test_device_path_is_automatic_for_old_jobs(tmp_path, monkeypatch, capsys, le
 
 @pytest.mark.parametrize("data", [False, True])
 @pytest.mark.parametrize("optimizer", ["Adam", "AdamW"])
-def test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, optimizer):
+def test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, optimizer, residual=False):
     from tests.paranam.test_vulkan_a2 import _default_device_index
 
     monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
     monkeypatch.delenv("PARANAM_VULKAN_SINGLE_SUBMIT", raising=False)
     monkeypatch.delenv("PARANAM_VULKAN_SPLIT_SUBMIT", raising=False)
     one = _train(tmp_path / "one", monkeypatch, device=True, data=data, batch=3,
-                 optimizer=optimizer, epochs=1)
+                 optimizer=optimizer, epochs=1, residual=residual)
     device = _default_device_index()
     # Unequal shares, 2+1; a single physical Vulkan GPU is sufficient for the
     # mathematical synchronization test, but not a performance benchmark.
     monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{device},{device}")
     split = _train(tmp_path / "split", monkeypatch, device=True, data=data, batch=3,
-                   optimizer=optimizer, epochs=1)
+                   optimizer=optimizer, epochs=1, residual=residual)
     out = capsys.readouterr().out
     assert "two submissions per device" in out
     assert out.count("hypernetwork and Adam on Vulkan") == 2
     assert out.count("training audio on Vulkan") == 2*int(data)
+    if residual:
+        assert out.count("Vulkan MRSTFT residual FFT: requested") == 2
     _close(one, split)
 
 
@@ -245,6 +248,6 @@ def test_resident_widths_share_physical_audio_allocation():
 @pytest.mark.parametrize("data", [False, True])
 def test_split_device_conditioner_residual_fft(tmp_path, monkeypatch, capsys, data):
     """Exercise the actual device Adam/conditioner with cached spectra, both streamed and resident."""
-    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
+    monkeypatch.delenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", raising=False)
     monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
-    test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, "Adam")
+    test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, "Adam", residual=True)

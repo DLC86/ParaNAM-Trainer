@@ -1,9 +1,8 @@
 # Experimental Vulkan residual MRSTFT
 
-`PARANAM_VULKAN_MRSTFT_RESIDUAL=1` enables an experimental path for the existing
+**Advanced Training Settings → MRSTFT residual FFT (experimental)** enables an experimental path for the existing
 MRSTFT (including spectral convergence and the log-magnitude soft floor). The
-default remains the dual-real FFT until the physical GPU benchmarks and
-gradient tests are complete.
+default remains the dual-real FFT until the gradient tests and physical GPU benchmarks are complete. The checkbox is available for Vulkan, Automatic when Vulkan is available, and cloud Vulkan; it is disabled when MRSTFT is disabled. The setting is stored per project, preset and job. Developers may override it with `PARANAM_VULKAN_MRSTFT_RESIDUAL=0` or `1`.
 
 Target spectra are calculated in double precision with the original reflect
 padding and Hann window, then stored as complex float32 in a bounded GPU LRU

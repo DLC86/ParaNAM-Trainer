@@ -1848,7 +1848,18 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_vulkan_16bit"] = half
         advanced_form.addRow(half)
         half.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit"):
+        residual = QCheckBox("MRSTFT residual FFT (experimental)")
+        residual.setToolTip(
+            "Vulkan only. Precalculates target spectra in double precision and uses the FFT of the "
+            "prediction error to improve numerical accuracy near convergence. Uses an adaptive GPU cache "
+            "and may slow training on cache misses. Off by default; only affects GPU MRSTFT."
+        )
+        self.advanced_fields["fast_cpu_vulkan_mrstft_residual"] = residual
+        advanced_form.addRow(residual)
+        residual.toggled.connect(self.save_preferences)
+        self.advanced_fields["fit_mrstft"].toggled.connect(residual.setEnabled)
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
+                    "fast_cpu_vulkan_mrstft_residual"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -2179,7 +2190,7 @@ class WizardWindow(
         vulkan = (device in VULKAN_TRAINING_DEVICES
                   or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
                   or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
-        for key in ("fast_cpu_vulkan_16bit",):
+        for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
@@ -2230,6 +2241,7 @@ class WizardWindow(
             self._update_decay_exponent(key)
         self.advanced_fields["mrstft_weight"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["mrstft_floor_dbfs"].setEnabled(options["fit_mrstft"])
+        self.advanced_fields["fast_cpu_vulkan_mrstft_residual"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["gradient_clip_val"].setEnabled(
             options["gradient_clipping"]
         )

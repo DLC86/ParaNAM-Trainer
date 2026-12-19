@@ -625,11 +625,33 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
     return True
 
 
+@contextmanager
+def _requested_residual_mrstft(options):
+    """Keep the per-job choice active for every Vulkan engine, including later resident replicas.
+
+    As with GPU storage precision, an explicit developer environment override wins.
+    Restore the worker's previous environment on exit (also after errors or pause).
+    """
+    key = "PARANAM_VULKAN_MRSTFT_RESIDUAL"
+    previous = os.environ.get(key)
+    if options.get("fast_cpu_vulkan_mrstft_residual") is True:
+        os.environ.setdefault(key, "1")
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     device = spec["preferences"].get("device")
-    with _requested_mac_driver(device), FileLock(str(project / "training" / "worker.lock"), timeout=0):
+    with (_requested_mac_driver(device),
+          _requested_residual_mrstft(spec["preferences"].get("advanced_training", {})),
+          FileLock(str(project / "training" / "worker.lock"), timeout=0)):
         from .training_log import member_marker
         print(member_marker(-1), end="", flush=True)
         print("Fast CPU (Mike Oliphant): preparing training data", flush=True)
@@ -761,6 +783,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     gpu_mrstft = gpu_mrstft == "gpu"
     print(f"Fast CPU options: MRSTFT {backend} | Workers {workers} | Profiling {'on' if profile else 'off'}"
           f" | Vulkan GPU {'requested' if engine == 'vulkan' else 'off'}", flush=True)
+    if engine == "vulkan" and spectral_weight and frames > 1024 and gpu_mrstft:
+        print(f"Vulkan MRSTFT residual FFT: {'requested' if os.environ.get('PARANAM_VULKAN_MRSTFT_RESIDUAL') == '1' else 'off'}",
+              flush=True)
     completed = list(progress.get("completed_members", []))
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
                    train_batches=None, batch_fraction=0)

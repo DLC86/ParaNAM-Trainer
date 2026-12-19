@@ -638,13 +638,14 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.model().item(index).setEnabled(True)
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
-    keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit", "fast_cpu_vulkan_on_device"}
+    keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit", "fast_cpu_vulkan_on_device", "fast_cpu_vulkan_mrstft_residual"}
     for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
     for key in keys:
         assert form.isRowVisible(fields[key])
     assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
+    assert not form.isRowVisible(fields["fast_cpu_vulkan_mrstft_residual"])
     assert "fast_cpu_vulkan_on_device" not in fields
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     fields["fast_cpu_threads"].setValue(12)
@@ -747,7 +748,8 @@ def test_decay_factor_selectors_fit_longest_current_value(window):
 
 
 
-def test_vulkan_16bit_option_is_opt_in_and_visible_for_automatic(window, workspace, monkeypatch):
+@pytest.mark.parametrize("key", ["fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual"])
+def test_vulkan_experimental_option_is_opt_in_and_visible_for_automatic(window, workspace, monkeypatch, key):
     from paranam import fast_cpu_model, vulkan_model, cloud_vulkan
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
@@ -757,11 +759,11 @@ def test_vulkan_16bit_option_is_opt_in_and_visible_for_automatic(window, workspa
     workspace.preferences["device"] = "auto"
     window._attach(workspace)
     window.advanced_toggle.setChecked(True)
-    field = window.advanced_fields["fast_cpu_vulkan_16bit"]
+    field = window.advanced_fields[key]
     form = window.advanced_panel.layout()
     assert form.isRowVisible(field) and not field.isChecked()
     field.setChecked(True)
-    assert Workspace(workspace.directory).training_options()["fast_cpu_vulkan_16bit"] is True
+    assert Workspace(workspace.directory).training_options()[key] is True
     for device, visible in (("vulkan", True), ("gpu", False), ("fast_cpu", False),
                             ("cpu", False), ("auto", True)):
         window.accelerator.setCurrentIndex(window.accelerator.findData(device))
@@ -774,6 +776,12 @@ def test_vulkan_16bit_option_is_opt_in_and_visible_for_automatic(window, workspa
         window.cloud_training_engine.setCurrentIndex(window.cloud_training_engine.findData("pytorch"))
         assert not form.isRowVisible(field)
     window.accelerator.setCurrentIndex(window.accelerator.findData("auto"))
+    if key == "fast_cpu_vulkan_mrstft_residual":
+        fit = window.advanced_fields["fit_mrstft"]
+        fit.setChecked(False)
+        assert not field.isEnabled() and field.isChecked()
+        fit.setChecked(True)
+        assert field.isEnabled()
     window.reset_advanced_options()
     assert not field.isChecked()
-    assert not Workspace(workspace.directory).training_options()["fast_cpu_vulkan_16bit"]
+    assert not Workspace(workspace.directory).training_options()[key]

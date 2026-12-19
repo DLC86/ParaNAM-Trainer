@@ -872,3 +872,25 @@ def test_train_esr_every_keeps_checkpoints_resumable(tmp_path):
         assert workspace.fingerprint() == fingerprint
     workspace.training_options = lambda *a, **k: {k_: v for k_, v in original().items() if k_ != "train_esr_every"}
     assert workspace.fingerprint() == fingerprint
+
+
+@pytest.mark.parametrize("options,override,expected", [
+    ({}, None, None),
+    ({"fast_cpu_vulkan_mrstft_residual": False}, None, None),
+    ({"fast_cpu_vulkan_mrstft_residual": True}, None, "1"),
+    ({"fast_cpu_vulkan_mrstft_residual": True}, "0", "0"),
+    ({"fast_cpu_vulkan_mrstft_residual": False}, "1", "1"),
+    ({"fast_cpu_vulkan_mrstft_residual": "true"}, None, None),
+])
+def test_requested_residual_mrstft_environment_restored(monkeypatch, options, override, expected):
+    import os
+    from paranam.fast_cpu_training import _requested_residual_mrstft
+    key = "PARANAM_VULKAN_MRSTFT_RESIDUAL"
+    monkeypatch.delenv(key, raising=False)
+    if override is not None:
+        monkeypatch.setenv(key, override)
+    with pytest.raises(RuntimeError, match="training interrupted"):
+        with _requested_residual_mrstft(options):
+            assert os.environ.get(key) == expected
+            raise RuntimeError("training interrupted")
+    assert os.environ.get(key) == override
