@@ -408,10 +408,13 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
     count = len(samples)
     if audio.gpu is not None and audio.gpu_spectral is not None:
         def side_loss(side, pred):
+            spectral_job = None
+            if spectral_weight and not synthetic and count == audio.gpu.batch:
+                spectral_job = audio.gpu.start_spectral(side, pred, targets)
             gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
             if spectral_weight and not synthetic:
-                if count == audio.gpu.batch:
-                    spectral = audio.gpu.spectral[side].gradient(pred, targets)
+                if spectral_job is not None:
+                    spectral = spectral_job.result()
                 else:  # incomplete batch: CPU MRSTFT, whose buffers the two sides must not share at once
                     with _cpu_spectral_lock:
                         spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs)

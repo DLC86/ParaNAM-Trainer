@@ -339,6 +339,7 @@ class VulkanPair:
         self.driver = next(e.driver for e in self.engines if e is not None)
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
+        self._spectra = ThreadPoolExecutor(2, thread_name_prefix="vulkan-mrstft")  # one per side
 
     def _side_engines(self, side):
         return self.parts[side] if self.devices else [self.engines[side]]
@@ -373,6 +374,10 @@ class VulkanPair:
         self.spectral = [(SplitSpectral(self.frames, self.batch, self.devices, self._devices, floor_dbfs) if self.devices
                           else VulkanSpectral(self.frames, self.batch, floor_dbfs=floor_dbfs)) if side in self.active_sides else None
                          for side in range(2)]
+
+    def start_spectral(self, side, prediction, target):
+        """The side's MRSTFT gradient on the GPU while the caller computes the waveform loss on the CPU."""
+        return self._spectra.submit(self.spectral[side].gradient, prediction, target)
 
     def _run(self, side, method, *arrays):
         """An engine call for a whole batch: one engine, or each device on its share at once, joined in order."""
