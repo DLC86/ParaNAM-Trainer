@@ -178,6 +178,15 @@ struct Resolution {
     std::vector<float> window, scaled, padded, frame, re, im, spectrumRe, spectrumIm, goal, centered;
     RealFft engine;
     float floorPower = 0.f;
+    bool residual = false;
+    std::vector<float> goalRe, goalIm, residualDiff;
+
+    void EnableResidual() {
+        goalRe.resize(goal.size());
+        goalIm.resize(goal.size());
+        residualDiff.resize(goal.size());
+        residual = true;
+    }
 
     Resolution(size_t samples, size_t n, size_t step, size_t length, bool fast)
         // Frames: (samples + 2 * pad - n) / step + 1, and 2 * pad == n.
@@ -211,22 +220,47 @@ struct Resolution {
         Pad(target, samples);
         for (size_t f = 0; f < count; f++) {
             Transform(f);
-            for (size_t b = 0; b < bins; b++)
-                goal[f * bins + b] = std::max(std::sqrt(re[b] * re[b] + im[b] * im[b]), 1e-4f);
+            for (size_t b = 0; b < bins; b++) {
+                const size_t i = f*bins+b;
+                if (residual) {
+                    goalRe[i] = re[b]; goalIm[i] = im[b];
+                    goal[i] = float(std::sqrt(std::max(double(re[b])*re[b]+double(im[b])*im[b], 1e-8)));
+                } else goal[i] = std::max(std::sqrt(re[b] * re[b] + im[b] * im[b]), 1e-4f);
+            }
         }
     }
 
-    void Forward(const float* pred, size_t samples, double* sums) {
+    void Forward(const float* pred, const float* target, size_t samples, double* sums) {
         Pad(pred, samples);
+        if (residual) {
+            for (size_t i = 0; i < samples; i++) padded[pad+i] -= target[i];
+            for (size_t i = 0; i < pad; i++) {
+                padded[i] = padded[2*pad-i];
+                padded[pad+samples+i] = padded[pad+samples-2-i];
+            }
+        }
         double error = 0, energy = 0;
         for (size_t f = 0; f < count; f++) {
             Transform(f);
             for (size_t b = 0; b < bins; b++) {
                 size_t i = f * bins + b;
-                spectrumRe[i] = re[b];
-                spectrumIm[i] = im[b];
-                float magnitude = std::sqrt(std::max(re[b] * re[b] + im[b] * im[b], 1e-8f));
-                float difference = magnitude - goal[i];
+                float difference;
+                if (residual) {
+                    // Algebraically |T+D|-|T|, without subtracting nearly
+                    // identical magnitudes. Clamp consistently with MRSTFT.
+                    const double tr = goalRe[i], ti = goalIm[i], dr = re[b], di = im[b];
+                    const double pr = tr+dr, pi = ti+di;
+                    const double pe = pr*pr+pi*pi, te = tr*tr+ti*ti;
+                    const double pm = std::sqrt(std::max(pe, 1e-8)), tm = std::sqrt(std::max(te, 1e-8));
+                    difference = residualDiff[i] = float(pe >= 1e-8 && te >= 1e-8
+                        ? (2*(tr*dr+ti*di)+dr*dr+di*di)/(pm+tm) : pm-tm);
+                    spectrumRe[i] = float(pr); spectrumIm[i] = float(pi);
+                } else {
+                    spectrumRe[i] = re[b];
+                    spectrumIm[i] = im[b];
+                    float magnitude = std::sqrt(std::max(re[b] * re[b] + im[b] * im[b], 1e-8f));
+                    difference = magnitude - goal[i];
+                }
                 error += double(difference) * difference;
                 energy += double(goal[i]) * goal[i];
             }
@@ -244,7 +278,7 @@ struct Resolution {
                 size_t i = f * bins + b;
                 float energy = spectrumRe[i] * spectrumRe[i] + spectrumIm[i] * spectrumIm[i];
                 float magnitude = std::sqrt(std::max(energy, 1e-8f));
-                float difference = magnitude - goal[i];
+                float difference = residual ? residualDiff[i] : magnitude - goal[i];
                 float derivative = float((difference > 0) - (difference < 0)) / magnitude * inverseSize;
                 if (floorPower > 0.f) {
                     const float power = magnitude * magnitude;
@@ -271,11 +305,12 @@ struct Resolution {
 
 struct TargetEntry {
     std::vector<float> samples;
-    std::vector<std::vector<float>> goals;
-    bool fast;
+    std::vector<std::vector<float>> goals, real, imag;
+    bool fast, residual;
     size_t bytes() const {
         size_t n = sizeof(TargetEntry) + samples.size()*sizeof(float);
-        for (auto& g : goals) n += sizeof(g)+g.size()*sizeof(float);
+        for (auto* values : {&goals, &real, &imag})
+            for (auto& g : *values) n += sizeof(g)+g.size()*sizeof(float);
         return n;
     }
 };
@@ -290,8 +325,8 @@ struct TargetCache {
     std::list<Node> lru;
     std::unordered_map<uint64_t, Iterator> lookup;
     explicit TargetCache(size_t budget) : budget(budget) {}
-    static uint64_t key(const float* target, size_t n, bool fast) {
-        uint64_t h = 14695981039346656037ull ^ uint64_t(fast);
+    static uint64_t key(const float* target, size_t n, bool fast, bool residual) {
+        uint64_t h = 14695981039346656037ull ^ (uint64_t(fast) | (uint64_t(residual)<<1));
         for (size_t i = 0; i < n; ++i) {
             uint32_t bits; std::memcpy(&bits, target+i, sizeof(bits));
             h = (h ^ bits)*1099511628211ull;
@@ -303,12 +338,12 @@ struct TargetCache {
         lookup.erase(i->first);
         lru.erase(i);
     }
-    Entry find(uint64_t hash, const float* samples, size_t n, bool fast) {
+    Entry find(uint64_t hash, const float* samples, size_t n, bool fast, bool residual) {
         std::lock_guard<std::mutex> lock(mutex);
         auto it = lookup.find(hash);
         if (it != lookup.end()) {
             auto& e = it->second->second;
-            if (e->fast == fast && e->samples.size() == n &&
+            if (e->fast == fast && e->residual == residual && e->samples.size() == n &&
                 !std::memcmp(e->samples.data(), samples, n*sizeof(float))) {
                 ++hits;
                 lru.splice(lru.begin(), lru, it->second);
@@ -337,7 +372,7 @@ struct Spectral {
     size_t samples;
     std::vector<std::unique_ptr<Resolution>> resolutions;
     std::vector<float> lastTarget;
-    bool fast = false;
+    bool fast = false, residual = false;
     CacheHandle cache;
 };
 }
@@ -361,6 +396,25 @@ PUBLIC Spectral* mrstft_create_floor(int samples, int fast, float floorDbfs) noe
 }
 PUBLIC Spectral* mrstft_create(int samples, int fast) noexcept { return mrstft_create_floor(samples, fast, -300.f); }
 PUBLIC void mrstft_destroy(Spectral* s) { delete s; }
+// Enable once, before the first forward. Older libraries retain normal FFT.
+PUBLIC int mrstft_enable_residual(Spectral* s) noexcept {
+    try {
+        for (auto& r : s->resolutions) r->EnableResidual();
+        s->residual = true;
+        s->lastTarget.clear();
+        return 0;
+    } catch (...) {
+        for (auto& r : s->resolutions) {
+            r->residual = false;
+            std::vector<float>().swap(r->goalRe);
+            std::vector<float>().swap(r->goalIm);
+            std::vector<float>().swap(r->residualDiff);
+        }
+        s->residual = false;
+        s->lastTarget.clear();
+        return -1;
+    }
+}
 PUBLIC CacheHandle* mrstft_cache_create(size_t budget) noexcept {
     try { return new CacheHandle(std::make_shared<TargetCache>(budget)); }
     catch (...) { return nullptr; }
@@ -383,20 +437,32 @@ PUBLIC int mrstft_forward(Spectral* s, const float* pred, const float* target, d
         const bool same = s->lastTarget.size() == s->samples &&
             std::memcmp(s->lastTarget.data(), target, s->samples * sizeof(float)) == 0;
         if (!same) {
-            const uint64_t hash = s->cache ? TargetCache::key(target, s->samples, s->fast) : 0;
-            auto hit = s->cache ? s->cache->find(hash, target, s->samples, s->fast) : TargetCache::Entry{};
+            const uint64_t hash = s->cache ? TargetCache::key(target, s->samples, s->fast, s->residual) : 0;
+            auto hit = s->cache ? s->cache->find(hash, target, s->samples, s->fast, s->residual) : TargetCache::Entry{};
             if (hit) {
-                for (size_t r = 0; r < s->resolutions.size(); ++r)
-                    std::copy(hit->goals[r].begin(), hit->goals[r].end(), s->resolutions[r]->goal.begin());
+                for (size_t r = 0; r < s->resolutions.size(); ++r) {
+                    auto& resolution = *s->resolutions[r];
+                    std::copy(hit->goals[r].begin(), hit->goals[r].end(), resolution.goal.begin());
+                    if (s->residual) {
+                        std::copy(hit->real[r].begin(), hit->real[r].end(), resolution.goalRe.begin());
+                        std::copy(hit->imag[r].begin(), hit->imag[r].end(), resolution.goalIm.begin());
+                    }
+                }
             } else {
                 for (auto& r : s->resolutions) r->PrepareTarget(target, s->samples);
                 if (s->cache) {
                     // Cache allocation is optional: memory pressure never aborts a training step.
                     try {
                         auto e = std::make_shared<TargetEntry>();
-                        e->fast = s->fast;
+                        e->fast = s->fast; e->residual = s->residual;
                         e->samples.assign(target, target+s->samples);
-                        for (auto& r : s->resolutions) e->goals.push_back(r->goal);
+                        for (auto& r : s->resolutions) {
+                            e->goals.push_back(r->goal);
+                            if (s->residual) {
+                                e->real.push_back(r->goalRe);
+                                e->imag.push_back(r->goalIm);
+                            }
+                        }
                         s->cache->insert(hash, std::move(e));
                     } catch (const std::bad_alloc&) {}
                 }
@@ -404,7 +470,7 @@ PUBLIC int mrstft_forward(Spectral* s, const float* pred, const float* target, d
             s->lastTarget.assign(target, target+s->samples);
         }
         for (size_t r = 0; r < s->resolutions.size(); r++)
-            s->resolutions[r]->Forward(pred, s->samples, sums + 2 * r);
+            s->resolutions[r]->Forward(pred, target, s->samples, sums + 2 * r);
         return 0;
     } catch (...) { s->lastTarget.clear(); return -1; }
 }

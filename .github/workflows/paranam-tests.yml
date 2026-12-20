@@ -123,6 +123,16 @@ jobs:
       - name: Verify single-width native exports with the built library
         run: python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-single-width
 
+      - name: Fast CPU kernel ablation (development branch)
+        if: github.ref_name == 'vulkan-multi-gpu-0101'
+        run: python scripts/bench_fast_cpu.py --frames 2048 --repeats 3 --output benchmark-results/fast-cpu.json
+      - name: Save Fast CPU benchmark
+        if: github.ref_name == 'vulkan-multi-gpu-0101'
+        uses: actions/upload-artifact@v6
+        with:
+          name: fast-cpu-ablation
+          path: benchmark-results/fast-cpu.json
+
   checkpoint-migration:
     runs-on: ubuntu-22.04
     env:

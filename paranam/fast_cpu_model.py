@@ -154,7 +154,7 @@ class Spectral:
     """
     RESOLUTIONS = 3
 
-    def __init__(self, samples, fast=False, floor_dbfs=-300.0, cache=None):
+    def __init__(self, samples, fast=False, floor_dbfs=-300.0, cache=None, residual=False):
         self.samples = samples
         self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
         handle = ctypes.c_void_p
@@ -177,6 +177,11 @@ class Spectral:
             self.handle = lib.mrstft_create(samples, int(fast))
         if not self.handle:
             raise RuntimeError("Could not allocate the native MRSTFT state")
+        self.residual = False
+        if residual and hasattr(lib, "mrstft_enable_residual"):
+            lib.mrstft_enable_residual.argtypes = [handle]
+            lib.mrstft_enable_residual.restype = ctypes.c_int
+            self.residual = lib.mrstft_enable_residual(self.handle) == 0
         # Spectrum elements per window and resolution, for the batch mean.
         self.counts = np.array([lib.mrstft_count(self.handle, r) for r in range(self.RESOLUTIONS)], np.float64)
         if cache is not None:

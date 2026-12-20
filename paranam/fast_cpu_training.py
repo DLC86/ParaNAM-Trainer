@@ -249,8 +249,30 @@ class Audio:
             self.spectral_cache = SpectralCache(spectral_cache_budget())
         while len(self.spectral) < count:
             self.spectral.append(Spectral(self.frames, choice == "native-pffft",
-                                          getattr(self, "mrstft_floor_dbfs", -300.0), cache=self.spectral_cache))
+                                          getattr(self, "mrstft_floor_dbfs", -300.0), cache=self.spectral_cache,
+                                          residual=os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL") == "1"))
+        if getattr(self, "reported_cpu_residual", False) is False and os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL") == "1":
+            print(f"Fast CPU MRSTFT residual FFT: {'active' if all(state.residual for state in self.spectral) else 'unavailable; direct FFT fallback'}", flush=True)
+            self.reported_cpu_residual = True
         return self.spectral[:count]
+
+    def cpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
+        """Schedule independent Full/Lite windows largest first, reduce in input order."""
+        tasks = [(side, i) for side in (1, 0) if side in self.active_sides for i in range(len(samples))]
+
+        def gradient(task):
+            side, i = task
+            size = len(targets[i])
+            kernel = self.window_kernel(side, size)
+            if hasattr(kernel, "mse"):
+                return kernel.mse(weights[side], samples[i], targets[i], mse_multiplier)
+            error = (kernel.forward(weights[side], samples[i])-targets[i])*(2*mse_multiplier/size)
+            return kernel.backward(error)
+
+        by_side = [[], []]
+        for (side, _), grad in zip(tasks, pool.map(gradient, tasks)):
+            by_side[side].append(grad)
+        return [np.mean(by_side[i], axis=0) if by_side[i] else np.zeros_like(weights[i]) for i in range(2)]
 
     def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
         """Mean MSE gradient of a batch per side, as audio.window(..., True) averaged over windows."""
@@ -274,8 +296,7 @@ class Audio:
                    for side in range(2)]
         return list(self.gpu.errors(weights, [x for _, x, _ in jobs], [t for _, _, t in jobs]))
 
-    def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):
-        size = len(target)
+    def window_kernel(self, side, size):
         cache = getattr(self.local, "kernels", None)
         if cache is None:
             self.local.kernels = cache = {}
@@ -283,12 +304,19 @@ class Audio:
         if size not in cache:
             if len(cache) >= 2:
                 cache.pop(next(n for n in cache if n != self.frames))
-            cache[size] = [self.kernel(c, size, scale) for c, scale in zip((3, 8), self.model.scales)]
+            cache[size] = [None, None]
+        if cache[size][side] is None:
+            cache[size][side] = self.kernel((3, 8)[side], size, self.model.scales[side])
+        return cache[size][side]
+
+    def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):
+        size = len(target)
         result = []
-        for i, (k, w) in enumerate(zip(cache[size], weights)):
+        for i, w in enumerate(weights):
             if i not in self.active_sides:
                 result.append(None)
                 continue
+            k = self.window_kernel(i, size)
             if train and output_gradient is None and hasattr(k, "mse"):
                 result.append(k.mse(w, x, target, mse_multiplier))
                 continue
@@ -1554,9 +1582,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             if audio.gpu is not None:
                                 acoustic = audio.gpu_mse_gradients(weights, samples, targets, scale, pool)
                             else:
-                                grads = list(pool.map(lambda row: audio.window(
-                                    weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
-                                acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                                acoustic = audio.cpu_mse_gradients(weights, samples, targets, scale, pool)
                     elif use_recipe:
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
@@ -1567,8 +1593,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             if audio.gpu is not None:
                                 acoustic = audio.gpu_mse_gradients(weights, samples, targets, 1., pool)
                             else:
-                                grads = list(pool.map(lambda row: audio.window(weights, *row, True), zip(samples, targets)))
-                                acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
+                                acoustic = audio.cpu_mse_gradients(weights, samples, targets, 1., pool)
                     if profile and audio.gpu is not None:
                         # Read the native timestamps before validation overwrites them.
                         # These are per-submission GPU elapsed times, not additive

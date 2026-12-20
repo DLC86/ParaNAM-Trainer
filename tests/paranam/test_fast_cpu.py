@@ -1025,3 +1025,58 @@ def test_fft_ir_reuses_transforms_with_correct_adjoint(frames, taps):
     np.testing.assert_allclose(state.forward(), forward(raw, tail), rtol=2e-5, atol=2e-7)
     for actual, expected in zip(state.backward(error), backward(raw, tail, error)):
         np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=3e-7)
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+@pytest.mark.parametrize("fast", [False, True])
+def test_native_residual_fft_and_shared_target_cache(fast):
+    from paranam.fast_cpu_model import Spectral, SpectralCache
+    from paranam.fast_cpu_loss import RESOLUTIONS, hann
+    from scipy.fft import rfft
+    rng = np.random.default_rng(42)
+    target = rng.normal(0, .1, (1, 2048)).astype(np.float32)
+    pred = (target + rng.normal(0, .03, target.shape)).astype(np.float32)
+    cache = SpectralCache(4 << 20)
+    direct = Spectral(2048, fast, -80., cache=cache)
+    states = [Spectral(2048, fast, -80., cache=cache, residual=True) for _ in range(2)]
+    assert all(state.residual for state in states)
+    expected = spectral_gradient(pred, target, native=[direct])
+    actual = spectral_gradient(pred, target, native=[states[0]])
+    np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=2e-6)
+    np.testing.assert_array_equal(spectral_gradient(pred, target, native=[states[1]]), actual)
+    assert cache.stats()["entries"] == 2  # residual and direct need different cache entries
+    assert cache.stats()["hits"] == 1
+    np.testing.assert_array_equal(spectral_gradient(target, target, native=[states[0]]), np.zeros_like(target))
+    # Near convergence, the error norm must be closer to a float64 FFT.
+    pred = (target + rng.normal(0, 1e-8, target.shape)).astype(np.float32)
+    goal = []
+    for fft, hop, length in RESOLUTIONS:
+        def transform(x):
+            signal = np.pad(x[0].astype(np.float64), fft//2, mode="reflect")
+            return rfft(np.lib.stride_tricks.sliding_window_view(signal, fft)[::hop] * hann(fft, length))
+        diff = np.maximum(abs(transform(pred)), 1e-4) - np.maximum(abs(transform(target)), 1e-4)
+        goal.append(np.sum(diff**2))
+    a = direct.forward(pred[0], target[0])[::2]
+    b = states[0].forward(pred[0], target[0])[::2]
+    assert np.linalg.norm(b-goal) < np.linalg.norm(a-goal)
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+@pytest.mark.parametrize("sides", [(0,), (1,), (0,1)])
+def test_cpu_mse_scheduling_preserves_window_reduction(sides):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from paranam.fast_cpu_training import Audio
+    rng = np.random.default_rng(42)
+    frames = 73
+    audio = Audio(SimpleNamespace(scales=[.01,.01]), frames)
+    audio.active_sides = sides
+    weights = [rng.normal(0,.04,Kernel(c,frames,.01).count).astype(np.float32) for c in (3,8)]
+    samples = rng.normal(0,.1,(3, frames+6346)).astype(np.float32)
+    targets = rng.normal(0,.1,(3,frames)).astype(np.float32)
+    ref = [np.mean(side,axis=0) for side in zip(*(audio.window(weights,x,y,True,mse_multiplier=.7)
+                                                 for x,y in zip(samples,targets)))]
+    with ThreadPoolExecutor(2) as pool:
+        result = audio.cpu_mse_gradients(weights,samples,targets,.7,pool)
+    for a,b in zip(result,ref):
+        np.testing.assert_array_equal(a,b)
