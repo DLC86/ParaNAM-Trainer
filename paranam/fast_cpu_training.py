@@ -722,11 +722,28 @@ def _requested_residual_mrstft(options):
                 os.environ[key] = value
 
 
+@contextmanager
+def _deterministic_vulkan(spec):
+    """Keep the chunk summation order fixed for reproducible native jobs."""
+    key = "PARANAM_VULKAN_DETERMINISTIC"
+    previous = os.environ.get(key)
+    if spec.get("learning", {}).get("trainer", {}).get("deterministic", False):
+        os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     device = spec["preferences"].get("device")
     with (_requested_mac_driver(device),
+          _deterministic_vulkan(spec),
           _requested_residual_mrstft(spec["preferences"].get("advanced_training", {})),
           FileLock(str(project / "training" / "worker.lock"), timeout=0)):
         from .training_log import member_marker

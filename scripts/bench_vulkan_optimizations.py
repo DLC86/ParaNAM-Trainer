@@ -51,7 +51,7 @@ def main():
         print(json.dumps(row), flush=True)
     def env(**options):
         for key in ("FP16","PACKED","COOP","AUTOTUNE","DEFER_WGRAD","WGRAD_TILE",
-                    "WGRAD_SPLIT","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA"):
+                    "WGRAD_SPLIT","WGRAD_ADAPTIVE","WEIGHT_LAYOUT","WGRAD_S","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA"):
             os.environ.pop(prefix+key,None)
         os.environ.update({prefix+k:str(v) for k,v in options.items()})
     x = rng.normal(0,.1,(args.batch,args.frames+RECEPTIVE_FIELD)).astype(np.float32)
@@ -64,6 +64,10 @@ def main():
             ("deferred-off", {"DEFER_WGRAD":0},"fp32",0,1e-5),
             ("split-off", {"WGRAD_SPLIT":0},"fp32",0,1e-5),
             ("tiled", {"WGRAD_TILE":1},"fp32",0,1e-5),
+            ("adaptive-chunks", {"WGRAD_ADAPTIVE":1},"fp32",0,1e-5),
+            ("chunk-64", {"WGRAD_ADAPTIVE":64},"fp32",0,1e-5),
+            ("weight-layout", {"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
+            ("adaptive-layout", {"WGRAD_ADAPTIVE":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
             ("autotune", {"AUTOTUNE":2},"fp32",0,1e-5),
             ("storage16", {"FP16":1},"fp32",4,.1),
             ("packed", {"FP16":1,"PACKED":2},"storage16",8,.1),
@@ -96,7 +100,7 @@ def main():
                 raise RuntimeError(f"Nonfinite {label} C={c}")
             refs[label]=(pred,grad,fwd+bwd)
             row=dict(case=label,channels=c,device=engine.device,driver=engine.driver,
-                     precision_flags=engine.precision_flags,forward_ms=fwd,backward_ms=bwd)
+                     precision_flags=engine.precision_flags,kernel_config=engine.kernel_config(),forward_ms=fwd,backward_ms=bwd)
             if base:
                 a,b,t=refs[base]
                 row.update(reference=base,forward_error=relative(pred,a),gradient_error=relative(grad,b),speedup=t/(fwd+bwd))

@@ -39,3 +39,32 @@ may be slower than the CPU FFT path. Disable fused MSE with
 `PARANAM_VULKAN_FP16=1 PARANAM_VULKAN_COOP=1`; incompatible SDKs and drivers
 use conventional kernels. Neither experimental arithmetic nor FiLM GPU
 conditioning is enabled by default until validated.
+
+
+## Per-layer convolution tuning and detailed profiling
+
+The automatic Vulkan calibration now checks the forward output and summed
+backward gradient against its original kernels before timing candidate
+combinations. It keeps a candidate only if the relative L2 error is at most
+1e-5 and the median combined GPU time improves by at least 5%. In addition
+to tap splitting and output tiling it tests adaptive 16/32/64 samples per
+thread and an optional shared-memory transpose of convolution weights.
+This transpose leaves the serialized model, gradient order and checkpoints
+unchanged. Adaptive chunk sizes use independent per-layer partial counts;
+head/rechannel retain their original chunk size. Cooperative Matrix keeps
+its own chunk scheme. Deterministic training skips timing-based calibration
+and keeps the original fixed reduction order.
+
+Diagnostic overrides (not app settings):
+- `PARANAM_VULKAN_WGRAD_ADAPTIVE=0|1|32|64`: baseline, heuristic, forced
+  32/64 samples per layer. Requires the baseline `WGRAD_S=16`.
+- `PARANAM_VULKAN_WEIGHT_LAYOUT=0|1`: original or transposed shared weight
+  layout (conventional FP32 arithmetic, including 16-bit storage).
+- `PARANAM_VULKAN_PROFILE=dispatches`: individual shader timings with
+  layer index, specialization constants, workgroup grid, and invocation
+  count. Like `layers`, this serializes dispatches with barriers; timings
+  are diagnostic and must not be interpreted as normal overlapped throughput.
+
+The ablation JSON reports the actual chosen layer sample counts and weight
+layout rather than just the requested settings. For isolated comparisons,
+use `scripts/bench_vulkan_wgrad.py --profile dispatches` (or `--sweep`).

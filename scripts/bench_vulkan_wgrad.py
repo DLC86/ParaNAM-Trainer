@@ -37,7 +37,7 @@ def main():
     parser.add_argument("--channels", type=int, nargs="+", choices=(3, 8, 16), default=[3, 8, 16])
     parser.add_argument("--sweep", action="store_true", help="Tune chunk size, shared reduction and tiling")
     parser.add_argument("--precision", choices=("fp32", "storage16", "packed", "packed32", "cooperative"), default="fp32")
-    parser.add_argument("--profile", choices=("groups", "kernels", "layers"),
+    parser.add_argument("--profile", choices=("groups", "kernels", "layers", "dispatches"),
                         help="Profile the fastest valid configuration separately, on stderr")
     parser.add_argument("--output", type=Path, help="Save JSON results and recommended diagnostic overrides")
     args = parser.parse_args()
@@ -56,7 +56,7 @@ def main():
     results = []
     best = {}
     prefix = "PARANAM_VULKAN_"
-    keys = ("WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD")
+    keys = ("WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT")
 
     def apply(config):
         for key in keys:
@@ -67,9 +67,10 @@ def main():
 
     for c in args.channels:
         reference, baseline = None, None
-        candidates = [{}]  # baseline: the actual architecture-dependent defaults
+        candidates = [{}, dict(WGRAD_ADAPTIVE=1), dict(WGRAD_ADAPTIVE=32), dict(WGRAD_ADAPTIVE=64),
+                      dict(WEIGHT_LAYOUT=1), dict(WGRAD_ADAPTIVE=1, WEIGHT_LAYOUT=1)]  # baseline: the actual architecture-dependent defaults
         if args.sweep:
-            for chunk in (8, 16, 32):
+            for chunk in (8, 16, 32, 64):
                 for shared in (0, 1):
                     for split in (0, 1):
                         for tile in ((0, 1) if c == 8 else (int(c == 16),)):
@@ -126,7 +127,7 @@ def main():
             median = statistics.median(times)
             if baseline is None:
                 baseline = median
-            row = dict(device=engine.device, channels=c, precision_flags=actual_precision, overrides=config,
+            row = dict(device=engine.device, channels=c, precision_flags=actual_precision, overrides=config, kernel_config=engine.kernel_config(),
                        backward_ms=1000*median, gpu_forward_ms=statistics.median(forward),
                        gpu_backward_ms=statistics.median(backward), speedup=baseline/median,
                        relative_gradient_error=relative)

@@ -272,7 +272,7 @@ struct Base {
     bool profile = false;
     // PARANAM_VULKAN_PROFILE=layers: a barrier after every dispatch and one timestamp per kernel and layer, so each
     // dispatch is timed alone (overlapping dispatches such as layer_dx and layer_wgrad then run in turn).
-    bool profileLayers = false, profileGroups = false;
+    bool profileLayers = false, profileGroups = false, profileDispatches = false;
     int layerTag = -1;  // layer index appended to dispatch names while profiling layers
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
@@ -304,7 +304,8 @@ struct Base {
     void openDevice(const char* name, Base* peer = nullptr) {
         tag = name;
         profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
-        profileLayers = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers";
+        profileDispatches = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "dispatches";
+        profileLayers = profileDispatches || (profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers");
         profileGroups = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "groups";
         if (peer) {
             if (!peer->context || !peer->audioStorage) throw std::runtime_error("invalid resident audio owner");
@@ -1073,7 +1074,17 @@ struct Base {
         vkCmdDispatch(cur, gx, gy, 1);
         if (bar || profileLayers) barrier();
         if (profileGroups) return;  // coarse timestamps only, no extra barriers
-        if (profileLayers && layerTag >= 0) {
+        if (profileDispatches) {
+            std::string label = name;
+            if (layerTag >= 0) label += ".L" + std::to_string(layerTag);
+            label += "[";
+            for (size_t i = 0; i < spec.size(); i++) {
+                if (i) label += ",";
+                label += std::to_string(spec[i]);
+            }
+            label += "]@" + std::to_string(gx) + "x" + std::to_string(gy);
+            stamp(label);
+        } else if (profileLayers && layerTag >= 0) {
             char tagged[64];
             std::snprintf(tagged, sizeof tagged, "%s.%02d", name, layerTag);
             stamp(tagged);
@@ -1124,9 +1135,16 @@ struct Base {
         lastMs[idx] = (ts.back() - ts.front()) * tsPeriod * 1e-6;
         if (profile) {
             std::map<std::string, double> tot;
-            for (size_t i = 1; i < ts.size(); i++) tot[names[i]] += (ts[i] - ts[i - 1]) * tsPeriod * 1e-6;
+            std::map<std::string, unsigned> calls;
+            for (size_t i = 1; i < ts.size(); i++) {
+                tot[names[i]] += (ts[i] - ts[i - 1]) * tsPeriod * 1e-6;
+                ++calls[names[i]];
+            }
             std::fprintf(stderr, "%s %s %.3f ms:", tag.c_str(), label, lastMs[idx]);
-            for (auto& t : tot) std::fprintf(stderr, " %s %.3f", t.first.c_str(), t.second);
+            for (auto& t : tot) {
+                std::fprintf(stderr, " %s %.3f", t.first.c_str(), t.second);
+                if (profileDispatches) std::fprintf(stderr, "ms/%u", calls[t.first]);
+            }
             std::fprintf(stderr, "\n");
         }
     }
@@ -1255,6 +1273,35 @@ struct Engine : Base {
     }
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
+    int adaptiveChunks = 0, weightLayout = 0;
+    bool deterministicKernels = false;
+    int layerSamples[23]{};
+    uint32_t layerChunks[23]{};
+
+    void configureChunks() {
+        for (int i = 0; i < 23; ++i) {
+            int samples = S;
+            uint32_t chunks = NCH;
+            // Keep the arena stride fixed at the baseline so changing a layer
+            // never needs reallocation. Cooperative mode keeps its own scaling
+            // and summation scheme; do not change its chunks.
+            if (adaptiveChunks && S == 16 && !(h16 && cooperative && C >= 8)) {
+                samples = adaptiveChunks == 1 ? 64 : adaptiveChunks;
+                if (adaptiveChunks == 1) {
+                    const uint64_t rows = wgTile ? 4 : C;
+                    const uint64_t parts = wgTile ? uint64_t(kK[i]+1)*(C/4) : wgSplit ? kK[i]+1 : 1;
+                    while (samples > 16) {
+                        uint64_t work = (uint64_t(n[i])+64*samples-1)/(64*samples);
+                        if (work * uint64_t(B) * parts * rows * C >= 4096) break;
+                        samples /= 2;
+                    }
+                }
+                chunks = (n[i] + 64*samples - 1)/(64*samples);
+            }
+            layerSamples[i] = samples;
+            layerChunks[i] = chunks;
+        }
+    }
     bool fastTanh = false, deferWgrad = true, packedAcc32 = false;
     Region derivative[23]{};
     Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
@@ -1278,7 +1325,7 @@ struct Engine : Base {
             layerTag = i;
             const bool cm = h16 && cooperative && C >= 8;
             std::vector<int> specialization{C, kK[i], S, fastTanh ? 1 : 0};
-            if (packed && !cm) specialization.push_back(packedAcc32 ? 1 : 0);
+            if (!cm) specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
             dispatch(cm ? "layer_fwd_coop" : packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"),
                      specialization, pc, cm ? groups(n[i], 16) : groups(n[i]), B);
         }
@@ -1321,24 +1368,25 @@ struct Engine : Base {
               if (h16 && cooperative && C >= 8) {
                   dispatch("layer_dx_coop", specialization, pc, groups(L[i], 16), B, deferWgrad);
               } else {
-              if (packed) specialization.push_back(packedAcc32 ? 1 : 0);
+              specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
               dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i]), B, deferWgrad); } }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
-                               part.base, wOff[i], count, NCH};
+                               part.base, wOff[i], count, layerChunks[i], NCH};
               if (h16 && cooperative && C >= 8) {
                   dispatch("layer_wgrad_coop", spec(kK[i]), pc, NCH * kK[i], B, false);
                   dispatch("layer_wgrad_h16", {C, kK[i], S, wgShared, 1, wgTile, 1}, pc,
                            wgTile ? NCH * (C / 4) : NCH, B, !deferWgrad);
-              } else dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], S, wgShared, wgSplit, wgTile}, pc,
-                       wgTile ? NCH * (kK[i] + 1) * (C / 4) : wgSplit ? NCH * (kK[i] + 1) : NCH, B, !deferWgrad); }
+              } else dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], layerSamples[i], wgShared, wgSplit, wgTile}, pc,
+                       wgTile ? layerChunks[i] * (kK[i] + 1) * (C / 4) : wgSplit ? layerChunks[i] * (kK[i] + 1) : layerChunks[i], B, !deferWgrad); }
             cur_dx = 1 - cur_dx;
         }
         layerTag = -1;
         Region dX0 = dX[1 - cur_dx];
         { uint32_t pc[] = {dX0.base, dX0.stride, L0, in.base, in.stride, part.base, count, NCH};
           dispatch(kernel("rech_wgrad", "rech_wgrad_h16"), spec(6), pc, NCH, B); }
-        { uint32_t pc[] = {part.base, count, NCH, G.base, summed ? uint32_t(B) : 1u};
+        { uint32_t pc[28] = {part.base, count, NCH, G.base, summed ? uint32_t(B) : 1u};
+          std::copy(layerChunks, layerChunks+23, pc+5);
           dispatch("reduce", spec(6), pc, groups(count), summed ? 1u : uint32_t(B)); }
         if (profileGroups) stamp("backward");
     }
@@ -1353,7 +1401,7 @@ struct Engine : Base {
         end();
     }
 
-    // Tune only variants with the same chunk and summation scheme. Keep the
+    // Tune variants against a numerical reference before selecting by GPU time. Keep the
     // selected variant for every later engine of this device/shape/precision
     // in the worker (including fused engines and resident replicas).
     void checkCooperative() {
@@ -1375,12 +1423,12 @@ struct Engine : Base {
     void autoTune() {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         if ((mode && std::atoi(mode) == 0) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
-            profile || C == 16 || (!mode && uint64_t(B)*N < 8192)) return;
-        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD"}) {
+            deterministicKernels || (!mode && uint64_t(B)*N < 8192)) return;
+        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT"}) {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
-        using Choice = std::array<int, 2>; // split, tiled
+        using Choice = std::array<int, 4>; // split, tiled, adaptive chunks, weight layout
         static std::mutex mutex;
         static std::map<std::string, Choice> cache;
         const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
@@ -1390,50 +1438,105 @@ struct Engine : Base {
             std::to_string(wgShared) + ":" + std::to_string(subgroupSize) + ":" + std::to_string(cooperative);
         std::lock_guard<std::mutex> lock(mutex);
         auto found = cache.find(key);
-        if (found != cache.end()) { wgSplit = found->second[0]; wgTile = found->second[1]; return; }
-        Choice initial{wgSplit, wgTile}, winner = initial;
+        auto apply = [&](const Choice& c) {
+            wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3];
+            configureChunks();
+        };
+        if (found != cache.end()) { apply(found->second); return; }
+        // Do not benchmark serialized diagnostic dispatches. Restore the
+        // profile mode before recording the actual training commands.
+        struct ProfileRestore {
+            Base& base;
+            bool enabled, layers, groups, dispatches;
+            ~ProfileRestore() {
+                base.profile = enabled; base.profileLayers = layers;
+                base.profileGroups = groups; base.profileDispatches = dispatches;
+            }
+        } restore{*this, profile, profileLayers, profileGroups, profileDispatches};
+        profile = profileLayers = profileGroups = profileDispatches = false;
+        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout}, winner = initial;
         // Limit startup cost: one warm-up and three timed submissions per
         // alternative. A 5% margin keeps the default on marginal results.
-        std::vector<Choice> candidates{initial, {1 - wgSplit, 0}};
-        if (C == 8 && wgShared) candidates.push_back({1, 1});
+        std::vector<Choice> candidates{initial};
+        if (C != 16 && !(h16 && cooperative && C >= 8)) {
+            candidates.push_back({1 - wgSplit, 0, 0, 0});
+            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0});
+        }
         uint32_t rng = 0x7f4a7c15u;
         auto sample = [&]() {
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
             return (float(rng & 65535u) / 32768.f - 1.f);
         };
-        recordForward();
         for (size_t i = 0; i < size_t(B)*count; ++i) mapped[sW+i] = .06f*sample();
         for (size_t i = 0; i < size_t(B)*L0; ++i) mapped[sIn+i] = .1f*sample();
-        run(0, "autotune forward");
         for (size_t i = 0; i < size_t(B)*N; ++i) mapped[sE+i] = .01f*sample();
         for (int i = 0; i < B; ++i) mapped[sSc+i] = 4.f;
-        std::vector<float> reference;
+        std::vector<float> reference, referenceOutput;
         double best = std::numeric_limits<double>::infinity();
-        for (auto choice : candidates) {
-            wgSplit = choice[0]; wgTile = choice[1];
+        auto close = [](const std::vector<float>& ref, const float* values) {
+            double diff = 0., norm = 0.;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!std::isfinite(values[i])) return false;
+                const double delta = double(values[i])-ref[i];
+                diff += delta*delta;
+                norm += double(ref[i])*ref[i];
+            }
+            return diff <= 1e-10*norm;  // 1e-5 relative L2
+        };
+        auto trial = [&](Choice choice) {
+            apply(choice);
             try {
+                recordForward();
                 recordBackward(true);
+                run(0, "autotune forward");
                 run(2, "autotune warmup");
                 const float* g = mapped + sG;
-                if (!std::all_of(g, g+count, [](float v){return std::isfinite(v);})) continue;
+                const float* y = mapped + sOut;
+                if (!std::all_of(g, g+count, [](float v){return std::isfinite(v);}) ||
+                    !std::all_of(y, y+size_t(B)*N, [](float v){return std::isfinite(v);})) return false;
                 if (reference.empty()) {
-                    if (choice != initial || !std::any_of(g, g+count, [](float v){return v != 0.f;})) break;
+                    if (choice != initial || !std::any_of(g, g+count, [](float v){return v != 0.f;})) return false;
                     reference.assign(g, g+count);
-                } else if (!std::equal(reference.begin(), reference.end(), g)) continue;
+                    referenceOutput.assign(y, y+size_t(B)*N);
+                } else if (!close(reference, g) || !close(referenceOutput, y)) return false;
                 std::array<double,3> times{};
-                for (auto& ms : times) { run(2, "autotune backward"); ms = lastMs[2]; }
+                for (auto& ms : times) {
+                    run(0, "autotune forward");
+                    run(2, "autotune backward");
+                    ms = lastMs[0]+lastMs[2];
+                }
                 std::sort(times.begin(), times.end());
                 if (times[1] > 0. && times[1] < best*.95) { best = times[1]; winner = choice; }
+                return true;
             } catch (const std::runtime_error&) {
-                // A failed optional pipeline is not required for normal training.
+                // Optional shader failure: discard its recorded commands.
+                vkResetCommandBuffer(cmds[0], 0);
                 vkResetCommandBuffer(cmds[2], 0);
-                if (choice == initial) break;
+                return false;
+            }
+        };
+        if (trial(initial)) {
+            for (size_t i = 1; i < candidates.size(); ++i) trial(candidates[i]);
+            if (!(h16 && cooperative && C >= 8)) {
+                Choice adaptive = winner;
+                adaptive[2] = 1;
+                trial(adaptive);
+            }
+            if (!packed && !(h16 && cooperative && C >= 8)) {
+                Choice layoutChoice = winner;
+                layoutChoice[3] = 1;
+                trial(layoutChoice);
             }
         }
-        wgSplit = winner[0]; wgTile = winner[1];
+        apply(winner);
         cache[key] = winner;
-        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d\n",
-                     deviceName.c_str(), C, B, N, wgSplit, wgTile);
+        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d\n",
+                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout);
+        if (adaptiveChunks) {
+            std::fprintf(stderr, "Vulkan weight gradient samples per thread (C=%d):", C);
+            for (int i = 0; i < 23; ++i) std::fprintf(stderr, " %d", layerSamples[i]);
+            std::fprintf(stderr, "\n");
+        }
     }
 
     // MSE-only step for a static or CPU-conditioned model. Every window in
@@ -1722,7 +1825,15 @@ struct Engine : Base {
             std::fprintf(stderr, "WARNING: %s has no fp16 arithmetic; computing in 32 bits.\n", deviceName.c_str());
             packed = false;
         }
+        if (const char* v = std::getenv("PARANAM_VULKAN_DETERMINISTIC")) deterministicKernels = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_WGRAD_ADAPTIVE")) {
+            int value = std::atoi(v);
+            if (value == 1 || value == 32 || value == 64) adaptiveChunks = value;
+        }
+        if (const char* v = tune("PARANAM_VULKAN_WEIGHT_LAYOUT")) weightLayout = std::atoi(v) != 0;
+        if (deterministicKernels) { adaptiveChunks = 0; weightLayout = 0; }
         NCH = (L0 + 64 * S - 1) / (64 * S);
+        configureChunks();
         alloc(L0, in);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * L[i], x[i]);
         for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], act[i]);
@@ -1788,6 +1899,7 @@ struct Engine : Base {
             end();
             run(4, "constants");
             checkCooperative();
+            configureChunks();
             autoTune();
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
             if (!spec || !splitStep()) recordStep();
@@ -1807,6 +1919,7 @@ struct Engine : Base {
             mseCommand = 3;
             openBuffers(4);
             checkCooperative();
+            configureChunks();
             autoTune();
         }
         recordForward(); recordBackward(); recordBackward(true);
@@ -1953,6 +2066,13 @@ PUBLIC const char* vk_a2_device_driver(Engine* e) { return e->driver.c_str(); }
 PUBLIC uint32_t vk_a2_precision_flags(Engine* e) {
     return (e->half16 ? 1u : 0u) | (e->float16 ? 2u : 0u) |
            (e->h16 ? 4u : 0u) | (e->packed ? 8u : 0u) | (e->h16 && e->cooperative && e->C >= 8 ? 16u : 0u) | (e->packed && e->packedAcc32 ? 32u : 0u);
+}
+// Caller provides 27 int32s: split, tiled, actual layout, 23 layer sample counts, fixed head chunk size.
+PUBLIC void vk_a2_kernel_config(Engine* e, int32_t* out) {
+    out[0] = e->wgSplit; out[1] = e->wgTile;
+    out[2] = !e->packed && !(e->h16 && e->cooperative && e->C >= 8) ? e->weightLayout : 0;
+    for (int i = 0; i < 23; ++i) out[3+i] = e->layerSamples[i];
+    out[26] = e->S;
 }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }

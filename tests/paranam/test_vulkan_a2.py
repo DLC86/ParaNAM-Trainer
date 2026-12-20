@@ -1031,8 +1031,61 @@ def test_native_autotune_preserves_gradients(monkeypatch):
     g = baseline.backward(e)
     monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "2")  # force tiny software-Vulkan CI calibration
     trial = vulkan_model.VulkanA2(channels, frames, batch, .01, index)
-    np.testing.assert_array_equal(trial.forward(w, x), y)
-    np.testing.assert_array_equal(trial.backward(e), g)
+    pred = trial.forward(w, x)
+    grad = trial.backward(e)
+    assert np.linalg.norm(pred-y) <= 1e-5*np.linalg.norm(y)
+    assert np.linalg.norm(grad-g) <= 1e-5*np.linalg.norm(g)
+    np.testing.assert_array_equal(trial.forward(w, x), pred)
+    np.testing.assert_array_equal(trial.backward(e), grad)
+
+
+@pytest.mark.parametrize("channels,mode,layout", [(3,32,1),(8,64,1),(16,32,1),(8,1,0)])
+def test_layer_chunks_and_weight_layout(monkeypatch, channels, mode, layout):
+    # Odd NY and multiple windows catch stale partials and incorrect window strides.
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_COOP", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_ADAPTIVE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_LAYOUT", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_S", "16")
+    frames, batch = 337, 2
+    rng = np.random.default_rng(128)
+    index = _default_device_index()
+    baseline = vulkan_model.VulkanA2(channels, frames, batch, .01, index, activation="Fasttanh")
+    w = np.stack([_weights(baseline.count, channels, rng) for _ in range(batch)])
+    x = rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
+    e = rng.normal(0,.01,(batch,frames)).astype(np.float32)
+    y = baseline.forward(w,x)
+    g = baseline.backward(e)
+    gs = baseline.backward_sum(e)
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_ADAPTIVE", str(mode))
+    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_LAYOUT", str(layout))
+    trial = vulkan_model.VulkanA2(channels, frames, batch, .01, index, activation="Fasttanh")
+    cfg = trial.kernel_config()
+    assert cfg is not None
+    assert cfg["weight_layout"] == bool(layout)
+    if mode in (32,64):
+        assert cfg["layer_samples"] == [mode]*23
+    for factor in (1., -.37):
+        pred = trial.forward(w,x)
+        grad = trial.backward(e*factor)
+        summed = trial.backward_sum(e*factor)
+        assert np.linalg.norm(pred-y) <= 1e-5*np.linalg.norm(y)
+        assert np.linalg.norm(grad-g*factor) <= 1e-5*np.linalg.norm(g*factor)
+        assert np.linalg.norm(summed-gs*factor) <= 1e-5*np.linalg.norm(gs*factor)
+
+
+def test_deterministic_vulkan_kernel_policy(monkeypatch):
+    from paranam.fast_cpu_training import _deterministic_vulkan
+    monkeypatch.delenv("PARANAM_VULKAN_DETERMINISTIC", raising=False)
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "2")
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_ADAPTIVE", "64")
+    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_LAYOUT", "1")
+    with _deterministic_vulkan({"learning":{"trainer":{"deterministic":True}}}):
+        engine = vulkan_model.VulkanA2(3, 129, 1, .01, _default_device_index())
+        cfg = engine.kernel_config()
+        assert cfg["layer_samples"] == [16]*23 and not cfg["weight_layout"]
+    assert "PARANAM_VULKAN_DETERMINISTIC" not in os.environ
 
 
 @pytest.mark.parametrize("split", [False, True])

@@ -10,7 +10,7 @@
 #ifdef COOP
 #include "coop_backward.glsl"
 layout(push_constant) uniform P {
-    uint dpB, dpS, n, xB, xS, Lin, dOB, dOS, actB, actS, inB, inS, L0, D, last, pB, wOff, count, NCH;
+    uint dpB, dpS, n, xB, xS, Lin, dOB, dOS, actB, actS, inB, inS, L0, D, last, pB, wOff, count, NCH, strideChunks;
 } p;
 void main() {
     uint lane = gl_LocalInvocationID.x, b = gl_WorkGroupID.y;
@@ -33,7 +33,7 @@ void main() {
     }
     coopMatStore(acc, cmOutput, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
-    uint dest = p.pB+(b*p.NCH+chunk)*p.count+p.wOff;
+    uint dest = p.pB+(b*p.strideChunks+chunk)*p.count+p.wOff;
     for (uint i = lane; i < uint(C*C); i += 32)
         m[dest+i*uint(K)+k] = cmOutput[(i/uint(C))*16+i%uint(C)]/scale;
 }
@@ -51,7 +51,7 @@ layout(constant_id = 3) const int SHARED = 0;
 // order, so the partials are the same bit for bit; the passes run side by side instead of one after another.
 layout(constant_id = 4) const int SPLIT = 0;
 layout(push_constant) uniform P {
-    uint dpB, dpS, n, xB, xS, Lin, dOB, dOS, actB, actS, inB, inS, L0, D, last, pB, wOff, count, NCH;
+    uint dpB, dpS, n, xB, xS, Lin, dOB, dOS, actB, actS, inB, inS, L0, D, last, pB, wOff, count, NCH, strideChunks;
 } p;
 const int CB = C * C * K, CC = CB + C, W1 = CB + 2 * C, B1 = W1 + C * C, NW = B1 + C;
 layout(constant_id = 5) const int TILE = 0; // 4 output channels per workgroup for wider layers
@@ -114,7 +114,7 @@ void tiled() {
         sh[lane * PAD + TC * C + 2 * TC + c] = sb1[c];
     }
     barrier();
-    uint base = p.pB + (b * p.NCH + chunk) * p.count + p.wOff;
+    uint base = p.pB + (b * p.strideChunks + chunk) * p.count + p.wOff;
     uint sums = uint(TC * C + (part == uint(K) ? 3 * TC : 0));
     for (uint o = lane; o < sums; o += 64) {
         uint dst;
@@ -200,7 +200,7 @@ void main() {
         }
     }
     barrier();
-    uint pbase = p.pB + (b * p.NCH + chunk) * p.count + p.wOff;
+    uint pbase = p.pB + (b * p.strideChunks + chunk) * p.count + p.wOff;
     for (uint o = lane; o < NW; o += 64) {
         if (SPLIT == 1 && (part == uint(K) ? o < uint(CB) : (o >= uint(CB) || o % uint(K) != part))) continue;
         float v;

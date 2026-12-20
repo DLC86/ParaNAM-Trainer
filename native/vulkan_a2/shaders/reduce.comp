@@ -1,16 +1,27 @@
 #version 450
 #include "common.glsl"
-layout(push_constant) uniform P { uint pB, count, NCH, gB, windows; } p;
+layout(push_constant) uniform P { uint pB, count, NCH, gB, windows; uint layerChunks[23]; } p;
 void main() {
     uint w = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
     if (w >= p.count) return;
     // In the normal path each invocation reduces one window. For a training
     // batch with shared weights, sum the window totals in the same order.
+    // Serialized A2 layout: rechannel, 14 six-tap layers, 2 fifteen-tap
+    // layers, 7 six-tap layers, head. The chunk stride is fixed, but
+    // only the chunks actually written by each layer may be read.
+    uint chunks = p.NCH;
+    const uint small = uint(7*C*C + 3*C), large = uint(16*C*C + 3*C);
+    if (w >= uint(C)) {
+        uint off = w - uint(C);
+        if (off < 14*small) chunks = p.layerChunks[off/small];
+        else if (off < 14*small + 2*large) chunks = p.layerChunks[14+(off-14*small)/large];
+        else if (off < 21*small + 2*large) chunks = p.layerChunks[16+(off-14*small-2*large)/small];
+    }
     float total = 0.0;
     for (uint j = 0; j < p.windows; j++) {
         uint base = p.pB + (b + j) * p.NCH * p.count + w;
         float acc = 0.0;
-        for (uint ch = 0; ch < p.NCH; ch++) acc += m[base + ch * p.count];
+        for (uint ch = 0; ch < chunks; ch++) acc += m[base + ch * p.count];
         if (j == 0) total = acc;
         else total += acc;
     }

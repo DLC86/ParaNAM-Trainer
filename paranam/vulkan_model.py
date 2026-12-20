@@ -154,6 +154,9 @@ def _library():
             lib.vk_a2_mse.restype = ctypes.c_int
             lib.vk_a2_mse_ms.argtypes = [handle]
             lib.vk_a2_mse_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_kernel_config"):
+            lib.vk_a2_kernel_config.argtypes = [handle, np.ctypeslib.ndpointer(np.int32)]
+            lib.vk_a2_kernel_config.restype = None
         if hasattr(lib, "vk_a2_precision_flags"):
             lib.vk_a2_precision_flags.argtypes = [handle]
             lib.vk_a2_precision_flags.restype = ctypes.c_uint32
@@ -464,6 +467,15 @@ class VulkanA2:
 
     def step_ms(self):
         return self.lib.vk_a2_step_ms(self.handle)
+
+    def kernel_config(self):
+        """Actual native choices, including the per-layer backward chunk sizes."""
+        if not hasattr(self.lib, "vk_a2_kernel_config"):
+            return None
+        out = np.empty(27, np.int32)
+        self.lib.vk_a2_kernel_config(self.handle, out)
+        return dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
+                    layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
 
     def gpu_ms(self):
         out = np.zeros(2)
