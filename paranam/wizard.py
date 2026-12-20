@@ -1827,6 +1827,22 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_mrstft"] = fft
         advanced_form.addRow("MRSTFT backend", fft)
         fft.currentIndexChanged.connect(self.save_preferences)
+        cpu_residual = QCheckBox("MRSTFT residual FFT (experimental)")
+        cpu_residual.setToolTip(
+            "Fast CPU only. Uses native AudioFFT or PFFFT to transform the prediction error "
+            "and reuse cached target spectra, improving numerical accuracy near convergence. "
+            "May use more RAM or change performance. Off by default; has no effect with NumPy."
+        )
+        self.advanced_fields["fast_cpu_mrstft_residual"] = cpu_residual
+        advanced_form.addRow(cpu_residual)
+        cpu_residual.toggled.connect(self.save_preferences)
+
+        def refresh_cpu_residual(*_):
+            cpu_residual.setEnabled(self.advanced_fields["fit_mrstft"].isChecked()
+                                    and fft.currentData() != "numpy")
+
+        fft.currentIndexChanged.connect(refresh_cpu_residual)
+        self.advanced_fields["fit_mrstft"].toggled.connect(refresh_cpu_residual)
         threads = QSpinBox()
         threads.setRange(0, 256)
         threads.setSpecialValueText("Automatic")
@@ -1872,7 +1888,7 @@ class WizardWindow(
             self.advanced_fields[key] = option
             advanced_form.addRow(option)
             option.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
+        for key in ("fast_cpu_mrstft", "fast_cpu_mrstft_residual", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
                     "fast_cpu_vulkan_mrstft_residual", "fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_double_buffer"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
@@ -2201,6 +2217,7 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], device == "fast_cpu")
         vulkan = (device in VULKAN_TRAINING_DEVICES
                   or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
                   or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
@@ -2257,6 +2274,8 @@ class WizardWindow(
         self.advanced_fields["mrstft_weight"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["mrstft_floor_dbfs"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["fast_cpu_vulkan_mrstft_residual"].setEnabled(options["fit_mrstft"])
+        self.advanced_fields["fast_cpu_mrstft_residual"].setEnabled(
+            options["fit_mrstft"] and options["fast_cpu_mrstft"] != "numpy")
         self.advanced_fields["gradient_clip_val"].setEnabled(
             options["gradient_clipping"]
         )

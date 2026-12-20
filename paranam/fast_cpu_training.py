@@ -737,12 +737,13 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
 
 @contextmanager
 def _requested_residual_mrstft(options):
-    """Keep per-job shader choices active for every Vulkan engine, including later resident replicas.
+    """Keep per-job native FFT and shader choices active, including later Vulkan resident replicas.
 
     As with GPU storage precision, an explicit developer environment override wins.
     Restore the worker's previous environment on exit (also after errors or pause).
     """
-    keys = {"PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual",
+    keys = {"PARANAM_FAST_CPU_MRSTFT_RESIDUAL": "fast_cpu_mrstft_residual",
+            "PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual",
             "PARANAM_VULKAN_DOUBLE_BUFFER": "fast_cpu_vulkan_double_buffer"}
     extra = ("PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB", "PARANAM_VULKAN_MRSTFT_THREADS")
     previous = {key: os.environ.get(key) for key in (*keys, *extra)}

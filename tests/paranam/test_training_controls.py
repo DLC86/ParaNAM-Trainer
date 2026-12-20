@@ -649,6 +649,18 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert not form.isRowVisible(fields["fast_cpu_vulkan_mrstft_residual"])
     assert "fast_cpu_vulkan_on_device" not in fields
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
+    residual = fields["fast_cpu_mrstft_residual"]
+    assert not residual.isChecked()
+    fields["fit_mrstft"].setChecked(True)
+    assert residual.isEnabled()
+    residual.setChecked(True)
+    fields["fit_mrstft"].setChecked(False)
+    assert not residual.isEnabled() and residual.isChecked()
+    fields["fit_mrstft"].setChecked(True)
+    fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("numpy"))
+    assert not residual.isEnabled() and residual.isChecked()
+    fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
+    assert residual.isEnabled() and residual.isChecked()
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
     fields["deterministic_training"].setChecked(True)
@@ -658,6 +670,11 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     reopened = Workspace(workspace.directory)
     opts = reopened.training_options()
     assert (opts["fast_cpu_mrstft"], opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == ("native-pffft", 12, True)
+    assert opts["fast_cpu_mrstft_residual"] is True
+    for other in ("cpu", "gpu", "vulkan", "auto", "kaggle", "colab_auto", "colab"):
+        engine.setCurrentIndex(engine.findData(other))
+        assert not form.isRowVisible(residual)
+        assert residual.isChecked()
     engine.setCurrentIndex(engine.findData("cpu"))
     assert fields["fast_cpu_threads"].isHidden()
     engine.setCurrentIndex(index)

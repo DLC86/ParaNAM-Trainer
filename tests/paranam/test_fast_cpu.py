@@ -600,16 +600,44 @@ def test_missing_vulkan_falls_back_to_the_cpu(monkeypatch, capsys):
     assert "no Vulkan device" in capsys.readouterr().out
 
 
-def test_audio_uses_selected_fft_not_ambient_default(monkeypatch):
+@pytest.mark.parametrize("residual", [False, True])
+def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
     from types import SimpleNamespace
     from paranam import fast_cpu_training as native
-    monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT", raising=False)
+
+    # This unit test must also run without the native library installed.
+    # An explicit saved backend takes precedence over the ambient default.
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "native-audiofft")
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT_RESIDUAL", "1" if residual else "0")
     monkeypatch.setattr(native, "has_native_mrstft", lambda: True)
-    monkeypatch.setattr(native, "Spectral", lambda frames, fast, floor_dbfs=-300.0: (frames, fast))
-    audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft")
-    assert native.Audio.spectral_states(audio, 2) == [(8192, True)] * 2
+    cache = object()
+    budgets = []
+    calls = []
+
+    def make_cache(budget):
+        budgets.append(budget)
+        return cache
+
+    def make_spectral(frames, fast, floor_dbfs=-300.0, *, cache=None, residual=False):
+        calls.append((frames, fast, floor_dbfs, cache, residual))
+        return SimpleNamespace(residual=residual)
+
+    monkeypatch.setattr(native, "spectral_cache_budget", lambda: 1024)
+    monkeypatch.setattr(native, "SpectralCache", make_cache)
+    monkeypatch.setattr(native, "Spectral", make_spectral)
+    audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft",
+                            mrstft_floor_dbfs=-80.0)
+    states = native.Audio.spectral_states(audio, 2)
+    assert len(states) == 2
+    assert native.Audio.spectral_states(audio, 2) == states
+    assert calls == [(8192, True, -80.0, cache, residual)] * 2
+    assert budgets == [1024]
+
+    # NumPy bypasses both native spectral state and native cache allocation.
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="numpy")
     assert native.Audio.spectral_states(audio, 2) is None
+    assert budgets == [1024]
+    assert len(calls) == 2
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
@@ -873,18 +901,22 @@ def test_train_esr_every_keeps_checkpoints_resumable(tmp_path):
     assert workspace.fingerprint() == fingerprint
 
 
-@pytest.mark.parametrize("options,override,expected", [
-    ({}, None, None),
-    ({"fast_cpu_vulkan_mrstft_residual": False}, None, None),
-    ({"fast_cpu_vulkan_mrstft_residual": True}, None, "1"),
-    ({"fast_cpu_vulkan_mrstft_residual": True}, "0", "0"),
-    ({"fast_cpu_vulkan_mrstft_residual": False}, "1", "1"),
-    ({"fast_cpu_vulkan_mrstft_residual": "true"}, None, None),
+@pytest.mark.parametrize("option,key", [
+    ("fast_cpu_vulkan_mrstft_residual", "PARANAM_VULKAN_MRSTFT_RESIDUAL"),
+    ("fast_cpu_mrstft_residual", "PARANAM_FAST_CPU_MRSTFT_RESIDUAL"),
 ])
-def test_requested_residual_mrstft_environment_restored(monkeypatch, options, override, expected):
+@pytest.mark.parametrize("value,override,expected", [
+    (None, None, None),
+    (False, None, None),
+    (True, None, "1"),
+    (True, "0", "0"),
+    (False, "1", "1"),
+    ("true", None, None),
+])
+def test_requested_residual_mrstft_environment_restored(monkeypatch, option, key, value, override, expected):
     import os
     from paranam.fast_cpu_training import _requested_residual_mrstft
-    key = "PARANAM_VULKAN_MRSTFT_RESIDUAL"
+    options = {} if value is None else {option: value}
     monkeypatch.delenv(key, raising=False)
     if override is not None:
         monkeypatch.setenv(key, override)
@@ -893,6 +925,26 @@ def test_requested_residual_mrstft_environment_restored(monkeypatch, options, ov
             assert os.environ.get(key) == expected
             raise RuntimeError("training interrupted")
     assert os.environ.get(key) == override
+
+
+def test_fast_cpu_residual_defaults_preserve_legacy_fingerprint(tmp_path):
+    from paranam.workspace import Workspace
+
+    workspace = Workspace.create(tmp_path / "rig", "Rig")
+    workspace.preferences["device"] = "fast_cpu"
+    advanced = workspace.preferences[f"advanced_{workspace.project.capture_type}"]
+    key = "fast_cpu_mrstft_residual"
+    advanced.pop(key, None)  # Existing projects have no such setting.
+    legacy = workspace.fingerprint()
+    assert workspace.training_options()[key] is False
+    advanced[key] = False
+    assert workspace.fingerprint() == legacy
+    advanced[key] = "true"
+    assert workspace.training_options()[key] is False
+    assert workspace.fingerprint() == legacy
+    advanced[key] = True
+    assert workspace.fingerprint() != legacy
+
 
 def test_removed_barrier_option_preserves_legacy_fingerprint(tmp_path):
     from copy import copy

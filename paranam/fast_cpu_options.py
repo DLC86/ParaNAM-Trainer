@@ -8,7 +8,8 @@ MAC_VULKAN_DEVICES = {"kosmickrisp": "KosmicKrisp GPU", "moltenvk": "MoltenVK GP
 VULKAN_TRAINING_DEVICES = ("vulkan", *MAC_VULKAN_DEVICES)
 NATIVE_TRAINING_DEVICES = ("fast_cpu", *VULKAN_TRAINING_DEVICES)
 
-FAST_CPU_DEFAULTS = dict(fast_cpu_mrstft="native-audiofft", fast_cpu_threads=0, fast_cpu_profile=False,
+FAST_CPU_DEFAULTS = dict(fast_cpu_mrstft="native-audiofft", fast_cpu_mrstft_residual=False,
+                         fast_cpu_threads=0, fast_cpu_profile=False,
                          fast_cpu_vulkan=False, fast_cpu_vulkan_16bit=False,
                          fast_cpu_vulkan_mrstft_residual=False, fast_cpu_vulkan_on_device=False,
                          fast_cpu_vulkan_async_validation=False, fast_cpu_vulkan_double_buffer=False)
