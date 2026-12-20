@@ -161,13 +161,12 @@ constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}}
 constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
-// Keep the verified production candidate set. The additional microbenchmark
-// choices are explicitly opt-in: a faster isolated submission can reduce
-// occupancy or increase contention in the resident multi-model training step.
+// Allow a stable-only candidate set for reproducible A/B comparisons.
+// PARANAM_VULKAN_AUTOTUNE=0 still disables calibration entirely.
 bool extendedAutotune(const char* mode) {
     if (const char* value = std::getenv("PARANAM_VULKAN_EXTENDED_AUTOTUNE"))
         return std::atoi(value) != 0;
-    return mode && std::atoi(mode) == 2;  // explicit benchmark/test mode
+    return true;  // normal production calibration includes all validated candidates
 }
 
 // One device, one storage buffer ("arena") holding every array, a host-visible staging buffer, and command
@@ -293,6 +292,7 @@ struct Base {
     uint32_t subgroupSize = 64;
     uint32_t vendorID = 0, hardwareID = 0, hardwareDriver = 0;
     bool physicalGPU = false, cooperative = false;
+    uint32_t deviceGroupSize = 1;
     bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
     bool float16 = false;  // fp16 arithmetic, likewise
     uint64_t arenaFloats = 0, stagingFloats = 0;
@@ -332,6 +332,7 @@ struct Base {
             driver = peer->driver; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
             half16 = peer->half16; float16 = peer->float16;
             hardwareID = peer->hardwareID; hardwareDriver = peer->hardwareDriver; physicalGPU = peer->physicalGPU; cooperative = peer->cooperative;
+            deviceGroupSize = peer->deviceGroupSize;
             return;
         }
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "paranam_vulkan_a2";
@@ -370,6 +371,17 @@ struct Base {
                 if (rank > best) { best = rank; phys = devs[i]; }
             }
             if (phys == VK_NULL_HANDLE) throw std::runtime_error("no Vulkan GPU (only software Vulkan devices)");
+        }
+        // A multi-device group is a prerequisite for Vulkan device-group
+        // peer memory. Current arenas remain separate logical devices.
+        uint32_t ng=0;
+        if(vkEnumeratePhysicalDeviceGroups(inst,&ng,nullptr)==VK_SUCCESS && ng) {
+            std::vector<VkPhysicalDeviceGroupProperties> gs(ng);
+            for(auto& g:gs) g.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+            if(vkEnumeratePhysicalDeviceGroups(inst,&ng,gs.data())==VK_SUCCESS)
+                for(const auto& g:gs)
+                    for(uint32_t i=0;i<g.physicalDeviceCount;++i)
+                        if(g.physicalDevices[i]==phys) deviceGroupSize=g.physicalDeviceCount;
         }
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}; sub.pNext = &drv;
@@ -1377,6 +1389,7 @@ struct Engine : Base {
     uint32_t L[24], n[23], wOff[23], headOff;
     int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64;
     bool deterministicKernels = false;
+    int precisionCheck = 0; // 0 unavailable/not requested, 1 passed, 2 conventional fallback
     int layerSamples[23]{};
     uint32_t layerChunks[23]{};
 
@@ -1524,6 +1537,77 @@ struct Engine : Base {
             cooperative = false;
             std::fprintf(stderr, "Vulkan cooperative matrix pipeline unavailable; using conventional kernels\n");
         }
+    }
+
+    // Validate the selected arithmetic on the actual device and driver.
+    // The conventional storage16 variant is the reference (same activation
+    // and BF16 gradient storage). Never apply an optimizer step in this test.
+    void checkExperimentalPrecision() {
+        const char* mode = std::getenv("PARANAM_VULKAN_PRECISION_CHECK");
+        if (!(packed || (h16 && cooperative && C>=8)) ||
+            (mode && std::atoi(mode)==0) || (!physicalGPU && (!mode || std::atoi(mode)!=2))) return;
+        const int requestedPacked = packed;
+        const bool requestedCoop = cooperative;
+        static std::mutex mutex;
+        static std::map<std::string,bool> results;
+        const auto key = deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
+            std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(B)+":"+
+            std::to_string(N)+":"+std::to_string(requestedPacked)+":"+std::to_string(packedAcc32)+":"+
+            std::to_string(requestedCoop)+":"+std::to_string(fastTanh)+":"+std::to_string(wgShared)+":"+
+            std::to_string(wgSplit)+":"+std::to_string(wgTile)+":"+std::to_string(S)+":"+std::to_string(dxTarget);
+        std::lock_guard<std::mutex> lock(mutex);
+        auto select = [&](bool passed) {
+            packed = passed ? requestedPacked : 0;
+            cooperative = passed && requestedCoop;
+            precisionCheck = passed ? 1 : 2;
+            configureChunks();
+        };
+        auto cached = results.find(key);
+        if(cached != results.end()) { select(cached->second); return; }
+        uint32_t rng=0x9e3779b9u;
+        auto sample=[&](){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return float(rng&65535u)/32768.f-1.f;};
+        // Use the serialized layer layout and a nonzero stimulus.
+        for(int b=0;b<B;++b) {
+            float* w=mapped+sW+uint64_t(b)*count;
+            for(uint32_t i=0;i<count;++i) w[i]=.08f*sample();
+            for(int i=0;i<C;++i) w[i]=.7f+.1f*sample();
+            for(int i=0;i<23;++i) {
+                const uint32_t conv=C*C*kK[i];
+                for(int j=0;j<C;++j) w[wOff[i]+conv+C+j]=.3f*sample();
+            }
+            for(uint32_t i=0;i<L0;++i) mapped[sIn+uint64_t(b)*L0+i]=.2f*sample();
+            for(uint32_t i=0;i<N;++i) mapped[sE+uint64_t(b)*N+i]=.01f*sample();
+            mapped[sSc+b]=4.f;
+        }
+        auto submit=[&]() {
+            recordForward(); recordBackward(true);
+            run(0,"precision self-check forward"); run(2,"precision self-check backward");
+        };
+        packed=0; cooperative=false; configureChunks();
+        submit();  // if the conventional reference fails, propagate the error
+        std::vector<float> output(mapped+sOut,mapped+sOut+uint64_t(B)*N);
+        std::vector<float> gradient(mapped+sG,mapped+sG+count);
+        select(true);
+        bool pass=false;
+        double yError=std::numeric_limits<double>::infinity(), gError=yError;
+        auto relative=[](const std::vector<float>& ref,const float* value) {
+            double diff=0,norm=0;
+            for(size_t i=0;i<ref.size();++i) {
+                if(!std::isfinite(ref[i]) || !std::isfinite(value[i])) return std::numeric_limits<double>::infinity();
+                double d=double(value[i])-ref[i]; diff+=d*d; norm+=double(ref[i])*ref[i];
+            }
+            return std::sqrt(diff/std::max(norm,1e-30));
+        };
+        try {
+            submit();
+            yError=relative(output,mapped+sOut); gError=relative(gradient,mapped+sG);
+            pass=yError<=.02 && gError<=.05;
+        } catch(const std::runtime_error&) {
+            vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0);
+        }
+        select(pass); results[key]=pass;
+        std::fprintf(stderr,"Vulkan precision self-check (%s C=%d): %s; output L2=%g gradient L2=%g\n",
+                     deviceName.c_str(),C,pass?"passed":"fallback to storage16",yError,gError);
     }
 
     void autoTune() {
@@ -2095,6 +2179,7 @@ struct Engine : Base {
             autoTuneMRSTFT(out,tgt,mrg,sOut,sTgt,sE);
             checkCooperative();
             configureChunks();
+            checkExperimentalPrecision();
             autoTune();
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
             if (!spec || !splitStep()) recordStep();
@@ -2116,6 +2201,7 @@ struct Engine : Base {
             openBuffers(4, irRawFFT, &irFFTSize);
             checkCooperative();
             configureChunks();
+            checkExperimentalPrecision();
             autoTune();
         }
         recordForward(); recordBackward(); recordBackward(true);
@@ -2273,6 +2359,10 @@ PUBLIC void vk_a2_kernel_config(Engine* e, int32_t* out) {
 }
 PUBLIC uint32_t vk_a2_ir_fft_size(Engine* e) { return e->irFFTSize; }
 PUBLIC int vk_a2_hierarchical_reduce(Engine* e) { return e->hierarchicalReduce; }
+PUBLIC uint32_t vk_a2_device_group_size(Engine* e) { return e->deviceGroupSize; }
+PUBLIC int vk_a2_precision_check(Engine* e) { return e->precisionCheck; }
+PUBLIC int vk_a2_wgrad_shared(Engine* e) { return e->wgShared; }
+PUBLIC int vk_a2_adaptive_chunks(Engine* e) { return e->adaptiveChunks; }
 PUBLIC int vk_a2_forward_wg(Engine* e) { return e->forwardWG; }
 PUBLIC int vk_a2_mrstft_wg(Engine* e) { return e->mrWG; }
 PUBLIC int vk_mrstft_wg(Mrstft* e) { return e->mrWG; }

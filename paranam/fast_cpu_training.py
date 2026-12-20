@@ -262,12 +262,15 @@ class Audio:
             self.reported_cpu_residual = True
         return self.spectral[:count]
 
-    def cpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
-        """Schedule independent Full/Lite windows largest first, reduce in input order."""
-        # Coalesce neighbouring slices from the same capture only within this
-        # optimizer step. We retain each original target and its MSE weight.
+    def window_groups(self, samples, targets, pool, max_pairs=None, *, gpu=False):
+        """Consecutive views of one capture with identical conditioned weights.
+
+        Only combine within one optimizer step, never across captures, and
+        retain the original independent loss boundaries.
+        """
         groups = [(i,) for i in range(len(samples))]
-        if (os.environ.get("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "1") != "0"
+        if (os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS" if gpu else "PARANAM_FAST_CPU_REUSE_ACTIVATIONS",
+                           "0" if gpu else "1") != "0"
                 and not getattr(self, "deterministic", False)
                 and not getattr(self.model, "ir_taps", 0) and self.frames <= 8192):
             pointers = {x.ctypes.data: i for i, x in enumerate(samples)
@@ -276,14 +279,16 @@ class Audio:
                         and len(targets[i]) == self.frames}
             used = set()
             grouped = []
+            merged = 0
             for i, x in enumerate(samples):
                 if i in used:
                     continue
                 j = pointers.get(x.ctypes.data+self.frames*4)
-                if (j is not None and j != i and j not in used
+                if ((max_pairs is None or merged < max_pairs) and j is not None and j != i and j not in used
                         and x.ctypes.data in pointers and np.shares_memory(x, samples[j])):
                     grouped.append((i,j))
                     used.add(j)
+                    merged += 1
                 else:
                     grouped.append((i,))
                 used.add(i)
@@ -291,6 +296,22 @@ class Audio:
             if len(grouped)*len(self.active_sides) >= min(len(samples)*len(self.active_sides),
                                                            getattr(pool, "_max_workers", 1)):
                 groups = grouped
+        return groups
+
+    def joined_batch_kernels(self, count):
+        """Keep at most two additional double-window acoustic states."""
+        if not hasattr(self, "joined_batch"):
+            self.joined_batch = []
+        while len(self.joined_batch) < count:
+            self.joined_batch.append([self.kernel(c, 2*self.frames, scale)
+                                      if side in self.active_sides else None
+                                      for side, (c, scale) in enumerate(zip(
+                                          getattr(self.model, "channels", (3,8)), self.model.scales))])
+        return self.joined_batch[:count]
+
+    def cpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
+        """Schedule independent Full/Lite windows largest first, reduce in input order."""
+        groups = self.window_groups(samples, targets, pool)
         tasks = [(side, indices) for side in (1, 0) if side in self.active_sides for indices in groups]
 
         def gradient(task):
@@ -315,10 +336,64 @@ class Audio:
             return [np.mean(by_side[i], axis=0) if by_side[i] else np.zeros_like(weights[i]) for i in range(2)]
         return [np.sum(by_side[i], axis=0)/len(samples) if by_side[i] else np.zeros_like(weights[i]) for i in range(2)]
 
+    def _joined_vulkan_mse(self, weights, samples, targets, multiplier, pool):
+        """Experimental: two adjacent windows share the causal context on
+        Vulkan. Only uniformly paired batches can use the same GPU shape.
+        No optimizer update or loss boundary is crossed.
+        """
+        if os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS", "0") != "1":
+            return None
+        if getattr(self, "_joined_gpu_unavailable", False):
+            return None
+        groups = self.window_groups(samples, targets, pool, gpu=True)
+        if len(groups) < 2 or any(len(g)!=2 for g in groups):
+            return None
+        original = self.gpu
+        devices = original.devices or [original.device_index]
+        if len(groups) < len(devices):
+            return None
+        try:
+            if getattr(self, "_joined_gpu", None) is None or self._joined_gpu.batch != len(groups):
+                from .vulkan_model import VulkanPair
+                # One cached extra arena; don't allocate repeatedly if memory
+                # or device precision cannot support the extra engine.
+                self._joined_gpu = None
+                flags = [e.precision_flags for side in self.active_sides for e in original._side_engines(side)]
+                if not flags or any(f is None for f in flags) or len({f & 4 for f in flags}) != 1:
+                    return None
+                wanted = {"PARANAM_VULKAN_FP16": "1" if flags[0] & 4 else "0",
+                          "PARANAM_VULKAN_PACKED": "3" if any(f & 32 for f in flags) else
+                                                  "2" if any(f & 8 for f in flags) else "0"}
+                saved = {k: os.environ.get(k) for k in wanted}
+                os.environ.update(wanted)
+                try:
+                    candidate = VulkanPair(self.frames*2, len(groups), original.scales,
+                                           self.active_sides, devices, original.activation,
+                                           channels=original.channels)
+                finally:
+                    for k,v in saved.items():
+                        if v is None:
+                            os.environ.pop(k,None)
+                        else:
+                            os.environ[k]=v
+                if any(e.precision_flags != original._side_engines(side)[0].precision_flags
+                       for side in self.active_sides for e in candidate._side_engines(side)):
+                    raise RuntimeError("Joined Vulkan engine precision differs")
+                self._joined_gpu = candidate
+            x = [np.concatenate((samples[i], samples[j][-self.frames:])) for i,j in groups]
+            y = np.stack([np.concatenate((targets[i],targets[j])) for i,j in groups])
+            return self._joined_gpu.mse_step(weights, x, y, multiplier)
+        except (RuntimeError, MemoryError, OSError):
+            self._joined_gpu = None
+            self._joined_gpu_unavailable = True
+            return None
+
     def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
         """Mean MSE gradient of a batch per side, as audio.window(..., True) averaged over windows."""
-        fused = (self.gpu.mse_step(weights, samples, targets, mse_multiplier)
-                 if hasattr(self.gpu, "mse_step") else None)
+        fused = self._joined_vulkan_mse(weights, samples, targets, mse_multiplier, pool)
+        if fused is None:
+            fused = (self.gpu.mse_step(weights, samples, targets, mse_multiplier)
+                     if hasattr(self.gpu, "mse_step") else None)
         if fused is not None:
             return [fused[side] if side in self.active_sides else np.zeros_like(weights[side])
                     for side in range(2)]
@@ -526,7 +601,8 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
     # For streamed GPU batches, this is the second host buffer: pack on the
     # producer rather than copying on the submission thread. Short final batches
     # still use the existing padding path.
-    if gpu is not None and offsets is None:
+    if gpu is not None and offsets is None and not (
+            mse and not hyper and os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS") == "1"):
         samples = np.ascontiguousarray(samples, dtype=np.float32)
     return index, p, samples, targets, offsets, coefficients, hyper
 
@@ -560,13 +636,19 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
     if audio.gpu is not None and audio.gpu_spectral is not None:
         def side_loss(side, pred):
             spectral_job = None
-            if spectral_weight and not synthetic and count == audio.gpu.batch:
+            if spectral_weight and not synthetic and (count == audio.gpu.batch
+                    or hasattr(audio.gpu, "partial_spectral")):
                 spectral_job = audio.gpu.start_spectral(side, pred, targets)
             gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
             if spectral_weight and not synthetic:
+                spectral = None
                 if spectral_job is not None:
-                    spectral = spectral_job.result()
-                else:  # incomplete batch: CPU MRSTFT, whose buffers the two sides must not share at once
+                    try:
+                        spectral = spectral_job.result()
+                    except (RuntimeError, MemoryError):
+                        if count == audio.gpu.batch:
+                            raise
+                if spectral is None:  # allocation/driver fallback for partial batches
                     with _cpu_spectral_lock:
                         spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs)
                 gradient += spectral_weight*spectral_scale*spectral
@@ -574,15 +656,28 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         with timer("vulkan step"):
             by_side = audio.gpu.step(weights, samples, side_loss, summed=True)
         return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
-    kernels = audio.batch_kernels(count) if audio.gpu is None else None
-    # Lite and Full of each window are separate tasks, Full (about 4x the
-    # work) first, so workers finish together when the batch is not a
-    # multiple of the worker count.
-    tasks = [(i, side) for side in (1, 0) if side in audio.active_sides for i in range(count)]
+    groups = [(i,) for i in range(count)]
+    group_kernels = None
+    if audio.gpu is None:
+        kernels = audio.batch_kernels(count)
+        if hasattr(audio, "window_groups"):
+            try:
+                groups = audio.window_groups(samples, targets, pool, max_pairs=2)
+                joined = iter(audio.joined_batch_kernels(sum(len(g)==2 for g in groups)))
+                group_kernels = [next(joined) if len(g)==2 else kernels[g[0]] for g in groups]
+            except (RuntimeError, MemoryError):
+                groups = [(i,) for i in range(count)]
+        if group_kernels is None:
+            group_kernels = kernels
+    tasks = [(group, side) for side in (1,0) if side in audio.active_sides for group in range(len(groups))]
 
     def predict(task):
-        i, side = task
-        return kernels[i][side].forward(weights[side], samples[i])
+        group, side = task
+        indices = groups[group]
+        x = samples[indices[0]]
+        if len(indices)==2:
+            x = np.concatenate((x, samples[indices[1]][-len(targets[indices[1]]):]))
+        return group_kernels[group][side].forward(weights[side], x)
 
     with timer("native forward"):
         predictions = np.empty((count, 2, len(targets[0])), np.float32)
@@ -591,8 +686,10 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 if output is not None:
                     predictions[:, side] = output[:count]
         else:
-            for (i, side), output in zip(tasks, pool.map(predict, tasks)):
-                predictions[i, side] = output
+            for (g, side), output in zip(tasks, pool.map(predict, tasks)):
+                # Preserve waveform, ESR and spectral normalization on the
+                # ORIGINAL windows, not the longer joined acoustic stream.
+                predictions[list(groups[g]), side] = output.reshape(len(groups[g]), -1)
     gradients = np.empty_like(predictions)
     for i in audio.active_sides:
         pred = predictions[:, i].copy()
@@ -608,18 +705,20 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         gradients[:, i] = gradient * reduction
 
     def backward(task):
-        i, side = task
-        return kernels[i][side].backward(gradients[i, side])
+        g, side = task
+        error = np.ascontiguousarray(gradients[list(groups[g]), side]).ravel()
+        return group_kernels[g][side].backward(error)
 
     with timer("native backward"):
         if audio.gpu is not None:
             by_side = audio.gpu.backward([gradients[:, 0], gradients[:, 1]], pool, summed=True)
             return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
         else:
-            by_side = [[None]*count, [None]*count]
+            by_side = [[None]*len(groups), [None]*len(groups)]
             for (i, side), result in zip(tasks, pool.map(backward, tasks)):
                 by_side[side][i] = result
-    # Summed in window order, as before, so the totals are unchanged.
+    # Joined backward already sums both original windows; no extra scaling.
+    # Deterministic training retains the original independent-window order.
     return [np.sum(by_side[i], axis=0) if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
 
 
@@ -996,6 +1095,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     gpu_mrstft = gpu_mrstft == "gpu"
     print(f"Fast CPU options: MRSTFT {backend} | Workers {workers} | Profiling {'on' if profile else 'off'}"
           f" | Vulkan GPU {'requested' if engine == 'vulkan' else 'off'}", flush=True)
+    if engine == "cpu" and os.environ.get("PARANAM_FAST_CPU_ISA", "baseline") != "baseline":
+        from .fast_cpu_model import native_isa
+        print(f"Fast CPU native ISA: {native_isa()}", flush=True)
     if engine == "vulkan" and spectral_weight and frames > 1024 and gpu_mrstft:
         print(f"Vulkan MRSTFT residual FFT: {'requested' if os.environ.get('PARANAM_VULKAN_MRSTFT_RESIDUAL') == '1' else 'off'}",
               flush=True)
@@ -1227,6 +1329,21 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 print(f"WARNING: training audio stays in system memory ({error})", flush=True)
             finally:
                 block = None
+        if audio.gpu is not None:
+            owner = device_net if device_net is not None else audio.gpu
+            for name, engine in (("resident training" if device_net is not None else "training", owner),
+                                 ("evaluation/fallback", audio.gpu if device_net is not None else None)):
+                if engine is None or not hasattr(engine, "kernel_report"):
+                    continue
+                try:
+                    for record in engine.kernel_report():
+                        cfg = record["config"]
+                        if cfg is not None:
+                            print(f"Vulkan kernels ({name}, {record['width']} GPU {record['gpu']}, "
+                                  f"{record['device']}, batch {record['batch']}): "
+                                  + json.dumps(cfg, separators=(",", ":")), flush=True)
+                except (RuntimeError, ValueError, AttributeError) as error:
+                    print(f"WARNING: Vulkan kernel diagnostics unavailable ({error})", flush=True)
         # Keep evaluation on a separate CPU pool, with immutable epoch snapshots.
         # Opt-in until real-GPU benchmarks establish the best default.
         async_validation = audio.gpu is not None and os.environ.get("PARANAM_VULKAN_ASYNC_VALIDATION",
@@ -1333,7 +1450,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 timer.add(split, time.perf_counter()-split_started)
             return metrics
 
-        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped):
+        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None):
             nonlocal best, lite_best, frontier, history, completed_epoch
             checkpoint_started = time.perf_counter()
             progress_write(message="Saving checkpoint")
@@ -1442,10 +1559,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 except (OSError, ValueError, RuntimeError) as error:
                     print("Colab checkpoint backup unavailable: " + type(error).__name__, flush=True)
             print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
-                                    timing.iterations_per_second)
+                                    cumulative_rate if cumulative_rate is not None else timing.iterations_per_second)
                   + f" | Full={full:.6g} | Lite={lite:.6g}"
                   + (f" | Train ESR Full={tf:.6g} | Lite={tl:.6g}" if tf is not None else "")
                   + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
+            if epoch_rate is not None:
+                print(f"Training throughput epoch {epoch}: {epoch_rate:.2f} it/s (epoch average)", flush=True)
             completed_epoch = epoch
 
         def log_placement(change, train_due):
@@ -1533,6 +1652,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 rng.shuffle(batches)
                 total = len(batches)
                 skipped = 0
+                epoch_batch_seconds = 0.
+                epoch_batch_count = 0
                 gpu_ms_total, gpu_ms_count = {}, {}
                 last_report = 0.
                 progress_write(status="running", member=member, epoch=epoch+1, completed_epoch=completed_epoch,
@@ -1543,9 +1664,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                         timing.iterations_per_second), end="", flush=True)
 
                 def report_batch(done, started):
-                    nonlocal last_report
+                    nonlocal last_report, epoch_batch_seconds, epoch_batch_count
                     # Use a high-resolution clock for sub-15 ms batches on Windows.
-                    timing.record(time.perf_counter()-started)
+                    elapsed = time.perf_counter()-started
+                    timing.record(elapsed)
+                    if elapsed > 0:
+                        epoch_batch_seconds += elapsed
+                        epoch_batch_count += 1
                     now = time.monotonic()
                     if now-last_report >= .5 or done == total:
                         fraction = done / total
@@ -1686,6 +1811,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     stats = audio.spectral_cache.stats()
                     print(f"Fast CPU MRSTFT cache: {stats['hits']} hits, {stats['misses']} misses, "
                           f"{stats['entries']} windows, {stats['bytes']/1048576:.1f} MiB", flush=True)
+                epoch_rate = epoch_batch_count / epoch_batch_seconds if epoch_batch_seconds > 0 else None
+                cumulative_rate = timing.iterations_per_second
                 # Finalize the previous epoch before deciding this epoch's Train ESR
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
                 finish_pending(time.monotonic()-epoch_started)
@@ -1699,7 +1826,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     snapshot_audio.active_sides = audio.active_sides
                     args = (epoch+1, snapshot, [(m.copy(), v.copy()) for m, v in moments],
                             step, schedule_step, None if inactive_steps is None else inactive_steps.copy(),
-                            timer, total, skipped)
+                            timer, total, skipped, epoch_rate, cumulative_rate)
                     future = coordinator.submit(evaluate, snapshot, snapshot_audio, validation_pool,
                                                 epoch, limit, timer, True)
                     pending_epoch = (future, args, train_due)
@@ -1716,7 +1843,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         log_placement(placement.observe_gpu(train_due, elapsed), train_due)
                     epoch += 1
                     commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps,
-                                 metrics, timer, total, skipped)
+                                 metrics, timer, total, skipped, epoch_rate, cumulative_rate)
                 action = read(job / "command.json", {}).get("action")
                 if action in ("stop", "pause", "switch_device") or epoch >= epoch_limit():
                     finish_pending()

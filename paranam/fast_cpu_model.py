@@ -7,11 +7,51 @@ import sys
 import numpy as np
 
 
+def _isa_supported(isa):
+    """Check OS support, not just processor marketing names, before dlopen."""
+    import platform
+    machine = platform.machine().lower()
+    if isa == "avx512" and machine in ("x86_64","amd64"):
+        try:
+            from numpy._core._multiarray_umath import __cpu_features__ as features
+        except ImportError:
+            from numpy.core._multiarray_umath import __cpu_features__ as features
+        return all(features.get(f, False) for f in
+                   ("AVX2","FMA3","AVX512F","AVX512DQ","AVX512BW","AVX512VL","AVX512CD"))
+    if isa in ("sve","sve2") and machine in ("aarch64","arm64") and sys.platform.startswith("linux"):
+        try:
+            aux = ctypes.CDLL(None).getauxval
+            aux.argtypes, aux.restype = [ctypes.c_ulong], ctypes.c_ulong
+            # Linux arm64 asm/hwcap.h: HWCAP_SVE (22), HWCAP2_SVE2 (1).
+            return bool(aux(16) & (1<<22)) and (isa == "sve" or bool(aux(26) & (1<<1)))
+        except (OSError, AttributeError):
+            return False
+    return False
+
+
 def library_path():
     filename = {"win32": "paranam_fast_cpu.dll", "darwin": "libparanam_fast_cpu.dylib"}.get(
         sys.platform, "libparanam_fast_cpu.so")
     override = os.environ.get("PARANAM_FAST_CPU_LIBRARY")
-    return Path(override) if override else Path(__file__).with_name(filename)
+    if override:
+        return Path(override)
+    baseline = Path(__file__).with_name(filename)
+    # Advanced variants remain opt-in for real CPU benchmarks; AVX512 can
+    # reduce the clock of older CPUs, and SVE gains depend on vector length.
+    choice = os.environ.get("PARANAM_FAST_CPU_ISA", "baseline").lower()
+    candidates = ("avx512","sve2","sve") if choice == "auto" else (choice,)
+    for isa in candidates:
+        if isa not in ("avx512","sve","sve2") or not _isa_supported(isa):
+            continue
+        variant = baseline.with_name(baseline.stem+"_"+isa+baseline.suffix)
+        if variant.is_file():
+            return variant
+    return baseline
+
+
+def native_isa():
+    path = library_path()
+    return next((isa for isa in ("avx512","sve2","sve") if path.stem.endswith("_"+isa)), "baseline")
 
 
 def available():

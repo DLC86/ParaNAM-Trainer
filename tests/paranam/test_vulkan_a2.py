@@ -1238,3 +1238,62 @@ def test_stable_autotune_keeps_previous_build_kernel_choices(monkeypatch):
     assert config["hierarchical_reduce"] == 0
     spectral = vulkan_model.VulkanSpectral(1153, 1, device=index)
     assert spectral.workgroup == 256
+
+
+def test_partial_mrstft_keeps_exact_batch_norm(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    frames, batch, count = 1153, 3, 2
+    device = _default_device_index()
+    pair = vulkan_model.VulkanPair(frames,batch,(.01,.01),active_sides=(0,),devices=[device])
+    pair.attach_spectral()
+    rng = np.random.default_rng(923)
+    pred, target = rng.normal(0,.1,(2,count,frames)).astype(np.float32)
+    direct = vulkan_model.VulkanSpectral(frames,count,device=device).gradient(pred,target)
+    actual = pair.start_spectral(0,pred,target).result()
+    np.testing.assert_array_equal(actual,direct)
+    assert pair._partial_spectral[0].batch == count
+
+
+def test_vulkan_joined_mse_context(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from paranam.fast_cpu_training import Audio
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","0")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16","0")
+    frames,batch = 257,4
+    rng = np.random.default_rng(90)
+    device = _default_device_index()
+    audio = Audio(SimpleNamespace(scales=(.01,.01)),frames)
+    audio.active_sides=(0,)
+    audio.gpu = vulkan_model.VulkanPair(frames,batch,(.01,.01),active_sides=(0,),devices=[device])
+    weights=[_weights(audio.gpu.engines[0].count,3,rng),np.zeros(1,np.float32)]
+    capture=rng.normal(0,.1,6346+frames*batch).astype(np.float32)
+    samples=[capture[i*frames:i*frames+frames+6346] for i in range(batch)]
+    targets=rng.normal(0,.1,(batch,frames)).astype(np.float32)
+    with ThreadPoolExecutor(2) as pool:
+        monkeypatch.setenv("PARANAM_VULKAN_REUSE_ACTIVATIONS","0")
+        expected=audio.gpu_mse_gradients(weights,samples,targets,.7,pool)[0]
+        monkeypatch.setenv("PARANAM_VULKAN_REUSE_ACTIVATIONS","1")
+        actual=audio.gpu_mse_gradients(weights,samples,targets,.7,pool)[0]
+    assert audio._joined_gpu.batch == 2
+    assert np.linalg.norm(actual-expected) <= 1e-4*max(np.linalg.norm(expected),1e-12)
+
+
+def test_packed_precision_self_check_accepts_or_falls_back(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","0")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16","1")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED","3")
+    monkeypatch.setenv("PARANAM_VULKAN_COOP","0")
+    monkeypatch.setenv("PARANAM_VULKAN_PRECISION_CHECK","2")
+    try:
+        engine = vulkan_model.VulkanA2(8,257,1,.01,_default_device_index())
+    except RuntimeError as error:
+        if "16-bit storage buffer access" in str(error):
+            pytest.skip(str(error))
+        raise
+    if not engine.precision_flags & 2:
+        pytest.skip("FP16 arithmetic unsupported")
+    status = engine.kernel_config()["precision_check"]
+    assert status in (1,2)
+    assert bool(engine.precision_flags & 8) == (status == 1)

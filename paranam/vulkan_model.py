@@ -158,7 +158,7 @@ def _library():
             lib.vk_a2_kernel_config.argtypes = [handle, np.ctypeslib.ndpointer(np.int32)]
             lib.vk_a2_kernel_config.restype = None
         for name in ("vk_a2_forward_wg", "vk_a2_hierarchical_reduce", "vk_a2_ir_fft_size",
-                     "vk_a2_mrstft_wg", "vk_mrstft_wg"):
+                     "vk_a2_mrstft_wg", "vk_mrstft_wg", "vk_a2_wgrad_shared", "vk_a2_adaptive_chunks", "vk_a2_precision_check", "vk_a2_device_group_size"):
             if hasattr(lib, name):
                 fn = getattr(lib, name)
                 fn.argtypes = [handle]
@@ -475,23 +475,28 @@ class VulkanA2:
         return self.lib.vk_a2_step_ms(self.handle)
 
     def kernel_config(self):
-        """Actual native choices, including the per-layer backward chunk sizes."""
-        if not hasattr(self.lib, "vk_a2_kernel_config"):
-            return None
-        out = np.empty(27, np.int32)
-        self.lib.vk_a2_kernel_config(self.handle, out)
-        result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
-                      layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
-        for field in ("forward_wg", "hierarchical_reduce", "ir_fft_size", "mrstft_wg"):
-            fn = getattr(self.lib, "vk_a2_"+field, None)
-            if fn is not None:
-                result[field] = int(fn(self.handle))
-        return result
+        return native_kernel_config(self)
 
     def gpu_ms(self):
         out = np.zeros(2)
         self.lib.vk_a2_gpu_ms(self.handle, out)
         return out
+
+
+def native_kernel_config(self):
+    """Actual native choices, including the per-layer backward chunk sizes."""
+    if not hasattr(self.lib, "vk_a2_kernel_config"):
+        return None
+    out = np.empty(27, np.int32)
+    self.lib.vk_a2_kernel_config(self.handle, out)
+    result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
+                  layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
+    for field in ("forward_wg", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size"):
+        fn = getattr(self.lib, "vk_a2_"+field, None)
+        if fn is not None:
+            result[field] = int(fn(self.handle))
+    return result
+
 
 
 class VulkanSpectral:
@@ -717,12 +722,18 @@ class VulkanPair:
                             for side, (c, s) in enumerate(zip(self.channels, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
         self.driver = next(e.driver for e in self.engines if e is not None)
+        self._partial_spectral = [None, None]
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
         self._spectra = ThreadPoolExecutor(2, thread_name_prefix="vulkan-mrstft")  # one per side
 
     def _side_engines(self, side):
         return self.parts[side] if self.devices else [self.engines[side]]
+
+    def kernel_report(self):
+        return [dict(width=("Lite", "Full")[side], gpu=i, device=engine.device,
+                     batch=engine.batch, config=native_kernel_config(engine))
+                for side in self.active_sides for i, engine in enumerate(self._side_engines(side))]
 
     def precision_report(self):
         """One record per active width/device, obtained from the native engine."""
@@ -937,8 +948,30 @@ class VulkanPair:
         return self._both(lambda s: self.engines[s].step(self._weights(s, weights, len(samples)), x,
                                                           targets, coefficients), self._chains)
 
+    def partial_spectral(self, side, prediction, target):
+        """Exact-size MRSTFT for a short batch, retaining global norms.
+
+        One bounded spare engine per side; on multi-GPU small remainders use
+        the first device rather than padding or misnormalizing a split.
+        """
+        count = len(prediction)
+        if not 0 < count < self.batch:
+            raise ValueError("Invalid partial spectral batch")
+        if not hasattr(self, "_partial_spectral"):
+            self._partial_spectral = [None, None]
+        engine = self._partial_spectral[side]
+        if engine is None or engine.batch != count:
+            self._partial_spectral[side] = None
+            engine = VulkanSpectral(self.frames, count,
+                                    device=self.devices[0] if self.devices else self.device_index,
+                                    floor_dbfs=self.floor_dbfs)
+            self._partial_spectral[side] = engine
+        return engine.gradient(prediction, target)
+
     def start_spectral(self, side, prediction, target):
         """The side's MRSTFT gradient on the GPU while the caller computes the waveform loss on the CPU."""
+        if len(prediction) != self.batch:
+            return self._spectra.submit(self.partial_spectral, side, prediction, target)
         return self._spectra.submit(self.spectral[side].gradient, prediction, target)
 
     def _run(self, side, method, *arrays):

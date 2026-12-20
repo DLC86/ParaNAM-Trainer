@@ -1165,3 +1165,52 @@ def test_vulkan_auto_workers_keep_previous_host_budget(monkeypatch):
     assert effective_native_options({}, 16, False)[1] == 16
     assert effective_native_options({"fast_cpu_threads":12},16,False,vulkan=True)[1] == 12
     assert effective_native_options({},16,True,vulkan=True)[1] == 1
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_cpu_joined_context_keeps_original_spectral_windows(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from paranam.fast_cpu_training import Audio, parametric_gradients
+    rng = np.random.default_rng(323)
+    frames = 1153
+    audio = Audio(SimpleNamespace(scales=[.01,.01]), frames)
+    audio.active_sides = (0,)
+    weights = [rng.normal(0,.015,Kernel(c,frames,.01).count).astype(np.float32) for c in (3,8)]
+    capture = rng.normal(0,.1,6346+frames*4).astype(np.float32)
+    samples = [capture[i*frames:i*frames+6346+frames] for i in range(4)]
+    targets = rng.normal(0,.1,(4,frames)).astype(np.float32)
+    settings = dict(waveform_loss="dual_file_esr", dual_raw_weight=1., dual_pre_emphasis=.85)
+    energies = (float(np.mean(targets**2)), float(np.mean(np.diff(targets)**2)))
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "numpy")
+    with ThreadPoolExecutor(2) as pool:
+        monkeypatch.setenv("PARANAM_FAST_CPU_REUSE_ACTIVATIONS","0")
+        expected = parametric_gradients(pool,audio,weights,samples,targets,settings,energies,False,1.,.0005,1.)
+        monkeypatch.setenv("PARANAM_FAST_CPU_REUSE_ACTIVATIONS","1")
+        actual = parametric_gradients(pool,audio,weights,samples,targets,settings,energies,False,1.,.0005,1.)
+    assert len(audio.joined_batch)==2
+    assert np.linalg.norm(actual[0]-expected[0]) <= 1e-4*max(np.linalg.norm(expected[0]),1e-12)
+
+
+@pytest.mark.parametrize("isa", ["avx512","sve","sve2"])
+def test_specialized_cpu_library_matches_baseline(monkeypatch, isa):
+    from paranam.fast_cpu_model import _isa_supported, native_isa
+    monkeypatch.delenv("PARANAM_FAST_CPU_LIBRARY",raising=False)
+    monkeypatch.setenv("PARANAM_FAST_CPU_ISA","baseline")
+    if not library_path().exists() or not _isa_supported(isa):
+        pytest.skip("ISA unavailable on this CPU")
+    rng = np.random.default_rng(998)
+    frames=257
+    baseline=Kernel(8,frames,.01)
+    w=rng.normal(0,.02,baseline.count).astype(np.float32)
+    x=rng.normal(0,.1,frames+6346).astype(np.float32)
+    e=rng.normal(0,.01,frames).astype(np.float32)
+    y,g=baseline.forward(w,x),baseline.backward(e)
+    monkeypatch.setenv("PARANAM_FAST_CPU_ISA",isa)
+    if native_isa()!=isa:
+        pytest.skip("ISA-specific native library not built")
+    trial=Kernel(8,frames,.01)
+    y1,g1=trial.forward(w,x),trial.backward(e)
+    for a,b in ((y1,y),(g1,g)):
+        assert np.isfinite(a).all()
+        assert np.linalg.norm(a-b)<=1e-4*max(np.linalg.norm(b),1e-12)

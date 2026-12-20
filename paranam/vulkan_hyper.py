@@ -6,7 +6,8 @@ import os
 import numpy as np
 
 from .vulkan_model import (_library, prepare_resident_spectra, enable_batch_uploads, prefetch_batch_uploads,
-                           resident_sample_count, upload_resident_audio, resident_audio_dtype, resident_audio_budget)
+                           resident_sample_count, upload_resident_audio, resident_audio_dtype, resident_audio_budget,
+                           native_kernel_config)
 
 NONE = 0xFFFFFFFF
 
@@ -440,6 +441,12 @@ class DeviceConditioner:
                     raise RuntimeError("The conditioner engine's precision differs from the training engine's")
                 self.replicas[side].append(engine)
             self.engines[side] = self.replicas[side][0]
+
+    def kernel_report(self):
+        return [dict(width=("Lite", "Full")[side], gpu=i,
+                     device=(self.pair.parts[side][i] if self.split else self.pair.engines[side]).device,
+                     batch=engine.batch, config=native_kernel_config(engine))
+                for side in self.active_sides for i, engine in enumerate(self.replicas[side])]
 
     @property
     def waveform_supported(self):

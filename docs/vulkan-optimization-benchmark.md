@@ -68,3 +68,35 @@ Diagnostic overrides (not app settings):
 The ablation JSON reports the actual chosen layer sample counts and weight
 layout rather than just the requested settings. For isolated comparisons,
 use `scripts/bench_vulkan_wgrad.py --profile dispatches` (or `--sweep`).
+
+### Comparing training configurations on physical hardware
+
+The extended autotuner is enabled for ordinary nondeterministic Vulkan
+training. Set `PARANAM_VULKAN_EXTENDED_AUTOTUNE=0` to restrict the candidate
+set to the earlier adaptive chunk and weight-layout choices; `PARANAM_VULKAN_AUTOTUNE=0`
+disables calibration. The training log records the selected configuration
+for each actual training/resident engine and evaluation engine, plus the
+throughput of each epoch separately from the cumulative rate.
+
+For packed FP16 and Cooperative Matrix, the physical-device startup check
+compares the requested arithmetic to conventional 16-bit storage using
+identical weights, input and output gradients. The native status
+`precision_check` is 0 when not checked, 1 when passed and 2 when falling
+back; software Vulkan may opt in with `PARANAM_VULKAN_PRECISION_CHECK=2`.
+This synthetic check is not a substitute for end-to-end convergence and
+performance tests. `device_group_size` reports Vulkan grouping, not verified
+peer-memory support: physical-device exchanges still use the host fallback.
+
+`PARANAM_VULKAN_REUSE_ACTIVATIONS=1` enables an experimental joined-window
+MSE path for nonresident uniformly paired batches. It must not be used to
+infer speedups for resident HyperA2/MRSTFT training. CPU contiguous-window
+reuse also supports independent waveform and spectral losses and retains
+the original loss windows.
+
+Native CPU builds optionally produce separate AVX-512, SVE and SVE2 engines
+when the compiler supports them. Use `PARANAM_FAST_CPU_ISA=auto` or
+`avx512`, `sve`, `sve2` to request a supported installed variant; the
+default `baseline` is retained pending physical CPU comparisons. The
+loader checks OS-enabled features before loading the library. AMX is not
+enabled because its commonly available floating-point matrix modes reduce
+the input precision relative to the existing FP32 training path.
