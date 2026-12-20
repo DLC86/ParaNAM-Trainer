@@ -36,7 +36,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--channels", type=int, nargs="+", choices=(3, 8, 16), default=[3, 8, 16])
     parser.add_argument("--sweep", action="store_true", help="Tune chunk size, shared reduction and tiling")
-    parser.add_argument("--precision", choices=("fp32", "storage16", "packed"), default="fp32")
+    parser.add_argument("--precision", choices=("fp32", "storage16", "packed", "packed32", "cooperative"), default="fp32")
     parser.add_argument("--profile", choices=("groups", "kernels", "layers"),
                         help="Profile the fastest valid configuration separately, on stderr")
     parser.add_argument("--output", type=Path, help="Save JSON results and recommended diagnostic overrides")
@@ -46,7 +46,9 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from paranam.vulkan_model import VulkanA2, RECEPTIVE_FIELD
     os.environ["PARANAM_VULKAN_FP16"] = str(int(args.precision != "fp32"))
-    os.environ["PARANAM_VULKAN_PACKED"] = "2" if args.precision == "packed" else "0"
+    os.environ["PARANAM_VULKAN_PACKED"] = {"packed": "2", "packed32": "3"}.get(args.precision, "0")
+    os.environ["PARANAM_VULKAN_COOP"] = str(int(args.precision == "cooperative"))
+    os.environ["PARANAM_VULKAN_AUTOTUNE"] = "0"
     os.environ.pop("PARANAM_VULKAN_PROFILE", None)
     rng = np.random.default_rng(7)
     x = rng.normal(0, .1, (args.batch, args.frames + RECEPTIVE_FIELD)).astype(np.float32)
@@ -96,6 +98,10 @@ def main():
             actual_precision = engine.precision_flags
             if args.precision == "packed" and c == 8 and not (actual_precision & 8):
                 raise RuntimeError("Packed arithmetic did not activate on this GPU")
+            if args.precision == "packed32" and not (actual_precision & 32):
+                raise RuntimeError("Packed arithmetic with FP32 accumulation did not activate")
+            if args.precision == "cooperative" and c >= 8 and not (actual_precision & 16):
+                raise RuntimeError("Cooperative matrix forward did not activate")
             if args.precision != "fp32" and not (actual_precision & 4):
                 raise RuntimeError("16-bit storage did not activate on this GPU")
             if not np.isfinite(g).all():
@@ -149,4 +155,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 // Gradient at the layer input: transposed dilated conv of dPre, plus the residual path.
 #ifdef PACKED
@@ -7,6 +8,7 @@
 // from that window's output error (m[scB + window]); each output channel's K taps accumulate in fp16, then join
 // the float32 sum, divided back.
 layout(push_constant) uniform P { uint dpB, dpS, n, dOB, dOS, dxB, dxS, Lin, D, wB, wS, last, scB; } p;
+layout(constant_id = 3) const bool ACC32 = false;
 const int PAIRS = (C + 1) / 2;
 shared f16vec2 wp[C * PAIRS * K];  // [dPre channel][output pair][tap]
 #else
@@ -36,14 +38,18 @@ void main() {
     float scale = m[p.scB + b], back = 1.0 / scale;
     for (int c = 0; c < C; c++) {
         f16vec2 sum[PAIRS];
-        for (int q = 0; q < PAIRS; q++) sum[q] = f16vec2(0.0);
+        vec2 sum32[PAIRS];
+        for (int q = 0; q < PAIRS; q++) { sum[q] = f16vec2(0.0); sum32[q] = vec2(0.0); }
         for (int k = 0; k < K; k++) {
             int t = int(u) - int(p.D) * k;
             if (t < 0 || t >= int(p.n)) continue;
             f16vec2 v = f16vec2(float16_t(ldG(db, c * p.n + uint(t)) * scale));
-            for (int q = 0; q < PAIRS; q++) sum[q] += wp[(c * PAIRS + q) * K + k] * v;
+            for (int q = 0; q < PAIRS; q++) {
+                if (ACC32) sum32[q] += vec2(wp[(c * PAIRS + q) * K + k] * v);
+                else sum[q] += wp[(c * PAIRS + q) * K + k] * v;
+            }
         }
-        for (int j = 0; j < C; j++) acc[j] += float(sum[j / 2][j % 2]) * back;
+        for (int j = 0; j < C; j++) acc[j] += (ACC32 ? sum32[j / 2][j % 2] : float(sum[j / 2][j % 2])) * back;
     }
 #else
     for (int k = 0; k < K; k++) {
@@ -51,9 +57,10 @@ void main() {
         if (t < 0 || t >= int(p.n)) continue;
         for (int c = 0; c < C; c++) {
             float v = ldG(db, c * p.n + uint(t));
-            for (int j = 0; j < C; j++) acc[j] += w[(c * C + j) * K + k] * v;
+            [[unroll]] for (int j = 0; j < C; j++) acc[j] += w[(c * C + j) * K + k] * v;
         }
     }
 #endif
     for (int j = 0; j < C; j++) stG(p.dxB + b * p.dxS, j * p.Lin + u, acc[j]);
 }
+

@@ -366,7 +366,7 @@ class DeviceConditioner:
                 device = pair.devices[idx] if self.split else getattr(pair, "device_index", None)
                 flags = source.precision_flags or 0
                 wanted = {"PARANAM_VULKAN_FP16": "1" if flags & 4 else "0",
-                          "PARANAM_VULKAN_PACKED": "2" if flags & 8 else "0"}
+                          "PARANAM_VULKAN_PACKED": "3" if flags & 32 else "2" if flags & 8 else "0"}
                 previous = {key: os.environ.get(key) for key in wanted}
                 os.environ.update(wanted)
                 try:
@@ -509,4 +509,5 @@ class DeviceConditioner:
             self.engines[side].flush(self.pending, self.model.params[s], self.moments[s])
         self.pending[:] = 0
         self.resident = False
+
 

@@ -23,7 +23,7 @@ void main() {
         float w = m[p.winB + j];
         int q = int(f * p.hop + j);
         float t = padded(tsrc, q), y = padded(psrc, q);
-        buf[j] = residual ? vec2((y-t)*w, 0.0) : vec2(t*w, y*w);
+        buf[fft_input_index(j)] = residual ? vec2((y-t)*w, 0.0) : vec2(t*w, y*w);
     }
     fft();
     vec2 acc = vec2(0.0);
@@ -49,3 +49,4 @@ void main() {
     acc = reduce2(acc);
     if (lid == 0) { m[p.partB + 2 * (b * p.count + f)] = acc.x; m[p.partB + 2 * (b * p.count + f) + 1] = acc.y; }
 }
+

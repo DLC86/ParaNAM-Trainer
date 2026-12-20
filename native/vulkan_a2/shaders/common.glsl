@@ -6,7 +6,11 @@
 #ifdef PACKED
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #endif
+#ifdef COOP
+layout(local_size_x = 32) in;
+#else
 layout(local_size_x = 64) in;
+#endif
 layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
 layout(constant_id = 0) const int C = 8;
 layout(constant_id = 1) const int K = 6;
@@ -34,3 +38,4 @@ void stG(uint base, uint off, float v) {
 #define stA(base, off, v) m[(base) + (off)] = (v)
 #define stG(base, off, v) m[(base) + (off)] = (v)
 #endif
+

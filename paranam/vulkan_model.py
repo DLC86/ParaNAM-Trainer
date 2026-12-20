@@ -136,6 +136,11 @@ def _library():
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
         lib.vk_mrstft_gpu_ms.argtypes = [handle]
         lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_mse"):
+            lib.vk_a2_mse.argtypes = [handle, array, array, array, ctypes.c_float, array]
+            lib.vk_a2_mse.restype = ctypes.c_int
+            lib.vk_a2_mse_ms.argtypes = [handle]
+            lib.vk_a2_mse_ms.restype = ctypes.c_double
         if hasattr(lib, "vk_a2_precision_flags"):
             lib.vk_a2_precision_flags.argtypes = [handle]
             lib.vk_a2_precision_flags.restype = ctypes.c_uint32
@@ -306,6 +311,18 @@ class VulkanA2:
         result = np.empty(self.count, np.float32)
         if self.lib.vk_a2_backward_sum(self.handle, error, result):
             raise RuntimeError(f"Vulkan A2 summed backward failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return result
+
+    def mse(self, weights, inputs, targets, factor):
+        weights = np.ascontiguousarray(weights, np.float32)
+        inputs = np.ascontiguousarray(inputs, np.float32)
+        targets = np.ascontiguousarray(targets, np.float32)
+        if (weights.shape != (self.count,) or inputs.shape != (self.batch, self.frames + RECEPTIVE_FIELD)
+                or targets.shape != (self.batch, self.frames)):
+            raise ValueError("Vulkan MSE shape mismatch")
+        result = np.empty(self.count, np.float32)
+        if self.lib.vk_a2_mse(self.handle, weights, inputs, targets, factor, result):
+            raise RuntimeError(f"Vulkan MSE failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
     def step(self, weights, inputs, target, coefficients):
@@ -611,13 +628,19 @@ class VulkanPair:
                                     storage16_supported=None if flags is None else bool(flags & 1),
                                     float16_supported=None if flags is None else bool(flags & 2),
                                     storage16=None if flags is None else bool(flags & 4),
-                                    packed16=None if flags is None else bool(flags & 8)))
+                                    packed16=None if flags is None else bool(flags & 8),
+                                    cooperative_matrix=bool(flags and flags & 16),
+                                    packed_acc32=bool(flags and flags & 32)))
         return records
 
     def batch_gpu_timings(self, *, spectral=False):
         """Latest training submissions in ms. A split side uses the slowest
         device for each phase; concurrent side timings are not additive."""
         timings = {}
+        if getattr(self, "last_mse", False):
+            self.last_mse = False
+            return {f"{('Lite', 'Full')[side]} GPU {i} fused MSE": float(e.lib.vk_a2_mse_ms(e.handle))
+                    for side in self.active_sides for i, e in enumerate(self._side_engines(side))}
         for side in self.active_sides:
             label = ("Lite", "Full")[side]
             if (self.single_submit or self.split_submit) and spectral:
@@ -689,7 +712,7 @@ class VulkanPair:
             for i, original in enumerate(self._side_engines(side)):
                 flags = original.precision_flags or 0
                 wanted = {"PARANAM_VULKAN_FP16": "1" if flags & 4 else "0",
-                          "PARANAM_VULKAN_PACKED": "2" if flags & 8 else "0"}
+                          "PARANAM_VULKAN_PACKED": "3" if flags & 32 else "2" if flags & 8 else "0"}
                 previous = {k: os.environ.get(k) for k in wanted}
                 os.environ.update(wanted)
                 try:
@@ -719,6 +742,33 @@ class VulkanPair:
         parts = [self._side_engines(side) for side in self.active_sides]
         bounds = self.bounds if self.devices else [(0, self.batch)]
         return prefetch_batch_uploads(parts, bounds, samples, targets, slot)
+
+    def mse_step(self, weights, samples, targets, multiplier):
+        """One upload of the weights per device, no CPU prediction/error round-trip.
+        Return None for IR, partial batches, per-window weights or old libraries."""
+        self.last_mse = False
+        if (self.ir_taps or len(samples) != self.batch or
+                os.environ.get("PARANAM_VULKAN_FUSED_MSE", "1") == "0" or
+                os.environ.get("PARANAM_VULKAN_SUM_GRADIENTS", "1") == "0" or
+                any(np.ndim(weights[s]) != 1 for s in self.active_sides) or
+                not all(hasattr(e.lib, "vk_a2_mse") for s in self.active_sides for e in self._side_engines(s))):
+            return None
+        x = self._inputs(samples)
+        y = np.ascontiguousarray(targets, np.float32)
+        factor = 2 * multiplier / (self.batch * self.frames)
+
+        def chain(side):
+            if not self.devices:
+                return self.engines[side].mse(weights[side], x, y, factor)
+            parts = self.parts[side]
+            def run(i):
+                cut = slice(*self.bounds[i])
+                return parts[i].mse(weights[side], x[cut], y[cut], factor)
+            return np.sum(list(self._devices.map(run, range(len(parts)))), axis=0)
+
+        result = self._both(chain, self._chains)
+        self.last_mse = True
+        return result
 
     def step_resident(self, weights, offsets, coefficients):
         def chain(side):
@@ -900,4 +950,5 @@ class VulkanPair:
         def run(side):
             return self._backward_side(side, errors[side], len(errors[side]), summed)
         return self._both(run, pool)
+
 

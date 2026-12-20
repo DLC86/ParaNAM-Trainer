@@ -975,3 +975,60 @@ def test_compact_fused_exchange_matches_legacy(monkeypatch, resident):
     for reference, actual in zip(*results):
         assert np.isfinite(actual).all()
         assert np.linalg.norm(actual-reference) <= 1e-4*np.linalg.norm(reference)
+
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_fused_overlap_add_matches_three_passes(monkeypatch, residual):
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", str(int(residual)))
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
+    rng = np.random.default_rng(42)
+    frames, batch = 2077, 2  # non-multiple of workgroup and hop sizes
+    pred = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    target = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    monkeypatch.setenv("PARANAM_VULKAN_FUSED_OLA", "0")
+    separate = vulkan_model.VulkanSpectral(frames, batch, floor_dbfs=-50.).gradient(pred, target)
+    monkeypatch.setenv("PARANAM_VULKAN_FUSED_OLA", "1")
+    fused = vulkan_model.VulkanSpectral(frames, batch, floor_dbfs=-50.).gradient(pred, target)
+    np.testing.assert_allclose(fused, separate, rtol=2e-6, atol=2e-7*np.abs(separate).max())
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("spectral", [False, True])
+def test_fused_mse_matches_separate_step(monkeypatch, split, spectral):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    frames, batch = 2048, 3
+    rng = np.random.default_rng(42)
+    index = _default_device_index()
+    pair = vulkan_model.VulkanPair(frames, batch, (.01, .02), devices=[index, index] if split else None)
+    if spectral:
+        pair.attach_spectral()
+    w = [_weights(pair.engines[side].count, c, rng) for side, c in enumerate(vulkan_model.CHANNELS)]
+    x = rng.normal(0, .1, (batch, frames+6346)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    multiplier = .7
+    pred = pair.forward(w, x)
+    grad = pair.backward([(p-y)*(2*multiplier/frames) for p in pred], summed=True)
+    fused = pair.mse_step(w, x, y, multiplier)
+    assert fused is not None
+    for g, ref in zip(fused, grad):
+        assert np.isfinite(g).all()
+        assert np.linalg.norm(g-ref/batch) <= 1e-4*np.linalg.norm(ref/batch)
+
+
+def test_native_autotune_preserves_gradients(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    index = _default_device_index()
+    rng = np.random.default_rng(59)
+    frames, batch, channels = 257, 1, 3
+    baseline = vulkan_model.VulkanA2(channels, frames, batch, .01, index)
+    w = _weights(baseline.count, channels, rng)[None]
+    x = rng.normal(0, .1, (batch, frames+6346)).astype(np.float32)
+    e = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    y = baseline.forward(w, x)
+    g = baseline.backward(e)
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "2")  # force tiny software-Vulkan CI calibration
+    trial = vulkan_model.VulkanA2(channels, frames, batch, .01, index)
+    np.testing.assert_array_equal(trial.forward(w, x), y)
+    np.testing.assert_array_equal(trial.backward(e), g)

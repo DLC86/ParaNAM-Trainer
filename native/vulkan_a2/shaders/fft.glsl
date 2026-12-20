@@ -12,13 +12,11 @@ void load_twiddles(uint twB) {
     for (uint k = gl_LocalInvocationID.x; k < NF / 2; k += 256) tw[k] = vec2(m[twB + 2 * k], m[twB + 2 * k + 1]);
 }
 
+// Producers place the inputs in bit-reversed order directly. This removes
+// the second shared-memory pass and its workgroup barrier from every FFT.
+uint fft_input_index(uint i) { return bitfieldReverse(i) >> (32 - LOG); }
 void fft() {
     uint lid = gl_LocalInvocationID.x;
-    barrier();
-    for (uint i = lid; i < NF; i += 256) {
-        uint j = bitfieldReverse(i) >> (32 - LOG);
-        if (j > i) { vec2 t = buf[i]; buf[i] = buf[j]; buf[j] = t; }
-    }
     barrier();
     for (uint len = 2; len <= uint(NF); len <<= 1) {
         uint half_ = len >> 1, step = uint(NF) / len;
@@ -46,3 +44,4 @@ vec2 reduce2(vec2 v) {
     }
     return vec2(red[0], red[1]);
 }
+

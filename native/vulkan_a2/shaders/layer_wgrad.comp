@@ -21,7 +21,7 @@ layout(push_constant) uniform P {
 const int CB = C * C * K, CC = CB + C, W1 = CB + 2 * C, B1 = W1 + C * C, NW = B1 + C;
 layout(constant_id = 5) const int TILE = 0; // 4 output channels per workgroup for wider layers
 const int TC = 4;
-const uint PAD = 89;  // row stride of the transpose: >= C*C + 3C sums, odd so writes and reads avoid bank conflicts
+const uint PAD = TILE == 1 ? uint(TC * C + 3 * TC + 1) : 89u;  // row stride of the transpose: >= C*C + 3C sums, odd so writes and reads avoid bank conflicts
 const uint RED = 64 * PAD;  // SHARED = 1: the weight sums follow the transpose area
 // SHARED = 0: 2*NW floats, one row per subgroup (wave32: two); sized per variant to keep occupancy on AMD.
 shared float sh[TILE == 1 ? 64 * PAD : (SHARED == 1 ? 64 * PAD + NW : 2 * NW)];
@@ -177,3 +177,4 @@ void main() {
         m[pbase + o] = v;
     }
 }
+

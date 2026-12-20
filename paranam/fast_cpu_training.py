@@ -250,6 +250,11 @@ class Audio:
 
     def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
         """Mean MSE gradient of a batch per side, as audio.window(..., True) averaged over windows."""
+        fused = (self.gpu.mse_step(weights, samples, targets, mse_multiplier)
+                 if hasattr(self.gpu, "mse_step") else None)
+        if fused is not None:
+            return [fused[side] if side in self.active_sides else np.zeros_like(weights[side])
+                    for side in range(2)]
         outputs = self.gpu.forward(weights, samples, pool)
         errors = [None, None]
         for side in self.active_sides:
@@ -663,6 +668,8 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
     for record in report:
         storage, packed = record["storage16"], record["packed16"]
         mode = ("unknown (native library lacks precision reporting)" if storage is None else
+                "FP16 activations / BF16 layer gradients, cooperative matrix forward" if record.get("cooperative_matrix") else
+                "FP16 activations / BF16 layer gradients, packed FP16 products / FP32 sums" if record.get("packed_acc32") else
                 "FP16 activations / BF16 layer gradients, packed FP16 convolution" if packed else
                 "FP16 activations / BF16 layer gradients, FP32 arithmetic" if storage else
                 "FP32 storage and arithmetic")
@@ -1609,4 +1616,5 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                            message="Device switch: native batch member completed")
             return
     progress_write(status="completed", completed_at=time.time(), eta=0, message="Fast CPU training completed")
+
 

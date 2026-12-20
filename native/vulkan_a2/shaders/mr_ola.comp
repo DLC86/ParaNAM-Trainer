@@ -3,25 +3,36 @@
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
 layout(constant_id = 0) const int NF = 1024;
+layout(constant_id = 1) const bool FUSED = false;
 // Overlap-add of one resolution's frame gradients, folded back through the reflect padding; the last resolution
 // divides the sum by the number of resolutions.
-layout(push_constant) uniform P { uint N, hop, count, frameB, gB, first, last; } p;
-float centered(uint b, int c) {
-    int fmin = max(0, (c - NF + int(p.hop)) / int(p.hop));  // first frame with f*hop > c - NF
-    if (fmin * int(p.hop) <= c - NF) fmin++;
-    int fmax = min(int(p.count) - 1, c / int(p.hop));
+layout(push_constant) uniform P { uint N, hop, count, frameB, gB, first, last; uint hop1, count1, frame1, nf1, hop2, count2, frame2, nf2; } p;
+float centered(uint b, int c, int nf, uint hop, uint count, uint frameB) {
+    int fmin = max(0, (c - nf + int(hop)) / int(hop));  // first frame with f*hop > c - nf
+    if (fmin * int(hop) <= c - nf) fmin++;
+    int fmax = min(int(count) - 1, c / int(hop));
     float v = 0.0;
-    for (int f = fmin; f <= fmax; f++) v += m[p.frameB + (b * p.count + uint(f)) * NF + uint(c - f * int(p.hop))];
+    for (int f = fmin; f <= fmax; f++) v += m[frameB + (b * count + uint(f)) * uint(nf) + uint(c - f * int(hop))];
+    return v;
+}
+float resolution(uint b, int t, int nf, uint hop, uint count, uint frameB) {
+    int n = int(p.N), pad = nf / 2;
+    float v = centered(b, pad + t, nf, hop, count, frameB);
+    if (t >= 1 && t <= pad) v += centered(b, pad - t, nf, hop, count, frameB);
+    if (t >= n - pad - 1 && t <= n - 2) v += centered(b, 2 * n + pad - 2 - t, nf, hop, count, frameB);
     return v;
 }
 void main() {
     uint t = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
     if (t >= p.N) return;
-    int n = int(p.N), pad = NF / 2, ti = int(t);
-    float v = centered(b, pad + ti);
-    if (ti >= 1 && ti <= pad) v += centered(b, pad - ti);
-    if (ti >= n - pad - 1 && ti <= n - 2) v += centered(b, 2 * n + pad - 2 - ti);
     uint g = p.gB + b * p.N + t;
-    float total = (p.first != 0 ? 0.0 : m[g]) + v;
-    m[g] = p.last != 0 ? total * (1.0 / 3.0) : total;
+    float v = resolution(b, int(t), NF, p.hop, p.count, p.frameB);
+    if (FUSED) {
+        v += resolution(b, int(t), int(p.nf1), p.hop1, p.count1, p.frame1);
+        v += resolution(b, int(t), int(p.nf2), p.hop2, p.count2, p.frame2);
+        m[g] = v * (1.0 / 3.0);
+    } else {
+        float total = (p.first != 0 ? 0.0 : m[g]) + v;
+        m[g] = p.last != 0 ? total * (1.0 / 3.0) : total;
+    }
 }

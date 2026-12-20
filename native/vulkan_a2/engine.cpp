@@ -93,6 +93,11 @@ SHADER(hyper)
 SHADER(gather)
 #include "gather.inc"
 ;
+#if defined(PARANAM_COOP_SHADER) && defined(VK_KHR_cooperative_matrix)
+SHADER(layer_fwd_coop)
+#include "layer_fwd_coop.inc"
+;
+#endif
 SHADER(layer_fwd_p16)
 #include "layer_fwd_p16.inc"
 ;
@@ -124,7 +129,11 @@ const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), E
                           ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16), ENTRY(layer_dx_p16),
                           ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
                           ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16),
-                          ENTRY(loss), ENTRY(loss_level), ENTRY(loss_peak), ENTRY(hyper), ENTRY(gather)};
+                          ENTRY(loss), ENTRY(loss_level), ENTRY(loss_peak), ENTRY(hyper), ENTRY(gather)
+#if defined(PARANAM_COOP_SHADER) && defined(VK_KHR_cooperative_matrix)
+                          , ENTRY(layer_fwd_coop)
+#endif
+};
 
 thread_local std::string lastError;  // per thread: Full and Lite run on two threads
 
@@ -258,7 +267,8 @@ struct Base {
     int layerTag = -1;  // layer index appended to dispatch names while profiling layers
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
-    uint32_t vendorID = 0;
+    uint32_t vendorID = 0, hardwareID = 0, hardwareDriver = 0;
+    bool physicalGPU = false, cooperative = false;
     bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
     bool float16 = false;  // fp16 arithmetic, likewise
     uint64_t arenaFloats = 0, stagingFloats = 0;
@@ -296,6 +306,7 @@ struct Base {
             limits = peer->limits; tsPeriod = peer->tsPeriod; deviceName = peer->deviceName;
             driver = peer->driver; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
             half16 = peer->half16; float16 = peer->float16;
+            hardwareID = peer->hardwareID; hardwareDriver = peer->hardwareDriver; physicalGPU = peer->physicalGPU; cooperative = peer->cooperative;
             return;
         }
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2; app.pApplicationName = "paranam_vulkan_a2";
@@ -343,7 +354,8 @@ struct Base {
         deviceName = pr.deviceName;
         driver = std::string(drv.driverName) + (drv.driverInfo[0] ? std::string(" ") + drv.driverInfo : std::string());
         subgroupSize = sub.subgroupSize;
-        vendorID = pr.vendorID;
+        vendorID = pr.vendorID; hardwareID = pr.deviceID; hardwareDriver = pr.driverVersion;
+        physicalGPU = pr.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
         limits = pr.limits;
         tsPeriod = pr.limits.timestampPeriod > 0 ? pr.limits.timestampPeriod : 1;
         if (VK_API_VERSION_MAJOR(pr.apiVersion) == 1 && VK_API_VERSION_MINOR(pr.apiVersion) < 2)
@@ -401,11 +413,50 @@ struct Base {
         uint32_t ne = 0; CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr));
         std::vector<VkExtensionProperties> es(ne);
         CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, es.data()));
-        for (const auto& x : es)
-            if (!std::strcmp(x.extensionName, subset)) {
-                dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &subset;
+        std::vector<const char*> extensions;
+        for (const auto& x : es) if (!std::strcmp(x.extensionName, subset)) extensions.push_back(subset);
+#if defined(PARANAM_COOP_SHADER) && defined(VK_KHR_cooperative_matrix)
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        const char* requestCoop = std::getenv("PARANAM_VULKAN_COOP");
+        if (requestCoop && std::atoi(requestCoop) != 0 && half16 && float16 && subgroupSize == 32 &&
+            std::any_of(es.begin(), es.end(), [](const auto& x) {
+                return !std::strcmp(x.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            })) {
+            VkPhysicalDeviceFeatures2 caps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; caps.pNext = &cm;
+            vkGetPhysicalDeviceFeatures2(phys, &caps);
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR stages{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2}; props.pNext = &stages;
+            vkGetPhysicalDeviceProperties2(phys, &props);
+            auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            uint32_t count = 0;
+            if (cm.cooperativeMatrix && (stages.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                get && get(phys, &count, nullptr) == VK_SUCCESS) {
+                std::vector<VkCooperativeMatrixPropertiesKHR> modes(count);
+                for (auto& m : modes) m.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                if (get(phys, &count, modes.data()) == VK_SUCCESS)
+                    cooperative = std::any_of(modes.begin(), modes.end(), [](const auto& m) {
+                        return m.MSize == 16 && m.NSize == 16 && m.KSize == 16 && m.scope == VK_SCOPE_SUBGROUP_KHR &&
+                            m.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && m.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                            m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR;
+                    });
             }
+            if (cooperative) {
+                cm.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+                onF16.pNext = &cm;
+                extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            }
+        }
+#endif
+        dci.enabledExtensionCount = uint32_t(extensions.size()); dci.ppEnabledExtensionNames = extensions.data();
         VkResult created = vkCreateDevice(phys, &dci, nullptr, &dev);
+        if (created != VK_SUCCESS && cooperative) {
+            cooperative = false;
+            onF16.pNext = nullptr;
+            extensions.pop_back();
+            dci.enabledExtensionCount = uint32_t(extensions.size());
+            created = vkCreateDevice(phys, &dci, nullptr, &dev);
+        }
         if (created != VK_SUCCESS && wantUpload) {
             wantUpload = false; uploadFamily = family; qci[0].queueCount = 1;
             dci.queueCreateInfoCount = 1;
@@ -905,10 +956,20 @@ struct Base {
             dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
-        for (int i = 0; i < 3; i++) {
-            auto& r = res[i];
-            uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
-            dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
+        const char* fused = std::getenv("PARANAM_VULKAN_FUSED_OLA");
+        if (!fused || std::atoi(fused) != 0) {
+            const auto& a = res[0]; const auto& b = res[1]; const auto& c = res[2];
+            uint32_t pc[] = {N, uint32_t(a.hop), a.count, a.frames, grad.base, 1u, 1u,
+                             uint32_t(b.hop), b.count, b.frames, uint32_t(b.fft),
+                             uint32_t(c.hop), c.count, c.frames, uint32_t(c.fft)};
+            dispatch("mr_ola", {a.fft, 1}, pc, groups(N, 256), B);
+        } else {
+            for (int i = 0; i < 3; i++) {
+                auto& r = res[i];
+                uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u,
+                                 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                dispatch("mr_ola", {r.fft, 0}, pc, groups(N, 256), B);
+            }
         }
         if (profileGroups) stamp("overlap add");
     }
@@ -1118,11 +1179,11 @@ struct Engine : Base {
     }
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
-    bool fastTanh = false, deferWgrad = true;
+    bool fastTanh = false, deferWgrad = true, packedAcc32 = false;
     Region derivative[23]{};
     Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;
-    int prefetchBase = -1, waveformCommand = -1, waveformDataCommand = -1;
+    int prefetchBase = -1, waveformCommand = -1, waveformDataCommand = -1, mseCommand = -1;
     int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
@@ -1139,7 +1200,11 @@ struct Engine : Base {
                              W.base + wOff[i], W.stride, uint32_t(kD[i]), last ? 1u : 0u, head.base, head.stride, Hn, i == 0 ? 1u : 0u,
                              derivative[i].base, derivative[i].stride};
             layerTag = i;
-            dispatch(packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"), {C, kK[i], S, fastTanh ? 1 : 0}, pc, groups(n[i]), B);
+            const bool cm = h16 && cooperative && C >= 8;
+            std::vector<int> specialization{C, kK[i], S, fastTanh ? 1 : 0};
+            if (packed && !cm) specialization.push_back(packedAcc32 ? 1 : 0);
+            dispatch(cm ? "layer_fwd_coop" : packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"),
+                     specialization, pc, cm ? groups(n[i], 16) : groups(n[i]), B);
         }
         layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
@@ -1176,7 +1241,9 @@ struct Engine : Base {
               dispatch(kernel("layer_dpre", "layer_dpre_h16"), {C, kK[i], S, fastTanh ? 1 : 0}, pc, groups(n[i]), B); }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
-              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), spec(kK[i]), pc, groups(L[i]), B, deferWgrad); }
+              auto specialization = spec(kK[i]);
+              if (packed) specialization.push_back(packedAcc32 ? 1 : 0);
+              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i]), B, deferWgrad); }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
@@ -1201,6 +1268,108 @@ struct Engine : Base {
         backwardPasses(summed);
         copy(G.base, sG, uint64_t(summed ? 1 : B) * count, false);
         end();
+    }
+
+    // Tune only variants with the same chunk and summation scheme. Keep the
+    // selected variant for every later engine of this device/shape/precision
+    // in the worker (including fused engines and resident replicas).
+    void checkCooperative() {
+        if (!cooperative || !h16 || C < 8) return;
+        try {
+            for (int k : {6, 15}) pipe("layer_fwd_coop", {C, k, S, fastTanh ? 1 : 0});
+            std::fprintf(stderr, "Vulkan cooperative matrix forward active (%s, C=%d)\n", deviceName.c_str(), C);
+        } catch (const std::runtime_error&) {
+            cooperative = false;
+            std::fprintf(stderr, "Vulkan cooperative matrix pipeline unavailable; using conventional kernels\n");
+        }
+    }
+
+    void autoTune() {
+        const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
+        if ((mode && std::atoi(mode) == 0) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
+            profile || C == 16 || (!mode && uint64_t(B)*N < 8192)) return;
+        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD"}) {
+            std::string name = std::string("PARANAM_VULKAN_") + knob;
+            if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
+        }
+        using Choice = std::array<int, 2>; // split, tiled
+        static std::mutex mutex;
+        static std::map<std::string, Choice> cache;
+        const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
+            std::to_string(hardwareID) + ":" + std::to_string(hardwareDriver) + ":" +
+            std::to_string(C) + ":" + std::to_string(N) + ":" + std::to_string(B) + ":" +
+            std::to_string(h16) + ":" + std::to_string(packed) + ":" + std::to_string(packedAcc32) + ":" + std::to_string(fastTanh) + ":" +
+            std::to_string(wgShared) + ":" + std::to_string(subgroupSize) + ":" + std::to_string(cooperative);
+        std::lock_guard<std::mutex> lock(mutex);
+        auto found = cache.find(key);
+        if (found != cache.end()) { wgSplit = found->second[0]; wgTile = found->second[1]; return; }
+        Choice initial{wgSplit, wgTile}, winner = initial;
+        // Limit startup cost: one warm-up and three timed submissions per
+        // alternative. A 5% margin keeps the default on marginal results.
+        std::vector<Choice> candidates{initial, {1 - wgSplit, 0}};
+        if (C == 8 && wgShared) candidates.push_back({1, 1});
+        uint32_t rng = 0x7f4a7c15u;
+        auto sample = [&]() {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            return (float(rng & 65535u) / 32768.f - 1.f);
+        };
+        recordForward();
+        for (size_t i = 0; i < size_t(B)*count; ++i) mapped[sW+i] = .06f*sample();
+        for (size_t i = 0; i < size_t(B)*L0; ++i) mapped[sIn+i] = .1f*sample();
+        run(0, "autotune forward");
+        for (size_t i = 0; i < size_t(B)*N; ++i) mapped[sE+i] = .01f*sample();
+        for (int i = 0; i < B; ++i) mapped[sSc+i] = 4.f;
+        std::vector<float> reference;
+        double best = std::numeric_limits<double>::infinity();
+        for (auto choice : candidates) {
+            wgSplit = choice[0]; wgTile = choice[1];
+            try {
+                recordBackward(true);
+                run(2, "autotune warmup");
+                const float* g = mapped + sG;
+                if (!std::all_of(g, g+count, [](float v){return std::isfinite(v);})) continue;
+                if (reference.empty()) {
+                    if (choice != initial || !std::any_of(g, g+count, [](float v){return v != 0.f;})) break;
+                    reference.assign(g, g+count);
+                } else if (!std::equal(reference.begin(), reference.end(), g)) continue;
+                std::array<double,3> times{};
+                for (auto& ms : times) { run(2, "autotune backward"); ms = lastMs[2]; }
+                std::sort(times.begin(), times.end());
+                if (times[1] > 0. && times[1] < best*.95) { best = times[1]; winner = choice; }
+            } catch (const std::runtime_error&) {
+                // A failed optional pipeline is not required for normal training.
+                vkResetCommandBuffer(cmds[2], 0);
+                if (choice == initial) break;
+            }
+        }
+        wgSplit = winner[0]; wgTile = winner[1];
+        cache[key] = winner;
+        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d\n",
+                     deviceName.c_str(), C, B, N, wgSplit, wgTile);
+    }
+
+    // MSE-only step for a static or CPU-conditioned model. Every window in
+    // this capture uses the same weights, uploaded just once per device.
+    void recordMse() {
+        const uint32_t stride = W.stride;
+        W.stride = 0;
+        begin(mseCommand);
+        copy(sW, W.base, count, true);
+        copy(sIn, in.base, uint64_t(B) * L0, true);
+        copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
+        barrier(); stamp("upload");
+        forwardPasses();
+        uint32_t pc[] = {out.base, tgt.base, out.base, e.base, co.base, N};
+        dispatch("loss", {}, pc, groups(N), B);
+        if (packed) {
+            uint32_t peak[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
+            dispatch("loss_peak", {}, peak, 1, B);
+        }
+        backwardPasses(true);
+        copy(G.base, sG, count, false);
+        end();
+        W.stride = stride;
     }
 
     // A whole training step in one submission: forward, the batch MRSTFT gradient, the waveform loss gradient
@@ -1440,8 +1609,11 @@ struct Engine : Base {
         if (const char* v = std::getenv("PARANAM_VULKAN_DX_SCALE")) dxTarget = std::atoi(v);  // tuning only
         // Not on NVIDIA: on an L4 the packed input gradient slowed training (memory-only 16 bit was 8.5% faster than
         // 32 bit, with packed math 2% slower) and the packed forward conv alone gained nothing. 2 turns it on anyway.
-        if (const char* v = std::getenv("PARANAM_VULKAN_PACKED"))
-            packed = h16 && C == 8 && std::atoi(v) != 0 && (vendorID != 0x10DE || std::atoi(v) == 2);
+        if (const char* v = std::getenv("PARANAM_VULKAN_PACKED")) {
+            int mode = std::atoi(v);
+            packedAcc32 = mode == 3;
+            packed = h16 && (C == 8 || packedAcc32) && mode != 0 && (vendorID != 0x10DE || mode >= 2);
+        }
         if (packed && !float16) {
             std::fprintf(stderr, "WARNING: %s has no fp16 arithmetic; computing in 32 bits.\n", deviceName.c_str());
             packed = false;
@@ -1496,6 +1668,7 @@ struct Engine : Base {
                 waveformCommand = commands++;
                 if (samples) waveformDataCommand = commands++;
             }
+            if (!spec) mseCommand = commands++;
             if (uploadQueue) { prefetchBase = commands; commands += 2; }
             openBuffers(commands);
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
@@ -1505,14 +1678,23 @@ struct Engine : Base {
             if (spec) hyper->copyConstants(*this, sHyper);
             end();
             run(4, "constants");
+            checkCooperative();
+            autoTune();
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
             if (!spec || !splitStep()) recordStep();
             if (samples && !spec) recordStep(true);
             if (spec) recordHyper();
         } else {
-            openBuffers(3);
+            alloc(N, tgt); alloc(kCoeffs, co);
+            sTgt = stagingFloats; sCo = sTgt + uint64_t(B) * N;
+            stagingFloats = sCo + uint64_t(B) * kCoeffs;
+            mseCommand = 3;
+            openBuffers(4);
+            checkCooperative();
+            autoTune();
         }
         recordForward(); recordBackward(); recordBackward(true);
+        if (mseCommand >= 0) recordMse();
     }
 };
 
@@ -1649,7 +1831,7 @@ PUBLIC const char* vk_a2_device_driver(Engine* e) { return e->driver.c_str(); }
 // Bits: device supports 16-bit storage / FP16 arithmetic; active storage / active packed arithmetic.
 PUBLIC uint32_t vk_a2_precision_flags(Engine* e) {
     return (e->half16 ? 1u : 0u) | (e->float16 ? 2u : 0u) |
-           (e->h16 ? 4u : 0u) | (e->packed ? 8u : 0u);
+           (e->h16 ? 4u : 0u) | (e->packed ? 8u : 0u) | (e->h16 && e->cooperative && e->C >= 8 ? 16u : 0u) | (e->packed && e->packedAcc32 ? 32u : 0u);
 }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }
@@ -1683,6 +1865,28 @@ static int backward(Engine* e, const float* error, float* result, bool summed) n
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
+
+// weights: one vector for the capture. factor includes the GLOBAL batch
+// mean, so summing local results across unequal shares is correct.
+PUBLIC int vk_a2_mse(Engine* e, const float* weights, const float* inputs, const float* targets,
+                      float factor, float* gradient) noexcept {
+    try {
+        if (e->mseCommand < 0 || e->selectedUpload >= 0) throw std::runtime_error("MSE engine unavailable");
+        std::memcpy(e->mapped + e->sW, weights, size_t(e->count) * 4);
+        std::memcpy(e->mapped + e->sIn, inputs, size_t(e->B) * e->L0 * 4);
+        std::memcpy(e->mapped + e->sTgt, targets, size_t(e->B) * e->N * 4);
+        float* co = e->mapped + e->sCo;
+        std::fill(co, co + size_t(e->B) * Engine::kCoeffs, 0.f);
+        for (int b = 0; b < e->B; b++) {
+            co[size_t(b) * Engine::kCoeffs] = factor;
+            co[size_t(b) * Engine::kCoeffs + 6] = e->scale;
+        }
+        e->run(e->mseCommand, "MSE");
+        std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC double vk_a2_mse_ms(Engine* e) noexcept { return e->lastMs[e->mseCommand]; }
 
 PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept {
     return backward(e, error, result, false);
@@ -2140,4 +2344,5 @@ PUBLIC Engine* vk_a2_create_shared_hyper(Engine* peer, int device, int channels,
 PUBLIC int vk_a2_shares_audio(Engine* a, Engine* b) noexcept {
     return a && b && a->audioStorage && a->audioStorage == b->audioStorage;
 }
+
 
