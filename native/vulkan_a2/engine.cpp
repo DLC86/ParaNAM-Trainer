@@ -1428,7 +1428,7 @@ struct Engine : Base {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
-        using Choice = std::array<int, 4>; // split, tiled, adaptive chunks, weight layout
+        using Choice = std::array<int, 5>; // split, tiled, adaptive chunks, weight layout, shared reduction
         static std::mutex mutex;
         static std::map<std::string, Choice> cache;
         const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
@@ -1439,7 +1439,7 @@ struct Engine : Base {
         std::lock_guard<std::mutex> lock(mutex);
         auto found = cache.find(key);
         auto apply = [&](const Choice& c) {
-            wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3];
+            wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4];
             configureChunks();
         };
         if (found != cache.end()) { apply(found->second); return; }
@@ -1454,13 +1454,13 @@ struct Engine : Base {
             }
         } restore{*this, profile, profileLayers, profileGroups, profileDispatches};
         profile = profileLayers = profileGroups = profileDispatches = false;
-        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout}, winner = initial;
+        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared}, winner = initial;
         // Limit startup cost: one warm-up and three timed submissions per
         // alternative. A 5% margin keeps the default on marginal results.
         std::vector<Choice> candidates{initial};
         if (C != 16 && !(h16 && cooperative && C >= 8)) {
-            candidates.push_back({1 - wgSplit, 0, 0, 0});
-            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0});
+            candidates.push_back({1 - wgSplit, 0, 0, 0, wgShared});
+            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0, wgShared});
         }
         uint32_t rng = 0x7f4a7c15u;
         auto sample = [&]() {
@@ -1518,9 +1518,21 @@ struct Engine : Base {
         if (trial(initial)) {
             for (size_t i = 1; i < candidates.size(); ++i) trial(candidates[i]);
             if (!(h16 && cooperative && C >= 8)) {
-                Choice adaptive = winner;
-                adaptive[2] = 1;
-                trial(adaptive);
+                // The occupancy heuristic is not necessarily optimal for
+                // every physical GPU: measure both fixed variants as well.
+                Choice chunkBase = winner;
+                for (int chunks : {1, 32, 64}) {
+                    Choice alternative = chunkBase;
+                    alternative[2] = chunks;
+                    trial(alternative);
+                }
+                // Subgroups smaller than 32 need the shared-memory path;
+                // C16/tiled reductions have a different fixed layout.
+                if (subgroupSize >= 32 && C < 16 && !winner[1]) {
+                    Choice reduction = winner;
+                    reduction[4] = 1 - reduction[4];
+                    trial(reduction);
+                }
             }
             if (!packed && !(h16 && cooperative && C >= 8)) {
                 Choice layoutChoice = winner;
@@ -1530,8 +1542,8 @@ struct Engine : Base {
         }
         apply(winner);
         cache[key] = winner;
-        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d\n",
-                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout);
+        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d\n",
+                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared);
         if (adaptiveChunks) {
             std::fprintf(stderr, "Vulkan weight gradient samples per thread (C=%d):", C);
             for (int i = 0; i < 23; ++i) std::fprintf(stderr, " %d", layerSamples[i]);

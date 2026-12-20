@@ -43,6 +43,9 @@ class Kernel:
         lib.a2_count.restype = ctypes.c_size_t
         lib.a2_forward.argtypes = [handle, array, array, array]
         lib.a2_backward.argtypes = [handle, array, array]
+        if hasattr(lib, "a2_mse"):
+            lib.a2_mse.argtypes = [handle, array, array, array, ctypes.c_float, array]
+            lib.a2_mse.restype = ctypes.c_int
         if activation not in ("LeakyReLU", "Fasttanh"):
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
         if activation == "Fasttanh":
@@ -80,9 +83,68 @@ class Kernel:
         return result
 
 
+    def mse(self, w, x, target, multiplier=1.):
+        """Forward, MSE derivative, backward in one native call, if available."""
+        w, x, target = [np.ascontiguousarray(v, np.float32) for v in (w, x, target)]
+        if w.shape != (self.count,) or x.shape != (self.frames+6346,) or target.shape != (self.frames,):
+            raise ValueError("Invalid A2 MSE shapes")
+        factor = 2*multiplier/self.frames
+        if not hasattr(self.lib, "a2_mse"):
+            return self.backward((self.forward(w,x)-target)*factor)
+        grad = np.empty(self.count, np.float32)
+        if self.lib.a2_mse(self.handle, w, x, target, factor, grad):
+            raise RuntimeError("Native A2 MSE step failed")
+        return grad
+
+
 def has_native_mrstft():
     """False for a library built before the native MRSTFT was added."""
     return hasattr(ctypes.CDLL(str(library_path().resolve())), "mrstft_create")
+
+
+class SpectralCache:
+    """Bounded, per-training-member cache shared by native FFT states."""
+    def __init__(self, budget):
+        self.handle = None
+        self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
+        if budget <= 0 or not hasattr(lib, "mrstft_cache_create"):
+            return
+        lib.mrstft_cache_create.argtypes = [ctypes.c_size_t]
+        lib.mrstft_cache_create.restype = ctypes.c_void_p
+        lib.mrstft_cache_destroy.argtypes = [ctypes.c_void_p]
+        lib.mrstft_cache_destroy.restype = None
+        lib.mrstft_set_cache.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.mrstft_set_cache.restype = None
+        lib.mrstft_cache_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        lib.mrstft_cache_stats.restype = None
+        self.handle = lib.mrstft_cache_create(budget)
+
+    def attach(self, spectral):
+        if self.handle:
+            self.lib.mrstft_set_cache(spectral.handle, self.handle)
+
+    def stats(self):
+        if not self.handle:
+            return dict(hits=0, misses=0, bytes=0, entries=0)
+        out = (ctypes.c_size_t * 4)()
+        self.lib.mrstft_cache_stats(self.handle, out)
+        return dict(zip(("hits", "misses", "bytes", "entries"), out))
+
+    def __del__(self):
+        if getattr(self, "handle", None):
+            self.lib.mrstft_cache_destroy(self.handle)
+
+
+def spectral_cache_budget():
+    """Conservative RAM budget; zero disables, an explicit MB override is diagnostic."""
+    override = os.environ.get("PARANAM_FAST_CPU_MRSTFT_CACHE_MB")
+    if override is not None:
+        return int(max(0, min(4096, float(override)))) << 20
+    try:
+        import psutil
+        return min(512 << 20, psutil.virtual_memory().available // 8)
+    except (ImportError, OSError):
+        return 64 << 20
 
 
 class Spectral:
@@ -92,7 +154,7 @@ class Spectral:
     """
     RESOLUTIONS = 3
 
-    def __init__(self, samples, fast=False, floor_dbfs=-300.0):
+    def __init__(self, samples, fast=False, floor_dbfs=-300.0, cache=None):
         self.samples = samples
         self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
         handle = ctypes.c_void_p
@@ -117,6 +179,8 @@ class Spectral:
             raise RuntimeError("Could not allocate the native MRSTFT state")
         # Spectrum elements per window and resolution, for the batch mean.
         self.counts = np.array([lib.mrstft_count(self.handle, r) for r in range(self.RESOLUTIONS)], np.float64)
+        if cache is not None:
+            cache.attach(self)
 
     def __del__(self):
         if getattr(self, "handle", None):
@@ -124,9 +188,11 @@ class Spectral:
 
     def forward(self, pred, target):
         """Keep this window's spectra; return its error and target energy per resolution."""
+        pred, target = [np.ascontiguousarray(v, np.float32) for v in (pred, target)]
+        if pred.shape != (self.samples,) or target.shape != (self.samples,):
+            raise ValueError("Invalid native MRSTFT window shape")
         sums = np.empty(2*self.RESOLUTIONS, np.float64)
-        if self.lib.mrstft_forward(self.handle, np.ascontiguousarray(pred, np.float32),
-                                   np.ascontiguousarray(target, np.float32), sums):
+        if self.lib.mrstft_forward(self.handle, pred, target, sums):
             raise RuntimeError("Native MRSTFT forward failed")
         return sums
 

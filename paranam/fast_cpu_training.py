@@ -16,7 +16,7 @@ import numpy as np
 import soundfile as sf
 
 from nam._training_defaults import DEFAULT_WEIGHT_DECAY
-from .fast_cpu_model import Conditioner, hidden_slope, FilmBranch, HyperBranch, Kernel, Spectral, has_native_mrstft
+from .fast_cpu_model import Conditioner, hidden_slope, FilmBranch, HyperBranch, Kernel, Spectral, SpectralCache, spectral_cache_budget, has_native_mrstft
 from .fast_cpu_options import MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
 from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
@@ -203,6 +203,7 @@ class Audio:
         self.local = threading.local()
         self.batch = []
         self.spectral = []
+        self.spectral_cache = None
         self.mrstft_floor_dbfs = -300.0
         self.active_sides = (0, 1)
         self.gpu = None  # VulkanPair when the A2 runs on a Vulkan GPU (PARANAM_FAST_CPU_ENGINE=vulkan)
@@ -244,8 +245,11 @@ class Audio:
                       "Rebuild it with packaging/build_fast_cpu.py.", flush=True)
                 self.warned_mrstft = True
             return None
+        if getattr(self, "spectral_cache", None) is None:
+            self.spectral_cache = SpectralCache(spectral_cache_budget())
         while len(self.spectral) < count:
-            self.spectral.append(Spectral(self.frames, choice == "native-pffft", getattr(self, "mrstft_floor_dbfs", -300.0)))
+            self.spectral.append(Spectral(self.frames, choice == "native-pffft",
+                                          getattr(self, "mrstft_floor_dbfs", -300.0), cache=self.spectral_cache))
         return self.spectral[:count]
 
     def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
@@ -284,6 +288,9 @@ class Audio:
         for i, (k, w) in enumerate(zip(cache[size], weights)):
             if i not in self.active_sides:
                 result.append(None)
+                continue
+            if train and output_gradient is None and hasattr(k, "mse"):
+                result.append(k.mse(w, x, target, mse_multiplier))
                 continue
             prediction = k.forward(w, x)
             if train is None:
@@ -547,6 +554,21 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
     return [np.sum(by_side[i], axis=0) if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
 
 
+def available_cpu_workers():
+    """Use physical cores and affinity instead of an arbitrary eight-thread cap."""
+    logical = os.cpu_count() or 1
+    try:
+        logical = min(logical, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    try:
+        import psutil
+        physical = psutil.cpu_count(logical=False) or logical
+    except (ImportError, OSError):
+        physical = logical
+    return max(1, min(logical, physical))
+
+
 def effective_native_options(options, batch, deterministic):
     """Freeze GUI settings per job; explicit developer env overrides remain supported."""
     from .fast_cpu_options import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
@@ -557,7 +579,7 @@ def effective_native_options(options, batch, deterministic):
     requested = options.get("fast_cpu_threads", 0)
     if type(requested) is not int or not 0 <= requested <= 256:
         raise ValueError("Fast CPU training threads must be between 0 and 256")
-    workers = 1 if deterministic else requested or min(8, batch, os.cpu_count() or 1)
+    workers = 1 if deterministic else requested or min(32, batch, available_cpu_workers())
     if not deterministic and os.environ.get("PARANAM_FAST_CPU_THREADS"):
         workers = max(1, int(os.environ["PARANAM_FAST_CPU_THREADS"]))
     profile = options.get("fast_cpu_profile", False)
@@ -1131,8 +1153,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         # Opt-in until real-GPU benchmarks establish the best default.
         async_validation = audio.gpu is not None and os.environ.get("PARANAM_VULKAN_ASYNC_VALIDATION",
             "1" if options.get("fast_cpu_vulkan_async_validation") else "0") == "1"
-        validation_workers = (max(1, min(workers, int(os.environ.get("PARANAM_VULKAN_VALIDATION_THREADS", "4"))))
+        cpu_spare = max(0, available_cpu_workers() - workers) if audio.gpu is None else 0
+        cpu_async = (audio.gpu is None and not deterministic and cpu_spare >= 2
+                     and os.environ.get("PARANAM_FAST_CPU_ASYNC_VALIDATION", "1") != "0")
+        async_validation = async_validation or cpu_async
+        validation_workers = (min(4, cpu_spare-1) if cpu_async else
+                              max(1, min(workers, int(os.environ.get("PARANAM_VULKAN_VALIDATION_THREADS", "4"))))
                               if async_validation else 1)
+        cpu_async_slow = False
         completed_epoch = epoch
         separate_lite = use_recipe and not model.film
         pending_epoch = None
@@ -1348,7 +1376,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 print(f"Vulkan adaptive ESR: {split} -> {change}", flush=True)
 
         def finish_pending(overlapping_seconds=None):
-            nonlocal pending_epoch
+            nonlocal pending_epoch, cpu_async_slow
             if pending_epoch is not None:
                 future, args, train_due = pending_epoch
                 started = time.monotonic()
@@ -1358,16 +1386,23 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 waited = time.monotonic()-started
                 timing.validation_times.append(waited)
                 if overlapping_seconds is not None:
-                    log_placement(placement.observe_cpu(train_due, waited, overlapping_seconds), train_due)
+                    if cpu_async:
+                        if waited > .05 * overlapping_seconds:
+                            cpu_async_slow = True
+                            print("Fast CPU: asynchronous ESR fell behind; switching to synchronous evaluation", flush=True)
+                    else:
+                        log_placement(placement.observe_cpu(train_due, waited, overlapping_seconds), train_due)
                 commit_epoch(*args[:6], metrics, *args[6:])
                 pending_epoch = None
 
-        prefetch_enabled = audio.gpu is not None and os.environ.get("PARANAM_VULKAN_PREFETCH", "1") != "0"
+        prefetch_enabled = (os.environ.get("PARANAM_VULKAN_PREFETCH", "1") != "0" if audio.gpu is not None
+                            else not deterministic and cpu_spare > (validation_workers+1 if cpu_async else 0)
+                            and os.environ.get("PARANAM_FAST_CPU_PREFETCH", "1") != "0")
         if prefetch_enabled:
-            print("Vulkan: asynchronous batch preparation (two host buffers)", flush=True)
+            print(f"{'Vulkan' if audio.gpu is not None else 'Fast CPU'}: asynchronous batch preparation (two host buffers)", flush=True)
 
         gpu_uploads = False
-        if prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER") == "1":
+        if audio.gpu is not None and prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER") == "1":
             from .vulkan_model import select_batch_uploads
             upload_owner = device_net if device_net is not None else audio.gpu
             cached_data = device_data if device_net is not None else resident_data
@@ -1401,7 +1436,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
         if async_validation:
             label_esr = "Validation ESR" if model.static else "Validation ESR / Train ESR"
-            print(f"Vulkan: asynchronous CPU {label_esr} ({validation_workers} threads)", flush=True)
+            print(f"{'Fast CPU' if cpu_async else 'Vulkan'}: asynchronous CPU {label_esr} ({validation_workers} threads)", flush=True)
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool, \
                 (ThreadPoolExecutor(validation_workers) if async_validation else nullcontext()) as validation_pool, \
                 (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator, \
@@ -1572,12 +1607,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     with (job / "vulkan-gpu-profile.jsonl").open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps(dict(epoch=epoch+1, member=member, mean_ms=averages,
                                                      counts=gpu_ms_count, precision=audio.gpu.precision_report())) + "\n")
+                if profile and audio.spectral_cache is not None:
+                    stats = audio.spectral_cache.stats()
+                    print(f"Fast CPU MRSTFT cache: {stats['hits']} hits, {stats['misses']} misses, "
+                          f"{stats['entries']} windows, {stats['bytes']/1048576:.1f} MiB", flush=True)
                 # Finalize the previous epoch before deciding this epoch's Train ESR
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
                 finish_pending(time.monotonic()-epoch_started)
                 limit = epoch_limit()
                 train_due = not model.static and train_esr_due(train_esr_every, epoch+1, limit, method)
-                if async_validation and placement.use_cpu(train_due) and epoch+1 < limit:
+                if async_validation and not cpu_async_slow and (cpu_async or placement.use_cpu(train_due)) and epoch+1 < limit:
                     snapshot = Model(member_template)
                     for destination, source in zip(snapshot.params, model.params):
                         destination[:] = source
@@ -1598,7 +1637,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         return
                     elapsed = time.monotonic()-validation_started
                     timing.validation_times.append(elapsed)
-                    if async_validation and not placement.use_cpu(train_due):
+                    if async_validation and not cpu_async and not placement.use_cpu(train_due):
                         log_placement(placement.observe_gpu(train_due, elapsed), train_due)
                     epoch += 1
                     commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps,

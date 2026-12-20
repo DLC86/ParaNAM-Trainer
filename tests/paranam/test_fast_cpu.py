@@ -532,8 +532,8 @@ def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
     from paranam.fast_cpu_training import effective_native_options
     for name in ("MRSTFT", "THREADS", "PROFILE"):
         monkeypatch.delenv("PARANAM_FAST_CPU_" + name, raising=False)
-    monkeypatch.setattr("paranam.fast_cpu_training.os.cpu_count", lambda: 24)
-    assert effective_native_options({}, 16, False) == ("native-audiofft", 8, False)
+    monkeypatch.setattr("paranam.fast_cpu_training.available_cpu_workers", lambda: 24)
+    assert effective_native_options({}, 16, False) == ("native-audiofft", 16, False)
     assert effective_native_options({}, 4, False) == ("native-audiofft", 4, False)
     saved = dict(fast_cpu_mrstft="native-pffft", fast_cpu_threads=12, fast_cpu_profile=True)
     assert effective_native_options(saved, 16, False) == ("native-pffft", 12, True)
@@ -965,3 +965,63 @@ def test_late_selected_train_esr_goes_to_each_widths_epoch():
     assert history[2]["train_lite"] == .15 and "train_full" not in history[2]
     assert history[3]["train_full"] == .2
     assert not update_selected_train_esr(history, selected)
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+@pytest.mark.parametrize("channels", [3, 8, 16])
+@pytest.mark.parametrize("activation", ["LeakyReLU", "Fasttanh"])
+def test_native_fused_mse_matches_separate_passes(channels, activation):
+    rng = np.random.default_rng(42)
+    kernel = Kernel(channels, 73, .01, activation)
+    w = rng.normal(0, .04, kernel.count).astype(np.float32)
+    x = rng.normal(0, .1, 6346+73).astype(np.float32)
+    target = rng.normal(0, .1, 73).astype(np.float32)
+    factor = 2*.7/73
+    reference = kernel.backward((kernel.forward(w, x)-target)*factor)
+    np.testing.assert_allclose(kernel.mse(w, x, target, .7), reference, rtol=2e-6, atol=1e-8)
+    assert np.isfinite(reference).all()
+    assert np.any(reference)
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+@pytest.mark.parametrize("fast", [False, True])
+def test_native_spectral_cache_cross_window_and_eviction(fast):
+    from paranam.fast_cpu_model import Spectral, SpectralCache
+    rng = np.random.default_rng(43)
+    pred = rng.normal(0, .1, (1, 2048)).astype(np.float32)
+    target = rng.normal(0, .1, pred.shape).astype(np.float32)
+    reference = spectral_gradient(pred, target, native=[Spectral(2048, fast)])
+    cache = SpectralCache(1 << 20)
+    first, second = [Spectral(2048, fast, cache=cache) for _ in range(2)]
+    for state in (first, second):
+        np.testing.assert_array_equal(spectral_gradient(pred, target, native=[state]), reference)
+    stats = cache.stats()
+    assert stats["hits"] == 1 and stats["misses"] == 1 and stats["entries"] == 1
+    assert 0 < stats["bytes"] <= 1 << 20
+    # Change reused target storage; content equality, not pointer identity, is the key.
+    target *= .8
+    changed = spectral_gradient(pred, target, native=[Spectral(2048, fast)])
+    np.testing.assert_array_equal(spectral_gradient(pred, target, native=[second]), changed)
+    assert cache.stats()["misses"] == 2
+    # Track the backend independently and evict old windows under a one-entry budget.
+    small = SpectralCache(stats["bytes"])
+    a, b = Spectral(2048, fast, cache=small), Spectral(2048, not fast, cache=small)
+    a.forward(pred[0], target[0])
+    b.forward(pred[0], target[0])
+    assert small.stats()["entries"] == 1 and small.stats()["hits"] == 0
+    assert small.stats()["bytes"] <= stats["bytes"]
+    again = Spectral(2048, fast, cache=small)
+    np.testing.assert_array_equal(spectral_gradient(pred, target, native=[again]), changed)
+    assert small.stats()["misses"] == 3
+
+
+@pytest.mark.parametrize("frames,taps", [(2049, 257), (8192, 1024), (8193, 4096)])
+def test_fft_ir_reuses_transforms_with_correct_adjoint(frames, taps):
+    from paranam.trainable_ir import _FFTIR, forward, backward
+    rng = np.random.default_rng(42)
+    raw = rng.normal(0, .1, frames+taps-1).astype(np.float32)
+    tail = rng.normal(0, .01, taps-1).astype(np.float32)
+    error = rng.normal(0, .02, frames).astype(np.float32)
+    state = _FFTIR(raw, tail)
+    np.testing.assert_allclose(state.forward(), forward(raw, tail), rtol=2e-5, atol=2e-7)
+    for actual, expected in zip(state.backward(error), backward(raw, tail, error)):
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=3e-7)

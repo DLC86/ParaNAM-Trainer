@@ -55,6 +55,35 @@ def backward(raw, tail, error):
     return np.asarray(dx, np.float32), np.asarray(dh, np.float32)
 
 
+class _FFTIR:
+    """Reuse the acoustic and filter transforms across forward and adjoint.
+
+    The first M-1 circular correlation indices are the linear valid
+    correlations since both operands are zero padded.
+    """
+    def __init__(self, raw, tail):
+        from scipy.fft import next_fast_len, rfft
+        self.raw_size = len(raw)
+        self.taps = len(tail)+1
+        self.frames = self.raw_size-self.taps+1
+        self.size = next_fast_len(self.raw_size+self.taps-1, real=True)
+        self.signal = rfft(raw, self.size, workers=1)
+        self.filter = rfft(coefficients(tail), self.size, workers=1)
+
+    def forward(self):
+        from scipy.fft import irfft
+        start = self.taps-1
+        return irfft(self.signal*self.filter, self.size, workers=1)[start:start+self.frames].copy()
+
+    def backward(self, error):
+        from scipy.fft import rfft, irfft
+        spectrum = rfft(error, self.size, workers=1)
+        correlation = irfft(spectrum*self.filter.conj(), self.size, workers=1)
+        dx = np.concatenate((correlation[-(self.taps-1):], correlation[:self.frames]))
+        dh = irfft(self.signal*spectrum.conj(), self.size, workers=1)[:self.taps-1][::-1].copy()
+        return dx, dh
+
+
 class IRKernel:
     def __init__(self, channels, frames, scale, activation, taps):
         from .fast_cpu_model import Kernel
@@ -64,8 +93,16 @@ class IRKernel:
     def forward(self, weights, x):
         self.tail = weights[self.kernel.count:]
         self.raw = self.kernel.forward(weights[:self.kernel.count], x)
-        return forward(self.raw, self.tail)
+        # Small IRs are faster with direct convolution. Reuse FFTs only
+        # when SciPy would choose FFT convolution for the forward pass.
+        from scipy.signal import choose_conv_method
+        self.fft = None
+        if (len(self.tail) >= 256 and np.isfinite(self.raw).all() and np.isfinite(self.tail).all()
+                and choose_conv_method(self.raw, coefficients(self.tail), mode="valid") == "fft"):
+            self.fft = _FFTIR(self.raw, self.tail)
+        return self.fft.forward() if self.fft is not None else forward(self.raw, self.tail)
 
     def backward(self, error):
-        dx, dh = backward(self.raw, self.tail, error)
+        dx, dh = (self.fft.backward(error) if self.fft is not None and np.isfinite(error).all()
+                  else backward(self.raw, self.tail, error))
         return np.concatenate((self.kernel.backward(dx), dh))

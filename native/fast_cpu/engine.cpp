@@ -4,6 +4,11 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <cstdint>
+#include <list>
+#include <iterator>
+#include <mutex>
+#include <unordered_map>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -56,6 +61,7 @@ PUBLIC Kernel* a2_create_activation(int channels, int frames, float scale, int f
         if (frames < 1 || !std::isfinite(scale)) return nullptr;
         if (channels == 3) return fastTanh ? make<3, cpugrad::FastTanhT>(frames, scale) : make<3>(frames, scale);
         if (channels == 8) return fastTanh ? make<8, cpugrad::FastTanhT>(frames, scale) : make<8>(frames, scale);
+        if (channels == 16) return fastTanh ? make<16, cpugrad::FastTanhT>(frames, scale) : make<16>(frames, scale);
     } catch (...) {}
     return nullptr;
 }
@@ -72,7 +78,7 @@ PUBLIC int a2_forward(Kernel* k, const float* weights, const float* input, float
         std::copy_n(input, k->x.GetNumCols(), k->x.GetData());
         k->y.SetZero();
         k->model->Forward(k->x, k->y);
-        std::copy_n(k->y.GetData(), k->y.GetNumCols(), output);
+        if (output) std::copy_n(k->y.GetData(), k->y.GetNumCols(), output);
         k->ready = true;
         return 0;
     } catch (...) { return -1; }
@@ -83,7 +89,7 @@ PUBLIC int a2_backward(Kernel* k, const float* error, float* result) noexcept {
         if (!k->ready) return -1;
         k->ready = false;
         for (auto block : k->blocks) std::fill_n(block.gradient, block.length, 0.f);
-        std::copy_n(error, k->dy.GetNumCols(), k->dy.GetData());
+        if (error != k->dy.GetData()) std::copy_n(error, k->dy.GetNumCols(), k->dy.GetData());
         k->model->Backward(k->x, k->dy, k->x); // A2 does not compute an audio input gradient.
         // Use the model's serializer for filter tap and channel order. The
         // next forward always supplies fresh (potentially conditioned) weights.
@@ -93,6 +99,15 @@ PUBLIC int a2_backward(Kernel* k, const float* error, float* result) noexcept {
         std::copy(k->serialized.begin(), k->serialized.end(), result);
         return 0;
     } catch (...) { return -1; }
+}
+
+// A complete window's MSE step with no prediction or error crossing the ABI.
+PUBLIC int a2_mse(Kernel* k, const float* weights, const float* input, const float* target,
+                  float factor, float* gradient) noexcept {
+    if (a2_forward(k, weights, input, nullptr)) return -1;
+    for (size_t i = 0; i < k->y.GetNumCols(); ++i)
+        k->dy.GetData()[i] = (k->y.GetData()[i] - target[i]) * factor;
+    return a2_backward(k, k->dy.GetData(), gradient);
 }
 
 // Batch MRSTFT gradient, the same math as paranam/fast_cpu_loss.py. Spectral
@@ -192,17 +207,16 @@ struct Resolution {
         engine.Forward(frame.data(), re.data(), im.data());
     }
 
-    void Forward(const float* pred, const float* target, size_t samples, double* sums, bool reuseTarget) {
-        // Lite and Full use the same target window. Keep its exact magnitude
-        // spectra across the two loss evaluations instead of transforming twice.
-        if (!reuseTarget) {
-            Pad(target, samples);
-            for (size_t f = 0; f < count; f++) {
-                Transform(f);
-                for (size_t b = 0; b < bins; b++)
-                    goal[f * bins + b] = std::max(std::sqrt(re[b] * re[b] + im[b] * im[b]), 1e-4f);
-            }
+    void PrepareTarget(const float* target, size_t samples) {
+        Pad(target, samples);
+        for (size_t f = 0; f < count; f++) {
+            Transform(f);
+            for (size_t b = 0; b < bins; b++)
+                goal[f * bins + b] = std::max(std::sqrt(re[b] * re[b] + im[b] * im[b]), 1e-4f);
         }
+    }
+
+    void Forward(const float* pred, size_t samples, double* sums) {
         Pad(pred, samples);
         double error = 0, energy = 0;
         for (size_t f = 0; f < count; f++) {
@@ -255,10 +269,76 @@ struct Resolution {
     }
 };
 
+struct TargetEntry {
+    std::vector<float> samples;
+    std::vector<std::vector<float>> goals;
+    bool fast;
+    size_t bytes() const {
+        size_t n = sizeof(TargetEntry) + samples.size()*sizeof(float);
+        for (auto& g : goals) n += sizeof(g)+g.size()*sizeof(float);
+        return n;
+    }
+};
+
+struct TargetCache {
+    using Entry = std::shared_ptr<const TargetEntry>;
+    using Node = std::pair<uint64_t, Entry>;
+    using Iterator = std::list<Node>::iterator;
+    const size_t budget;
+    size_t used = 0, hits = 0, misses = 0;
+    std::mutex mutex;
+    std::list<Node> lru;
+    std::unordered_map<uint64_t, Iterator> lookup;
+    explicit TargetCache(size_t budget) : budget(budget) {}
+    static uint64_t key(const float* target, size_t n, bool fast) {
+        uint64_t h = 14695981039346656037ull ^ uint64_t(fast);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits; std::memcpy(&bits, target+i, sizeof(bits));
+            h = (h ^ bits)*1099511628211ull;
+        }
+        return h;
+    }
+    void erase(Iterator i) {
+        used -= i->second->bytes();
+        lookup.erase(i->first);
+        lru.erase(i);
+    }
+    Entry find(uint64_t hash, const float* samples, size_t n, bool fast) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = lookup.find(hash);
+        if (it != lookup.end()) {
+            auto& e = it->second->second;
+            if (e->fast == fast && e->samples.size() == n &&
+                !std::memcmp(e->samples.data(), samples, n*sizeof(float))) {
+                ++hits;
+                lru.splice(lru.begin(), lru, it->second);
+                return e;
+            }
+        }
+        ++misses;
+        return {};
+    }
+    void insert(uint64_t hash, Entry e) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const size_t bytes = e->bytes();
+        if (bytes > budget) return;
+        auto found = lookup.find(hash);
+        if (found != lookup.end()) erase(found->second);
+        while (!lru.empty() && used > budget-bytes) erase(std::prev(lru.end()));
+        lru.emplace_front(hash, std::move(e));
+        try { lookup.emplace(hash, lru.begin()); }
+        catch (...) { lru.pop_front(); throw; }
+        used += bytes;
+    }
+};
+using CacheHandle = std::shared_ptr<TargetCache>;
+
 struct Spectral {
     size_t samples;
     std::vector<std::unique_ptr<Resolution>> resolutions;
     std::vector<float> lastTarget;
+    bool fast = false;
+    CacheHandle cache;
 };
 }
 
@@ -267,6 +347,7 @@ PUBLIC Spectral* mrstft_create_floor(int samples, int fast, float floorDbfs) noe
     try {
         if (samples <= 1024 || !std::isfinite(floorDbfs) || floorDbfs < -300.f || floorDbfs > 0.f) return nullptr;
         auto s = std::make_unique<Spectral>(Spectral{size_t(samples), {}});
+        s->fast = fast != 0;
         for (auto& r : kResolutions) {
             auto resolution = std::make_unique<Resolution>(size_t(samples), r[0], r[1], r[2], fast != 0);
             if (floorDbfs > -300.f) {
@@ -280,6 +361,19 @@ PUBLIC Spectral* mrstft_create_floor(int samples, int fast, float floorDbfs) noe
 }
 PUBLIC Spectral* mrstft_create(int samples, int fast) noexcept { return mrstft_create_floor(samples, fast, -300.f); }
 PUBLIC void mrstft_destroy(Spectral* s) { delete s; }
+PUBLIC CacheHandle* mrstft_cache_create(size_t budget) noexcept {
+    try { return new CacheHandle(std::make_shared<TargetCache>(budget)); }
+    catch (...) { return nullptr; }
+}
+PUBLIC void mrstft_cache_destroy(CacheHandle* cache) { delete cache; }
+PUBLIC void mrstft_set_cache(Spectral* s, CacheHandle* cache) { s->cache = cache ? *cache : CacheHandle{}; }
+PUBLIC void mrstft_cache_stats(CacheHandle* cache, size_t* out) noexcept {
+    try {
+        auto& c = **cache;
+        std::lock_guard<std::mutex> lock(c.mutex);
+        out[0] = c.hits; out[1] = c.misses; out[2] = c.used; out[3] = c.lru.size();
+    } catch (...) { std::fill_n(out, 4, size_t(0)); }
+}
 
 // sums: error and target energy per resolution (6 doubles).
 PUBLIC int mrstft_forward(Spectral* s, const float* pred, const float* target, double* sums) noexcept {
@@ -288,9 +382,29 @@ PUBLIC int mrstft_forward(Spectral* s, const float* pred, const float* target, d
         // buffer for a different window. Memory is one extra float per sample.
         const bool same = s->lastTarget.size() == s->samples &&
             std::memcmp(s->lastTarget.data(), target, s->samples * sizeof(float)) == 0;
+        if (!same) {
+            const uint64_t hash = s->cache ? TargetCache::key(target, s->samples, s->fast) : 0;
+            auto hit = s->cache ? s->cache->find(hash, target, s->samples, s->fast) : TargetCache::Entry{};
+            if (hit) {
+                for (size_t r = 0; r < s->resolutions.size(); ++r)
+                    std::copy(hit->goals[r].begin(), hit->goals[r].end(), s->resolutions[r]->goal.begin());
+            } else {
+                for (auto& r : s->resolutions) r->PrepareTarget(target, s->samples);
+                if (s->cache) {
+                    // Cache allocation is optional: memory pressure never aborts a training step.
+                    try {
+                        auto e = std::make_shared<TargetEntry>();
+                        e->fast = s->fast;
+                        e->samples.assign(target, target+s->samples);
+                        for (auto& r : s->resolutions) e->goals.push_back(r->goal);
+                        s->cache->insert(hash, std::move(e));
+                    } catch (const std::bad_alloc&) {}
+                }
+            }
+            s->lastTarget.assign(target, target+s->samples);
+        }
         for (size_t r = 0; r < s->resolutions.size(); r++)
-            s->resolutions[r]->Forward(pred, target, s->samples, sums + 2 * r, same);
-        if (!same) s->lastTarget.assign(target, target + s->samples);
+            s->resolutions[r]->Forward(pred, s->samples, sums + 2 * r);
         return 0;
     } catch (...) { s->lastTarget.clear(); return -1; }
 }
