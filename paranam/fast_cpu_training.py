@@ -402,16 +402,64 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
 _cpu_spectral_lock = threading.Lock()
 
 
+def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_spectral, hyper_data,
+                           device_hyper, resident_data, use_recipe, modern, waveform,
+                           spectral_weight, synthetic_indices, learning, energies, scales,
+                           spectral_scales, reduction):
+    """Prepare immutable inputs for one batch without touching model or device state.
+
+    Only this host work may overlap a preceding GPU step. All weights, gradients,
+    GPU mappings and Adam state remain ordered on the training consumer.
+    """
+    index = windows[0][0]
+    x, y, p = train[index]
+    synthetic = index in synthetic_indices
+    count = len(windows)
+    hyper = bool(device_hyper and use_recipe and spectral_weight and not synthetic and count == batch)
+    mse = modern and (waveform == "mse" or synthetic) and (not spectral_weight or synthetic)
+    fused = bool(gpu is not None and gpu_spectral and use_recipe and spectral_weight and count == batch
+                 and not mse and (gpu.single_submit or gpu.split_submit))
+    offsets = None
+    data = hyper_data if hyper else resident_data
+    if data is not None and (hyper or (use_recipe and not synthetic and count == batch)):
+        from .vulkan_hyper import cache_offsets
+        offsets = cache_offsets(data, index, windows, context)
+    # HyperA2's resident path only needs target values for level-dependent losses.
+    if hyper and offsets is not None and waveform not in ("segment_esr", "dual_file_esr_level"):
+        targets = np.broadcast_to(np.float32(0), (count, frames))
+    else:
+        targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
+    coefficients = None
+    if hyper or fused:
+        coefficients = waveform_coefficients(targets, learning, energies[index], synthetic, scales[index])
+        if not synthetic:
+            coefficients[:, 3] = spectral_weight*spectral_scales[index]
+        coefficients[:, 6] = reduction
+    samples = [x[pos:pos+frames+context] for _, pos in windows]
+    if offsets is None and (hyper or fused) and data is not None:
+        from .vulkan_hyper import rounded_audio
+        samples, targets = rounded_audio(samples), rounded_audio(targets)
+    # For streamed GPU batches, this is the second host buffer: pack on the
+    # producer rather than copying on the submission thread. Short final batches
+    # still use the existing padding path.
+    if gpu is not None and offsets is None:
+        samples = np.ascontiguousarray(samples, dtype=np.float32)
+    return index, p, samples, targets, offsets, coefficients, hyper
+
+
 def parametric_gradients(pool, audio, weights, samples, targets, settings, energies,
                          synthetic, mse_scale, spectral_weight, reduction, spectral_scale=1.,
-                         timer=PhaseTimer(False), device_offsets=None, round_streamed_audio=False):
+                         timer=PhaseTimer(False), device_offsets=None, round_streamed_audio=False,
+                         prepared_coefficients=None):
     count = len(samples)
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
             and (audio.gpu.single_submit or getattr(audio.gpu, "split_submit", False)) and count == audio.gpu.batch):
-        coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
-        if not synthetic:
-            coefficients[:, 3] = spectral_weight*spectral_scale
-        coefficients[:, 6] = reduction
+        coefficients = prepared_coefficients
+        if coefficients is None:
+            coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
+            if not synthetic:
+                coefficients[:, 3] = spectral_weight*spectral_scale
+            coefficients[:, 6] = reduction
         with timer("vulkan step"):
             fused_step = audio.gpu.step_split if getattr(audio.gpu, "split_submit", False) else audio.gpu.step_single
             if device_offsets is not None:
@@ -983,6 +1031,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         # HyperA2 conditioner and Adam, and the training audio, on the Vulkan device as well (experimental option;
         # PARANAM_VULKAN_HYPER and PARANAM_VULKAN_DATA override it)
         device_net = None
+        device_data = None
         resident_data = None
         wanted = "1"  # Automatic for old and new jobs; environment overrides are for diagnostics.
         hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
@@ -1253,12 +1302,25 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 commit_epoch(*args[:6], metrics, *args[6:])
                 pending_epoch = None
 
+        prefetch_enabled = audio.gpu is not None and os.environ.get("PARANAM_VULKAN_PREFETCH", "1") != "0"
+        if prefetch_enabled:
+            print("Vulkan: asynchronous batch preparation (two host buffers)", flush=True)
+
+        def prepare(windows):
+            return prepare_training_batch(
+                windows, train, context, frames, batch, gpu=audio.gpu, gpu_spectral=audio.gpu_spectral is not None,
+                hyper_data=device_data, device_hyper=device_net is not None, resident_data=resident_data,
+                use_recipe=use_recipe, modern=modern, waveform=waveform, spectral_weight=spectral_weight,
+                synthetic_indices=synthetic_indices, learning=learning, energies=energies, scales=scales,
+                spectral_scales=spectral_scales, reduction=reduction)
+
         if async_validation:
             label_esr = "Validation ESR" if model.static else "Validation ESR / Train ESR"
             print(f"Vulkan: asynchronous CPU {label_esr} ({validation_workers} threads)", flush=True)
         with (threadpool_limits(limits=1) if deterministic else nullcontext()), ThreadPoolExecutor(workers) as pool, \
                 (ThreadPoolExecutor(validation_workers) if async_validation else nullcontext()) as validation_pool, \
-                (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator:
+                (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator, \
+                (ThreadPoolExecutor(1, thread_name_prefix="vulkan-prefetch") if prefetch_enabled else nullcontext()) as prefetch_pool:
             while epoch < epoch_limit():
                 epoch_started = time.monotonic()
                 seed = learning.get("seed", 938) if modern else 938
@@ -1299,6 +1361,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         last_report = time.monotonic()
 
                 last_check = 0.
+                next_batch = prefetch_pool.submit(prepare, batches[0]) if prefetch_pool is not None and batches else None
                 for done, windows in enumerate(batches, 1):
                     # interrupted() reads two request files (~0.1 ms, about 0.5% of a GPU step): at each epoch's
                     # start, then at most four times a second.
@@ -1317,26 +1380,20 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             interrupted()
                             return
                     batch_started = time.perf_counter()
-                    index = windows[0][0]
-                    x, y, p = train[index]
-                    if (device_net is not None and use_recipe and spectral_weight and index not in synthetic_indices
-                            and len(windows) == batch):
-                        # The whole step on the device: conditioner, A2, losses, and Adam for the previous step
-                        # Only the per-window terms read the targets' values on the CPU
-                        from .vulkan_hyper import cache_offsets, rounded_audio
-                        offsets = cache_offsets(device_data, index, windows, context)
-                        if offsets is None or waveform in ("segment_esr", "dual_file_esr_level"):
-                            targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
-                        else:
-                            targets = np.broadcast_to(np.float32(0), (len(windows), frames))
-                        coefficients = waveform_coefficients(targets, learning, energies[index], False, scales[index])
-                        coefficients[:, 3] = spectral_weight*spectral_scales[index]
-                        coefficients[:, 6] = reduction
+                    # Consume the prepared host slot and immediately launch the
+                    # next one. At most one future is in flight, and the GPU sees
+                    # batches in exactly the original shuffled order.
+                    with timer("batch preparation wait"):
+                        index, p, samples, targets, offsets, coefficients, hyper = (
+                            next_batch.result() if next_batch is not None else prepare(windows))
+                    if prefetch_pool is not None and done < total:
+                        next_batch = prefetch_pool.submit(prepare, batches[done])
+                    else:
+                        next_batch = None
+                    if hyper:
+                        # Conditioner, loss and Adam remain on the device.
                         with timer("vulkan step"):
                             if offsets is None:
-                                samples = [x[pos:pos+frames+context] for _, pos in windows]
-                                if device_data is not None:
-                                    samples, targets = rounded_audio(samples), rounded_audio(targets)
                                 squares = device_net.step(p, samples, targets, coefficients)
                             else:
                                 squares = device_net.step_data(p, offsets, coefficients)
@@ -1360,8 +1417,6 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         device_net.release()
                     with timer("conditioner forward"):
                         weights = model.forward(p)
-                    samples = [x[pos:pos+frames+context] for _, pos in windows]
-                    targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
                     if modern and (waveform == "mse" or index in synthetic_indices) and (
                         not spectral_weight or index in synthetic_indices
                     ):
@@ -1376,14 +1431,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                     weights, *row, True, mse_multiplier=scale), zip(samples, targets)))
                                 acoustic = [np.mean(side, axis=0) for side in zip(*grads)]
                     elif use_recipe:
-                        offsets = None
-                        if resident_data is not None and len(windows) == batch and index not in synthetic_indices:
-                            from .vulkan_hyper import cache_offsets
-                            offsets = cache_offsets(resident_data, index, windows, context)
                         acoustic = parametric_gradients(
                             pool, audio, weights, samples, targets, learning, energies[index],
                             index in synthetic_indices, scales[index], spectral_weight, reduction, spectral_scales[index],
-                            timer=timer, device_offsets=offsets, round_streamed_audio=resident_data is not None)
+                            timer=timer, device_offsets=offsets, prepared_coefficients=coefficients)
                     else:
                         with timer("native forward + backward (mse)"):
                             if audio.gpu is not None:

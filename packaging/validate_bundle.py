@@ -380,8 +380,10 @@ def validate_static(executable, build_directory):
         assert validation["validation_esr_lite"] is not None
         assert validation["optimizer"] == "Adam"
         validate_playback(executable, Path(path))
-        assert progress["train_esr_full"] is not None
-        assert progress["train_esr_lite"] is not None
+        assert validation.get("train_esr_full") is None
+        assert validation.get("train_esr_lite") is None
+        assert progress.get("train_esr_full") is None
+        assert progress.get("train_esr_lite") is None
     print(
         "Frozen app trained, paused and resumed two independent static A2 models",
         flush=True,

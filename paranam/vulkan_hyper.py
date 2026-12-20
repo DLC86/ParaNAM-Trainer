@@ -374,6 +374,14 @@ class DeviceConditioner:
                 self.replicas[side].append(engine)
             self.engines[side] = self.replicas[side][0]
 
+    def _run_sides(self, call):
+        # A single width needs no extra submission-thread rendezvous. The
+        # multi-device pool still runs its replicas concurrently.
+        if len(self.active_sides) == 1:
+            return call(self.active_sides[0])
+        futures = [self.pair._chains.submit(call, side) for side in reversed(self.active_sides)]
+        return sum(f.result() for f in futures)
+
     def _split_step(self, controls, inputs, targets, offsets, coefficients):
         def chain(side):
             replicas = self.replicas[side]
@@ -391,8 +399,7 @@ class DeviceConditioner:
             # Each replica represents the same global gradient, so count only one
             # norm per width, never one per GPU. Skip the update on all if nonfinite.
             return norms[0] if all(np.isfinite(norms)) else float("nan")
-        futures = [self.pair._chains.submit(chain, side) for side in reversed(self.active_sides)]
-        squares = sum(f.result() for f in futures)
+        squares = self._run_sides(chain)
         self.pending[:] = 0
         return squares
 
@@ -412,9 +419,7 @@ class DeviceConditioner:
         controls = np.ascontiguousarray(controls, np.float32)
         if self.split:
             return self._split_step(controls, x, targets, None, coefficients)
-        futures = [self.pair._chains.submit(self.engines[side].step, self.pending, controls, x, targets, coefficients)
-                   for side in reversed(self.active_sides)]
-        squares = sum(f.result() for f in futures)
+        squares = self._run_sides(lambda side: self.engines[side].step(self.pending, controls, x, targets, coefficients))
         self.pending[:] = 0
         return squares
 
@@ -424,9 +429,7 @@ class DeviceConditioner:
         controls = np.ascontiguousarray(controls, np.float32)
         if self.split:
             return self._split_step(controls, None, None, offsets, coefficients)
-        futures = [self.pair._chains.submit(self.engines[side].step_data, self.pending, controls, offsets,
-                                            coefficients) for side in reversed(self.active_sides)]
-        squares = sum(f.result() for f in futures)
+        squares = self._run_sides(lambda side: self.engines[side].step_data(self.pending, controls, offsets, coefficients))
         self.pending[:] = 0
         return squares
 

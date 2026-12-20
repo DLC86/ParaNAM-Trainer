@@ -708,13 +708,8 @@ class VulkanPair:
         """step() with the loss on the GPU too, one submission per side; only for a whole batch on one device.
         The batch gradient per side (one weight vector for all windows), (count,); None if inactive."""
         x = self._inputs(samples)
-        sides = [s for s in (1, 0) if s in self.active_sides]
-        futures = [self._chains.submit(self.engines[s].step, self._weights(s, weights, len(samples)), x,
-                                       targets, coefficients) for s in sides]
-        out = [None, None]
-        for s, f in zip(sides, futures):
-            out[s] = f.result()
-        return out
+        return self._both(lambda s: self.engines[s].step(self._weights(s, weights, len(samples)), x,
+                                                          targets, coefficients), self._chains)
 
     def start_spectral(self, side, prediction, target):
         """The side's MRSTFT gradient on the GPU while the caller computes the waveform loss on the CPU."""
@@ -732,7 +727,10 @@ class VulkanPair:
     def _inputs(self, samples):
         if len(samples) > self.batch:
             raise ValueError("More windows than the Vulkan batch")
-        x = np.zeros((self.batch, self.engine_frames + RECEPTIVE_FIELD), np.float32)
+        shape = (self.batch, self.engine_frames + RECEPTIVE_FIELD)
+        if isinstance(samples, np.ndarray) and samples.dtype == np.float32 and samples.shape == shape and samples.flags.c_contiguous:
+            return samples  # already packed in the host prefetch slot
+        x = np.zeros(shape, np.float32)
         for i, s in enumerate(samples):
             x[i, :len(s)] = s
         return x

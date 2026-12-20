@@ -290,3 +290,58 @@ def test_single_width_device_resume_with_fallback(tmp_path, monkeypatch, flavor)
     straight = _train(tmp_path / "straight", monkeypatch, **kwargs)
     resumed = _train(tmp_path / "resumed", monkeypatch, resume_after=1, **kwargs)
     _equal(straight, resumed)
+
+
+@pytest.mark.parametrize("flavor, data, split, device", [
+    ("packed", False, False, True), ("full", True, False, True),
+    ("lite", True, True, True), ("packed", True, False, False),
+])
+def test_prefetch_preserves_training(tmp_path, monkeypatch, capsys, flavor, data, split, device):
+    """Same shuffled batches, loss and Adam state with or without host overlap."""
+    from tests.paranam.test_vulkan_a2 import _default_device_index
+
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_SINGLE_SUBMIT", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_SPLIT_SUBMIT", raising=False)
+    if split:
+        index = _default_device_index()
+        monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{index},{index}")
+    kwargs = dict(device=device, data=data, flavor=flavor, batch=2 if split else 1,
+                  epochs=1, mute=True, optimizer="AdamW")
+    monkeypatch.setenv("PARANAM_VULKAN_PREFETCH", "0")
+    sequential = _train(tmp_path / "sequential", monkeypatch, **kwargs)
+    monkeypatch.setenv("PARANAM_VULKAN_PREFETCH", "1")
+    overlapped = _train(tmp_path / "prefetched", monkeypatch, **kwargs)
+    out = capsys.readouterr().out
+    assert out.count("asynchronous batch preparation") == 1
+    assert out.count("hypernetwork and Adam on Vulkan") == 2*int(device)
+    _equal(sequential, overlapped)
+
+
+def test_prefetch_prepares_next_batch_before_gpu_step_returns(tmp_path, monkeypatch, capsys):
+    import threading
+    from paranam import fast_cpu_training, vulkan_hyper
+
+    ready = threading.Event()
+    calls = []
+    prepare = fast_cpu_training.prepare_training_batch
+    step = vulkan_hyper.DeviceConditioner.step
+
+    def observed_prepare(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        calls.append(threading.current_thread().name)
+        if len(calls) == 2:
+            ready.set()
+        return result
+
+    def observed_step(self, *args, **kwargs):
+        assert ready.wait(10), "next host batch must be prepared while current GPU step is in flight"
+        return step(self, *args, **kwargs)
+
+    monkeypatch.setenv("PARANAM_VULKAN_PREFETCH", "1")
+    monkeypatch.setattr(fast_cpu_training, "prepare_training_batch", observed_prepare)
+    monkeypatch.setattr(vulkan_hyper.DeviceConditioner, "step", observed_step)
+    _train(tmp_path, monkeypatch, device=True, data=False, epochs=1)
+    assert len(calls) == 3
+    assert all(name.startswith("vulkan-prefetch") for name in calls)
+    assert "hypernetwork and Adam on Vulkan" in capsys.readouterr().out
