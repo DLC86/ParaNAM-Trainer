@@ -969,10 +969,10 @@ def test_removed_barrier_option_preserves_legacy_fingerprint(tmp_path):
 
 
 @pytest.mark.parametrize("value, override, expected", [
-    (False, None, None), (True, None, "1"), (True, "0", "0"),
-    (False, "1", "1"), ("true", None, None),
+    (False, None, "1"), (True, None, "1"), (True, "0", "0"),
+    (False, "1", "1"), ("true", None, "1"), (None, None, "1"),
 ])
-def test_double_buffer_environment_is_opt_in(monkeypatch, value, override, expected):
+def test_double_buffer_environment_is_automatic(monkeypatch, value, override, expected):
     import os
     from paranam.fast_cpu_training import _requested_residual_mrstft
     key = "PARANAM_VULKAN_DOUBLE_BUFFER"
@@ -995,8 +995,13 @@ def test_vulkan_runtime_toggles_keep_resume_compatible(tmp_path, saved, current)
     keys = ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation")
     advanced.update(zip(keys, saved))
     canonical = workspace.fingerprint()
-    spec = dict(fingerprint=workspace.fingerprint(legacy_vulkan_runtime=True),
-                preferences=dict(advanced_training=workspace.training_options()))
+    assert workspace.training_options()["fast_cpu_vulkan_double_buffer"] is True
+    import copy
+    legacy = copy.copy(workspace)
+    old_options = dict(workspace.training_options(), **dict(zip(keys, saved)))
+    legacy.training_options = lambda kind=None: old_options.copy()
+    spec = dict(fingerprint=legacy.fingerprint(legacy_vulkan_runtime=True),
+                preferences=dict(advanced_training=old_options))
     advanced.update(zip(keys, current))
     assert workspace.fingerprint() == canonical
     assert _matches_legacy_fingerprint(workspace, spec)

@@ -29,7 +29,7 @@ def requested_settings():
         "fast_cpu_vulkan_mrstft_residual": False,
         "fast_cpu_vulkan_on_device": False,
         "fast_cpu_vulkan_async_validation": False,
-        "fast_cpu_vulkan_double_buffer": False,
+        "fast_cpu_vulkan_double_buffer": True,
         "hypernetwork_recipe": "HyperA2",
         "a2_flavor": "packed",
         "a2_activation": "LeakyReLU",
@@ -110,7 +110,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
         train_esr_every=1,
         fast_cpu_mrstft="native-audiofft", fast_cpu_mrstft_residual=False, fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_vulkan=False,
         fast_cpu_vulkan_16bit=False, fast_cpu_vulkan_mrstft_residual=False, fast_cpu_vulkan_on_device=False,
-        fast_cpu_vulkan_async_validation=False, fast_cpu_vulkan_double_buffer=False,
+        fast_cpu_vulkan_async_validation=False, fast_cpu_vulkan_double_buffer=True,
     ))
     workspace.preferences["advanced_parametric"]["hypernetwork_rank"] = 2
     workspace.save()

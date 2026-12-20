@@ -973,13 +973,14 @@ def _requested_residual_mrstft(options):
     Restore the worker's previous environment on exit (also after errors or pause).
     """
     keys = {"PARANAM_FAST_CPU_MRSTFT_RESIDUAL": "fast_cpu_mrstft_residual",
-            "PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual",
-            "PARANAM_VULKAN_DOUBLE_BUFFER": "fast_cpu_vulkan_double_buffer"}
-    extra = ("PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB", "PARANAM_VULKAN_MRSTFT_THREADS")
+            "PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual"}
+    extra = ("PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB", "PARANAM_VULKAN_MRSTFT_THREADS",
+             "PARANAM_VULKAN_DOUBLE_BUFFER")
     previous = {key: os.environ.get(key) for key in (*keys, *extra)}
     for key, option in keys.items():
         if options.get(option) is True:
             os.environ.setdefault(key, "1")
+    os.environ.setdefault("PARANAM_VULKAN_DOUBLE_BUFFER", "1")
     if os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL") == "1":
         try:
             import psutil
@@ -1398,7 +1399,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             try:
                 device = audio.gpu.devices[0] if audio.gpu.devices else audio.gpu.device_index
                 candidate = VulkanFilm(model.branches[0], device)
-                if candidate.calibrate(train[0][2], force=os.environ.get("PARANAM_VULKAN_FILM") == "1"):
+                force_film = os.environ.get("PARANAM_VULKAN_FILM") == "1"
+                if candidate.calibrate_optimizer(train[0][2], optimizer, clip, force=force_film):
+                    candidate.configure_optimizer(model.params, moments, optimizer, clip)
+                    film_net = candidate
+                    print("Fast CPU: shared FiLM conditioner and Adam on Vulkan", flush=True)
+                elif not candidate.optimizer_supported and candidate.calibrate(train[0][2], force=force_film):
                     film_net = candidate
                     print("Fast CPU: shared FiLM conditioner on Vulkan (CPU Adam)", flush=True)
             except (RuntimeError, MemoryError) as error:
@@ -1425,7 +1431,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     try:
                         audio.gpu.attach_data(block)
                         resident_data = inputs, targets
-                        print_audio_cache(block, inputs, "CPU optimizer")
+                        print_audio_cache(block, inputs, "GPU FiLM optimizer" if film_net is not None and film_net.optimizer_enabled else "CPU optimizer")
                         break
                     except (RuntimeError, MemoryError) as error:
                         print(f"WARNING: resident audio allocation failed ({error}); trying a smaller cache", flush=True)
@@ -1705,7 +1711,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             print(f"{'Vulkan' if audio.gpu is not None else 'Fast CPU'}: asynchronous batch preparation (two host buffers)", flush=True)
 
         gpu_uploads = False
-        if audio.gpu is not None and prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER") == "1":
+        if audio.gpu is not None and prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER", "1") == "1":
             from .vulkan_model import select_batch_uploads
             upload_owner = device_net if device_net is not None else audio.gpu
             cached_data = device_data if device_net is not None else resident_data
@@ -1887,8 +1893,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             gpu_ms_count[phase] = gpu_ms_count.get(phase, 0) + 1
                     with timer("conditioner backward"):
                         gradients = film_net.backward(*acoustic) if film_net is not None else model.backward(acoustic)
-                    if model_config.get("check_nonfinite_gradients") and not all(
-                            np.isfinite(g).all() for g in gradients):
+                    film_adam = film_net is not None and film_net.optimizer_enabled
+                    check_finite = model_config.get("check_nonfinite_gradients")
+                    finite = (np.isfinite(gradients) if film_adam else
+                              not check_finite or all(np.isfinite(g).all() for g in gradients))
+                    if film_adam and not modern and not finite and not check_finite:
+                        raise ValueError("Nonfinite native training gradient")
+                    if check_finite and not finite:
                         if modern:
                             # Lightning advances the scheduler clock even when
                             # the optimizer has no gradients; Adam's moments do not.
@@ -1902,11 +1913,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     step += 1
                     schedule_step += 1
                     with timer("adam"):
-                        optimize(model.params, gradients, moments, step, rates, optimizer, clip,
-                                 validate=not modern, active_views=optimizer_views)
+                        if film_adam:
+                            film_net.update(gradients, step, audio_lr, hyper_lr)
+                        else:
+                            optimize(model.params, gradients, moments, step, rates, optimizer, clip,
+                                     validate=not modern, active_views=optimizer_views)
                     report_batch(done, batch_started)
                 if device_net is not None:
                     device_net.release()
+                if film_net is not None:
+                    film_net.release()
                 if gpu_ms_count:
                     averages = {phase: gpu_ms_total[phase] / count for phase, count in gpu_ms_count.items()}
                     print(f"\nVulkan GPU profile epoch {epoch+1} (mean ms/submission, overlapping phases): "

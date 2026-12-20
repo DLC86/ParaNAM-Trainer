@@ -1366,6 +1366,38 @@ struct HyperPart {
 struct Engine : Base {
     static constexpr uint32_t kCoeffs = 8;  // per window: see vk_a2_step
     bool hasStep = false;
+    int lossSegments = 1, stateCopyCommand = -1;
+    uint32_t lossFrames() const { return N / lossSegments; }
+    uint32_t lossBatch() const { return B * lossSegments; }
+    uint32_t lossTotal() const { return total * lossSegments; }
+    // Acoustic passes see concatenated windows; loss/FFT passes see their
+    // original independent rows. No receptive-field samples enter the loss.
+    struct LossBatchScope {
+        Engine& e;
+        int original;
+        explicit LossBatchScope(Engine& engine) : e(engine), original(engine.B) { e.B *= e.lossSegments; }
+        ~LossBatchScope() { e.B = original; }
+    };
+    Region lossRegion(Region r) const { r.stride = lossFrames(); return r; }
+    void prepareLossSpectra(const float* target) { LossBatchScope scope(*this); prepareSpectra(target); }
+    void prepareResidentLossSpectra() { LossBatchScope scope(*this); prepareResidentSpectra(); }
+    void copyHyperStateFrom(Engine& source) {
+        if (!hyper || !source.hyper || dev != source.dev || C != source.C ||
+            hyper->count != source.hyper->count || hyper->size != source.hyper->size)
+            throw std::runtime_error("incompatible resident conditioner state");
+        auto& a = *source.hyper; auto& b = *hyper;
+        Region src[] = {a.base,a.P,a.mB,a.vB,a.mP,a.vP,source.G,a.gP};
+        Region dst[] = {b.base,b.P,b.mB,b.vB,b.mP,b.vP,G,b.gP};
+        uint32_t n[] = {b.count,b.nParams,b.count,b.count,b.nParams,b.nParams,b.count,b.nParams};
+        begin(stateCopyCommand);
+        barrier();
+        VkBufferCopy regions[8]{};
+        for (int i=0;i<8;i++) regions[i] = {uint64_t(src[i].base)*4,uint64_t(dst[i].base)*4,uint64_t(n[i])*4};
+        vkCmdCopyBuffer(cur,source.arena,arena,8,regions);
+        barrier();
+        end();
+        run(stateCopyCommand,"resident state switch");
+    }
     std::unique_ptr<HyperPart> hyper;  // conditioner on the device (vk_a2_hyper_*)
     uint64_t sCtl = 0, sHp = 0, sSums = 0, sState = 0, sHyper = 0;
     // Training data on the device (vk_a2_set_data): 16-bit samples; each step uploads where its windows start.
@@ -1893,6 +1925,13 @@ struct Engine : Base {
 
     // The step with the conditioner on the device: first Adam from the previous step's gradients (the host gives the
     // clip factor, which needs both widths), then the weights, forward, loss, backward down to the conditioner.
+    void recordSegmentLoss() {
+        { uint32_t pc[] = {out.base, co.base, lossFrames()};
+          dispatch("loss_level", {}, pc, 1, B); }
+        { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, lossFrames()};
+          dispatch("loss", {}, pc, groups(lossFrames()), B); }
+    }
+
     void recordHyperStep(bool fromData = false, int slot = -1, bool waveformOnly = false) {
         HyperPart& h = *hyper;
         const uint32_t stride = W.stride;
@@ -1900,8 +1939,8 @@ struct Engine : Base {
         begin(waveformOnly ? (fromData ? waveformDataCommand : waveformCommand)
                            : slot >= 0 ? prefetchBase + slot : fromData ? 8 : 6);
         copyBatchAudio(fromData, slot);
-        if (!waveformOnly) copyTargetIndices();
-        copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
+        if (!waveformOnly) { LossBatchScope scope(*this); copyTargetIndices(); }
+        copy(sCo, co.base, uint64_t(lossBatch()) * kCoeffs, true);
         copy(sCtl, h.h[0].base, h.size[0], true);
         copy(sHp, h.hp.base, HyperPart::kSettings, true);
         barrier(); stamp("upload");
@@ -1916,17 +1955,16 @@ struct Engine : Base {
         if (profileGroups) stamp("adam and conditioner");
         forwardPasses();
         if (splitStep() && !waveformOnly) {
-            spectralForward(out, tgt);
-            downloadPartials(sPart);
+            { LossBatchScope scope(*this);
+              spectralForward(lossRegion(out), lossRegion(tgt));
+              downloadPartials(sPart); }
             end();
             W.stride = stride;
             return;
         }
-        if (!waveformOnly) spectralPasses(out, tgt, mrg);
-        { uint32_t pc[] = {out.base, co.base, N};
-          dispatch("loss_level", {}, pc, 1, B); }
-        { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
-          dispatch("loss", {}, pc, groups(N), B); }
+        { LossBatchScope scope(*this);
+          if (!waveformOnly) spectralPasses(lossRegion(out), lossRegion(tgt), lossRegion(mrg));
+          recordSegmentLoss(); }
         if (packed) {
             uint32_t pc[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
             dispatch("loss_peak", {}, pc, 1, B);
@@ -1953,12 +1991,10 @@ struct Engine : Base {
         const uint32_t stride = W.stride;
         W.stride = 0;
         begin(10);
-        uploadPartials(sAll, total);
-        spectralBackward(mrg, N, total);
-        { uint32_t pc[] = {out.base, co.base, N};
-          dispatch("loss_level", {}, pc, 1, B); }
-        { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
-          dispatch("loss", {}, pc, groups(N), B); }
+        { LossBatchScope scope(*this);
+          uploadPartials(sAll, lossTotal());
+          spectralBackward(lossRegion(mrg), lossFrames(), lossTotal());
+          recordSegmentLoss(); }
         if (packed) {
             uint32_t pc[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
             dispatch("loss_peak", {}, pc, 1, B);
@@ -2053,7 +2089,7 @@ struct Engine : Base {
 
     Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
            bool step = false, float floorDbfs = -300.f, int wholeBatch = 0, const HyperSpec* spec = nullptr,
-           uint64_t samples = 0, Engine* peer = nullptr, int taps = 0)
+           uint64_t samples = 0, Engine* peer = nullptr, int taps = 0, int segments = 1)
             : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
               total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
         if (C != 3 && C != 8 && C != 16) throw std::runtime_error("A2 channels must be 3, 8 or 16");
@@ -2062,6 +2098,10 @@ struct Engine : Base {
         if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
         if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
         if (taps < 0 || taps > frames || (taps && (step || spec))) throw std::runtime_error("invalid MSE IR length");
+        lossSegments = segments;
+        if (segments != 1 && (segments != 2 || !spec || !peer || !samples ||
+                              frames % 2 || frames/2 <= 1024 || total*2 > 4096))
+            throw std::runtime_error("invalid joined resident windows");
         irTaps = taps;
         B = batch; deviceIndex = device;
         openDevice(C >= 8 ? "vk_a2 full" : "vk_a2 lite", peer);
@@ -2128,14 +2168,14 @@ struct Engine : Base {
         sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
         sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;
         if (hasStep) {
-            alloc(N, tgt); alloc(N, mrg); alloc(kCoeffs, co);
-            spectralLayout(N, total, floorDbfs);
+            alloc(N, tgt); alloc(N, mrg); alloc(kCoeffs * lossSegments, co);
+            { LossBatchScope scope(*this); spectralLayout(lossFrames(), lossTotal(), floorDbfs); }
             sTgt = stagingFloats; sCo = sTgt + uint64_t(B) * N;
-            uint64_t sConst = sCo + uint64_t(B) * kCoeffs;
+            uint64_t sConst = sCo + uint64_t(lossBatch()) * kCoeffs;
             stagingFloats = sConst + constants.size();
             if (splitStep()) {
-                sPart = stagingFloats; stagingFloats += uint64_t(B) * partialFloats();
-                sAll = stagingFloats; stagingFloats += uint64_t(total) * partialFloats();
+                sPart = stagingFloats; stagingFloats += uint64_t(lossBatch()) * partialFloats();
+                sAll = stagingFloats; stagingFloats += uint64_t(lossTotal()) * partialFloats();
             }
             if (spec) {
                 if (uint32_t(spec->weights) != count) throw std::runtime_error("conditioner and A2 weight counts differ");
@@ -2169,12 +2209,13 @@ struct Engine : Base {
             }
             int commands = spec && splitStep() ? 12 : samples ? 10 : spec ? 8 : splitStep() ? 6 : 5;
             if (spec) {
+                stateCopyCommand = commands++;
                 waveformCommand = commands++;
                 if (samples) waveformDataCommand = commands++;
             }
             if (!spec) { mseCommand = commands++; acousticWaveformCommand = commands++; }
             if (uploadQueue) { prefetchBase = commands; commands += 2; }
-            openBuffers(commands);
+            { LossBatchScope scope(*this); openBuffers(commands); }
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
             if (spec) std::memcpy(mapped + sHyper, hyper->constants.data(), hyper->constants.size() * 4);
             begin(4);
@@ -2182,20 +2223,20 @@ struct Engine : Base {
             if (spec) hyper->copyConstants(*this, sHyper);
             end();
             run(4, "constants");
-            autoTuneMRSTFT(out,tgt,mrg,sOut,sTgt,sE);
+            { LossBatchScope scope(*this); autoTuneMRSTFT(lossRegion(out),lossRegion(tgt),lossRegion(mrg),sOut,sTgt,sE); }
             checkCooperative();
             configureChunks();
             autoTune();
             checkExperimentalPrecision();
             if (precisionCheck == 2) autoTune(); // retune the actual conventional fallback
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
-            if (!spec || !splitStep()) recordStep();
+            if (!spec || (!splitStep() && lossSegments == 1)) recordStep();
             if (samples && !spec) recordStep(true);
             if (spec) recordHyper();
         } else {
             alloc(N, tgt); alloc(kCoeffs, co);
             sTgt = stagingFloats; sCo = sTgt + uint64_t(B) * N;
-            stagingFloats = sCo + uint64_t(B) * kCoeffs;
+            stagingFloats = sCo + uint64_t(lossBatch()) * kCoeffs;
             if (irTaps > 1) {
                 irTail.base = allocOnce(irTaps-1);
                 irResidual.base = allocOnce(uint64_t(B)*mseFrames());
@@ -2289,7 +2330,7 @@ struct Mrstft : Base {
 struct Hyper : Base {
     HyperPart h;
     Region W, G;
-    uint64_t sP, sW, sG, sGP, sCtl, sState;
+    uint64_t sP, sW, sG, sGP, sCtl, sState=0, sHp=0, sSums=0;
     bool film;
 
     Hyper(int device, const HyperSpec& spec, bool isFilm = false) : film(isFilm) {
@@ -2300,7 +2341,11 @@ struct Hyper : Base {
         sP = 0; sW = sP + h.nParams + h.count; sG = sW + h.count; sGP = sG + h.count; sCtl = sGP + h.nParams;
         const uint64_t sConst = sCtl + h.size[0];
         stagingFloats = sConst + h.constants.size();
-        openBuffers(4);
+        if (film) {
+            sState = stagingFloats; sHp = sState + h.stateFloats();
+            sSums = sHp + HyperPart::kSettings; stagingFloats = sSums + h.normFloats();
+        }
+        openBuffers(film ? 8 : 4);
         std::memcpy(mapped + sConst, h.constants.data(), h.constants.size() * 4);
         begin(2);
         h.copyConstants(*this, sConst);
@@ -2326,6 +2371,36 @@ struct Hyper : Base {
         }
         copy(h.gP.base, sGP, h.nParams, false);
         end();
+        if (film) {
+            begin(4);
+            h.copyState(*this,sState,true);
+            end();
+            // The one shared gradient already includes all active widths.
+            begin(5);
+            copy(sG,G.base,h.count,true);
+            barrier();
+            h.backward(*this,G.base,true);
+            // mode 10 is pointwise; replacing the raw gradient in place
+            // keeps the modulated acoustic base gradient for Adam.
+            h.pass(*this,10,G.base,0,h.h.back().base,G.base,h.fwdT.base,h.count,0,h.count);
+            h.squares(*this,G.base);
+            copy(h.sums.base,sSums,h.normFloats(),false);
+            end();
+            begin(6);
+            copy(sHp,h.hp.base,HyperPart::kSettings,true);
+            copy(sCtl,h.h[0].base,h.size[0],true);
+            barrier();
+            h.adam(*this,G.base);
+            h.forward(*this,W.base);
+            copy(W.base,sW,h.count,false);
+            end();
+            begin(7);
+            copy(sHp,h.hp.base,HyperPart::kSettings,true);
+            barrier();
+            h.adam(*this,G.base);
+            h.copyState(*this,sState,false);
+            end();
+        }
     }
     // Upload the trained tensors (parameter block and base weights)
     void set(const float* params, const float* baseWeights) {
@@ -2640,6 +2715,49 @@ PUBLIC int vk_film_backward(Hyper* h, const float* gradient, float* base, float*
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
+// One shared FiLM parameter/moment state, independent of how many
+// acoustic widths or physical devices contributed to the gradient.
+PUBLIC size_t vk_film_state_size(Hyper* h) noexcept {
+    return h && h->film ? size_t(h->h.stateFloats()) : 0;
+}
+PUBLIC int vk_film_upload(Hyper* h,const float* state) noexcept {
+    try {
+        if (!h->film) throw std::runtime_error("FiLM required");
+        std::memcpy(h->mapped+h->sState,state,size_t(h->h.stateFloats())*4);
+        h->run(4,"FiLM optimizer upload");
+        return 0;
+    } catch (const std::exception& ex) { lastError=ex.what(); return -1; }
+}
+PUBLIC int vk_film_resident_forward(Hyper* h,const float* settings,const float* controls,float* weights) noexcept {
+    try {
+        if (!h->film) throw std::runtime_error("FiLM required");
+        std::memcpy(h->mapped+h->sHp,settings,HyperPart::kSettings*4);
+        std::memcpy(h->mapped+h->sCtl,controls,size_t(h->h.size[0])*4);
+        h->run(6,"FiLM Adam and forward");
+        std::memcpy(weights,h->mapped+h->sW,size_t(h->h.count)*4);
+        return 0;
+    } catch (const std::exception& ex) { lastError=ex.what(); return -1; }
+}
+PUBLIC int vk_film_resident_backward(Hyper* h,const float* gradient,double* squares) noexcept {
+    try {
+        if (!h->film) throw std::runtime_error("FiLM required");
+        std::memcpy(h->mapped+h->sG,gradient,size_t(h->h.count)*4);
+        h->run(5,"FiLM backward and norm");
+        double sum=0;
+        for(uint32_t i=0;i<h->h.normFloats();++i) sum+=h->mapped[h->sSums+i];
+        *squares=sum;
+        return 0;
+    } catch (const std::exception& ex) { lastError=ex.what(); return -1; }
+}
+PUBLIC int vk_film_flush(Hyper* h,const float* settings,float* state) noexcept {
+    try {
+        if (!h->film) throw std::runtime_error("FiLM required");
+        std::memcpy(h->mapped+h->sHp,settings,HyperPart::kSettings*4);
+        h->run(7,"FiLM optimizer flush");
+        std::memcpy(state,h->mapped+h->sState,size_t(h->h.stateFloats())*4);
+        return 0;
+    } catch (const std::exception& ex) { lastError=ex.what(); return -1; }
+}
 PUBLIC void vk_hyper_destroy(Hyper* h) { delete h; }
 PUBLIC int vk_hyper_set(Hyper* h, const float* params, const float* base) noexcept {
     try { h->set(params, base); return 0; }
@@ -2717,10 +2835,10 @@ PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* contr
             std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
             std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
         }
-        e->prepareSpectra(target);
+        e->prepareLossSpectra(target);
         float* co = e->mapped + e->sCo;
-        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
-        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
         e->runStreamed(6, "hyper-step");
         double sum = 0;
         for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
@@ -2739,7 +2857,7 @@ PUBLIC void vk_mrstft_cache_counters(Mrstft* e, uint64_t* out) noexcept {
 PUBLIC int vk_a2_prepare_resident_spectra(Engine* e, const float* target) noexcept {
     try {
         e->residentSpectraPrepared = false;
-        e->prepareSpectra(target);
+        e->prepareLossSpectra(target);
         e->residentSpectraPrepared = true;
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -2772,10 +2890,10 @@ PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* 
         std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
         std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
         std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
-        e->prepareResidentSpectra();
+        e->prepareResidentLossSpectra();
         float* co = e->mapped + e->sCo;
-        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
-        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
         e->run(8, "hyper-step");
         double sum = 0;
         for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
@@ -2800,21 +2918,21 @@ PUBLIC int vk_a2_hyper_partials(Engine* e, const float* settings, const float* c
                     uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
                     throw std::runtime_error("window outside the training data");
             std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
-            e->prepareResidentSpectra();
+            e->prepareResidentLossSpectra();
         } else {
             if (!input || !target) throw std::runtime_error("missing batch audio");
             if (e->selectedUpload < 0) {
                 std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
                 std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
             }
-            e->prepareSpectra(target);
+            e->prepareLossSpectra(target);
         }
         float* co = e->mapped + e->sCo;
-        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
-        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
         if (offsets) e->run(8, "hyper partials");
         else e->runStreamed(6, "hyper partials");
-        std::memcpy(partials, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
+        std::memcpy(partials, e->mapped + e->sPart, size_t(e->lossBatch()) * e->partialFloats() * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
@@ -2826,7 +2944,7 @@ PUBLIC int vk_a2_hyper_waveform(Engine* e, const float* settings, const float* c
                                 const float* coeffs, float* gradient, double* squares) noexcept {
     try {
         if (!e->hyper || e->selectedUpload >= 0) throw std::runtime_error("invalid waveform-only hyper step");
-        for (int b = 0; b < e->B; b++) {
+        for (int b = 0; b < e->lossBatch(); b++) {
             if (coeffs[size_t(b) * Engine::kCoeffs + 3] != 0.f)
                 throw std::runtime_error("waveform-only step requires zero spectral weight");
         }
@@ -2845,8 +2963,8 @@ PUBLIC int vk_a2_hyper_waveform(Engine* e, const float* settings, const float* c
             std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
         }
         float* co = e->mapped + e->sCo;
-        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
-        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
         e->run(offsets ? e->waveformDataCommand : e->waveformCommand, "hyper waveform");
         if (e->splitStep()) {
             std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
@@ -2865,7 +2983,7 @@ PUBLIC double vk_a2_hyper_waveform_ms(Engine* e, int fromData) noexcept {
 PUBLIC int vk_a2_hyper_finish(Engine* e, const float* whole, float* gradient) noexcept {
     try {
         if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
-        std::memcpy(e->mapped + e->sAll, whole, size_t(e->total) * e->partialFloats() * 4);
+        std::memcpy(e->mapped + e->sAll, whole, size_t(e->lossTotal()) * e->partialFloats() * 4);
         e->run(10, "hyper finish");
         std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
         return 0;
@@ -2943,6 +3061,21 @@ PUBLIC Engine* vk_a2_create_shared_hyper(Engine* peer, int device, int channels,
         const HyperSpec spec{weights, layers, sizes, slope, fwdTable, bwdTable, anchor};
         return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, &spec, samples, peer);
     } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC Engine* vk_a2_create_joined_hyper(Engine* peer, int device, int channels, int frames, int batch, int total,
+                                         float scale, int fastTanh, float floorDbfs, int weights, int layers,
+                                         const int* sizes, float slope, const uint32_t* fwdTable,
+                                         const uint32_t* bwdTable, const float* anchor, uint64_t samples) noexcept {
+    try {
+        lastError.clear();
+        if (!peer || !samples) throw std::runtime_error("shared resident audio owner required");
+        const HyperSpec spec{weights, layers, sizes, slope, fwdTable, bwdTable, anchor};
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, &spec, samples, peer, 0, 2);
+    } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC int vk_a2_hyper_copy_state(Engine* dst, Engine* src) noexcept {
+    try { dst->copyHyperStateFrom(*src); return 0; }
+    catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
 PUBLIC int vk_a2_shares_audio(Engine* a, Engine* b) noexcept {
     return a && b && a->audioStorage && a->audioStorage == b->audioStorage;

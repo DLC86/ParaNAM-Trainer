@@ -1351,8 +1351,8 @@ class Workspace:
             options["fast_cpu_vulkan_mrstft_residual"] = False
         if type(options["fast_cpu_vulkan_async_validation"]) is not bool:
             options["fast_cpu_vulkan_async_validation"] = False
-        if type(options["fast_cpu_vulkan_double_buffer"]) is not bool:
-            options["fast_cpu_vulkan_double_buffer"] = False
+        # Automatic transfer optimization, including legacy jobs with the box unchecked.
+        options["fast_cpu_vulkan_double_buffer"] = True
         # Deferred backward scheduling is unconditional; ignore old checkbox values.
         options.pop("fast_cpu_vulkan_defer_wgrad", None)
         # Legacy serialized key: runtime residency is automatic; keep new fingerprints canonical.
@@ -1498,6 +1498,8 @@ class Workspace:
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.
             for key, default in FAST_CPU_DEFAULTS.items():
+                if key == "fast_cpu_vulkan_double_buffer" and legacy_vulkan_runtime:
+                    default = False  # recreate hashes from before automatic buffering
                 if not uses_native_training(self.preferences) or options[key] == default:
                     options.pop(key, None)
             # Pure scheduling/transfer choices do not invalidate checkpoints.

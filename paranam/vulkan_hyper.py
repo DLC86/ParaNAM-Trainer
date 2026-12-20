@@ -125,15 +125,51 @@ class VulkanHyper:
 
 
 
+def optimizer_state_views(params, moments):
+    """(state slice, array) pairs; params/moments: the branch's [base, MLP tensors...]."""
+    base, nparams = params[0].size, sum(p.size for p in params[1:])
+    at = {"w": [0, base], "m": [base + nparams, 3*base + nparams], "v": [2*base + nparams, 3*base + 2*nparams]}
+    for i, (p, (m, v)) in enumerate(zip(params, moments)):
+        for key, value in (("w", p), ("m", m), ("v", v)):
+            side = min(i, 1)
+            start = at[key][side]
+            at[key][side] += value.size
+            yield slice(start, start + value.size), value
+
+
+def adam_settings(squares, step, base_lr, net_lr, optimizer, clip):
+    from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+    factor = 1.0 if clip is None else min(1.0,clip/(np.sqrt(squares)+1e-6))
+    decay = optimizer.get("weight_decay",DEFAULT_WEIGHT_DECAY)
+    adamw = optimizer.get("class") == "AdamW"
+    first = 1-0.9**step
+    return (1,factor,base_lr/first,net_lr/first,1-0.999**step,
+            1-base_lr*decay if adamw else 1,1-net_lr*decay if adamw else 1,0 if adamw else decay)
+
+
 class VulkanFilm:
     """Shared FiLM MLP and weight modulation on one device; merge the
     already-reduced Lite and Full acoustic gradients before differentiation.
-    Adam remains on the host, with exactly the original parameter layout."""
+    One resident Adam state uses the original checkpoint layout."""
     def __init__(self, branch, device=None):
         self.branch = branch
         self.engine = VulkanHyper(branch, device, film=True)
+        self.resident = False
+        self.optimizer_enabled = False
+        self.pending = np.zeros(8,np.float32)
+        lib = self.engine.lib
+        handle, floats = ctypes.c_void_p, np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
+        self.optimizer_supported = hasattr(lib,"vk_film_state_size")
+        if self.optimizer_supported:
+            lib.vk_film_state_size.argtypes = [handle]
+            lib.vk_film_state_size.restype = ctypes.c_size_t
+            lib.vk_film_upload.argtypes = [handle,floats]
+            lib.vk_film_resident_forward.argtypes = [handle,floats,floats,floats]
+            lib.vk_film_resident_backward.argtypes = [handle,floats,ctypes.POINTER(ctypes.c_double)]
+            lib.vk_film_flush.argtypes = [handle,floats,floats]
+            self.state = np.empty(lib.vk_film_state_size(self.engine.handle),np.float32)
 
-    def calibrate(self, controls, *, force=False):
+    def calibrate(self, controls, *, force=False, check_only=False):
         """Check CPU/GPU equivalence and avoid an overhead regression on small MLPs."""
         import time
         from statistics import median
@@ -147,6 +183,8 @@ class VulkanFilm:
             if not np.isfinite(a).all() or np.linalg.norm(a-b)>2e-4*max(np.linalg.norm(b),1e-12):
                 print("Vulkan FiLM calibration: gradient mismatch; using CPU",flush=True)
                 return False
+        if check_only:
+            return True
         def timing(forward,backward):
             values=[]
             for _ in range(3):
@@ -161,15 +199,99 @@ class VulkanFilm:
               f"{'GPU' if chosen else 'CPU'} selected",flush=True)
         return chosen
 
+    def configure_optimizer(self, params, moments, optimizer, clip):
+        if not self.optimizer_supported:
+            raise RuntimeError("Rebuild Vulkan library for FiLM Adam")
+        self.params,self.moments,self.optimizer,self.clip = params,moments,optimizer,clip
+        self.pending[:] = 0
+        self.resident = False
+        self.optimizer_enabled = True
+
+    def _ensure_resident(self):
+        if not self.resident:
+            for where,value in optimizer_state_views(self.params,self.moments):
+                self.state[where] = value.ravel()
+            self.engine._check(self.engine.lib.vk_film_upload(self.engine.handle,self.state))
+            self.pending[:] = 0
+            self.resident = True
+
     def forward(self, controls):
-        self.engine.update()
-        full = self.engine.forward(controls)
+        if self.optimizer_enabled:
+            self._ensure_resident()
+            full = np.empty(self.engine.count,np.float32)
+            self.engine._check(self.engine.lib.vk_film_resident_forward(
+                self.engine.handle,self.pending,np.ascontiguousarray(controls,np.float32),full))
+            self.pending[:] = 0
+        else:
+            self.engine.update()
+            full = self.engine.forward(controls)
         return full[self.branch.lite], full
 
     def backward(self, small, full):
         g = full.copy()
         g[self.branch.lite] += small
-        return self.engine.backward(g)
+        if not self.optimizer_enabled:
+            return self.engine.backward(g)
+        squares = ctypes.c_double()
+        self.engine._check(self.engine.lib.vk_film_resident_backward(
+            self.engine.handle,np.ascontiguousarray(g,np.float32),ctypes.byref(squares)))
+        return squares.value
+
+    def update(self, squares, step, base_lr, net_lr):
+        self.pending[:] = adam_settings(squares,step,base_lr,net_lr,self.optimizer,self.clip)
+
+    def release(self):
+        if not self.resident:
+            return
+        self.engine._check(self.engine.lib.vk_film_flush(self.engine.handle,self.pending,self.state))
+        for where,value in optimizer_state_views(self.params,self.moments):
+            value[...] = self.state[where].reshape(value.shape)
+        self.pending[:] = 0
+        self.resident = False
+
+    def calibrate_optimizer(self, controls, optimizer, clip, *, force=False):
+        """Compare complete conditioner + Adam steps on isolated synthetic state."""
+        import copy
+        import time
+        from statistics import median
+        from .fast_cpu_training import optimize
+        if not self.optimizer_supported or not self.calibrate(controls,check_only=True):
+            return False
+        ref = copy.deepcopy(self.branch)
+        rp = [ref.base,*ref.net.params]
+        rm = [(np.zeros_like(p),np.zeros_like(p)) for p in rp]
+        gp = [p.copy() for p in rp]
+        gm = [(m.copy(),v.copy()) for m,v in rm]
+        rng = np.random.default_rng(746)
+        grads = [rng.normal(0,.01,w.shape).astype(np.float32) for w in ref.forward(controls)]
+        self.configure_optimizer(gp,gm,optimizer,clip)
+        cpu_times,gpu_times = [],[]
+        try:
+            for step in range(1,4):
+                t=time.perf_counter()
+                ref.forward(controls)
+                cg=ref.backward(*grads)
+                optimize(rp,cg,rm,step,[1e-4]+[2e-4]*(len(rp)-1),optimizer,clip)
+                cpu_times.append(time.perf_counter()-t)
+                t=time.perf_counter()
+                self.forward(controls)
+                squares=self.backward(*grads)
+                self.update(squares,step,1e-4,2e-4)
+                gpu_times.append(time.perf_counter()-t)
+            self.release()
+            for a,b in zip([*gp,*[x for mv in gm for x in mv]],[*rp,*[x for mv in rm for x in mv]]):
+                if not np.isfinite(a).all() or np.linalg.norm(a-b)>3e-4*max(np.linalg.norm(b),1e-10):
+                    print("Vulkan FiLM Adam calibration: state mismatch; using CPU",flush=True)
+                    return False
+            cpu,gpu=median(cpu_times[1:]),median(gpu_times[1:])
+            selected=force or gpu<cpu*.95
+            print(f"Vulkan FiLM + Adam calibration: CPU {cpu*1000:.3f} ms; GPU {gpu*1000:.3f} ms; "
+                  f"{'GPU' if selected else 'CPU'} selected",flush=True)
+            return selected
+        finally:
+            self.optimizer_enabled=False
+            self.resident=False
+            self.pending[:] = 0
 
 
 def _declare(lib):
@@ -202,6 +324,10 @@ def _declare(lib):
         if hasattr(lib, "vk_a2_create_shared_hyper"):
             lib.vk_a2_create_shared_hyper.argtypes = [handle] + lib.vk_a2_create_split_hyper.argtypes
             lib.vk_a2_create_shared_hyper.restype = handle
+        if hasattr(lib, "vk_a2_create_joined_hyper"):
+            lib.vk_a2_create_joined_hyper.argtypes = lib.vk_a2_create_shared_hyper.argtypes
+            lib.vk_a2_create_joined_hyper.restype = handle
+            lib.vk_a2_hyper_copy_state.argtypes = [handle, handle]
         lib.vk_a2_hyper_partials.argtypes = [handle, floats, floats, handle, handle, handle, floats, floats]
         lib.vk_a2_hyper_finish.argtypes = [handle, floats, floats]
         lib.vk_a2_hyper_global.argtypes = [handle, floats, ctypes.POINTER(ctypes.c_double)]
@@ -210,16 +336,21 @@ def _declare(lib):
 class VulkanHyperEngine:
     """One width's training-step engine with its conditioner and Adam state on the device."""
 
-    def __init__(self, engine_args, branch, data=None, peer=None):
+    def __init__(self, engine_args, branch, data=None, peer=None, joined_peer=None):
         channels, frames, batch, scale, device, fast_tanh, floor_dbfs, *whole = engine_args
         self.lib = lib = _library()
         _declare(lib)
         net = branch.net
         sizes = np.array([net.params[0].shape[1]] + [p.shape[0] for p in net.params[::2]], np.int32)
         fwd, bwd = tables(branch)
+        self.loss_segments = 2 if joined_peer is not None else 1
+        self.resident_count = joined_peer.resident_count if joined_peer is not None else resident_sample_count(lib, data)
         tail = (scale, fast_tanh, floor_dbfs, branch.base.size, len(sizes) - 1, sizes, float(net.slope),
-                fwd, bwd, np.ascontiguousarray(net.anchor, np.float32), resident_sample_count(lib, data))
-        if peer is not None:
+                fwd, bwd, np.ascontiguousarray(net.anchor, np.float32), self.resident_count)
+        if joined_peer is not None:
+            self.handle = lib.vk_a2_create_joined_hyper(joined_peer.handle, device, channels, frames, batch,
+                                                        whole[0] if whole else batch, *tail)
+        elif peer is not None:
             if not hasattr(lib, "vk_a2_create_shared_hyper"):
                 raise RuntimeError("Rebuild Vulkan library for shared resident audio")
             self.handle = lib.vk_a2_create_shared_hyper(peer.handle, device, channels, frames, batch,
@@ -236,9 +367,9 @@ class VulkanHyperEngine:
         self.precision_flags = lib.vk_a2_precision_flags(self.handle)
         self.batch, self.frames = batch, frames
         self.residual_enabled = bool(hasattr(lib, "vk_a2_residual_enabled") and lib.vk_a2_residual_enabled(self.handle))
-        self.spectral_data = data if self.residual_enabled else None
+        self.spectral_data = (joined_peer.spectral_data if joined_peer is not None else data) if self.residual_enabled else None
         self.state = np.zeros(lib.vk_a2_hyper_state_size(self.handle), np.float32)
-        if data is not None and peer is None:
+        if data is not None and peer is None and joined_peer is None:
             self._check(upload_resident_audio(lib, self.handle, data))
 
     def __del__(self):
@@ -249,16 +380,11 @@ class VulkanHyperEngine:
         if status:
             raise RuntimeError(f"Vulkan conditioner failed: {self.lib.vk_a2_error().decode(errors='replace')}")
 
+    def copy_state(self, source):
+        self._check(self.lib.vk_a2_hyper_copy_state(self.handle, source.handle))
+
     def _views(self, params, moments):
-        """(state slice, array) pairs; params/moments: the branch's [base, MLP tensors...]."""
-        base, nparams = params[0].size, sum(p.size for p in params[1:])
-        at = {"w": [0, base], "m": [base + nparams, 3*base + nparams], "v": [2*base + nparams, 3*base + 2*nparams]}
-        for i, (p, (m, v)) in enumerate(zip(params, moments)):
-            for key, value in (("w", p), ("m", m), ("v", v)):
-                side = min(i, 1)
-                start = at[key][side]
-                at[key][side] += value.size
-                yield slice(start, start + value.size), value
+        return optimizer_state_views(params,moments)
 
     def upload(self, params, moments):
         for where, value in self._views(params, moments):
@@ -291,15 +417,16 @@ class VulkanHyperEngine:
         sizes = np.zeros(3, np.uintp)
         self.lib.vk_a2_step_partial_sizes(self.handle, sizes)
         sizes = [int(n) for n in sizes]
-        out = np.empty(self.batch * sum(sizes), np.float32)
+        loss_batch = self.batch * self.loss_segments
+        out = np.empty(loss_batch * sum(sizes), np.float32)
         def ptr(value):
             return None if value is None else value.ctypes.data
         if offsets is not None:
             prepare_resident_spectra(self, offsets)
         self._check(self.lib.vk_a2_hyper_partials(self.handle, settings, controls, ptr(inputs), ptr(targets),
                                                    ptr(offsets), coefficients, out))
-        bounds = np.cumsum([0] + [self.batch*n for n in sizes])
-        return [out[a:b].reshape(self.batch, n) for a, b, n in zip(bounds, bounds[1:], sizes)]
+        bounds = np.cumsum([0] + [loss_batch*n for n in sizes])
+        return [out[a:b].reshape(loss_batch, n) for a, b, n in zip(bounds, bounds[1:], sizes)]
 
     def finish(self, whole):
         flat = np.ascontiguousarray(np.concatenate([p.ravel() for p in whole]), np.float32)
@@ -412,6 +539,29 @@ def rounded_audio(value, dtype=np.float32):
     return np.asarray(value, dtype).astype(np.float32, copy=False)
 
 
+def joined_group_offsets(offsets, frames):
+    """Match complete adjacent window pairs; input AND target must be consecutive.
+    Keep each original loss row, including its own normalization coefficients.
+    Duplicate/odd/unpaired batches are deliberately left on the ordinary path."""
+    if offsets is None or len(offsets) % 2:
+        return None
+    keys = [tuple(map(int, row)) for row in offsets]
+    indices = {key: i for i, key in enumerate(keys)}
+    if len(indices) != len(keys):
+        return None
+    pairs, used = [], set()
+    for i in sorted(range(len(keys)), key=keys.__getitem__):
+        if i in used:
+            continue
+        x,y = keys[i]
+        j = indices.get((x+frames,y+frames))
+        if j is None or j in used:
+            return None
+        pairs.append((i,j))
+        used.update((i,j))
+    return np.asarray(pairs, dtype=np.intp).reshape(-1,2)
+
+
 class DeviceConditioner:
     """The training loop's view: active conditioners, their Adam and joint clipping.
 
@@ -422,6 +572,10 @@ class DeviceConditioner:
 
     def __init__(self, pair, model, moments, optimizer, clip, floor_dbfs, data=None):
         self.pair, self.model, self.moments = pair, model, moments
+        self.floor_dbfs = floor_dbfs
+        self.joined_replicas = None
+        self.joined_unavailable = data is None
+        self.active_joined = False
         self.optimizer, self.clip = optimizer, clip
         self.resident = False
         self.pending = np.zeros(8, np.float32)
@@ -470,6 +624,82 @@ class DeviceConditioner:
                 self.replicas[side].append(engine)
             self.engines[side] = self.replicas[side][0]
 
+        self.base_replicas = self.replicas
+
+    def _build_joined(self):
+        if self.joined_replicas is not None:
+            return True
+        if self.joined_unavailable:
+            return False
+        sources = [e for side in self.active_sides for e in self.base_replicas[side]]
+        # Packed gradients have a per-acoustic-window dynamic scale. Keep that
+        # experimental arithmetic on its original path until independently validated.
+        if (self.pair.frames <= 1024 or any(e.batch % 2 or e.precision_flags & (8|16|32)
+                     or not hasattr(e.lib,"vk_a2_create_joined_hyper") for e in sources)):
+            self.joined_unavailable = True
+            return False
+        replicas = [[],[]]
+        try:
+            for i in range(len(self.base_replicas[self.active_sides[0]])):
+                local = [self.base_replicas[side][i] for side in self.active_sides]
+                required = sum(e.lib.vk_a2_engine_bytes(e.handle) for e in local)
+                if min(e.lib.vk_a2_audio_budget(e.handle) for e in local) < required + (64 << 20):
+                    raise RuntimeError("insufficient free VRAM for joined activation arena")
+            for side in self.active_sides:
+                for i, source in enumerate(self.base_replicas[side]):
+                    device = self.pair.devices[i] if self.split else self.pair.device_index
+                    settings = {"PARANAM_VULKAN_FP16": "1" if source.precision_flags & 4 else "0",
+                                "PARANAM_VULKAN_PACKED": "0", "PARANAM_VULKAN_COOP": "0"}
+                    previous = {k: os.environ.get(k) for k in settings}
+                    try:
+                        os.environ.update(settings)
+                        args = (self.pair.channels[side],source.frames*2,source.batch//2,self.pair.scales[side],
+                                -1 if device is None else device,self.pair.activation=="Fasttanh",self.floor_dbfs,
+                                source.total//2)
+                        engine = VulkanHyperEngine(args,self.model.branches[side],joined_peer=source)
+                        if engine.precision_flags != source.precision_flags:
+                            raise RuntimeError("joined engine precision mismatch")
+                        replicas[side].append(engine)
+                    finally:
+                        for k,v in previous.items():
+                            if v is None:
+                                os.environ.pop(k,None)
+                            else:
+                                os.environ[k]=v
+        except (RuntimeError,MemoryError) as error:
+            self.joined_unavailable = True
+            print(f"Vulkan resident activation reuse unavailable ({error}); using original windows",flush=True)
+            return False
+        self.joined_replicas = replicas
+        return True
+
+    def _switch_joined(self, use_joined):
+        if use_joined == self.active_joined:
+            return
+        target = self.joined_replicas if use_joined else self.base_replicas
+        if self.resident:
+            # Transfer the pending gradient as well as weights and moments.
+            # The next submission still applies Adam exactly once.
+            for side in self.active_sides:
+                for dst,src in zip(target[side],self.replicas[side]):
+                    dst.copy_state(src)
+        self.active_joined = use_joined
+        self.replicas = target
+        self.engines = [r[0] if r else None for r in target]
+
+    def _join_resident(self, offsets, coefficients):
+        groups = None
+        if os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","0") == "1":
+            groups = joined_group_offsets(offsets,self.pair.frames)
+        use_joined = groups is not None and self._build_joined()
+        self._switch_joined(use_joined)
+        if use_joined:
+            if not getattr(self,"joined_reported",False):
+                print("Vulkan: resident activation reuse enabled (independent loss windows, GPU Adam)",flush=True)
+                self.joined_reported = True
+            return np.ascontiguousarray(offsets[groups[:,0]]), np.ascontiguousarray(coefficients[groups.ravel()])
+        return offsets,coefficients
+
     def kernel_report(self):
         return [dict(width=("Lite", "Full")[side], gpu=i,
                      device=(self.pair.parts[side][i] if self.split else self.pair.engines[side]).device,
@@ -483,11 +713,11 @@ class DeviceConditioner:
                         for side in self.active_sides for engine in self.replicas[side]))
 
     def enable_batch_uploads(self):
-        return enable_batch_uploads([engine for side in self.active_sides for engine in self.replicas[side]])
+        return enable_batch_uploads([engine for side in self.active_sides for engine in self.base_replicas[side]])
 
     def prefetch_batch(self, samples, targets, slot):
         bounds = self.pair.bounds if self.split else [(0, self.pair.batch)]
-        return prefetch_batch_uploads(self.replicas, bounds, samples, targets, slot)
+        return prefetch_batch_uploads(self.base_replicas, bounds, samples, targets, slot)
 
     def _run_sides(self, call):
         # A single width needs no extra submission-thread rendezvous. The
@@ -501,12 +731,14 @@ class DeviceConditioner:
         def chain(side):
             replicas = self.replicas[side]
             def partial(i):
-                cut = slice(*self.pair.bounds[i])
-                def share(value):
-                    return None if value is None else np.ascontiguousarray(value[cut])
+                a,b = self.pair.bounds[i]
+                cut = slice(a,b)
+                acoustic_cut = slice(a//2,b//2) if self.active_joined else cut
+                def share(value, *, coeff=False):
+                    return None if value is None else np.ascontiguousarray(value[cut if coeff else acoustic_cut])
                 method = replicas[i].waveform if waveform else replicas[i].partials
                 return method(self.pending, controls, share(inputs), share(targets),
-                              share(offsets), share(coefficients))
+                              share(offsets), share(coefficients,coeff=True))
             parts = list(self.pair._devices.map(partial, range(len(replicas))))
             if waveform:
                 grads = parts
@@ -533,6 +765,7 @@ class DeviceConditioner:
 
     def step(self, controls, samples, targets, coefficients):
         """One step; returns the squared gradient norm of all active widths together."""
+        self._switch_joined(False)
         self._resident()
         x = self.pair._inputs(samples)
         controls = np.ascontiguousarray(controls, np.float32)
@@ -544,6 +777,7 @@ class DeviceConditioner:
 
     def step_data(self, controls, offsets, coefficients):
         """step() with the windows already on the device (training_data)."""
+        offsets,coefficients = self._join_resident(offsets,coefficients)
         self._resident()
         controls = np.ascontiguousarray(controls, np.float32)
         if self.split:
@@ -554,6 +788,7 @@ class DeviceConditioner:
 
     def waveform_step(self, controls, samples, targets, offsets, coefficients):
         """Keep conditioner/Adam resident for an MSE batch; no spectral exchange."""
+        offsets,coefficients = self._join_resident(offsets,coefficients)
         self._resident()
         x = self.pair._inputs(samples) if offsets is None else None
         y = np.ascontiguousarray(targets, np.float32) if offsets is None else None
@@ -578,15 +813,7 @@ class DeviceConditioner:
 
     def update(self, squares, step, base_lr, net_lr):
         """Schedule Adam for the gradients of the last step (the float operations of optimize())."""
-        from nam._training_defaults import DEFAULT_WEIGHT_DECAY
-
-        factor = 1.0 if self.clip is None else min(1.0, self.clip/(np.sqrt(squares) + 1e-6))
-        decay = self.optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY)
-        adamw = self.optimizer.get("class") == "AdamW"
-        first = 1 - 0.9**step
-        self.pending[:] = (1, factor, base_lr/first, net_lr/first, 1 - 0.999**step,
-                           1 - base_lr*decay if adamw else 1, 1 - net_lr*decay if adamw else 1,
-                           0 if adamw else decay)
+        self.pending[:] = adam_settings(squares,step,base_lr,net_lr,self.optimizer,self.clip)
 
     def release(self):
         if not self.resident:

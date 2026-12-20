@@ -382,8 +382,10 @@ def test_vram_double_buffer_preserves_device_adam(tmp_path, monkeypatch, capsys,
         monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{index},{index}")
     kwargs = dict(device=True, data=False, flavor=flavor, batch=2 if split else 1, epochs=1,
                   optimizer="AdamW", residual=True)
+    monkeypatch.setenv("PARANAM_VULKAN_DOUBLE_BUFFER", "0")
     baseline = _train(tmp_path / "baseline", monkeypatch, **kwargs)
-    buffered = _train(tmp_path / "buffered", monkeypatch, double_buffer=True, **kwargs)
+    monkeypatch.delenv("PARANAM_VULKAN_DOUBLE_BUFFER")
+    buffered = _train(tmp_path / "buffered", monkeypatch, double_buffer=False, **kwargs)
     out = capsys.readouterr().out
     assert "Vulkan VRAM double buffering:" in out
     assert out.count("hypernetwork and Adam on Vulkan") == 2
@@ -486,3 +488,105 @@ def test_audio_cache_budget_uses_smallest_gpu_and_actual_precision(monkeypatch, 
     assert (inputs >= 0).sum() == (2 if half else 1)
     parts[0][1].handle = 128*MiB
     assert list(audio_cache_candidates(captures, pair=pair)) == []
+
+
+@pytest.mark.parametrize("optimizer", ["Adam", "AdamW"])
+@pytest.mark.parametrize("active", [(0,), (1,), (0,1)])
+def test_film_resident_adam_shared_state(optimizer, active):
+    import copy
+    from paranam.fast_cpu_model import FilmBranch
+    from paranam.fast_cpu_training import optimize
+    from paranam.vulkan_hyper import VulkanFilm
+    rng = np.random.default_rng(745)
+    layout = [("a._layers.0._conv.weight",(8,8,6)),
+              ("a._layers.0._conv.bias",(8,))]
+    shapes = [(16,3),(16,),(16,16),(16,)]
+    branch = FilmBranch(rng.normal(0,.1,392).astype(np.float32),
+        Conditioner(rng.normal(0,.1,sum(int(np.prod(s)) for s in shapes)+16).astype(np.float32),shapes),layout)
+    ref = copy.deepcopy(branch)
+    params = [branch.base,*branch.net.params]
+    expected = [ref.base,*ref.net.params]
+    moments = [(np.zeros_like(p),np.zeros_like(p)) for p in params]
+    reference = [(m.copy(),v.copy()) for m,v in moments]
+    opt = dict(class_=optimizer,weight_decay=.00004)
+    opt["class"] = optimizer
+    gpu = VulkanFilm(branch)
+    gpu.configure_optimizer(params,moments,opt,.3)
+    for step in range(1,5):
+        controls = rng.uniform(0,1,3).astype(np.float32)
+        weights = ref.forward(controls)
+        grads = [rng.normal(0,.02,w.shape).astype(np.float32) if i in active
+                 else np.zeros_like(w) for i,w in enumerate(weights)]
+        for got,w in zip(gpu.forward(controls),weights):
+            np.testing.assert_allclose(got,w,rtol=3e-5,atol=3e-6)
+        g = ref.backward(*grads)
+        norm = sum(np.sum(x.astype(np.float64)**2) for x in g)
+        observed = gpu.backward(*grads)
+        assert observed == pytest.approx(norm,rel=3e-5)
+        optimize(expected,g,reference,step,[1e-4]+[2e-4]*(len(params)-1),opt,.3)
+        gpu.update(observed,step,1e-4,2e-4)
+        if step == 2:
+            gpu.release()  # checkpoint/restore with the shared moment layout
+            gpu = VulkanFilm(branch)
+            gpu.configure_optimizer(params,moments,opt,.3)
+    gpu.release()
+    for a,b in zip(params,expected):
+        np.testing.assert_allclose(a,b,rtol=3e-4,atol=3e-6)
+    for av,bv in zip(moments,reference):
+        for a,b in zip(av,bv):
+            np.testing.assert_allclose(a,b,rtol=3e-4,atol=3e-7)
+
+
+@pytest.mark.parametrize("split,active,residual", [(False,(0,1),False),(False,(1,),True),(True,(0,),False)])
+def test_resident_joined_preserves_loss_and_pending_adam(tmp_path,monkeypatch,split,active,residual):
+    from paranam.fast_cpu_training import Model
+    from paranam.fast_cpu_loss import waveform_coefficients
+    from paranam.vulkan_hyper import DeviceConditioner
+    from tests.paranam.test_vulkan_a2 import _parametric_job,read,_default_device_index
+    for name in ("FP16","PACKED","COOP","AUTOTUNE"):
+        monkeypatch.setenv("PARANAM_VULKAN_"+name,"0")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL",str(int(residual)))
+    n,batch=1153,4
+    job=_parametric_job(tmp_path,n,batch,1,vulkan=True)
+    template=read(job/"fast-cpu-template.json")
+    rng=np.random.default_rng(489)
+    size=6346+n*6
+    capture=rng.normal(0,.08,size).astype(np.float32)
+    target=rng.normal(0,.08,size).astype(np.float32)
+    data=np.concatenate([capture,target])
+    offsets=np.array([[i*n,size+6346+i*n] for i in range(batch)],np.uint32)
+    odd=np.array([[i*n,size+6346+i*n] for i in (0,1,2,4)],np.uint32)
+    opt={"class":"AdamW","weight_decay":.00004}
+    device=_default_device_index()
+    def run(reuse):
+        model=Model(template)
+        moments=[(np.zeros_like(p),np.zeros_like(p)) for p in model.params]
+        pair=vulkan_model.VulkanPair(n,batch,model.scales,active_sides=active,
+            devices=[device,device] if split else [device],channels=model.channels)
+        trainer=DeviceConditioner(pair,model,moments,opt,.3,-60.,data)
+        controls=np.array([.25],np.float32)
+        norms=[]
+        for step,off in enumerate((odd,offsets[[2,0,3,1]],offsets,odd),1):
+            monkeypatch.setenv("PARANAM_VULKAN_REUSE_ACTIVATIONS",str(int(reuse)))
+            t=np.stack([data[int(i):int(i)+n] for i in off[:,1]])
+            settings=dict(waveform_loss="dual_file_esr_level",dual_raw_weight=.5,
+                dual_pre_emphasis=.85,rms_level_weight=.1,rms_level_min_rms_dbfs=-70.)
+            co=waveform_coefficients(t,settings,(.01,.02),False,.7)
+            co[:,3]=0 if step==3 else .0005
+            if step==3:
+                squares=trainer.waveform_step(controls,None,None,off,co)
+            else:
+                squares=trainer.step_data(controls,off,co)
+            if reuse:
+                assert trainer.active_joined is (step in (2,3))
+            norms.append(squares)
+            trainer.update(squares,step,1e-4,2e-4)
+        trainer.release()
+        return norms, model.params, moments
+    a,b=run(False),run(True)
+    np.testing.assert_allclose(a[0],b[0],rtol=5e-3,atol=1e-9)
+    for x,y in zip(a[1],b[1]):
+        np.testing.assert_allclose(x,y,rtol=3e-3,atol=1e-4)
+    for av,bv in zip(a[2],b[2]):
+        for x,y in zip(av,bv):
+            assert np.linalg.norm(x-y)<.02*max(np.linalg.norm(x),1e-9)

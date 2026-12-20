@@ -92,20 +92,30 @@ validates the actual selected configuration. A rejected configuration is
 retuned using conventional kernels.
 
 `PARANAM_VULKAN_REUSE_ACTIVATIONS=1` enables experimental joined acoustic
-windows for nonresident uniformly paired batches, including ESR and MRSTFT.
-The individual loss windows remain independent (including pre-emphasis and
-STFT reflection padding). This is not a resident HyperA2 optimization;
-the default remains off because prediction/gradient exchanges and the extra
-arena may cost more than the saved convolution work.
+windows for uniformly paired batches, including resident HyperA2, ESR and
+MRSTFT. Individual loss windows remain independent (including pre-emphasis
+and STFT reflection padding). Joined resident engines share the audio buffer
+and copy pending gradients, weights and optimizer moments directly within
+the same logical Vulkan device when switching batch geometry. Each multi-GPU
+share must have an even number of windows. Unpaired, packed/cooperative,
+or memory-constrained batches retain the original path. This remains opt-in
+pending physical-GPU training benchmarks.
 
 Complete waveform-only batches, including ESR and level loss, can use a
 single acoustic submission without FFT. Short spectral batches attempt an
 exact-size fused Vulkan engine before using the separate spectral or CPU
 fallback. HyperA2 can keep conditioner/Adam resident for waveform-only
-training as well, including supported 16-channel layouts. The shared FiLM
-conditioner is calibrated against its CPU equivalent; only a sufficiently
-faster and numerically matching device is selected automatically. FiLM Adam
-still executes on the host.
+training as well. The shared FiLM conditioner and Adam now have one
+resident state, with a CPU/GPU numerical and timing calibration before
+automatic selection. Lite and Full contributions are combined once, including
+when acoustic gradients have been reduced across multiple GPUs. Epoch
+checkpoints retain the same weights and moment layout.
+
+VRAM double buffering is automatically attempted for streamed batches,
+including older saved jobs. Fully resident audio needs no double buffering;
+when allocation or queue support is unavailable the existing host prefetch
+path remains available. The diagnostic environment override
+`PARANAM_VULKAN_DOUBLE_BUFFER=0` is retained for benchmarks.
 
 Native CPU builds optionally produce separate AVX-512, SVE and SVE2 engines
 when the compiler supports them. CPU workers calibrate installed supported

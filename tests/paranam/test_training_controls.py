@@ -639,7 +639,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     engine.setCurrentIndex(engine.findData("cpu"))
     form = window.advanced_panel.layout()
     keys = (FAST_CPU_DEFAULTS.keys() & fields.keys()) - {"fast_cpu_vulkan_16bit", "fast_cpu_vulkan_on_device", "fast_cpu_vulkan_mrstft_residual",
-        "fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_double_buffer"}
+        "fast_cpu_vulkan_async_validation"}
     for key in keys:
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
@@ -648,6 +648,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
     assert not form.isRowVisible(fields["fast_cpu_vulkan_mrstft_residual"])
     assert "fast_cpu_vulkan_on_device" not in fields
+    assert "fast_cpu_vulkan_double_buffer" not in fields
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     residual = fields["fast_cpu_mrstft_residual"]
     assert residual.text() == "MRSTFT residual FFT (experimental - significantly slows down training)"
@@ -768,7 +769,7 @@ def test_decay_factor_selectors_fit_longest_current_value(window):
 
 
 @pytest.mark.parametrize("key", ["fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
-                                   "fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_double_buffer"])
+                                   "fast_cpu_vulkan_async_validation"])
 def test_vulkan_experimental_option_is_opt_in_and_visible_for_automatic(window, workspace, monkeypatch, key):
     from paranam import fast_cpu_model, vulkan_model, cloud_vulkan
     from paranam.queue_controller import QueueController
