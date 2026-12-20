@@ -1,10 +1,15 @@
 #version 450
 #include "fft.glsl"
-// Batch norms of one resolution from the per-frame partial sums, in a fixed order.
-layout(push_constant) uniform P { uint partB, frames, normB; } p;
+// Raw per-window sums for compact multi-GPU exchanges, or final batch norms.
+layout(push_constant) uniform P { uint partB, frames, normB, raw; } p;
 void main() {
+    uint start = p.partB + 2 * gl_WorkGroupID.x * p.frames;
     vec2 acc = vec2(0.0);
-    for (uint i = gl_LocalInvocationID.x; i < p.frames; i += 256) acc += vec2(m[p.partB + 2 * i], m[p.partB + 2 * i + 1]);
+    for (uint i = gl_LocalInvocationID.x; i < p.frames; i += 256) acc += vec2(m[start + 2 * i], m[start + 2 * i + 1]);
     acc = reduce2(acc);
-    if (gl_LocalInvocationID.x == 0) { m[p.normB] = sqrt(acc.x); m[p.normB + 1] = sqrt(acc.y); }
+    if (gl_LocalInvocationID.x == 0) {
+        uint dst = p.normB + 2 * gl_WorkGroupID.x;
+        m[dst] = p.raw != 0 ? acc.x : sqrt(acc.x);
+        m[dst + 1] = p.raw != 0 ? acc.y : sqrt(acc.y);
+    }
 }

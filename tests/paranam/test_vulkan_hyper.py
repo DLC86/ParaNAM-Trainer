@@ -387,3 +387,43 @@ def test_vram_double_buffer_preserves_device_adam(tmp_path, monkeypatch, capsys,
     assert "Vulkan VRAM double buffering:" in out
     assert out.count("hypernetwork and Adam on Vulkan") == 2
     _equal(baseline, buffered)
+
+
+
+@pytest.mark.parametrize("data,split,flavor", [(False, False, "packed"), (True, False, "full"),
+                                              (True, True, "lite"), (False, True, "packed")])
+def test_waveform_only_resident_batches(tmp_path, monkeypatch, data, split, flavor):
+    """MSE shares use local gradients, not an unnecessary spectral exchange or CPU Adam."""
+    from paranam.vulkan_hyper import DeviceConditioner
+    from tests.paranam.test_vulkan_a2 import _default_device_index
+
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    if split:
+        index = _default_device_index()
+        monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{index},{index}")
+    kwargs = dict(device=True, data=data, mute=True, flavor=flavor, batch=3 if split else 1,
+                  optimizer="AdamW", epochs=1)
+    monkeypatch.setenv("PARANAM_VULKAN_RESIDENT_MSE", "0")
+    old = _train(tmp_path / "old", monkeypatch, **kwargs)
+    monkeypatch.setenv("PARANAM_VULKAN_RESIDENT_MSE", "1")
+    calls = []
+    original = DeviceConditioner.waveform_step
+
+    def observed(self, controls, samples, targets, offsets, coefficients):
+        assert not np.any(coefficients[:, 3])
+        calls.append(offsets is not None)
+        return original(self, controls, samples, targets, offsets, coefficients)
+
+    monkeypatch.setattr(DeviceConditioner, "waveform_step", observed)
+    new = _train(tmp_path / "new", monkeypatch, **kwargs)
+    assert calls and all(value == data for value in calls)
+    _close(old, new)
+
+
+def test_compact_conditioner_norm_matches_legacy(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_COMPACT_NORM", "0")
+    kwargs = dict(device=True, data=True, mute=True, epochs=1)
+    reference = _train(tmp_path / "legacy", monkeypatch, **kwargs)
+    monkeypatch.setenv("PARANAM_VULKAN_COMPACT_NORM", "1")
+    compact = _train(tmp_path / "compact", monkeypatch, **kwargs)
+    _close(reference, compact)

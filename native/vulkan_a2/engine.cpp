@@ -254,7 +254,7 @@ struct Base {
     bool profile = false;
     // PARANAM_VULKAN_PROFILE=layers: a barrier after every dispatch and one timestamp per kernel and layer, so each
     // dispatch is timed alone (overlapping dispatches such as layer_dx and layer_wgrad then run in turn).
-    bool profileLayers = false;
+    bool profileLayers = false, profileGroups = false;
     int layerTag = -1;  // layer index appended to dispatch names while profiling layers
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
@@ -286,6 +286,7 @@ struct Base {
         tag = name;
         profile = std::getenv("PARANAM_VULKAN_PROFILE") != nullptr;
         profileLayers = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers";
+        profileGroups = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "groups";
         if (peer) {
             if (!peer->context || !peer->audioStorage) throw std::runtime_error("invalid resident audio owner");
             if (deviceIndex != peer->deviceIndex) throw std::runtime_error("shared resident audio must use the same Vulkan device");
@@ -659,7 +660,9 @@ struct Base {
     }
 
     // Batch MRSTFT gradient (kRes): windows and twiddles (`constants`, at constBase), per-frame buffers, passes.
-    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all, floorBits; } res[3];
+    struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all, compact, floorBits; } res[3];
+    bool compactPartials = false;
+    uint32_t partialSize(const Res& r) const { return compactPartials ? 2 : 2 * r.count; }
     std::vector<float> constants;
     uint32_t constBase = 0;
     // Experimental double-precision target spectra, cached in a bounded device-local LRU.
@@ -817,6 +820,8 @@ struct Base {
     void spectralLayout(uint32_t samples, uint32_t total, float floorDbfs) {
         if (!std::isfinite(floorDbfs) || floorDbfs < -300.f || floorDbfs > 0.f) throw std::runtime_error("invalid MRSTFT soft floor");
         cacheSamples = samples;
+        const char* compact = std::getenv("PARANAM_VULKAN_COMPACT_PARTIALS");
+        compactPartials = total != uint32_t(B) && (!compact || std::atoi(compact) != 0);
         for (int i = 0; i < 3; i++) {
             Res& r = res[i];
             r.fft = kRes[i][0]; r.hop = kRes[i][1]; r.length = kRes[i][2];
@@ -847,7 +852,8 @@ struct Base {
             r.win += constBase; r.tw += constBase;
             r.spec = allocOnce(uint64_t(B) * r.count * r.bins * 3);
             r.part = allocOnce(uint64_t(B) * r.count * 2);
-            r.all = total != uint32_t(B) ? allocOnce(uint64_t(total) * r.count * 2) : r.part;
+            r.compact = compactPartials ? allocOnce(uint64_t(B) * 2) : r.part;
+            r.all = total != uint32_t(B) ? allocOnce(uint64_t(total) * partialSize(r)) : r.part;
             r.frames = allocOnce(uint64_t(B) * r.count * r.fft);
             r.norm = allocOnce(2);
         }
@@ -863,9 +869,34 @@ struct Base {
         }
         barrier(); stamp("spectra");
     }
+    // Only squared-error and target-energy sums are needed by MRSTFT's
+    // global spectral-convergence norm. Reduce each window locally, before
+    // the host exchange; never normalize individual devices or windows.
+    void downloadPartials(uint64_t offset) {
+        if (compactPartials) {
+            for (auto& r : res) {
+                uint32_t pc[] = {r.part, r.count, r.compact, 1u};
+                dispatch("mr_norm", {r.fft, r.log}, pc, B, 1, false);
+            }
+            barrier(); stamp("compact partials");
+        }
+        for (auto& r : res) {
+            const uint64_t size = uint64_t(B) * partialSize(r);
+            copy(r.compact, offset, size, false);
+            offset += size;
+        }
+    }
+    void uploadPartials(uint64_t offset, uint32_t total) {
+        for (auto& r : res) {
+            const uint64_t size = uint64_t(total) * partialSize(r);
+            copy(offset, r.all, size, true);
+            offset += size;
+        }
+        barrier(); stamp("partials");
+    }
     void spectralBackward(Region grad, uint32_t N, uint32_t total) {
         for (auto& r : res) {
-            uint32_t pc[] = {r.all, total * r.count, r.norm};
+            uint32_t pc[] = {r.all, total * (compactPartials ? 1u : r.count), r.norm, 0u};
             dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
         }
         barrier(); stamp("norms");
@@ -879,6 +910,7 @@ struct Base {
             uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
             dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
         }
+        if (profileGroups) stamp("overlap add");
     }
 
     void spectralPasses(Region pred, Region tgt, Region grad) {
@@ -909,6 +941,7 @@ struct Base {
         vkCmdPushConstants(cur, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, S * 4, pc);
         vkCmdDispatch(cur, gx, gy, 1);
         if (bar || profileLayers) barrier();
+        if (profileGroups) return;  // coarse timestamps only, no extra barriers
         if (profileLayers && layerTag >= 0) {
             char tagged[64];
             std::snprintf(tagged, sizeof tagged, "%s.%02d", name, layerTag);
@@ -979,6 +1012,8 @@ struct HyperSpec {
 };
 struct HyperPart {
     static constexpr uint32_t kSums = 2048;
+    bool compactNorm = true;
+    uint32_t normFloats() const { return compactNorm ? kSums / 64 : kSums; }
     // Adam settings, uploaded with each step: apply (0: none), clip factor, lr/(1-0.9^t) of the base and of the MLP,
     // 1-0.999^t, weight multiplier of each (AdamW decay), L2 decay.
     static constexpr uint32_t kSettings = 8;
@@ -993,6 +1028,7 @@ struct HyperPart {
     void allocate(Base& o, const HyperSpec& spec) {
         if (spec.weights < 1 || spec.layers < 1 || spec.layers > 8) throw std::runtime_error("invalid conditioner");
         count = spec.weights; slope = spec.slope;
+        if (const char* v = std::getenv("PARANAM_VULKAN_COMPACT_NORM")) compactNorm = std::atoi(v) != 0;
         for (int i = 0; i <= spec.layers; i++) {
             if (spec.sizes[i] < 1 || spec.sizes[i] > 65536) throw std::runtime_error("invalid conditioner layer size");
             size.push_back(spec.sizes[i]);
@@ -1006,7 +1042,7 @@ struct HyperPart {
         for (Region* r : {&P, &gP, &mP, &vP}) once(*r, nParams);
         for (Region* r : {&base, &mB, &vB}) once(*r, count);
         for (Region* r : {&anchor, &anchored, &gDelta}) once(*r, out);
-        once(fwdT, uint64_t(count) * 4); once(bwdT, uint64_t(out) * 5); once(hp, kSettings); once(sums, kSums);
+        once(fwdT, uint64_t(count) * 4); once(bwdT, uint64_t(out) * 5); once(hp, kSettings); once(sums, normFloats());
         constants.resize(out + size_t(count) * 4 + size_t(out) * 5);
         std::memcpy(constants.data(), spec.anchor, size_t(out) * 4);
         std::memcpy(constants.data() + out, spec.fwd, size_t(count) * 16);
@@ -1049,7 +1085,7 @@ struct HyperPart {
         pass(o, 6, base.base, G, mB.base, vB.base, hp.base, count, 0, count, false);
         pass(o, 6, P.base, gP.base, mP.base, vP.base, hp.base, nParams, 1, nParams);
     }
-    void squares(Base& o, uint32_t G) { pass(o, 7, G, gP.base, 0, sums.base, kSums, count, nParams, kSums); }
+    void squares(Base& o, uint32_t G) { pass(o, 7, G, gP.base, compactNorm ? 1u : 0u, sums.base, kSums, count, nParams, kSums); }
     // The trained state in the staging buffer: base, parameters, their first and second moments
     uint64_t stateFloats() const { return 3ull * (count + nParams); }
     void copyState(Base& o, uint64_t staged, bool toArena) {
@@ -1077,7 +1113,7 @@ struct Engine : Base {
     bool splitStep() const { return hasStep && total != uint32_t(B); }
     uint64_t partialFloats() const {
         uint64_t n = 0;
-        for (auto& r : res) n += uint64_t(r.count) * 2;
+        for (auto& r : res) n += partialSize(r);
         return n;
     }
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
@@ -1086,7 +1122,7 @@ struct Engine : Base {
     Region derivative[23]{};
     Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;
-    int prefetchBase = -1;
+    int prefetchBase = -1, waveformCommand = -1, waveformDataCommand = -1;
     int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
@@ -1109,6 +1145,7 @@ struct Engine : Base {
         uint32_t sc; std::memcpy(&sc, &scale, 4);
         { uint32_t pc[] = {head.base, head.stride, Hn, out.base, out.stride, N, W.base + headOff, W.stride, sc};
           dispatch("head_fwd", spec(6), pc, groups(N), B); }
+        if (profileGroups) stamp("forward");
     }
 
     void recordForward() {
@@ -1153,6 +1190,7 @@ struct Engine : Base {
           dispatch(kernel("rech_wgrad", "rech_wgrad_h16"), spec(6), pc, NCH, B); }
         { uint32_t pc[] = {part.base, count, NCH, G.base, summed ? uint32_t(B) : 1u};
           dispatch("reduce", spec(6), pc, groups(count), summed ? 1u : uint32_t(B)); }
+        if (profileGroups) stamp("backward");
     }
 
     void recordBackward(bool summed = false) {
@@ -1183,22 +1221,13 @@ struct Engine : Base {
         forwardPasses();
         spectralForward(out, tgt);
         if (splitStep()) {
-            uint64_t offset = sPart;
-            for (auto& r : res) {
-                copy(r.part, offset, uint64_t(B) * r.count * 2, false);
-                offset += uint64_t(B) * r.count * 2;
-            }
+            downloadPartials(sPart);
             end();
             if (slot >= 0) return;  // the existing split-finish command is reused
             // The host gathers every device's sums in batch order. Keep the
             // forward activations and spectra resident for the second submit.
             begin(5);
-            offset = sAll;
-            for (auto& r : res) {
-                copy(offset, r.all, uint64_t(total) * r.count * 2, true);
-                offset += uint64_t(total) * r.count * 2;
-            }
-            barrier(); stamp("partials");
+            uploadPartials(sAll, total);
         }
         spectralBackward(mrg, N, total);
         { uint32_t pc[] = {out.base, co.base, N};
@@ -1216,13 +1245,14 @@ struct Engine : Base {
 
     // The step with the conditioner on the device: first Adam from the previous step's gradients (the host gives the
     // clip factor, which needs both widths), then the weights, forward, loss, backward down to the conditioner.
-    void recordHyperStep(bool fromData = false, int slot = -1) {
+    void recordHyperStep(bool fromData = false, int slot = -1, bool waveformOnly = false) {
         HyperPart& h = *hyper;
         const uint32_t stride = W.stride;
         W.stride = 0;  // every window reads the one weight vector the conditioner writes
-        begin(slot >= 0 ? prefetchBase + slot : fromData ? 8 : 6);
+        begin(waveformOnly ? (fromData ? waveformDataCommand : waveformCommand)
+                           : slot >= 0 ? prefetchBase + slot : fromData ? 8 : 6);
         copyBatchAudio(fromData, slot);
-        copyTargetIndices();
+        if (!waveformOnly) copyTargetIndices();
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         copy(sCtl, h.h[0].base, h.size[0], true);
         copy(sHp, h.hp.base, HyperPart::kSettings, true);
@@ -1235,19 +1265,16 @@ struct Engine : Base {
         }
         h.adam(*this, G.base);
         h.forward(*this, W.base);
+        if (profileGroups) stamp("adam and conditioner");
         forwardPasses();
-        if (splitStep()) {
+        if (splitStep() && !waveformOnly) {
             spectralForward(out, tgt);
-            uint64_t offset = sPart;
-            for (auto& r : res) {
-                copy(r.part, offset, uint64_t(B) * r.count * 2, false);
-                offset += uint64_t(B) * r.count * 2;
-            }
+            downloadPartials(sPart);
             end();
             W.stride = stride;
             return;
         }
-        spectralPasses(out, tgt, mrg);
+        if (!waveformOnly) spectralPasses(out, tgt, mrg);
         { uint32_t pc[] = {out.base, co.base, N};
           dispatch("loss_level", {}, pc, 1, B); }
         { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
@@ -1256,10 +1283,18 @@ struct Engine : Base {
             uint32_t pc[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
             dispatch("loss_peak", {}, pc, 1, B);
         }
+        if (profileGroups) stamp("waveform gradient");
         backwardPasses(true);
-        h.backward(*this, G.base);
-        h.squares(*this, G.base);
-        copy(h.sums.base, sSums, HyperPart::kSums, false);
+        if (splitStep()) {
+            // Waveform-only loss is already normalized over the whole batch.
+            // Exchange just the local weight gradient, not spectral partials.
+            copy(G.base, sG, count, false);
+        } else {
+            h.backward(*this, G.base);
+            h.squares(*this, G.base);
+            if (profileGroups) stamp("conditioner backward and norm");
+            copy(h.sums.base, sSums, h.normFloats(), false);
+        }
         end();
         W.stride = stride;
     }
@@ -1270,12 +1305,7 @@ struct Engine : Base {
         const uint32_t stride = W.stride;
         W.stride = 0;
         begin(10);
-        uint64_t offset = sAll;
-        for (auto& r : res) {
-            copy(offset, r.all, uint64_t(total) * r.count * 2, true);
-            offset += uint64_t(total) * r.count * 2;
-        }
-        barrier(); stamp("partials");
+        uploadPartials(sAll, total);
         spectralBackward(mrg, N, total);
         { uint32_t pc[] = {out.base, co.base, N};
           dispatch("loss_level", {}, pc, 1, B); }
@@ -1294,7 +1324,8 @@ struct Engine : Base {
         barrier(); stamp("global gradient");
         hyper->backward(*this, G.base);
         hyper->squares(*this, G.base);
-        copy(hyper->sums.base, sSums, HyperPart::kSums, false);
+        if (profileGroups) stamp("conditioner backward and norm");
+        copy(hyper->sums.base, sSums, hyper->normFloats(), false);
         end();
     }
 
@@ -1311,6 +1342,8 @@ struct Engine : Base {
         recordHyperStep();
         if (dataSamples) recordHyperStep(true);
         if (splitStep()) recordSplitHyperBackward();
+        recordHyperStep(false, -1, true);
+        if (dataSamples) recordHyperStep(true, -1, true);
     }
 
     // Both fused step recorders must agree with the streamed API: when a
@@ -1385,15 +1418,20 @@ struct Engine : Base {
         uint32_t off = C;  // rechannel first
         for (int i = 0; i < 23; i++) { wOff[i] = off; off += C * C * kK[i] + 2 * C + C * C + C; }
         headOff = off; count = off + C * 16 + 1;
+        auto tune = [&](const char* name) {
+            const std::string width = std::string(name) + "_C" + std::to_string(C);
+            const char* value = std::getenv(width.c_str());
+            return value ? value : std::getenv(name);
+        };
         // Weight-gradient sums through shared memory on 32-lane subgroups for the Full width (measured on a T4:
         // layer_wgrad 17 -> 10 ms); subgroupAdd elsewhere (RX 7600, and Lite everywhere). Overrides for tuning only.
         wgShared = subgroupSize < 64 && C >= 8;
-        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
         if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
-        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
-        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
+        if (const char* v = tune("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
         wgTile = C == 16;
-        if (const char* v = std::getenv("PARANAM_VULKAN_WGRAD_TILE")) wgTile = C == 16 || (C == 8 && std::atoi(v) != 0);
+        if (const char* v = tune("PARANAM_VULKAN_WGRAD_TILE")) wgTile = C == 16 || (C == 8 && std::atoi(v) != 0);
         if (const char* v = std::getenv("PARANAM_VULKAN_DEFER_WGRAD")) deferWgrad = std::atoi(v) != 0;
         // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
         if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
@@ -1433,7 +1471,7 @@ struct Engine : Base {
                 hyper.reset(new HyperPart);
                 hyper->allocate(*this, *spec);
                 sCtl = stagingFloats; sHp = sCtl + hyper->size[0]; sSums = sHp + HyperPart::kSettings;
-                sState = sSums + HyperPart::kSums; sHyper = sState + hyper->stateFloats();
+                sState = sSums + hyper->normFloats(); sHyper = sState + hyper->stateFloats();
                 stagingFloats = sHyper + hyper->constants.size();
             }
             if (samples) {
@@ -1454,6 +1492,10 @@ struct Engine : Base {
                 sOffs = stagingFloats; sData = sOffs + uint64_t(B) * 2; stagingFloats = sData + kChunk;
             }
             int commands = spec && splitStep() ? 12 : samples ? 10 : spec ? 8 : splitStep() ? 6 : 5;
+            if (spec) {
+                waveformCommand = commands++;
+                if (samples) waveformDataCommand = commands++;
+            }
             if (uploadQueue) { prefetchBase = commands; commands += 2; }
             openBuffers(commands);
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
@@ -1477,14 +1519,15 @@ struct Engine : Base {
 
 // A device can also run a share of a larger batch (T windows over several devices). The spectral convergence norms
 // span the whole batch, so the gradient takes two submissions: `partials` runs this device's windows up to their
-// per-frame partial sums; the host gathers every device's sums in window order, and `finish` reduces them all with the
-// same shader and in the same order as one device running the whole batch, then backpropagates its own windows.
+// partial sums; the host gathers every device's sums in window order. Compact mode locally sums each window
+// before exchange, changing floating-point reduction order but not the batch objective. Legacy mode keeps
+// the original exact per-frame order. Finish reduces globally, then backpropagates its own windows.
 struct Mrstft : Base {
     uint32_t N, T;  // T: windows of the whole batch (B of them on this device)
     Region pred, tgt, grad;
     uint64_t sPred, sTgt, sGrad, sConst, sPart = 0, sAll = 0;
     bool split() const { return T != uint32_t(B); }
-    uint64_t partialFloats() const { uint64_t n = 0; for (auto& r : res) n += uint64_t(r.count) * 2; return n; }  // per window
+    uint64_t partialFloats() const { uint64_t n = 0; for (auto& r : res) n += partialSize(r); return n; }  // per window
 
     void recordSplit() {
         begin(0);
@@ -1493,28 +1536,11 @@ struct Mrstft : Base {
         copyTargetIndices();
         barrier(); stamp("upload");
         spectralForward(pred, tgt);
-        uint64_t o = sPart;
-        for (auto& r : res) { copy(r.part, o, uint64_t(B) * r.count * 2, false); o += uint64_t(B) * r.count * 2; }
+        downloadPartials(sPart);
         end();
         begin(2);
-        o = sAll;
-        for (auto& r : res) { copy(o, r.all, uint64_t(T) * r.count * 2, true); o += uint64_t(T) * r.count * 2; }
-        barrier(); stamp("partials");
-        for (auto& r : res) {
-            uint32_t pc[] = {r.all, T * r.count, r.norm};
-            dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
-        }
-        barrier(); stamp("norms");
-        for (auto& r : res) {
-            uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, T, r.floorBits, residualEnabled() ? cacheIndex : UINT32_MAX};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
-        }
-        barrier(); stamp("frame gradients");
-        for (int i = 0; i < 3; i++) {
-            auto& r = res[i];
-            uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u};
-            dispatch("mr_ola", {r.fft}, pc, groups(N, 256), B);
-        }
+        uploadPartials(sAll, T);
+        spectralBackward(grad, N, T);
         copy(grad.base, sGrad, uint64_t(B) * N, false);
         end();
     }
@@ -1720,7 +1746,7 @@ PUBLIC Engine* vk_a2_create_split_step(int device, int channels, int frames, int
     } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 PUBLIC void vk_a2_step_partial_sizes(Engine* e, size_t* out) {
-    for (int i = 0; i < 3; i++) out[i] = size_t(e->res[i].count) * 2;
+    for (int i = 0; i < 3; i++) out[i] = e->partialSize(e->res[i]);
 }
 PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* input, const float* target,
                               const float* coeffs, float* partials) noexcept {
@@ -1771,7 +1797,7 @@ PUBLIC Mrstft* vk_mrstft_create_floor(int device, int samples, int batch, int to
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 // Partial sums per window and resolution: out[3] = floats per window of each resolution (layout of the partials below)
-PUBLIC void vk_mrstft_partial_sizes(Mrstft* m, size_t* out) { for (int i = 0; i < 3; i++) out[i] = size_t(m->res[i].count) * 2; }
+PUBLIC void vk_mrstft_partial_sizes(Mrstft* m, size_t* out) { for (int i = 0; i < 3; i++) out[i] = m->partialSize(m->res[i]); }
 PUBLIC void vk_mrstft_destroy(Mrstft* m) { delete m; }
 
 // pred, target, grad: batch x samples. grad = gradient of the mean MRSTFT loss of the batch.
@@ -1902,7 +1928,7 @@ PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* contr
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
         e->runStreamed(6, "hyper-step");
         double sum = 0;
-        for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
+        for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
         *squares = sum;
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -1945,7 +1971,7 @@ PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* 
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
         e->run(8, "hyper-step");
         double sum = 0;
-        for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
+        for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
         *squares = sum;
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -1985,6 +2011,50 @@ PUBLIC int vk_a2_hyper_partials(Engine* e, const float* settings, const float* c
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
+// A waveform-only HyperA2 step. No FFT, target spectrum cache, or spectral
+// synchronization, including on split batches. The split path uses hyper_global
+// after the host sums the local weight gradients.
+PUBLIC int vk_a2_hyper_waveform(Engine* e, const float* settings, const float* controls,
+                                const float* input, const float* target, const uint32_t* offsets,
+                                const float* coeffs, float* gradient, double* squares) noexcept {
+    try {
+        if (!e->hyper || e->selectedUpload >= 0) throw std::runtime_error("invalid waveform-only hyper step");
+        for (int b = 0; b < e->B; b++) {
+            if (coeffs[size_t(b) * Engine::kCoeffs + 3] != 0.f)
+                throw std::runtime_error("waveform-only step requires zero spectral weight");
+        }
+        std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
+        std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
+        if (offsets) {
+            if (!e->dataSamples) throw std::runtime_error("no resident audio");
+            for (int b = 0; b < e->B; b++)
+                if (uint64_t(offsets[2 * b]) + e->L0 > e->dataSamples ||
+                    uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
+                    throw std::runtime_error("window outside the training data");
+            std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
+        } else {
+            if (!input || !target) throw std::runtime_error("missing batch audio");
+            std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+            std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        }
+        float* co = e->mapped + e->sCo;
+        std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
+        for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
+        e->run(offsets ? e->waveformDataCommand : e->waveformCommand, "hyper waveform");
+        if (e->splitStep()) {
+            std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
+        } else {
+            double sum = 0;
+            for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
+            *squares = sum;
+        }
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC double vk_a2_hyper_waveform_ms(Engine* e, int fromData) noexcept {
+    return e->lastMs[fromData ? e->waveformDataCommand : e->waveformCommand] +
+           (e->splitStep() ? e->lastMs[11] : 0.);
+}
 PUBLIC int vk_a2_hyper_finish(Engine* e, const float* whole, float* gradient) noexcept {
     try {
         if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
@@ -2000,7 +2070,7 @@ PUBLIC int vk_a2_hyper_global(Engine* e, const float* gradient, double* squares)
         std::memcpy(e->mapped + e->sG, gradient, size_t(e->count) * 4);
         e->run(11, "hyper global");
         double sum = 0;
-        for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
+        for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
         *squares = sum;
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -2070,3 +2140,4 @@ PUBLIC Engine* vk_a2_create_shared_hyper(Engine* peer, int device, int channels,
 PUBLIC int vk_a2_shares_audio(Engine* a, Engine* b) noexcept {
     return a && b && a->audioStorage && a->audioStorage == b->audioStorage;
 }
+

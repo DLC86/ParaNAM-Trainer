@@ -405,7 +405,7 @@ _cpu_spectral_lock = threading.Lock()
 def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_spectral, hyper_data,
                            device_hyper, resident_data, use_recipe, modern, waveform,
                            spectral_weight, synthetic_indices, learning, energies, scales,
-                           spectral_scales, reduction):
+                           spectral_scales, reduction, device_waveform=False):
     """Prepare immutable inputs for one batch without touching model or device state.
 
     Only this host work may overlap a preceding GPU step. All weights, gradients,
@@ -415,8 +415,9 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
     x, y, p = train[index]
     synthetic = index in synthetic_indices
     count = len(windows)
-    hyper = bool(device_hyper and use_recipe and spectral_weight and not synthetic and count == batch)
     mse = modern and (waveform == "mse" or synthetic) and (not spectral_weight or synthetic)
+    hyper = bool(device_hyper and use_recipe and count == batch and
+                 ((spectral_weight and not synthetic) or (device_waveform and mse)))
     fused = bool(gpu is not None and gpu_spectral and use_recipe and spectral_weight and count == batch
                  and not mse and (gpu.single_submit or gpu.split_submit))
     offsets = None
@@ -1047,6 +1048,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 train if os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1" else None)
             if device_net is not None:
                 print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
+                if device_net.waveform_supported:
+                    print("Vulkan: waveform-only batches keep the conditioner and Adam resident", flush=True)
         # Audio residency is useful even when the conditioner/optimizer cannot
         # run on the device (FiLM, heterogeneous GPUs, or memory fallback).
         if (device_net is None and audio.gpu is not None
@@ -1327,10 +1330,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 hyper_data=device_data, device_hyper=device_net is not None, resident_data=resident_data,
                 use_recipe=use_recipe, modern=modern, waveform=waveform, spectral_weight=spectral_weight,
                 synthetic_indices=synthetic_indices, learning=learning, energies=energies, scales=scales,
-                spectral_scales=spectral_scales, reduction=reduction)
+                spectral_scales=spectral_scales, reduction=reduction,
+                device_waveform=device_net is not None and device_net.waveform_supported)
             _, _, samples, targets, offsets, coefficients, hyper = prepared
             tickets = []
-            if gpu_uploads and offsets is None and coefficients is not None:
+            # Waveform-only commands have no transfer slots; don't enqueue a
+            # ticket that would survive into the following spectral batch.
+            if (gpu_uploads and offsets is None and coefficients is not None
+                    and not (hyper and device_net.waveform_supported and not np.any(coefficients[:, 3]))):
                 owner = device_net if hyper else audio.gpu
                 if owner is upload_owner:
                     tickets = owner.prefetch_batch(samples, targets, slot)
@@ -1416,13 +1423,18 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         next_batch = None
                     if hyper:
                         # Conditioner, loss and Adam remain on the device.
-                        with timer("vulkan step"):
-                            if offsets is None:
+                        waveform_only = device_net.waveform_supported and not np.any(coefficients[:, 3])
+                        with timer("vulkan resident MSE" if waveform_only else "vulkan step"):
+                            if waveform_only:
+                                squares = device_net.waveform_step(p, samples, targets, offsets, coefficients)
+                            elif offsets is None:
                                 squares = device_net.step(p, samples, targets, coefficients)
                             else:
                                 squares = device_net.step_data(p, offsets, coefficients)
                         if profile:
-                            for phase, ms in device_net.timings(offsets is not None).items():
+                            timings = (device_net.waveform_timings(offsets is not None) if waveform_only
+                                       else device_net.timings(offsets is not None))
+                            for phase, ms in timings.items():
                                 gpu_ms_total[phase] = gpu_ms_total.get(phase, 0.) + ms
                                 gpu_ms_count[phase] = gpu_ms_count.get(phase, 0) + 1
                         if model_config.get("check_nonfinite_gradients") and not np.isfinite(squares):
@@ -1597,3 +1609,4 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                            message="Device switch: native batch member completed")
             return
     progress_write(status="completed", completed_at=time.time(), eta=0, message="Fast CPU training completed")
+

@@ -119,6 +119,11 @@ def _declare(lib):
     if hasattr(lib, "vk_a2_hyper_training_ms"):
         lib.vk_a2_hyper_training_ms.argtypes = [handle, ctypes.c_int]
         lib.vk_a2_hyper_training_ms.restype = ctypes.c_double
+    if hasattr(lib, "vk_a2_hyper_waveform"):
+        lib.vk_a2_hyper_waveform.argtypes = [handle, floats, floats, handle, handle, handle, floats,
+                                             floats, ctypes.POINTER(ctypes.c_double)]
+        lib.vk_a2_hyper_waveform_ms.argtypes = [handle, ctypes.c_int]
+        lib.vk_a2_hyper_waveform_ms.restype = ctypes.c_double
     if hasattr(lib, "vk_a2_create_split_hyper"):
         lib.vk_a2_create_split_hyper.argtypes = [ctypes.c_int]*5 + [ctypes.c_float, ctypes.c_int, ctypes.c_float] + [
             ctypes.c_int]*2 + [np.ctypeslib.ndpointer(np.int32), ctypes.c_float, uints, uints, floats, ctypes.c_uint64]
@@ -200,6 +205,16 @@ class VulkanHyperEngine:
                                               ctypes.byref(squares)))
         return squares.value
 
+
+    def waveform(self, settings, controls, inputs, targets, offsets, coefficients):
+        def ptr(value):
+            return None if value is None else value.ctypes.data
+        gradient = np.empty(self.count, np.float32)
+        squares = ctypes.c_double()
+        self._check(self.lib.vk_a2_hyper_waveform(self.handle, settings, controls, ptr(inputs),
+                                                  ptr(targets), ptr(offsets), coefficients, gradient,
+                                                  ctypes.byref(squares)))
+        return gradient if self.total != self.batch else squares.value
 
     def partials(self, settings, controls, inputs, targets, offsets, coefficients):
         sizes = np.zeros(3, np.uintp)
@@ -374,6 +389,12 @@ class DeviceConditioner:
                 self.replicas[side].append(engine)
             self.engines[side] = self.replicas[side][0]
 
+    @property
+    def waveform_supported(self):
+        return (os.environ.get("PARANAM_VULKAN_RESIDENT_MSE", "1") != "0"
+                and all(hasattr(engine.lib, "vk_a2_hyper_waveform")
+                        for side in self.active_sides for engine in self.replicas[side]))
+
     def enable_batch_uploads(self):
         return enable_batch_uploads([engine for side in self.active_sides for engine in self.replicas[side]])
 
@@ -389,18 +410,22 @@ class DeviceConditioner:
         futures = [self.pair._chains.submit(call, side) for side in reversed(self.active_sides)]
         return sum(f.result() for f in futures)
 
-    def _split_step(self, controls, inputs, targets, offsets, coefficients):
+    def _split_step(self, controls, inputs, targets, offsets, coefficients, waveform=False):
         def chain(side):
             replicas = self.replicas[side]
             def partial(i):
                 cut = slice(*self.pair.bounds[i])
                 def share(value):
                     return None if value is None else np.ascontiguousarray(value[cut])
-                return replicas[i].partials(self.pending, controls, share(inputs), share(targets),
-                                            share(offsets), share(coefficients))
+                method = replicas[i].waveform if waveform else replicas[i].partials
+                return method(self.pending, controls, share(inputs), share(targets),
+                              share(offsets), share(coefficients))
             parts = list(self.pair._devices.map(partial, range(len(replicas))))
-            whole = [np.concatenate([p[r] for p in parts], axis=0) for r in range(3)]
-            grads = list(self.pair._devices.map(lambda e: e.finish(whole), replicas))
+            if waveform:
+                grads = parts
+            else:
+                whole = [np.concatenate([p[r] for p in parts], axis=0) for r in range(3)]
+                grads = list(self.pair._devices.map(lambda e: e.finish(whole), replicas))
             gradient = np.ascontiguousarray(np.sum(grads, axis=0), np.float32)
             norms = list(self.pair._devices.map(lambda e: e.global_gradient(gradient), replicas))
             # Each replica represents the same global gradient, so count only one
@@ -440,6 +465,24 @@ class DeviceConditioner:
         self.pending[:] = 0
         return squares
 
+    def waveform_step(self, controls, samples, targets, offsets, coefficients):
+        """Keep conditioner/Adam resident for an MSE batch; no spectral exchange."""
+        self._resident()
+        x = self.pair._inputs(samples) if offsets is None else None
+        y = np.ascontiguousarray(targets, np.float32) if offsets is None else None
+        controls = np.ascontiguousarray(controls, np.float32)
+        if self.split:
+            return self._split_step(controls, x, y, offsets, coefficients, waveform=True)
+        squares = self._run_sides(lambda side: self.engines[side].waveform(
+            self.pending, controls, x, y, offsets, coefficients))
+        self.pending[:] = 0
+        return squares
+
+    def waveform_timings(self, from_data):
+        return {f"{('Lite', 'Full')[side]} GPU {i} resident MSE":
+                engine.lib.vk_a2_hyper_waveform_ms(engine.handle, int(from_data))
+                for side in self.active_sides for i, engine in enumerate(self.replicas[side])}
+
     def timings(self, from_data):
         return {f"{('Lite', 'Full')[side]} GPU {i} resident step":
                 engine.lib.vk_a2_hyper_training_ms(engine.handle, int(from_data))
@@ -466,3 +509,4 @@ class DeviceConditioner:
             self.engines[side].flush(self.pending, self.model.params[s], self.moments[s])
         self.pending[:] = 0
         self.resident = False
+

@@ -433,7 +433,7 @@ class VulkanSpectral:
         return [int(v) for v in out]
 
     def partials(self, pred, target):
-        """A share's first step: per-frame partial sums of its windows, (resolution) -> (batch, size) arrays."""
+        """A share's first step: per-window or per-frame partial sums of its windows, (resolution) -> (batch, size) arrays."""
         pred = np.ascontiguousarray(pred, np.float32)
         target = np.ascontiguousarray(target, np.float32)
         if pred.shape != (self.batch, self.samples) or target.shape != pred.shape:
@@ -502,7 +502,8 @@ class SplitSpectral:
     """The batch MRSTFT gradient with the windows split across devices, as VulkanSpectral.gradient on one device.
 
     Each device computes the partial sums of its windows; they are joined in window order, so every device reduces
-    the same whole-batch partials to the same norms as one device would, then backpropagates its own windows.
+    the whole-batch partials to global norms, then backpropagates its own windows.
+    Compact partials differ only in floating-point summation order.
     """
 
     def __init__(self, samples, batch, devices, pool, floor_dbfs=-300.0, lazy=False, sizes=None):
@@ -899,3 +900,4 @@ class VulkanPair:
         def run(side):
             return self._backward_side(side, errors[side], len(errors[side]), summed)
         return self._both(run, pool)
+

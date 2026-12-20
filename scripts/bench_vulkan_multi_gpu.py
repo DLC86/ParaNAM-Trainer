@@ -85,6 +85,7 @@ def main():
     parser.add_argument("--notebook", action="store_true", help="Configure the NVIDIA notebook Vulkan ICD")
     parser.add_argument("--pipeline", action="store_true", help="Compare deferred barriers, CPU ESR overlap and both combined")
     parser.add_argument("--residual", action="store_true", help="Also compare cached double-target residual FFT on one/two GPUs")
+    parser.add_argument("--exchange", action="store_true", help="Compare compact MRSTFT/norm transfers against legacy readback")
     parser.add_argument("--baseline", type=Path, help="Optional checkout with its own built native libraries")
     parser.add_argument("--devices", default="0,1")
     parser.add_argument("--repeats", type=int, default=3)
@@ -149,6 +150,8 @@ def main():
         cases += [(label + "-" + variant, repo, devices, cap)
                   for label, repo, devices, cap in configurations
                   for variant in ("barriers", "async", "combined")]
+    if args.exchange and len(ids) == 2:
+        cases.append(("two-shared-legacy-exchange", root, args.devices, None))
     if args.baseline and len(ids) == 2:
         cases += [("baseline-two", args.baseline.resolve(), args.devices, None)]
     results = {label: [] for label, *_ in cases}
@@ -157,7 +160,9 @@ def main():
         for label, repo, devices, cap in order:
             destination = out / f"{label}-{repeat+1}"
             e = dict(env, PYTHONPATH=str(repo), PARANAM_VULKAN_DEVICES=devices)
-            e["PARANAM_VULKAN_DEFER_WGRAD"] = "1" if label.endswith(("-barriers", "-combined")) else "0"
+            e["PARANAM_VULKAN_DEFER_WGRAD"] = "1" if not args.pipeline or label.endswith(("-barriers", "-combined")) else "0"
+            e["PARANAM_VULKAN_COMPACT_PARTIALS"] = "0" if label.endswith("-legacy-exchange") else "1"
+            e["PARANAM_VULKAN_COMPACT_NORM"] = e["PARANAM_VULKAN_COMPACT_PARTIALS"]
             e["PARANAM_VULKAN_ASYNC_VALIDATION"] = "1" if label.endswith(("-async", "-combined")) else "0"
             e["PARANAM_VULKAN_MRSTFT_RESIDUAL"] = "1" if label.endswith("-residual") else "0"
             if cap is not None:
@@ -178,6 +183,8 @@ def main():
             report["async_cpu_esr"] = "asynchronous CPU Validation ESR / Train ESR" in output
             if report["async_cpu_esr"] != (e["PARANAM_VULKAN_ASYNC_VALIDATION"] == "1"):
                 raise RuntimeError(f"{label} did not select the requested ESR evaluator")
+            report["compact_partials"] = e["PARANAM_VULKAN_COMPACT_PARTIALS"] == "1"
+            report["compact_gradient_norm"] = e["PARANAM_VULKAN_COMPACT_NORM"] == "1"
             report["resident_audio"] = "training audio on Vulkan" in output
             report["resident_optimizer"] = "hypernetwork and Adam on Vulkan" in output
             report["nvidia_gpu_samples"] = peaks
@@ -195,3 +202,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

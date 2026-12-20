@@ -34,48 +34,119 @@ def main():
     parser.add_argument("--frames", type=int, default=8192)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--channels", type=int, nargs="+", choices=(3, 8, 16), default=[3, 8, 16])
+    parser.add_argument("--sweep", action="store_true", help="Tune chunk size, shared reduction and tiling")
+    parser.add_argument("--precision", choices=("fp32", "storage16", "packed"), default="fp32")
+    parser.add_argument("--profile", choices=("groups", "kernels", "layers"),
+                        help="Profile the fastest valid configuration separately, on stderr")
+    parser.add_argument("--output", type=Path, help="Save JSON results and recommended diagnostic overrides")
     args = parser.parse_args()
     if min(args.frames, args.batch, args.repeats) < 1:
         parser.error("frames, batch and repeats must be positive")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from paranam.vulkan_model import VulkanA2, RECEPTIVE_FIELD
-    os.environ["PARANAM_VULKAN_FP16"] = "0"
-    os.environ["PARANAM_VULKAN_WGRAD_SHARED"] = "1"
+    os.environ["PARANAM_VULKAN_FP16"] = str(int(args.precision != "fp32"))
+    os.environ["PARANAM_VULKAN_PACKED"] = "2" if args.precision == "packed" else "0"
     os.environ.pop("PARANAM_VULKAN_PROFILE", None)
     rng = np.random.default_rng(7)
     x = rng.normal(0, .1, (args.batch, args.frames + RECEPTIVE_FIELD)).astype(np.float32)
     error = rng.normal(0, .1, (args.batch, args.frames)).astype(np.float32)
     results = []
-    for c in (3, 8, 16):
-        reference = None
-        baseline = None
-        for defer, tile in ((0, 0), (1, 0), (0, 1), (1, 1)) if c == 8 else ((0, 0), (1, 0)):
-            os.environ["PARANAM_VULKAN_DEFER_WGRAD"] = str(defer)
-            os.environ["PARANAM_VULKAN_WGRAD_TILE"] = str(tile)
-            engine = VulkanA2(c, args.frames, args.batch, .01, device=args.device)
+    best = {}
+    prefix = "PARANAM_VULKAN_"
+    keys = ("WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD")
+
+    def apply(config):
+        for key in keys:
+            os.environ.pop(prefix+key, None)
+            for width in (3, 8, 16):
+                os.environ.pop(f"{prefix}{key}_C{width}", None)
+        os.environ.update({prefix+key: str(value) for key, value in config.items()})
+
+    for c in args.channels:
+        reference, baseline = None, None
+        candidates = [{}]  # baseline: the actual architecture-dependent defaults
+        if args.sweep:
+            for chunk in (8, 16, 32):
+                for shared in (0, 1):
+                    for split in (0, 1):
+                        for tile in ((0, 1) if c == 8 else (int(c == 16),)):
+                            if c == 16 and (not shared or not split):
+                                # In the tiled C=16 kernel these switches have no effect.
+                                continue
+                            candidates.append(dict(WGRAD_S=chunk, WGRAD_SHARED=shared,
+                                                   WGRAD_SPLIT=split, WGRAD_TILE=tile, DEFER_WGRAD=1))
+        else:
+            candidates += [dict(DEFER_WGRAD=defer, WGRAD_TILE=tile)
+                           for defer, tile in ((0, 0), (1, 0), (0, 1), (1, 1))
+                           if c == 8 or not tile]
+        valid = []
+        for config in candidates:
+            apply(config)
+            try:
+                engine = VulkanA2(c, args.frames, args.batch, .01, device=args.device)
+            except RuntimeError as exc:
+                if not config:
+                    raise
+                results.append(dict(channels=c, overrides=config, error=str(exc)))
+                continue
             w = weights(engine.count, c, args.batch)
             engine.forward(w, x)
             g = engine.backward(error)
-            assert np.isfinite(g).all()
+            actual_precision = engine.precision_flags
+            if args.precision == "packed" and c == 8 and not (actual_precision & 8):
+                raise RuntimeError("Packed arithmetic did not activate on this GPU")
+            if args.precision != "fp32" and not (actual_precision & 4):
+                raise RuntimeError("16-bit storage did not activate on this GPU")
+            if not np.isfinite(g).all():
+                raise RuntimeError(f"Nonfinite gradient: {c} channels, {config}")
             if reference is None:
                 reference = g.copy()
             relative = float(np.linalg.norm(g-reference)/max(np.linalg.norm(reference), 1e-30))
-            if relative > 2e-6:
-                raise RuntimeError(f"Gradient regression ({c} channels): {relative}")
-            times = []
+            if relative > 1e-5:
+                results.append(dict(channels=c, overrides=config, relative_gradient_error=relative,
+                                    rejected="gradient regression"))
+                del engine
+                continue
+            times, forward, backward = [], [], []
             for _ in range(args.repeats):
                 engine.forward(w, x)
                 start = time.perf_counter()
                 engine.backward(error)
                 times.append(time.perf_counter()-start)
+                fwd, bwd = engine.gpu_ms()
+                forward.append(float(fwd))
+                backward.append(float(bwd))
             median = statistics.median(times)
             if baseline is None:
                 baseline = median
-            results.append(dict(device=engine.device, channels=c, deferred=bool(defer), tiled=c == 16 or bool(tile),
-                                backward_ms=1000*median, speedup=baseline/median, relative_gradient_error=relative))
+            row = dict(device=engine.device, channels=c, precision_flags=actual_precision, overrides=config,
+                       backward_ms=1000*median, gpu_forward_ms=statistics.median(forward),
+                       gpu_backward_ms=statistics.median(backward), speedup=baseline/median,
+                       relative_gradient_error=relative)
+            results.append(row)
+            valid.append(row)
             del engine
-    print(json.dumps(results, indent=2))
+        winner = min(valid, key=lambda row: row["backward_ms"])
+        best[str(c)] = dict(winner, recommended_environment={
+            f"{prefix}{key}_C{c}": str(value) for key, value in winner["overrides"].items()
+            if key != "DEFER_WGRAD"
+        })
+        if args.profile:
+            apply(winner["overrides"])
+            os.environ["PARANAM_VULKAN_PROFILE"] = args.profile
+            engine = VulkanA2(c, args.frames, args.batch, .01, device=args.device)
+            engine.forward(weights(engine.count, c, args.batch), x)
+            engine.backward(error)
+            del engine
+            os.environ.pop("PARANAM_VULKAN_PROFILE", None)
+    report = dict(precision=args.precision, frames=args.frames, batch=args.batch, best=best, results=results)
+    output = json.dumps(report, indent=2)
+    if args.output:
+        args.output.write_text(output + "\n")
+    print(output)
 
 
 if __name__ == "__main__":
     main()
+

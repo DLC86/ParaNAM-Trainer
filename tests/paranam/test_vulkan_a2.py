@@ -246,7 +246,8 @@ def _default_device_index():
 
 
 def test_split_batch_matches_one_device(monkeypatch):
-    """The separate path retains bit-for-bit batch-split equivalence."""
+    """The legacy reduction retains bit-for-bit batch-split equivalence."""
+    monkeypatch.setenv("PARANAM_VULKAN_COMPACT_PARTIALS", "0")
     monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
     batch, frames = 5, 4096  # uneven shares (3 + 2)
     rng = np.random.default_rng(11)
@@ -277,6 +278,7 @@ def test_worker_split_across_devices_matches_one(tmp_path, monkeypatch):
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     # Compare the exact reference accumulation order, rather than GPU-local reductions.
+    monkeypatch.setenv("PARANAM_VULKAN_COMPACT_PARTIALS", "0")
     monkeypatch.setenv("PARANAM_VULKAN_SUM_GRADIENTS", "0")
     monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
     device = _default_device_index()
@@ -909,3 +911,67 @@ def test_vram_double_buffer_matches_streamed_gradients(monkeypatch, channels, re
     np.testing.assert_array_equal(engine.step(w, inputs[1], targets[1], co), expected[1])
     vulkan_model.select_batch_uploads(third)
     np.testing.assert_array_equal(engine.step(w, inputs[2], targets[2], co), expected[2])
+
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_compact_spectral_exchange_matches_legacy(monkeypatch, residual):
+    """Two scalars per window/resolution, with global (not local) normalization."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", str(int(residual)))
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
+    frames, batch = 2048, 3
+    rng = np.random.default_rng(2029)
+    target = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    target[-1] *= .001  # uneven energies and unequal 2+1 batch shares
+    pred = (target * .8 + rng.normal(0, .001, target.shape)).astype(np.float32)
+    index = _default_device_index()
+    with ThreadPoolExecutor(2) as pool:
+        monkeypatch.setenv("PARANAM_VULKAN_COMPACT_PARTIALS", "0")
+        legacy = vulkan_model.SplitSpectral(frames, batch, [index, index], pool, -55.)
+        before = legacy.gradient(pred, target)
+        old_sizes = legacy.parts[0].partial_sizes()
+        monkeypatch.setenv("PARANAM_VULKAN_COMPACT_PARTIALS", "1")
+        compact = vulkan_model.SplitSpectral(frames, batch, [index, index], pool, -55.)
+        after = compact.gradient(pred, target)
+        assert compact.parts[0].partial_sizes() == [2, 2, 2]
+        assert sum(old_sizes) > 10 * sum(compact.parts[0].partial_sizes())
+        np.testing.assert_allclose(after, before, rtol=2e-5, atol=2e-6*np.abs(before).max())
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_compact_fused_exchange_matches_legacy(monkeypatch, resident):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_SPLIT_SUBMIT", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "0")
+    batch, frames = 3, 2048
+    rng = np.random.default_rng(93)
+    x = rng.normal(0, .1, (batch, frames + vulkan_model.RECEPTIVE_FIELD)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    y[-1] *= .01
+    index = _default_device_index()
+    results = []
+    for compact in ("0", "1"):
+        monkeypatch.setenv("PARANAM_VULKAN_COMPACT_PARTIALS", compact)
+        pair = vulkan_model.VulkanPair(frames, batch, (.01, .02), devices=[index, index])
+        pair.attach_spectral()
+        weights = [_weights(pair.engines[side].count, channels, np.random.default_rng(side))
+                   for side, channels in enumerate(vulkan_model.CHANNELS)]
+        co = np.zeros((batch, 8), np.float32)
+        co[:, 3], co[:, 6] = .1, 1
+        if resident:
+            block = np.concatenate((x.ravel(), y.ravel())).astype(np.float16)
+            offsets = np.array([(i*x.shape[1], x.size+i*frames) for i in range(batch)], np.uint32)
+            pair.attach_data(block)
+            result = pair.step_resident(weights, offsets, co)
+        else:
+            result = pair.step_split(weights, x, y, co)
+        if compact == "1":
+            assert pair.parts[0][0].step_partial_sizes() == [2, 2, 2]
+        results.append(result)
+        del pair
+    for reference, actual in zip(*results):
+        assert np.isfinite(actual).all()
+        assert np.linalg.norm(actual-reference) <= 1e-4*np.linalg.norm(reference)

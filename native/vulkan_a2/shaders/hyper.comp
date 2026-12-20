@@ -58,7 +58,20 @@ void main() {
             float g = j < p.n ? m[p.a + j] : m[p.b + j - p.n];
             s += g * g;
         }
-        m[p.d + i] = s;
+        // e is a multiple of the workgroup size. Keep the same per-lane
+        // accumulation, then combine the 64 lanes before the host readback.
+        if (p.c == 0u) {
+            m[p.d + i] = s;
+        } else {
+            uint lid = gl_LocalInvocationID.x;
+            sums[lid] = s;
+            barrier();
+            for (uint w = 32; w > 0; w >>= 1) {
+                if (lid < w) sums[lid] += sums[lid + w];
+                barrier();
+            }
+            if (lid == 0) m[p.d + gl_WorkGroupID.x] = sums[0];
+        }
     } else {  // gradient at the layer's input (d[k]) = P^T g (b^T a), times the slope where the activation x (c) <= 0
         // One workgroup per input: the lanes split the outputs and add up in shared memory.
         uint input_ = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
@@ -73,3 +86,4 @@ void main() {
         if (lid == 0) m[p.d + input_] = sums[0] * (m[p.c + input_] > 0.0 ? 1.0 : p.slope);
     }
 }
+
