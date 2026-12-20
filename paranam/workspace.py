@@ -1498,6 +1498,9 @@ class Workspace:
             # These defaults did not exist in older snapshots. Do not change
             # existing fingerprints or include unused native-only controls.
             for key, default in FAST_CPU_DEFAULTS.items():
+                if key == "fast_cpu_mrstft" and options.get(key) in ("auto","native-audiofft"):
+                    options.pop(key,None)
+                    continue
                 if key == "fast_cpu_vulkan_double_buffer" and legacy_vulkan_runtime:
                     default = False  # recreate hashes from before automatic buffering
                 if not uses_native_training(self.preferences) or options[key] == default:

@@ -84,11 +84,56 @@ class _FFTIR:
         return dx, dh
 
 
+# Shape-specific direct vs cached FFT selection. No real model weights
+# enter the benchmark, and concurrent kernel threads share the decision.
+import threading
+_ir_lock=threading.Lock()
+_ir_choices={}
+
+def ir_method(frames,taps):
+    from . import native_autotune as tune
+    import scipy
+    import os
+    forced=os.environ.get("PARANAM_FAST_CPU_IR_FFT","auto")
+    if forced in ("0","1"):
+        return "fft" if forced=="1" else "direct"
+    if not tune.enabled() or os.environ.get("PARANAM_VULKAN_DETERMINISTIC")=="1":
+        return "legacy"
+    key=(frames,taps,scipy.__version__)
+    with _ir_lock:
+        if key in _ir_choices:
+            return _ir_choices[key]
+        cached=tune.cached("cpu-ir",key,["direct","fft"])
+        if cached is not None:
+            _ir_choices[key]=cached
+            return cached
+        rng=np.random.default_rng(746)
+        raw=rng.normal(0,.1,frames+taps-1).astype(np.float32)
+        tail=rng.normal(0,.01,taps-1).astype(np.float32)
+        err=rng.normal(0,.01,frames).astype(np.float32)
+        from scipy.signal import convolve,correlate
+        def call(choice):
+            if choice=="fft":
+                f=_FFTIR(raw,tail)
+                return f.forward(),*f.backward(err)
+            return (convolve(raw,coefficients(tail),mode="valid",method="direct"),
+                    convolve(err,coefficients(tail)[::-1],mode="full",method="direct"),
+                    correlate(raw,err,mode="valid",method="direct")[::-1][1:])
+        try:
+            choice,times=tune.choose("cpu-ir",key,"direct",["fft"],
+                lambda c:tune.measure(lambda:call(c)),tolerance=2e-4)
+        except (RuntimeError,MemoryError,OSError,ValueError):
+            choice="legacy"
+        _ir_choices[key]=choice
+        return choice
+
+
 class IRKernel:
     def __init__(self, channels, frames, scale, activation, taps):
         from .fast_cpu_model import Kernel
         self.kernel = Kernel(channels, frames+taps-1, scale, activation)
         self.count = self.kernel.count+taps-1
+        self.method = ir_method(frames,taps)
 
     def forward(self, weights, x):
         self.tail = weights[self.kernel.count:]
@@ -97,12 +142,24 @@ class IRKernel:
         # when SciPy would choose FFT convolution for the forward pass.
         from scipy.signal import choose_conv_method
         self.fft = None
-        if (len(self.tail) >= 256 and np.isfinite(self.raw).all() and np.isfinite(self.tail).all()
-                and choose_conv_method(self.raw, coefficients(self.tail), mode="valid") == "fft"):
+        if ((self.method=="fft" or (self.method=="legacy" and len(self.tail)>=256 and
+                choose_conv_method(self.raw,coefficients(self.tail),mode="valid")=="fft"))
+                and np.isfinite(self.raw).all() and np.isfinite(self.tail).all()):
             self.fft = _FFTIR(self.raw, self.tail)
-        return self.fft.forward() if self.fft is not None else forward(self.raw, self.tail)
+        if self.fft is not None:
+            return self.fft.forward()
+        if self.method=="direct":
+            from scipy.signal import convolve
+            return np.asarray(convolve(self.raw,coefficients(self.tail),mode="valid",method="direct"),np.float32)
+        return forward(self.raw,self.tail)
 
     def backward(self, error):
-        dx, dh = (self.fft.backward(error) if self.fft is not None and np.isfinite(error).all()
-                  else backward(self.raw, self.tail, error))
+        if self.fft is not None and np.isfinite(error).all():
+            dx,dh=self.fft.backward(error)
+        elif self.method=="direct":
+            from scipy.signal import convolve,correlate
+            dx=convolve(error,coefficients(self.tail)[::-1],mode="full",method="direct")
+            dh=correlate(self.raw,error,mode="valid",method="direct")[::-1][1:]
+        else:
+            dx,dh=backward(self.raw,self.tail,error)
         return np.concatenate((self.kernel.backward(dx), dh))

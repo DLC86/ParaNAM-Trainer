@@ -74,6 +74,18 @@ def calibrate_native_isa(channels, frames, scales, activation, deterministic=Fal
     amx = os.environ.get("PARANAM_FAST_CPU_AMX") == "1"
     if not baseline.is_file() or (not candidates and not amx):
         return native_isa(), {}
+    from . import native_autotune as tune
+    key=[channels,frames,scales,activation,choice,amx,tune.binary_identity(baseline),
+         [(isa,tune.binary_identity(path)) for isa,path in candidates]]
+    allowed=["baseline",*[isa for isa,_ in candidates]]
+    variants=[isa+":"+str(int(use_amx)) for isa in allowed for use_amx in ([False,True] if amx else [False])]
+    cached=tune.cached("cpu-isa",key,variants) if tune.enabled() else None
+    if cached is not None:
+        isa,use_amx=cached.split(":")
+        os.environ["PARANAM_FAST_CPU_ISA"]=isa
+        if amx:
+            os.environ["PARANAM_FAST_CPU_AMX"]=use_amx
+        return isa,{}
     rng = np.random.default_rng(952701)
     frames = min(frames, 8192)
     fixtures = []
@@ -136,6 +148,8 @@ def calibrate_native_isa(channels, frames, scales, activation, deterministic=Fal
                 print(f"Fast CPU AMX rejected: {error}", flush=True)
                 amx = False
         os.environ["PARANAM_FAST_CPU_ISA"] = selected
+        if tune.enabled():
+            tune.remember("cpu-isa",key,selected+":"+str(int(amx)))
         return selected, {k: round(v*1000,3) for k,v in times.items()}
     finally:
         if previous_amx is None:

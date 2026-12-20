@@ -328,6 +328,8 @@ def _declare(lib):
             lib.vk_a2_create_joined_hyper.argtypes = lib.vk_a2_create_shared_hyper.argtypes
             lib.vk_a2_create_joined_hyper.restype = handle
             lib.vk_a2_hyper_copy_state.argtypes = [handle, handle]
+        if hasattr(lib,"vk_a2_hyper_read_gradient"):
+            lib.vk_a2_hyper_read_gradient.argtypes=[handle,floats]
         lib.vk_a2_hyper_partials.argtypes = [handle, floats, floats, handle, handle, handle, floats, floats]
         lib.vk_a2_hyper_finish.argtypes = [handle, floats, floats]
         lib.vk_a2_hyper_global.argtypes = [handle, floats, ctypes.POINTER(ctypes.c_double)]
@@ -379,6 +381,11 @@ class VulkanHyperEngine:
     def _check(self, status):
         if status:
             raise RuntimeError(f"Vulkan conditioner failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+
+    def gradient_snapshot(self):
+        out=np.empty(self.state.size//3,np.float32)
+        self._check(self.lib.vk_a2_hyper_read_gradient(self.handle,out))
+        return out
 
     def copy_state(self, source):
         self._check(self.lib.vk_a2_hyper_copy_state(self.handle, source.handle))
@@ -601,7 +608,8 @@ class DeviceConditioner:
                 device = pair.devices[idx] if self.split else getattr(pair, "device_index", None)
                 flags = source.precision_flags or 0
                 wanted = {"PARANAM_VULKAN_FP16": "1" if flags & 4 else "0",
-                          "PARANAM_VULKAN_PACKED": "3" if flags & 32 else "2" if flags & 8 else "0"}
+                          "PARANAM_VULKAN_PACKED": "3" if flags & 32 else "2" if flags & 8 else "0",
+                          "PARANAM_VULKAN_COOP": "1" if flags & 16 else "0"}
                 previous = {key: os.environ.get(key) for key in wanted}
                 os.environ.update(wanted)
                 try:
@@ -687,18 +695,79 @@ class DeviceConditioner:
         self.replicas = target
         self.engines = [r[0] if r else None for r in target]
 
-    def _join_resident(self, offsets, coefficients):
-        groups = None
-        if os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","0") == "1":
-            groups = joined_group_offsets(offsets,self.pair.frames)
-        use_joined = groups is not None and self._build_joined()
+    def _join_resident(self, offsets, coefficients, controls, waveform=False):
+        from . import native_autotune as tune
+        from .vulkan_model import library_path,physical_engine
+        mode=os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","auto")
+        if os.environ.get("PARANAM_VULKAN_DETERMINISTIC")=="1" or (mode=="auto" and
+                not all(physical_engine(e) for side in self.active_sides for e in self.base_replicas[side])):
+            mode="0"
+        groups = joined_group_offsets(offsets,self.pair.frames) if mode!="0" and (mode=="1" or tune.enabled()) else None
+        use_joined = groups is not None
+        if use_joined and mode=="auto":
+            key=[tune.binary_identity(library_path()),self.pair.device,self.pair.driver,
+                 self.pair.devices,self.pair.frames,self.pair.batch,self.active_sides,self.pair.channels,
+                 self.floor_dbfs,waveform,os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL"),
+                 [e.precision_flags for side in self.active_sides for e in self.base_replicas[side]]]
+            decisions=getattr(self,"joined_choices",{})
+            self.joined_choices=decisions
+            token=repr(key)
+            selected=decisions.get(token) or tune.cached("resident-joined",key,["normal","joined"])
+            if selected=="normal":
+                use_joined=False
+            elif not self._build_joined():
+                use_joined=False
+            elif selected is None:
+                # The first baseline execution consumes any previous pending
+                # update exactly once. Further trials use the same weights,
+                # no optimizer update, and the same original loss windows.
+                joined_offsets=np.ascontiguousarray(offsets[groups[:,0]])
+                joined_co=np.ascontiguousarray(coefficients[groups.ravel()])
+                def normal():
+                    self._switch_joined(False)
+                    return self._raw_resident(controls,offsets,coefficients,waveform)
+                def joined():
+                    self._switch_joined(True)
+                    try:
+                        return self._raw_resident(controls,joined_offsets,joined_co,waveform)
+                    finally:
+                        self._switch_joined(False)
+                def trial(choice):
+                    norm,elapsed=tune.measure(joined if choice=="joined" else normal)
+                    # All replicated gradients are already globally reduced.
+                    # Read only one per active width, outside the measured interval.
+                    gradients=[self.base_replicas[side][0].gradient_snapshot() for side in self.active_sides]
+                    return [norm,*gradients],elapsed
+                selected,times=tune.choose("resident-joined",key,"normal",["joined"],trial,tolerance=.005)
+                print(f"Vulkan resident activation reuse: {selected}; calibration: {times}",flush=True)
+                use_joined=selected=="joined"
+            else:
+                use_joined=True
+            if selected is not None:
+                decisions[token]=selected
+        elif use_joined:
+            use_joined=self._build_joined()
         self._switch_joined(use_joined)
         if use_joined:
             if not getattr(self,"joined_reported",False):
                 print("Vulkan: resident activation reuse enabled (independent loss windows, GPU Adam)",flush=True)
-                self.joined_reported = True
-            return np.ascontiguousarray(offsets[groups[:,0]]), np.ascontiguousarray(coefficients[groups.ravel()])
+                self.joined_reported=True
+            return np.ascontiguousarray(offsets[groups[:,0]]),np.ascontiguousarray(coefficients[groups.ravel()])
         return offsets,coefficients
+
+    def _raw_resident(self,controls,offsets,coefficients,waveform=False):
+        self._resident()
+        controls=np.ascontiguousarray(controls,np.float32)
+        if self.split:
+            return self._split_step(controls,None,None,offsets,coefficients,waveform=waveform)
+        if waveform:
+            squares=self._run_sides(lambda side:self.engines[side].waveform(
+                self.pending,controls,None,None,offsets,coefficients))
+        else:
+            squares=self._run_sides(lambda side:self.engines[side].step_data(
+                self.pending,controls,offsets,coefficients))
+        self.pending[:]=0
+        return squares
 
     def kernel_report(self):
         return [dict(width=("Lite", "Full")[side], gpu=i,
@@ -711,6 +780,10 @@ class DeviceConditioner:
         return (os.environ.get("PARANAM_VULKAN_RESIDENT_MSE", "1") != "0"
                 and all(hasattr(engine.lib, "vk_a2_hyper_waveform")
                         for side in self.active_sides for engine in self.replicas[side]))
+
+    def disable_batch_uploads(self):
+        from .vulkan_model import disable_batch_uploads
+        disable_batch_uploads([engine for side in self.active_sides for engine in self.base_replicas[side]])
 
     def enable_batch_uploads(self):
         return enable_batch_uploads([engine for side in self.active_sides for engine in self.base_replicas[side]])
@@ -776,28 +849,22 @@ class DeviceConditioner:
         return squares
 
     def step_data(self, controls, offsets, coefficients):
-        """step() with the windows already on the device (training_data)."""
-        offsets,coefficients = self._join_resident(offsets,coefficients)
-        self._resident()
-        controls = np.ascontiguousarray(controls, np.float32)
-        if self.split:
-            return self._split_step(controls, None, None, offsets, coefficients)
-        squares = self._run_sides(lambda side: self.engines[side].step_data(self.pending, controls, offsets, coefficients))
-        self.pending[:] = 0
-        return squares
+        offsets,coefficients=self._join_resident(offsets,coefficients,controls)
+        return self._raw_resident(controls,offsets,coefficients)
 
     def waveform_step(self, controls, samples, targets, offsets, coefficients):
-        """Keep conditioner/Adam resident for an MSE batch; no spectral exchange."""
-        offsets,coefficients = self._join_resident(offsets,coefficients)
+        offsets,coefficients=self._join_resident(offsets,coefficients,controls,waveform=True)
+        if offsets is not None:
+            return self._raw_resident(controls,offsets,coefficients,waveform=True)
         self._resident()
-        x = self.pair._inputs(samples) if offsets is None else None
-        y = np.ascontiguousarray(targets, np.float32) if offsets is None else None
-        controls = np.ascontiguousarray(controls, np.float32)
+        x=self.pair._inputs(samples)
+        y=np.ascontiguousarray(targets,np.float32)
+        controls=np.ascontiguousarray(controls,np.float32)
         if self.split:
-            return self._split_step(controls, x, y, offsets, coefficients, waveform=True)
-        squares = self._run_sides(lambda side: self.engines[side].waveform(
-            self.pending, controls, x, y, offsets, coefficients))
-        self.pending[:] = 0
+            return self._split_step(controls,x,y,None,coefficients,waveform=True)
+        squares=self._run_sides(lambda side:self.engines[side].waveform(
+            self.pending,controls,x,y,None,coefficients))
+        self.pending[:]=0
         return squares
 
     def waveform_timings(self, from_data):

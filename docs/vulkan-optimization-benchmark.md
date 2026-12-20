@@ -98,7 +98,7 @@ and STFT reflection padding). Joined resident engines share the audio buffer
 and copy pending gradients, weights and optimizer moments directly within
 the same logical Vulkan device when switching batch geometry. Each multi-GPU
 share must have an even number of windows. Unpaired, packed/cooperative,
-or memory-constrained batches retain the original path. This remains opt-in
+or memory-constrained batches retain the original path. This previously required opt-in
 pending physical-GPU training benchmarks.
 
 Complete waveform-only batches, including ESR and level loss, can use a
@@ -133,3 +133,42 @@ opt-in via `PARANAM_FAST_CPU_AMX=1`; the worker checks the actual tile
 kernel numerically and benchmarks the whole acoustic forward/backward
 before keeping it enabled. Actual physical AMX/SVE and vendor-GPU
 performance still requires suitable hardware.
+
+### Adaptive whole-batch choices
+
+The 16-bit storage setting is preserved. With no explicit packed/cooperative
+override, supported arithmetic modes are compared with conventional storage16,
+then the selected mode is tuned and checked again. The selected storage
+precision is never increased or reduced by this comparison.
+
+Automatic CPU MRSTFT compares AudioFFT, PFFFT and NumPy (the latter is excluded
+if residual FFT was requested), including a near-convergence fixture. Explicit
+backend choices remain fixed. Automatic worker counts compare full batches
+with the selected widths and loss. CPU and Vulkan activation reuse compare
+ordinary and paired windows, and resident HyperA2 compares the actual
+conditioner and base gradients after the previous pending Adam update has
+been consumed exactly once. No trial schedules an optimizer update.
+
+Streamed spectral batches compare alternating GPU transfer slots against
+host staging; rejected slots are retired before training continues. Fully
+resident datasets still skip uploads. CPU and Vulkan trainable IR select
+direct or FFT adjoints by numerical equivalence and timing for the actual
+window/tap shape; short Vulkan IRs retain direct FIR.
+
+Multi-GPU workers sample actual complete-step timings and consider a new
+partition at five-epoch boundaries. A proposed partition must improve
+predicted device completion time by 10%; replacement arenas, audio coverage
+and optimizer residency must fit, and a real complete-batch comparison must
+match gradients and improve by 5%. The old engine remains intact on rejection.
+The worker does not change window order, Adam clocks or checkpoint layout.
+Device-to-device exchanges still use the host fallback.
+
+Native choice caches are per hardware, driver, numerical mode, operation
+geometry and build; CPU results also include native library hashes. The
+default cache is in the platform user cache directory. Set
+`PARANAM_AUTOTUNE_CACHE=0` to skip persistent caching or supply a directory
+to isolate measurements. `PARANAM_NATIVE_AUTOTUNE=0` disables the new Python
+calibrations; `PARANAM_VULKAN_AUTOTUNE=0` disables native Vulkan tuning.
+Explicit diagnostic overrides remain available; deterministic training
+retains fixed choices. Software Vulkan does not automatically benchmark
+activation reuse. Physical hardware measurements remain necessary.

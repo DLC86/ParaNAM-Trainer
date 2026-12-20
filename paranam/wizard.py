@@ -1820,10 +1820,10 @@ class WizardWindow(
         advanced_form.addRow(deterministic)
         deterministic.toggled.connect(self._deterministic_changed)
         fft = QComboBox()
-        for name, value in (("Native AudioFFT (FP64)", "native-audiofft"),
+        for name, value in (("Automatic (benchmark)", "auto"), ("Native AudioFFT (FP64)", "native-audiofft"),
                             ("Native PFFFT (FP32)", "native-pffft"), ("NumPy", "numpy")):
             fft.addItem(name, value)
-        fft.setToolTip("FFT implementation for the Fast CPU MRSTFT loss. AudioFFT is the default; PFFFT uses float32 SIMD.")
+        fft.setToolTip("FFT implementation for the Fast CPU MRSTFT loss. Automatic compares compatible backends; PFFFT uses float32 SIMD.")
         self.advanced_fields["fast_cpu_mrstft"] = fft
         advanced_form.addRow("MRSTFT backend", fft)
         fft.currentIndexChanged.connect(self.save_preferences)

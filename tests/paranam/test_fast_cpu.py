@@ -533,8 +533,8 @@ def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
     for name in ("MRSTFT", "THREADS", "PROFILE"):
         monkeypatch.delenv("PARANAM_FAST_CPU_" + name, raising=False)
     monkeypatch.setattr("paranam.fast_cpu_training.available_cpu_workers", lambda: 24)
-    assert effective_native_options({}, 16, False) == ("native-audiofft", 16, False)
-    assert effective_native_options({}, 4, False) == ("native-audiofft", 4, False)
+    assert effective_native_options({}, 16, False) == ("auto", 16, False)
+    assert effective_native_options({}, 4, False) == ("auto", 4, False)
     saved = dict(fast_cpu_mrstft="native-pffft", fast_cpu_threads=12, fast_cpu_profile=True)
     assert effective_native_options(saved, 16, False) == ("native-pffft", 12, True)
     assert effective_native_options(saved, 16, True) == ("native-pffft", 1, True)

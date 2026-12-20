@@ -394,7 +394,7 @@ def test_16_bit_memory_is_an_option_that_is_off_by_default():
             patch.delenv(name, raising=False)
         for half, expected in ((False, None), (True, "1")):
             with _engine_storage(half):
-                assert [os.environ.get(name) for name in names] == [expected] * 2
+                assert [os.environ.get(name) for name in names] == ([None,None] if expected is None else ["1","auto"])
             assert not any(name in os.environ for name in names)
         patch.setenv("PARANAM_VULKAN_PACKED", "0")  # a developer override wins and stays
         with _engine_storage(True):

@@ -282,6 +282,16 @@ def enable_batch_uploads(engines):
     return enabled
 
 
+def disable_batch_uploads(engines):
+    for engine in engines:
+        if getattr(engine,"batch_upload_enabled",False):
+            if hasattr(engine.lib,"vk_a2_disable_prefetch"):
+                engine.lib.vk_a2_disable_prefetch.argtypes=[ctypes.c_void_p]
+                if engine.lib.vk_a2_disable_prefetch(engine.handle):
+                    raise RuntimeError("Unable to retire Vulkan transfer slots")
+            engine.batch_upload_enabled=False
+
+
 def prefetch_batch_uploads(parts, bounds, samples, targets, slot):
     """The producer owns this slot until its future publishes the upload tickets."""
     tickets = []
@@ -498,6 +508,14 @@ class VulkanA2:
         return out
 
 
+def physical_engine(engine):
+    if not hasattr(engine.lib,"vk_a2_physical_gpu"):
+        return False
+    engine.lib.vk_a2_physical_gpu.argtypes=[ctypes.c_void_p]
+    engine.lib.vk_a2_physical_gpu.restype=ctypes.c_int
+    return bool(engine.lib.vk_a2_physical_gpu(engine.handle))
+
+
 def native_kernel_config(self):
     """Actual native choices, including the per-layer backward chunk sizes."""
     if not hasattr(self.lib, "vk_a2_kernel_config"):
@@ -691,7 +709,8 @@ class VulkanPair:
     single_submit = False  # step_single() available (set by attach_spectral)
     split_submit = False   # step_split() available (two submissions per device)
 
-    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU", ir_taps=0, channels=CHANNELS):
+    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU", ir_taps=0, channels=CHANNELS,
+                 fixed_sizes=None):
         self.channels = tuple(channels)
         if len(self.channels) != 2 or any(c not in (3,8,16) for c in self.channels):
             raise ValueError("Unsupported A2 widths")
@@ -703,15 +722,15 @@ class VulkanPair:
         self.scales, self.activation = scales, activation
         self.devices = list(devices) if devices is not None and len(devices) > 1 else None
         if self.devices:
-            sizes = shares(batch, len(self.devices))
-            if min(sizes) < 1:
+            sizes = list(fixed_sizes) if fixed_sizes is not None else shares(batch,len(self.devices))
+            if len(sizes)!=len(self.devices) or sum(sizes)!=batch or min(sizes)<1:
                 raise ValueError("More Vulkan devices than windows in the batch")
             def build_parts(sizes):
                 return [[VulkanA2(c, self.engine_frames, n, s, d, activation, **ir_kwargs) for n, d in zip(sizes, self.devices)]
                         if side in self.active_sides else None for side, (c, s) in enumerate(zip(self.channels, scales))]
             self.parts = build_parts(sizes)
             names = [e.device for e in next(p for p in self.parts if p)]
-            if len(set(names)) > 1 and os.environ.get("PARANAM_VULKAN_BALANCE", "1") != "0":
+            if fixed_sizes is None and len(set(names)) > 1 and os.environ.get("PARANAM_VULKAN_BALANCE", "1") != "0":
                 try:
                     candidate, rates = calibrate_shares(self.parts[max(self.active_sides)], batch, self.engine_frames)
                     print(f"Vulkan device calibration: windows/ms {rates}; proposed shares {candidate}", flush=True)
@@ -741,6 +760,73 @@ class VulkanPair:
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="vulkan-side")
         self._spectra = ThreadPoolExecutor(2, thread_name_prefix="vulkan-mrstft")  # one per side
+
+    def record_balance_sample(self, owner=None, spectral=False, from_data=False):
+        if (not self.devices or len(set(self.devices))<2 or
+                not all(physical_engine(e) for side in self.active_sides for e in self._side_engines(side)) or
+                os.environ.get("PARANAM_VULKAN_BALANCE","1")=="0" or
+                os.environ.get("PARANAM_VULKAN_DETERMINISTIC")=="1"):
+            return
+        if owner is not None and getattr(owner,"active_joined",False):
+            return  # different geometry, do not mix samples
+        times=[]
+        for i in range(len(self.devices)):
+            local=[]
+            for side in self.active_sides:
+                e=owner.replicas[side][i] if owner is not None else self.parts[side][i]
+                if owner is not None:
+                    if spectral:
+                        ms=e.lib.vk_a2_hyper_training_ms(e.handle,int(from_data))
+                    else:
+                        ms=e.lib.vk_a2_hyper_waveform_ms(e.handle,int(from_data))
+                elif spectral and self.split_submit:
+                    ms=e.step_ms()
+                elif getattr(self,"last_mse",False):
+                    ms=e.lib.vk_a2_mse_ms(e.handle)
+                else:
+                    ms=sum(e.gpu_ms())
+                local.append(float(ms))
+            times.append(max(local))
+        if min(times)>0 and all(np.isfinite(times)):
+            samples=getattr(self,"balance_samples",[])
+            samples.append(times)
+            self.balance_samples=samples[-64:]
+
+    def balance_proposal(self):
+        samples=getattr(self,"balance_samples",[])
+        if len(samples)<8:
+            return None
+        self.balance_samples=[]
+        ms=np.median(samples,axis=0)
+        rates=np.asarray(self.sizes)/ms
+        candidate=shares(self.batch,len(self.devices),rates)
+        expected=max(np.asarray(candidate)/rates)
+        if candidate!=self.sizes and expected<max(ms)*.90:
+            return candidate
+        return None
+
+    def clone_partition(self,sizes):
+        """Allocate replacement engines before releasing the old ones."""
+        flags=[e.precision_flags for side in self.active_sides for e in self._side_engines(side)]
+        previous={k:os.environ.get(k) for k in ("PARANAM_VULKAN_FP16","PARANAM_VULKAN_PACKED","PARANAM_VULKAN_COOP")}
+        try:
+            os.environ["PARANAM_VULKAN_FP16"]="1" if all(f&4 for f in flags) else "0"
+            # Keep explicit diagnostic modes; normal automatic mode can tune
+            # the new geometry, but below we reject a change of precision.
+            candidate=VulkanPair(self.frames,self.batch,self.scales,self.active_sides,self.devices,
+                self.activation,self.ir_taps,self.channels,fixed_sizes=sizes)
+            if any(s is not None for s in self.spectral):
+                candidate.attach_spectral(self.floor_dbfs)
+        finally:
+            for k,v in previous.items():
+                if v is None:
+                    os.environ.pop(k,None)
+                else:
+                    os.environ[k]=v
+        new_flags=[e.precision_flags for side in self.active_sides for e in candidate._side_engines(side)]
+        if flags!=new_flags or candidate.split_submit!=self.split_submit:
+            raise RuntimeError("repartition changes the selected arithmetic or fusion")
+        return candidate
 
     def _side_engines(self, side):
         return self.parts[side] if self.devices else [self.engines[side]]
@@ -845,7 +931,8 @@ class VulkanPair:
             for i, original in enumerate(self._side_engines(side)):
                 flags = original.precision_flags or 0
                 wanted = {"PARANAM_VULKAN_FP16": "1" if flags & 4 else "0",
-                          "PARANAM_VULKAN_PACKED": "3" if flags & 32 else "2" if flags & 8 else "0"}
+                          "PARANAM_VULKAN_PACKED": "3" if flags & 32 else "2" if flags & 8 else "0",
+                          "PARANAM_VULKAN_COOP": "1" if flags & 16 else "0"}
                 previous = {k: os.environ.get(k) for k in wanted}
                 os.environ.update(wanted)
                 try:
@@ -865,6 +952,9 @@ class VulkanPair:
         if self.devices:
             self.parts = new_parts
         self.engines = [p[0] if p else None for p in new_parts]
+
+    def disable_batch_uploads(self):
+        disable_batch_uploads([engine for side in self.active_sides for engine in self._side_engines(side)])
 
     def enable_batch_uploads(self):
         if not (self.single_submit or self.split_submit):

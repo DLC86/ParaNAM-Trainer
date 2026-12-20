@@ -20,7 +20,7 @@ def requested_settings():
     return {
         **saved,
         "cudnn_benchmark": True,
-        "fast_cpu_mrstft": "native-audiofft",
+        "fast_cpu_mrstft": "auto",
         "fast_cpu_mrstft_residual": False,
         "fast_cpu_threads": 0,
         "fast_cpu_profile": False,
@@ -108,7 +108,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
         a2_flavor="packed", waveform_loss_scale=1.0,
         a2_activation="LeakyReLU", trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,
         train_esr_every=1,
-        fast_cpu_mrstft="native-audiofft", fast_cpu_mrstft_residual=False, fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_vulkan=False,
+        fast_cpu_mrstft="auto", fast_cpu_mrstft_residual=False, fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_vulkan=False,
         fast_cpu_vulkan_16bit=False, fast_cpu_vulkan_mrstft_residual=False, fast_cpu_vulkan_on_device=False,
         fast_cpu_vulkan_async_validation=False, fast_cpu_vulkan_double_buffer=True,
     ))
