@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, set=0, binding=0) buffer Arena { float m[]; };
+layout(constant_id=0) const int MODE=0;
+layout(push_constant) uniform P {
+    uint rawB, targetB, residualB, errorB, tailB, gradB, coB, rawN, N, taps, B;
+} p;
+shared float reduction[64];
+float h(uint j) { return j == 0 ? 1.0 : m[p.tailB+j-1]; }
+void main() {
+    uint b=gl_WorkGroupID.y, i=gl_GlobalInvocationID.x;
+    if (MODE == 0) {
+        if (i>=p.N) return;
+        float factor=m[p.coB+b*8];
+        float r=0.0;
+        if (factor != 0.0) {
+            float y=0.0;
+            for (uint j=0; j<p.taps; ++j) y+=h(j)*m[p.rawB+b*p.rawN+i+p.taps-1-j];
+            r=factor*(y-m[p.targetB+b*p.N+i]);
+        }
+        m[p.residualB+b*p.N+i]=r;
+    } else if (MODE == 1) {
+        if (i>=p.rawN) return;
+        float g=0.0;
+        for (uint j=0; j<p.taps; ++j) {
+            int t=int(i)-int(p.taps-1)+int(j);
+            if (t>=0 && t<int(p.N)) g+=h(j)*m[p.residualB+b*p.N+uint(t)];
+        }
+        m[p.errorB+b*p.rawN+i]=g*m[p.coB+b*8+6];
+    } else {
+        uint j=gl_WorkGroupID.x+1, lane=gl_LocalInvocationID.x;
+        float g=0.0;
+        for (uint q=lane; q<p.B*p.N; q+=64) {
+            uint w=q/p.N, t=q%p.N;
+            g+=m[p.residualB+q]*m[p.rawB+w*p.rawN+t+p.taps-1-j];
+        }
+        reduction[lane]=g;
+        barrier();
+        for (uint stride=32; stride>0; stride/=2) {
+            if (lane<stride) reduction[lane]+=reduction[lane+stride];
+            barrier();
+        }
+        if (lane==0) m[p.gradB+j-1]=reduction[0];
+    }
+}

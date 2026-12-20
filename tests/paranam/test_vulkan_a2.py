@@ -1032,3 +1032,52 @@ def test_native_autotune_preserves_gradients(monkeypatch):
     trial = vulkan_model.VulkanA2(channels, frames, batch, .01, index)
     np.testing.assert_array_equal(trial.forward(w, x), y)
     np.testing.assert_array_equal(trial.backward(e), g)
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("taps", [0, 17])
+@pytest.mark.parametrize("count", [1, 3])
+def test_masked_mse_and_ir_matches_reference(monkeypatch, split, taps, count):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    batch, frames = 3, 129
+    rng = np.random.default_rng(42)
+    index = _default_device_index()
+    pair = vulkan_model.VulkanPair(frames, batch, (.01, .02), active_sides=(0,),
+                                  devices=[index, index] if split else None, ir_taps=taps)
+    w = [np.concatenate((_weights(pair.engines[0].count, 3, rng),
+                         rng.normal(0, .03, max(0, taps-1)).astype(np.float32))), None]
+    x = rng.normal(0, .1, (count, frames+6346+max(0, taps-1))).astype(np.float32)
+    y = rng.normal(0, .1, (count, frames)).astype(np.float32)
+    pred = pair.forward(w, x)[0][:count]
+    reference = pair.backward([(pred-y)*(1.4/(count*frames)), None], summed=True)[0]
+    fused = pair.mse_step(w, x, y, .7)
+    assert fused is not None
+    assert np.isfinite(fused[0]).all()
+    assert np.linalg.norm(fused[0]-reference) <= 1e-4*max(np.linalg.norm(reference), 1e-12)
+
+
+@pytest.mark.parametrize("channels", [8, 16])
+def test_cooperative_backward_against_storage16(monkeypatch, channels):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_COOP", "1")
+    try:
+        trial = vulkan_model.VulkanA2(channels, 257, 1, .01, activation="Fasttanh")
+    except RuntimeError as error:
+        if "16-bit storage buffer access" in str(error):
+            pytest.skip("16-bit storage not supported")
+        raise
+    if not trial.precision_flags & 16:
+        pytest.skip("Cooperative Matrix unavailable")
+    monkeypatch.setenv("PARANAM_VULKAN_COOP", "0")
+    baseline = vulkan_model.VulkanA2(channels, 257, 1, .01, activation="Fasttanh")
+    rng = np.random.default_rng(42)
+    w = _weights(trial.count, channels, rng)[None]
+    x = rng.normal(0, .1, (1, 257+6346)).astype(np.float32)
+    e = rng.normal(0, .001, (1, 257)).astype(np.float32)
+    y0, y1 = baseline.forward(w, x), trial.forward(w, x)
+    g0, g1 = baseline.backward(e), trial.backward(e)
+    for result, ref in ((y1, y0), (g1, g0)):
+        assert np.isfinite(result).all()
+        assert np.linalg.norm(result-ref) <= .05*max(np.linalg.norm(ref), 1e-12)

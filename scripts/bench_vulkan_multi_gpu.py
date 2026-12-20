@@ -64,7 +64,7 @@ def validate_run(label, output, devices):
     for width in ("Lite", "Full"):
         if len(re.findall(rf"(?m)^  {width} on .+:", output)) != len(devices.split(",")):
             raise RuntimeError(f"{label} did not activate all selected GPUs for {width}; see log")
-    if label == "baseline-two":
+    if label == "baseline-two" or label.endswith(("-host-audio", "-host-optimizer", "-stream", "-vram-buffer")):
         return {}
     if "hypernetwork and Adam on Vulkan" not in output:
         raise RuntimeError(f"{label} optimizer fell back to CPU; see log")
@@ -86,6 +86,7 @@ def main():
     parser.add_argument("--pipeline", action="store_true", help="Compare deferred barriers, CPU ESR overlap and both combined")
     parser.add_argument("--residual", action="store_true", help="Also compare cached double-target residual FFT on one/two GPUs")
     parser.add_argument("--exchange", action="store_true", help="Compare compact MRSTFT/norm transfers against legacy readback")
+    parser.add_argument("--ablation", action="store_true", help="Isolate audio residency, GPU optimizer, host prefetch and VRAM double buffer")
     parser.add_argument("--baseline", type=Path, help="Optional checkout with its own built native libraries")
     parser.add_argument("--devices", default="0,1")
     parser.add_argument("--repeats", type=int, default=3)
@@ -152,6 +153,12 @@ def main():
                   for variant in ("barriers", "async", "combined")]
     if args.exchange and len(ids) == 2:
         cases.append(("two-shared-legacy-exchange", root, args.devices, None))
+    if args.ablation:
+        cases += [("one-" + variant, root, str(ids[0]), None)
+                  for variant in ("host-audio", "host-optimizer", "no-prefetch", "stream", "vram-buffer")]
+        if len(ids) == 2:
+            cases += [("two-shared-" + variant, root, args.devices, None)
+                      for variant in ("host-audio", "host-optimizer", "no-prefetch", "stream", "vram-buffer")]
     if args.baseline and len(ids) == 2:
         cases += [("baseline-two", args.baseline.resolve(), args.devices, None)]
     results = {label: [] for label, *_ in cases}
@@ -165,6 +172,10 @@ def main():
             e["PARANAM_VULKAN_COMPACT_NORM"] = e["PARANAM_VULKAN_COMPACT_PARTIALS"]
             e["PARANAM_VULKAN_ASYNC_VALIDATION"] = "1" if label.endswith(("-async", "-combined")) else "0"
             e["PARANAM_VULKAN_MRSTFT_RESIDUAL"] = "1" if label.endswith("-residual") else "0"
+            e["PARANAM_VULKAN_DATA"] = "0" if label.endswith(("-host-audio", "-stream", "-vram-buffer")) else "1"
+            e["PARANAM_VULKAN_HYPER"] = "0" if label.endswith("-host-optimizer") else "1"
+            e["PARANAM_VULKAN_PREFETCH"] = "0" if label.endswith("-no-prefetch") else "1"
+            e["PARANAM_VULKAN_DOUBLE_BUFFER"] = "1" if label.endswith("-vram-buffer") else "0"
             if cap is not None:
                 e["PARANAM_VULKAN_AUDIO_CACHE_MB"] = cap
             else:
@@ -187,6 +198,17 @@ def main():
             report["compact_gradient_norm"] = e["PARANAM_VULKAN_COMPACT_NORM"] == "1"
             report["resident_audio"] = "training audio on Vulkan" in output
             report["resident_optimizer"] = "hypernetwork and Adam on Vulkan" in output
+            report["host_prefetch"] = "asynchronous batch preparation" in output
+            report["vram_double_buffer"] = bool(re.search(r"VRAM double buffering: [1-9]\d* engines enabled", output))
+            report["vram_double_buffer_requested"] = e["PARANAM_VULKAN_DOUBLE_BUFFER"] == "1"
+            report["vram_double_buffer_status"] = ("active" if report["vram_double_buffer"] else
+                "unavailable" if report["vram_double_buffer_requested"] else "off")
+            if label.endswith("-host-optimizer") and report["resident_optimizer"]:
+                raise RuntimeError("Host optimizer ablation did not disable GPU optimizer")
+            if label.endswith(("-host-audio", "-stream", "-vram-buffer")) and report["resident_audio"]:
+                raise RuntimeError("Streamed ablation unexpectedly used resident audio")
+            if label.endswith("-no-prefetch") and report["host_prefetch"]:
+                raise RuntimeError("Host prefetch ablation did not disable prefetch")
             report["nvidia_gpu_samples"] = peaks
             report.update(cache)
             results[label].append(report)

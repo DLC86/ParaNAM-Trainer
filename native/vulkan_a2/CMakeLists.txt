@@ -7,7 +7,7 @@ if(APPLE)
 endif()
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 find_package(Threads REQUIRED)
-set(shaders rechannel layer_fwd head_fwd head_bwd layer_dpre layer_dx layer_wgrad head_wgrad rech_wgrad reduce mr_fwd mr_norm mr_bwd mr_ola loss loss_level loss_peak hyper gather)
+set(shaders rechannel layer_fwd head_fwd head_bwd layer_dpre layer_dx layer_wgrad head_wgrad rech_wgrad reduce mr_fwd mr_norm mr_bwd mr_ola loss ir_mse loss_level loss_peak hyper gather)
 set(generated)
 foreach(shader IN LISTS shaders)
   set(out "${CMAKE_CURRENT_BINARY_DIR}/${shader}.inc")
@@ -43,17 +43,26 @@ foreach(shader IN ITEMS layer_fwd layer_dx)
 endforeach()
 # Cooperative matrix is optional: old GLSL compilers/SDKs still build the
 # normal shaders. The device must also advertise the exact FP16/FP32 tuple.
-set(coop_out "${CMAKE_CURRENT_BINARY_DIR}/layer_fwd_coop.inc")
-execute_process(COMMAND "${Vulkan_GLSLC_EXECUTABLE}" --target-env=vulkan1.2 -O -mfmt=c -DH16 -DPACKED -DCOOP
-                -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -o "${coop_out}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/layer_fwd.comp"
-                RESULT_VARIABLE coop_result OUTPUT_QUIET ERROR_QUIET)
-if(coop_result STREQUAL "0")
-  add_custom_command(OUTPUT "${coop_out}"
-    COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -mfmt=c -DH16 -DPACKED -DCOOP
-      -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -o "${coop_out}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/layer_fwd.comp"
-    DEPENDS "shaders/layer_fwd.comp" "shaders/common.glsl" VERBATIM)
-  list(APPEND generated "${coop_out}")
-  set(coop_available TRUE)
+set(coop_available TRUE)
+foreach(shader IN ITEMS layer_fwd layer_dx layer_wgrad)
+  set(coop_out "${CMAKE_CURRENT_BINARY_DIR}/${shader}_coop.inc")
+  execute_process(COMMAND "${Vulkan_GLSLC_EXECUTABLE}" --target-env=vulkan1.2 -O -mfmt=c -DH16 -DPACKED -DCOOP
+                  -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -o "${coop_out}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.comp"
+                  RESULT_VARIABLE coop_result OUTPUT_QUIET ERROR_VARIABLE coop_error)
+  if(NOT coop_result STREQUAL "0")
+    message(STATUS "Cooperative matrix ${shader} unavailable: ${coop_error}")
+    set(coop_available FALSE)
+  endif()
+endforeach()
+if(coop_available)
+  foreach(shader IN ITEMS layer_fwd layer_dx layer_wgrad)
+    set(coop_out "${CMAKE_CURRENT_BINARY_DIR}/${shader}_coop.inc")
+    add_custom_command(OUTPUT "${coop_out}"
+      COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -mfmt=c -DH16 -DPACKED -DCOOP
+        -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -o "${coop_out}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.comp"
+      DEPENDS "shaders/${shader}.comp" "shaders/common.glsl" "shaders/coop_backward.glsl" VERBATIM)
+    list(APPEND generated "${coop_out}")
+  endforeach()
 endif()
 add_library(paranam_vulkan_a2 SHARED engine.cpp ${generated})
 target_include_directories(paranam_vulkan_a2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

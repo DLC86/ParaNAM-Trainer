@@ -38,7 +38,7 @@ def tables(branch):
 
 
 class VulkanHyper:
-    def __init__(self, branch, device=None):
+    def __init__(self, branch, device=None, film=False):
         self.lib = lib = _library()
         if not hasattr(lib, "vk_hyper_create"):
             raise RuntimeError("The Vulkan library must be rebuilt for the conditioner")
@@ -58,8 +58,24 @@ class VulkanHyper:
         sizes = np.array([self.shapes[0][1]] + [s[0] for s in self.shapes[::2]], np.int32)
         self.count = branch.base.size
         self.size = sum(p.size for p in net.params)
-        fwd, bwd = tables(branch)
-        self.handle = lib.vk_hyper_create(-1 if device is None else device, self.count, len(sizes) - 1, sizes,
+        if film:
+            if not hasattr(lib, "vk_film_create"):
+                raise RuntimeError("Rebuild Vulkan library for FiLM")
+            lib.vk_film_create.argtypes = lib.vk_hyper_create.argtypes
+            lib.vk_film_create.restype = handle
+            lib.vk_film_backward.argtypes = [handle, floats, floats, floats]
+            lib.vk_film_backward.restype = ctypes.c_int
+            fwd = np.full((self.count, 4), NONE, np.uint32)
+            for ix, slot in branch.gamma:
+                fwd[ix, 0] = slot
+            for ix, slot in branch.beta:
+                fwd[ix, 1] = slot
+            bwd = np.zeros((net.anchor.size, 5), np.uint32)
+        else:
+            fwd, bwd = tables(branch)
+        create = lib.vk_film_create if film else lib.vk_hyper_create
+        self.film = film
+        self.handle = create(-1 if device is None else device, self.count, len(sizes) - 1, sizes,
                                           float(net.slope), fwd, bwd, np.ascontiguousarray(net.anchor, np.float32))
         if not self.handle:
             raise RuntimeError(f"Vulkan conditioner unavailable: {lib.vk_a2_error().decode(errors='replace')}")
@@ -87,18 +103,43 @@ class VulkanHyper:
     def backward(self, gradient):
         """As HyperBranch.backward: [base gradient, then each conditioner tensor's]."""
         flat = np.empty(self.size, np.float32)
-        self._check(self.lib.vk_hyper_backward(self.handle, np.ascontiguousarray(gradient, np.float32), flat))
+        if self.film:
+            base = np.empty(self.count, np.float32)
+            self._check(self.lib.vk_film_backward(self.handle, np.ascontiguousarray(gradient, np.float32), base, flat))
+        else:
+            base = gradient
+            self._check(self.lib.vk_hyper_backward(self.handle, np.ascontiguousarray(gradient, np.float32), flat))
         parts, at = [], 0
         for shape in self.shapes:
             n = int(np.prod(shape))
             parts.append(flat[at:at + n].reshape(shape))
             at += n
-        return [gradient, *parts]
+        return [base, *parts]
 
     def gpu_ms(self):
         out = np.zeros(2)
         self.lib.vk_hyper_gpu_ms(self.handle, out)
         return out
+
+
+
+class VulkanFilm:
+    """Shared FiLM MLP and weight modulation on one device; merge the
+    already-reduced Lite and Full acoustic gradients before differentiation.
+    Adam remains on the host, with exactly the original parameter layout."""
+    def __init__(self, branch, device=None):
+        self.branch = branch
+        self.engine = VulkanHyper(branch, device, film=True)
+
+    def forward(self, controls):
+        self.engine.update()
+        full = self.engine.forward(controls)
+        return full[self.branch.lite], full
+
+    def backward(self, small, full):
+        g = full.copy()
+        g[self.branch.lite] += small
+        return self.engine.backward(g)
 
 
 def _declare(lib):

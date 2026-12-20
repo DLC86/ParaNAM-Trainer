@@ -136,6 +136,12 @@ def _library():
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
         lib.vk_mrstft_gpu_ms.argtypes = [handle]
         lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_mse_masked"):
+            lib.vk_a2_mse_masked.argtypes = [handle, array, array, array, ctypes.c_float, ctypes.c_int, array]
+            lib.vk_a2_mse_masked.restype = ctypes.c_int
+        if hasattr(lib, "vk_a2_create_mse_ir"):
+            lib.vk_a2_create_mse_ir.argtypes = [ctypes.c_int]*4 + [ctypes.c_float, ctypes.c_int, ctypes.c_int]
+            lib.vk_a2_create_mse_ir.restype = handle
         if hasattr(lib, "vk_a2_mse"):
             lib.vk_a2_mse.argtypes = [handle, array, array, array, ctypes.c_float, array]
             lib.vk_a2_mse.restype = ctypes.c_int
@@ -240,12 +246,18 @@ class VulkanA2:
     """One A2 network for a fixed batch (3/8 channels; 16 for experimental forward/backward)."""
 
     def __init__(self, channels, frames, batch, scale, device=None, activation="LeakyReLU", single_submit=False,
-                 floor_dbfs=-300.0, total=None, data=None, peer=None):
+                 floor_dbfs=-300.0, total=None, data=None, peer=None, ir_taps=0):
         self.lib = lib = _library()
         self.frames, self.batch, self.total = frames, batch, total or batch
         if activation not in ("LeakyReLU", "Fasttanh"):
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
-        if data is not None:
+        self.ir_taps = ir_taps if hasattr(lib, "vk_a2_create_mse_ir") else 0
+        if self.ir_taps:
+            if single_submit or data is not None:
+                raise ValueError("IR MSE requires a non-spectral acoustic engine")
+            self.handle = lib.vk_a2_create_mse_ir(-1 if device is None else device, channels, frames,
+                                                  batch, scale, activation == "Fasttanh", ir_taps)
+        elif data is not None:
             if not single_submit or not hasattr(lib, "vk_a2_create_resident_step"):
                 raise RuntimeError("Rebuild Vulkan library for resident audio")
             args = (-1 if device is None else device, channels, frames, batch, self.total, scale,
@@ -313,15 +325,23 @@ class VulkanA2:
             raise RuntimeError(f"Vulkan A2 summed backward failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
-    def mse(self, weights, inputs, targets, factor):
+    def mse(self, weights, inputs, targets, factor, active=None):
         weights = np.ascontiguousarray(weights, np.float32)
         inputs = np.ascontiguousarray(inputs, np.float32)
         targets = np.ascontiguousarray(targets, np.float32)
-        if (weights.shape != (self.count,) or inputs.shape != (self.batch, self.frames + RECEPTIVE_FIELD)
-                or targets.shape != (self.batch, self.frames)):
+        tail = max(0, self.ir_taps-1)
+        if (weights.shape != (self.count+tail,) or inputs.shape != (self.batch, self.frames + RECEPTIVE_FIELD)
+                or targets.shape != (self.batch, self.frames-tail)):
             raise ValueError("Vulkan MSE shape mismatch")
-        result = np.empty(self.count, np.float32)
-        if self.lib.vk_a2_mse(self.handle, weights, inputs, targets, factor, result):
+        result = np.empty(self.count+tail, np.float32)
+        active = self.batch if active is None else active
+        if hasattr(self.lib, "vk_a2_mse_masked"):
+            failed = self.lib.vk_a2_mse_masked(self.handle, weights, inputs, targets, factor, active, result)
+        elif active == self.batch and not tail:
+            failed = self.lib.vk_a2_mse(self.handle, weights, inputs, targets, factor, result)
+        else:
+            raise RuntimeError("Rebuild Vulkan library for masked MSE")
+        if failed:
             raise RuntimeError(f"Vulkan MSE failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
@@ -574,6 +594,7 @@ class VulkanPair:
         self.ir_taps = ir_taps
         self.engine_frames = frames + max(0, ir_taps-1)
         self.ir_state = [None, None]
+        ir_kwargs = {"ir_taps": ir_taps} if ir_taps else {}
         self.scales, self.activation = scales, activation
         self.devices = list(devices) if devices is not None and len(devices) > 1 else None
         if self.devices:
@@ -581,7 +602,7 @@ class VulkanPair:
             if min(sizes) < 1:
                 raise ValueError("More Vulkan devices than windows in the batch")
             def build_parts(sizes):
-                return [[VulkanA2(c, self.engine_frames, n, s, d, activation) for n, d in zip(sizes, self.devices)]
+                return [[VulkanA2(c, self.engine_frames, n, s, d, activation, **ir_kwargs) for n, d in zip(sizes, self.devices)]
                         if side in self.active_sides else None for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.parts = build_parts(sizes)
             names = [e.device for e in next(p for p in self.parts if p)]
@@ -607,7 +628,7 @@ class VulkanPair:
             print(f"Vulkan batch partition: {self.sizes}", flush=True)
         else:
             device = self.device_index = devices[0] if devices else None
-            self.engines = [VulkanA2(c, self.engine_frames, batch, s, device, activation) if side in self.active_sides else None
+            self.engines = [VulkanA2(c, self.engine_frames, batch, s, device, activation, **ir_kwargs) if side in self.active_sides else None
                             for side, (c, s) in enumerate(zip(CHANNELS, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
         self.driver = next(e.driver for e in self.engines if e is not None)
@@ -640,7 +661,8 @@ class VulkanPair:
         if getattr(self, "last_mse", False):
             self.last_mse = False
             return {f"{('Lite', 'Full')[side]} GPU {i} fused MSE": float(e.lib.vk_a2_mse_ms(e.handle))
-                    for side in self.active_sides for i, e in enumerate(self._side_engines(side))}
+                    for side in self.active_sides for i, e in enumerate(self._side_engines(side))
+                    if not self.devices or self.bounds[i][0] < self.last_mse_count}
         for side in self.active_sides:
             label = ("Lite", "Full")[side]
             if (self.single_submit or self.split_submit) and spectral:
@@ -744,29 +766,45 @@ class VulkanPair:
         return prefetch_batch_uploads(parts, bounds, samples, targets, slot)
 
     def mse_step(self, weights, samples, targets, multiplier):
-        """One upload of the weights per device, no CPU prediction/error round-trip.
-        Return None for IR, partial batches, per-window weights or old libraries."""
+        """One upload of shared capture weights, with inactive windows masked.
+        Older native libraries and per-window weights keep the reference path."""
         self.last_mse = False
-        if (self.ir_taps or len(samples) != self.batch or
+        count = len(samples)
+        if (not 0 < count <= self.batch or
                 os.environ.get("PARANAM_VULKAN_FUSED_MSE", "1") == "0" or
                 os.environ.get("PARANAM_VULKAN_SUM_GRADIENTS", "1") == "0" or
-                any(np.ndim(weights[s]) != 1 for s in self.active_sides) or
-                not all(hasattr(e.lib, "vk_a2_mse") for s in self.active_sides for e in self._side_engines(s))):
+                any(np.ndim(weights[s]) != 1 for s in self.active_sides)):
+            return None
+        for side in self.active_sides:
+            for e in self._side_engines(side):
+                if not hasattr(e.lib, "vk_a2_mse") or (
+                    (count != self.batch or self.ir_taps) and not hasattr(e.lib, "vk_a2_mse_masked")
+                ) or getattr(e, "ir_taps", 0) != self.ir_taps:
+                    return None
+        y = np.ascontiguousarray(targets, np.float32)
+        if y.shape != (count, self.frames):
             return None
         x = self._inputs(samples)
-        y = np.ascontiguousarray(targets, np.float32)
-        factor = 2 * multiplier / (self.batch * self.frames)
+        if count < self.batch:
+            # Valid duplicate inputs keep the unused forward values finite;
+            # only the actual windows contribute to the objective.
+            x[count:] = x[count-1]
+            y = np.concatenate((y, np.repeat(y[-1:], self.batch-count, axis=0)))
+        factor = 2 * multiplier / (count * self.frames)
 
         def chain(side):
             if not self.devices:
-                return self.engines[side].mse(weights[side], x, y, factor)
+                return self.engines[side].mse(weights[side], x, y, factor, count)
             parts = self.parts[side]
             def run(i):
-                cut = slice(*self.bounds[i])
-                return parts[i].mse(weights[side], x[cut], y[cut], factor)
-            return np.sum(list(self._devices.map(run, range(len(parts)))), axis=0)
+                start, stop = self.bounds[i]
+                active = min(stop, count)-start
+                return parts[i].mse(weights[side], x[start:stop], y[start:stop], factor, active)
+            return np.sum(list(self._devices.map(run, [i for i, (start, _) in enumerate(self.bounds)
+                                                       if start < count])), axis=0)
 
         result = self._both(chain, self._chains)
+        self.last_mse_count = count
         self.last_mse = True
         return result
 

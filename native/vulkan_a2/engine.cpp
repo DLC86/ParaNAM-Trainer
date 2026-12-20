@@ -87,6 +87,9 @@ SHADER(loss_level)
 SHADER(loss_peak)
 #include "loss_peak.inc"
 ;
+SHADER(ir_mse)
+#include "ir_mse.inc"
+;
 SHADER(hyper)
 #include "hyper.inc"
 ;
@@ -96,6 +99,12 @@ SHADER(gather)
 #if defined(PARANAM_COOP_SHADER) && defined(VK_KHR_cooperative_matrix)
 SHADER(layer_fwd_coop)
 #include "layer_fwd_coop.inc"
+;
+SHADER(layer_dx_coop)
+#include "layer_dx_coop.inc"
+;
+SHADER(layer_wgrad_coop)
+#include "layer_wgrad_coop.inc"
 ;
 #endif
 SHADER(layer_fwd_p16)
@@ -129,9 +138,9 @@ const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), E
                           ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16), ENTRY(layer_dx_p16),
                           ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
                           ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16),
-                          ENTRY(loss), ENTRY(loss_level), ENTRY(loss_peak), ENTRY(hyper), ENTRY(gather)
+                          ENTRY(loss), ENTRY(ir_mse), ENTRY(loss_level), ENTRY(loss_peak), ENTRY(hyper), ENTRY(gather)
 #if defined(PARANAM_COOP_SHADER) && defined(VK_KHR_cooperative_matrix)
-                          , ENTRY(layer_fwd_coop)
+                          , ENTRY(layer_fwd_coop), ENTRY(layer_dx_coop), ENTRY(layer_wgrad_coop)
 #endif
 };
 
@@ -1130,9 +1139,12 @@ struct HyperPart {
         pass(o, 1, h[L].base, anchor.base, 0, anchored.base, 0, size[L], 0, size[L]);
         pass(o, 2, h[L].base, base.base, anchored.base, W, fwdT.base, count, 0, count);
     }
-    void backward(Base& o, uint32_t G) {
+    void backward(Base& o, uint32_t G, bool film = false) {
         const int L = int(size.size()) - 1;
-        pass(o, 3, G, 0, anchored.base, gDelta.base, bwdT.base, size[L], 0, size[L]);
+        if (film) {
+            uint32_t pc[] = {G, base.base, 0, gDelta.base, fwdT.base, count, 0, bits(slope)};
+            o.dispatch("hyper", {9}, pc, 1, size[L]);
+        } else pass(o, 3, G, 0, anchored.base, gDelta.base, bwdT.base, size[L], 0, size[L]);
         for (int l = L - 1; l >= 0; l--) {
             Region g = l + 1 == L ? gDelta : gh[l + 1];
             pass(o, 4, g.base, 0, h[l].base, gP.base + at[l], 0, size[l + 1], size[l], size[l] * size[l + 1] + size[l + 1]);
@@ -1168,7 +1180,10 @@ struct Engine : Base {
     static constexpr uint64_t kChunk = 1 << 22;  // floats per upload
     uint64_t dataSamples = 0, sOffs = 0, sData = 0;
     Region data, offs;
-    Region tgt, mrg, co;
+    Region tgt, mrg, co, irTail, irResidual, irGrad;
+    uint32_t irTaps = 0;
+    uint64_t sIR = 0, sIRGrad = 0;
+    uint32_t mseFrames() const { return N - (irTaps ? irTaps - 1 : 0); }
     uint64_t sTgt = 0, sCo = 0, sPart = 0, sAll = 0;
     uint32_t total = 0;
     bool splitStep() const { return hasStep && total != uint32_t(B); }
@@ -1242,12 +1257,19 @@ struct Engine : Base {
             { uint32_t pc[] = {pre.base, pre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
               auto specialization = spec(kK[i]);
+              if (h16 && cooperative && C >= 8) {
+                  dispatch("layer_dx_coop", specialization, pc, groups(L[i], 16), B, deferWgrad);
+              } else {
               if (packed) specialization.push_back(packedAcc32 ? 1 : 0);
-              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i]), B, deferWgrad); }
+              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i]), B, deferWgrad); } }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, NCH};
-              dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], S, wgShared, wgSplit, wgTile}, pc,
+              if (h16 && cooperative && C >= 8) {
+                  dispatch("layer_wgrad_coop", spec(kK[i]), pc, NCH * kK[i], B, false);
+                  dispatch("layer_wgrad_h16", {C, kK[i], S, wgShared, 1, wgTile, 1}, pc,
+                           wgTile ? NCH * (C / 4) : NCH, B, !deferWgrad);
+              } else dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], S, wgShared, wgSplit, wgTile}, pc,
                        wgTile ? NCH * (kK[i] + 1) * (C / 4) : wgSplit ? NCH * (kK[i] + 1) : NCH, B, !deferWgrad); }
             cur_dx = 1 - cur_dx;
         }
@@ -1276,8 +1298,13 @@ struct Engine : Base {
     void checkCooperative() {
         if (!cooperative || !h16 || C < 8) return;
         try {
-            for (int k : {6, 15}) pipe("layer_fwd_coop", {C, k, S, fastTanh ? 1 : 0});
-            std::fprintf(stderr, "Vulkan cooperative matrix forward active (%s, C=%d)\n", deviceName.c_str(), C);
+            for (int k : {6, 15}) {
+                pipe("layer_fwd_coop", {C, k, S, fastTanh ? 1 : 0});
+                pipe("layer_dx_coop", spec(k));
+                pipe("layer_wgrad_coop", spec(k));
+                pipe("layer_wgrad_h16", {C, k, S, wgShared, 1, wgTile, 1});
+            }
+            std::fprintf(stderr, "Vulkan cooperative matrix forward/backward active (%s, C=%d)\n", deviceName.c_str(), C);
         } catch (const std::runtime_error&) {
             cooperative = false;
             std::fprintf(stderr, "Vulkan cooperative matrix pipeline unavailable; using conventional kernels\n");
@@ -1356,18 +1383,28 @@ struct Engine : Base {
         begin(mseCommand);
         copy(sW, W.base, count, true);
         copy(sIn, in.base, uint64_t(B) * L0, true);
-        copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        copy(sTgt, tgt.base, uint64_t(B) * mseFrames(), true);
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
+        if (irTaps > 1) copy(sIR, irTail.base, irTaps-1, true);
         barrier(); stamp("upload");
         forwardPasses();
-        uint32_t pc[] = {out.base, tgt.base, out.base, e.base, co.base, N};
-        dispatch("loss", {}, pc, groups(N), B);
+        if (irTaps > 1) {
+            uint32_t pc[] = {out.base, tgt.base, irResidual.base, e.base, irTail.base, irGrad.base,
+                             co.base, N, mseFrames(), irTaps, uint32_t(B)};
+            dispatch("ir_mse", {0}, pc, groups(mseFrames()), B);
+            dispatch("ir_mse", {1}, pc, groups(N), B);
+            dispatch("ir_mse", {2}, pc, irTaps-1, 1);
+        } else {
+            uint32_t pc[] = {out.base, tgt.base, out.base, e.base, co.base, N};
+            dispatch("loss", {}, pc, groups(N), B);
+        }
         if (packed) {
             uint32_t peak[] = {e.base, dsc.base, N, uint32_t(dxTarget)};
             dispatch("loss_peak", {}, peak, 1, B);
         }
         backwardPasses(true);
         copy(G.base, sG, count, false);
+        if (irTaps > 1) copy(irGrad.base, sIRGrad, irTaps-1, false);
         end();
         W.stride = stride;
     }
@@ -1570,7 +1607,7 @@ struct Engine : Base {
 
     Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
            bool step = false, float floorDbfs = -300.f, int wholeBatch = 0, const HyperSpec* spec = nullptr,
-           uint64_t samples = 0, Engine* peer = nullptr)
+           uint64_t samples = 0, Engine* peer = nullptr, int taps = 0)
             : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
               total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
         if (C != 3 && C != 8 && C != 16) throw std::runtime_error("A2 channels must be 3, 8 or 16");
@@ -1578,6 +1615,8 @@ struct Engine : Base {
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
         if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
         if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
+        if (taps < 0 || taps > frames || (taps && (step || spec))) throw std::runtime_error("invalid MSE IR length");
+        irTaps = taps;
         B = batch; deviceIndex = device;
         openDevice(C >= 8 ? "vk_a2 full" : "vk_a2 lite", peer);
         uint32_t rf = 0; for (int i = 0; i < 23; i++) rf += (kK[i] - 1) * kD[i];
@@ -1688,6 +1727,13 @@ struct Engine : Base {
             alloc(N, tgt); alloc(kCoeffs, co);
             sTgt = stagingFloats; sCo = sTgt + uint64_t(B) * N;
             stagingFloats = sCo + uint64_t(B) * kCoeffs;
+            if (irTaps > 1) {
+                irTail.base = allocOnce(irTaps-1);
+                irResidual.base = allocOnce(uint64_t(B)*mseFrames());
+                irGrad.base = allocOnce(irTaps-1);
+                sIR = stagingFloats; sIRGrad = sIR + irTaps-1;
+                stagingFloats = sIRGrad + irTaps-1;
+            }
             mseCommand = 3;
             openBuffers(4);
             checkCooperative();
@@ -1768,8 +1814,9 @@ struct Hyper : Base {
     HyperPart h;
     Region W, G;
     uint64_t sP, sW, sG, sGP, sCtl, sState;
+    bool film;
 
-    Hyper(int device, const HyperSpec& spec) {
+    Hyper(int device, const HyperSpec& spec, bool isFilm = false) : film(isFilm) {
         deviceIndex = device; B = 1;
         openDevice("vk_hyper");
         h.allocate(*this, spec);
@@ -1796,7 +1843,11 @@ struct Hyper : Base {
         begin(1);
         copy(sG, G.base, h.count, true);
         barrier(); stamp("upload");
-        h.backward(*this, G.base);
+        h.backward(*this, G.base, film);
+        if (film) {
+            h.pass(*this, 10, G.base, 0, h.h.back().base, W.base, h.fwdT.base, h.count, 0, h.count);
+            copy(W.base, sG, h.count, false);
+        }
         copy(h.gP.base, sGP, h.nParams, false);
         end();
     }
@@ -1868,23 +1919,35 @@ static int backward(Engine* e, const float* error, float* result, bool summed) n
 
 // weights: one vector for the capture. factor includes the GLOBAL batch
 // mean, so summing local results across unequal shares is correct.
-PUBLIC int vk_a2_mse(Engine* e, const float* weights, const float* inputs, const float* targets,
-                      float factor, float* gradient) noexcept {
+PUBLIC int vk_a2_mse_masked(Engine* e, const float* weights, const float* inputs, const float* targets,
+                      float factor, int active, float* gradient) noexcept {
     try {
         if (e->mseCommand < 0 || e->selectedUpload >= 0) throw std::runtime_error("MSE engine unavailable");
+        if (active < 1 || active > e->B) throw std::runtime_error("invalid active MSE batch");
         std::memcpy(e->mapped + e->sW, weights, size_t(e->count) * 4);
         std::memcpy(e->mapped + e->sIn, inputs, size_t(e->B) * e->L0 * 4);
-        std::memcpy(e->mapped + e->sTgt, targets, size_t(e->B) * e->N * 4);
+        std::memcpy(e->mapped + e->sTgt, targets, size_t(e->B) * e->mseFrames() * 4);
+        if (e->irTaps > 1) std::memcpy(e->mapped + e->sIR, weights + e->count, size_t(e->irTaps-1)*4);
         float* co = e->mapped + e->sCo;
         std::fill(co, co + size_t(e->B) * Engine::kCoeffs, 0.f);
         for (int b = 0; b < e->B; b++) {
-            co[size_t(b) * Engine::kCoeffs] = factor;
+            co[size_t(b) * Engine::kCoeffs] = b < active ? factor : 0.f;
             co[size_t(b) * Engine::kCoeffs + 6] = e->scale;
         }
         e->run(e->mseCommand, "MSE");
         std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
+        if (e->irTaps > 1) std::memcpy(gradient + e->count, e->mapped + e->sIRGrad, size_t(e->irTaps-1)*4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_mse(Engine* e, const float* weights, const float* inputs, const float* targets,
+                      float factor, float* gradient) noexcept {
+    return vk_a2_mse_masked(e, weights, inputs, targets, factor, e->B, gradient);
+}
+PUBLIC Engine* vk_a2_create_mse_ir(int device, int channels, int frames, int batch, float scale, int fastTanh, int taps) noexcept {
+    try { lastError.clear(); return new Engine(channels, frames, batch, scale, device, fastTanh != 0,
+                                               false, -300.f, 0, nullptr, 0, nullptr, taps); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 PUBLIC double vk_a2_mse_ms(Engine* e) noexcept { return e->lastMs[e->mseCommand]; }
 
@@ -2048,6 +2111,21 @@ PUBLIC Hyper* vk_hyper_create(int device, int weights, int layers, const int* si
                               const uint32_t* fwdTable, const uint32_t* bwdTable, const float* anchor) noexcept {
     try { lastError.clear(); return new Hyper(device, {weights, layers, sizes, slope, fwdTable, bwdTable, anchor}); }
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC Hyper* vk_film_create(int device, int weights, int layers, const int* sizes, float slope,
+                             const uint32_t* fwdTable, const uint32_t* bwdTable, const float* anchor) noexcept {
+    try { lastError.clear(); return new Hyper(device, {weights, layers, sizes, slope, fwdTable, bwdTable, anchor}, true); }
+    catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
+}
+PUBLIC int vk_film_backward(Hyper* h, const float* gradient, float* base, float* params) noexcept {
+    try {
+        if (!h->film) throw std::runtime_error("FiLM conditioner required");
+        std::memcpy(h->mapped + h->sG, gradient, size_t(h->h.count)*4);
+        h->run(1, "FiLM backward");
+        std::memcpy(base, h->mapped + h->sG, size_t(h->h.count)*4);
+        std::memcpy(params, h->mapped + h->sGP, size_t(h->h.nParams)*4);
+        return 0;
+    } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
 PUBLIC void vk_hyper_destroy(Hyper* h) { delete h; }
 PUBLIC int vk_hyper_set(Hyper* h, const float* params, const float* base) noexcept {

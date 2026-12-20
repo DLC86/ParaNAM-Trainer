@@ -101,7 +101,7 @@ def main():
             if args.precision == "packed32" and not (actual_precision & 32):
                 raise RuntimeError("Packed arithmetic with FP32 accumulation did not activate")
             if args.precision == "cooperative" and c >= 8 and not (actual_precision & 16):
-                raise RuntimeError("Cooperative matrix forward did not activate")
+                raise RuntimeError("Cooperative matrix forward/backward did not activate")
             if args.precision != "fp32" and not (actual_precision & 4):
                 raise RuntimeError("16-bit storage did not activate on this GPU")
             if not np.isfinite(g).all():

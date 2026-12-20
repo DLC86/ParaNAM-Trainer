@@ -427,3 +427,32 @@ def test_compact_conditioner_norm_matches_legacy(tmp_path, monkeypatch):
     monkeypatch.setenv("PARANAM_VULKAN_COMPACT_NORM", "1")
     compact = _train(tmp_path / "compact", monkeypatch, **kwargs)
     _close(reference, compact)
+
+
+
+def test_shared_film_conditioner_matches_numpy():
+    from paranam.fast_cpu_model import FilmBranch
+    from paranam.vulkan_hyper import VulkanFilm
+    rng = np.random.default_rng(4)
+    layout = [("a._layers.0._conv.weight", (8, 8, 6)),
+              ("a._layers.0._input_mixer.weight", (8, 1, 1)),
+              ("a._layers.0._conv.bias", (8,)),
+              ("a._layers.0._1x1.weight", (8, 8, 1))]
+    shapes = [(16, 3), (16,), (16, 16), (16,)]
+    n = sum(int(np.prod(s)) for s in shapes)
+    state = rng.normal(0, .1, n+16).astype(np.float32)
+    base = rng.normal(0, .1, sum(int(np.prod(s)) for _, s in layout)).astype(np.float32)
+    branch = FilmBranch(base, Conditioner(state, shapes), layout)
+    gpu = VulkanFilm(branch)
+    for _ in range(2):
+        controls = rng.normal(0, .1, 3).astype(np.float32)
+        expected = branch.forward(controls)
+        grads = [rng.normal(0, .1, w.shape).astype(np.float32) for w in expected]
+        reference = branch.backward(*grads)
+        observed = gpu.forward(controls)
+        for actual, ref in zip(observed, expected):
+            np.testing.assert_allclose(actual, ref, rtol=1e-5, atol=1e-6)
+        for actual, ref in zip(gpu.backward(*grads), reference):
+            np.testing.assert_allclose(actual, ref, rtol=1e-5, atol=2e-6)
+        for param in [base, *branch.net.params]:
+            param += .005

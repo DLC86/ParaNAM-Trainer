@@ -1046,7 +1046,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
         eligible = (hyper_on_device and (audio.gpu.single_submit or audio.gpu.split_submit) and not model.film and not model.static
                     and active_views is None)
-        if hyper_on_device and not eligible:
+        film_net = None
+        if hyper_on_device and model.film and os.environ.get("PARANAM_VULKAN_FILM", "0") == "1":
+            from .vulkan_hyper import VulkanFilm
+            try:
+                device = audio.gpu.devices[0] if audio.gpu.devices else audio.gpu.device_index
+                film_net = VulkanFilm(model.branches[0], device)
+                print("Fast CPU: shared FiLM conditioner on Vulkan (CPU Adam)", flush=True)
+            except (RuntimeError, MemoryError) as error:
+                print(f"WARNING: Vulkan FiLM conditioner unavailable ({error}); using CPU", flush=True)
+        if hyper_on_device and not eligible and film_net is None:
             print("Fast CPU: optimizer and audio stay on the CPU (needs compatible fused HyperA2 training).", flush=True)
         if eligible:
             from .vulkan_hyper import device_conditioner
@@ -1459,7 +1468,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if device_net is not None:
                         device_net.release()
                     with timer("conditioner forward"):
-                        weights = model.forward(p)
+                        weights = film_net.forward(p) if film_net is not None else model.forward(p)
                     if modern and (waveform == "mse" or index in synthetic_indices) and (
                         not spectral_weight or index in synthetic_indices
                     ):
@@ -1495,7 +1504,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             gpu_ms_total[phase] = gpu_ms_total.get(phase, 0.) + ms
                             gpu_ms_count[phase] = gpu_ms_count.get(phase, 0) + 1
                     with timer("conditioner backward"):
-                        gradients = model.backward(acoustic)
+                        gradients = film_net.backward(*acoustic) if film_net is not None else model.backward(acoustic)
                     if model_config.get("check_nonfinite_gradients") and not all(
                             np.isfinite(g).all() for g in gradients):
                         if modern:
