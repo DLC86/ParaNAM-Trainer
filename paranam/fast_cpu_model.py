@@ -29,24 +29,119 @@ def _isa_supported(isa):
     return False
 
 
-def library_path():
+def _baseline_path():
     filename = {"win32": "paranam_fast_cpu.dll", "darwin": "libparanam_fast_cpu.dylib"}.get(
         sys.platform, "libparanam_fast_cpu.so")
-    override = os.environ.get("PARANAM_FAST_CPU_LIBRARY")
-    if override:
-        return Path(override)
-    baseline = Path(__file__).with_name(filename)
-    # Advanced variants remain opt-in for real CPU benchmarks; AVX512 can
-    # reduce the clock of older CPUs, and SVE gains depend on vector length.
-    choice = os.environ.get("PARANAM_FAST_CPU_ISA", "baseline").lower()
-    candidates = ("avx512","sve2","sve") if choice == "auto" else (choice,)
-    for isa in candidates:
-        if isa not in ("avx512","sve","sve2") or not _isa_supported(isa):
-            continue
+    return Path(__file__).with_name(filename)
+
+
+def _isa_path(isa):
+    baseline = _baseline_path()
+    if isa == "baseline":
+        return baseline
+    if isa in ("avx512", "sve", "sve2") and _isa_supported(isa):
         variant = baseline.with_name(baseline.stem+"_"+isa+baseline.suffix)
         if variant.is_file():
             return variant
-    return baseline
+    return None
+
+
+def library_path():
+    override = os.environ.get("PARANAM_FAST_CPU_LIBRARY")
+    if override:
+        return Path(override)
+    return _isa_path(os.environ.get("PARANAM_FAST_CPU_ISA", "baseline").lower()) or _baseline_path()
+
+
+def calibrate_native_isa(channels, frames, scales, activation, deterministic=False):
+    """Select an installed ISA by measured full forward/backward, not CPUID alone.
+
+    Only called by a CPU training worker before allocating its training kernels.
+    The representative batch is synthetic and cannot modify model/Adam state.
+    """
+    import time
+    from statistics import median
+    choice = os.environ.get("PARANAM_FAST_CPU_ISA", "auto").lower()
+    if os.environ.get("PARANAM_FAST_CPU_LIBRARY") or deterministic:
+        if deterministic and not os.environ.get("PARANAM_FAST_CPU_LIBRARY"):
+            os.environ["PARANAM_FAST_CPU_ISA"] = "baseline"
+            os.environ["PARANAM_FAST_CPU_AMX"] = "0"
+        return native_isa(), {}
+    baseline = _isa_path("baseline")
+    candidates = [(isa, _isa_path(isa)) for isa in ("avx512", "sve2", "sve")
+                  if choice == "auto" or choice == isa]
+    candidates = [(isa, path) for isa, path in candidates if path is not None]
+    amx = os.environ.get("PARANAM_FAST_CPU_AMX") == "1"
+    if not baseline.is_file() or (not candidates and not amx):
+        return native_isa(), {}
+    rng = np.random.default_rng(952701)
+    frames = min(frames, 8192)
+    fixtures = []
+    previous_amx = os.environ.get("PARANAM_FAST_CPU_AMX")
+    os.environ["PARANAM_FAST_CPU_AMX"] = "0"
+    try:
+        for c, scale in zip(channels, scales):
+            k = Kernel(c, frames, scale, activation, library=baseline)
+            w = rng.normal(0, .025, k.count).astype(np.float32)
+            x = rng.normal(0, .15, frames+6346).astype(np.float32)
+            e = rng.normal(0, .01, frames).astype(np.float32)
+            y = k.forward(w,x)
+            g = k.backward(e)
+            fixtures.append((c, scale, w, x, e, y, g))
+        def trial(path, use_amx=False):
+            os.environ["PARANAM_FAST_CPU_AMX"] = "1" if use_amx else "0"
+            kernels = [Kernel(c, frames, scale, activation, library=path)
+                       for c, scale, *_ in fixtures]
+            for k, (_, _, w, x, e, y, g) in zip(kernels, fixtures):
+                output, gradient = k.forward(w,x), k.backward(e)
+                if any(not np.isfinite(a).all() or
+                       np.linalg.norm(a-b) > 2e-4*max(np.linalg.norm(b), 1e-12)
+                       for a,b in ((output,y),(gradient,g))):
+                    raise RuntimeError("native forward/backward differs from FP32 reference")
+            times = []
+            for _ in range(3):
+                start = time.perf_counter()
+                for k, (_, _, w, x, e, _, _) in zip(kernels, fixtures):
+                    k.forward(w,x)
+                    k.backward(e)
+                times.append(time.perf_counter()-start)
+            return median(times)
+        times = {"baseline": trial(baseline)}
+        selected = "baseline"
+        for isa, path in candidates:
+            try:
+                times[isa] = trial(path)
+                if times[isa] < times[selected]*.95:
+                    selected = isa
+            except (OSError, RuntimeError, MemoryError) as error:
+                print(f"Fast CPU ISA {isa} rejected: {error}", flush=True)
+        if amx:
+            try:
+                os.environ["PARANAM_FAST_CPU_AMX"] = "1"
+                lib = ctypes.CDLL(str(_isa_path(selected).resolve()))
+                if not hasattr(lib, "paranam_amx_outer"):
+                    raise RuntimeError("AMX kernel unavailable in this build")
+                outer = lib.paranam_amx_outer
+                outer.argtypes = [ctypes.c_void_p]*3+[ctypes.c_size_t,ctypes.c_int,ctypes.c_int]
+                outer.restype = ctypes.c_int
+                rows = rng.normal(.5,.2,(257,8)).astype(np.float32)
+                cols = rng.normal(.5,.2,(257,8)).astype(np.float32)
+                result = np.zeros((8,8),np.float32)
+                if not outer(rows.ctypes.data,cols.ctypes.data,result.ctypes.data,257,8,8):
+                    raise RuntimeError("CPU or OS does not enable AMX")
+                np.testing.assert_allclose(result, cols.T@rows, rtol=2e-5, atol=2e-5)
+                times["amx"] = trial(_isa_path(selected), True)
+                amx = times["amx"] < times[selected]*.95
+            except (OSError, RuntimeError, MemoryError, AssertionError) as error:
+                print(f"Fast CPU AMX rejected: {error}", flush=True)
+                amx = False
+        os.environ["PARANAM_FAST_CPU_ISA"] = selected
+        return selected, {k: round(v*1000,3) for k,v in times.items()}
+    finally:
+        if previous_amx is None:
+            os.environ.pop("PARANAM_FAST_CPU_AMX", None)
+        else:
+            os.environ["PARANAM_FAST_CPU_AMX"] = "1" if amx else "0"
 
 
 def native_isa():
@@ -70,9 +165,9 @@ def available():
 
 
 class Kernel:
-    def __init__(self, channels, frames, scale, activation="LeakyReLU"):
+    def __init__(self, channels, frames, scale, activation="LeakyReLU", *, library=None):
         self.frames = frames
-        self.lib = lib = ctypes.CDLL(str(library_path().resolve()))
+        self.lib = lib = ctypes.CDLL(str((library or library_path()).resolve()))
         handle = ctypes.c_void_p
         array = np.ctypeslib.ndpointer(np.float32, ndim=1, flags="C_CONTIGUOUS")
         lib.a2_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float]

@@ -1297,3 +1297,66 @@ def test_packed_precision_self_check_accepts_or_falls_back(monkeypatch):
     status = engine.kernel_config()["precision_check"]
     assert status in (1,2)
     assert bool(engine.precision_flags & 8) == (status == 1)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_acoustic_waveform_fusion_preserves_global_loss(monkeypatch, split):
+    from paranam.fast_cpu_loss import waveform_gradient, waveform_coefficients
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","0")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16","0")
+    rng = np.random.default_rng(358)
+    frames,batch,count=257,4,3
+    d=_default_device_index()
+    pair=vulkan_model.VulkanPair(frames,batch,(.01,.01),active_sides=(0,),devices=[d,d] if split else [d])
+    if not hasattr(pair.engines[0].lib,"vk_a2_waveform"):
+        pytest.skip("native waveform engine not built")
+    weights=[_weights(pair.engines[0].count,3,rng),np.zeros(1,np.float32)]
+    samples=rng.normal(0,.1,(count,frames+6346)).astype(np.float32)
+    targets=rng.normal(0,.1,(count,frames)).astype(np.float32)
+    settings=dict(waveform_loss="dual_file_esr_level", dual_raw_weight=.5, dual_pre_emphasis=.85,
+                  rms_level_weight=.1,rms_level_min_rms_dbfs=-70.)
+    energies=(.01,.02)
+    prediction=pair.forward(weights,samples)[0][:count]
+    error=waveform_gradient(prediction,targets,settings,energies,False,.7)*.5
+    expected=pair.backward([error,None],summed=True)[0]
+    co=waveform_coefficients(targets,settings,energies,False,.7)
+    co[:,6]=.5
+    actual=pair.waveform_step(weights,samples,targets,co)[0]
+    assert np.linalg.norm(actual-expected)<=2e-4*max(np.linalg.norm(expected),1e-12)
+
+
+def test_joined_vulkan_spectral_keeps_loss_boundaries(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from paranam.fast_cpu_training import Audio
+    for name in ("FP16","AUTOTUNE","COOP"):
+        monkeypatch.setenv("PARANAM_VULKAN_"+name,"0")
+    frames,batch=1153,4
+    rng=np.random.default_rng(329)
+    audio=Audio(SimpleNamespace(scales=(.01,.01),ir_taps=0),frames)
+    audio.active_sides=(0,)
+    audio.gpu=vulkan_model.VulkanPair(frames,batch,(.01,.01),active_sides=(0,),devices=[_default_device_index()])
+    audio.gpu.attach_spectral()
+    audio.gpu_spectral=audio.gpu.spectral
+    weights=[_weights(audio.gpu.engines[0].count,3,rng),np.zeros(1,np.float32)]
+    capture=rng.normal(0,.1,6346+frames*batch).astype(np.float32)
+    samples=[capture[i*frames:i*frames+frames+6346] for i in range(batch)]
+    targets=rng.normal(0,.1,(batch,frames)).astype(np.float32)
+    settings=dict(waveform_loss="dual_file_esr",dual_raw_weight=.5,dual_pre_emphasis=.85)
+    with ThreadPoolExecutor(2) as pool:
+        monkeypatch.setenv("PARANAM_VULKAN_REUSE_ACTIVATIONS","0")
+        expected=parametric_gradients(pool,audio,weights,samples,targets,settings,(.01,.02),False,.7,.0005,.5)[0]
+        monkeypatch.setenv("PARANAM_VULKAN_REUSE_ACTIVATIONS","1")
+        actual=parametric_gradients(pool,audio,weights,samples,targets,settings,(.01,.02),False,.7,.0005,.5)[0]
+        assert audio._joined_gpu.batch==2
+        # Exact-size auxiliary fused engine for a remainder.
+        partial=parametric_gradients(pool,audio,weights,samples[:2],targets[:2],settings,(.01,.02),False,.7,.0005,.5)[0]
+        assert audio._partial_gpu.batch==2
+        ref=Audio(SimpleNamespace(scales=(.01,.01),ir_taps=0),frames)
+        ref.active_sides=(0,)
+        ref.gpu=vulkan_model.VulkanPair(frames,2,(.01,.01),active_sides=(0,),devices=[_default_device_index()])
+        ref.gpu.attach_spectral()
+        ref.gpu_spectral=ref.gpu.spectral
+        reference=parametric_gradients(pool,ref,weights,samples[:2],targets[:2],settings,(.01,.02),False,.7,.0005,.5)[0]
+    assert np.linalg.norm(actual-expected)<=5e-4*max(np.linalg.norm(expected),1e-12)
+    np.testing.assert_allclose(partial,reference,atol=2e-6,rtol=2e-4)

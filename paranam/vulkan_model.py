@@ -143,6 +143,9 @@ def _library():
         lib.vk_mrstft_gradient.argtypes = [handle, array, array, array]
         lib.vk_mrstft_gpu_ms.argtypes = [handle]
         lib.vk_mrstft_gpu_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_waveform"):
+            lib.vk_a2_waveform.argtypes = [handle, array, array, array, array, array]
+            lib.vk_a2_waveform.restype = ctypes.c_int
         if hasattr(lib, "vk_a2_mse_masked"):
             lib.vk_a2_mse_masked.argtypes = [handle, array, array, array, ctypes.c_float, ctypes.c_int, array]
             lib.vk_a2_mse_masked.restype = ctypes.c_int
@@ -406,6 +409,18 @@ class VulkanA2:
             raise RuntimeError("Rebuild Vulkan library for masked MSE")
         if failed:
             raise RuntimeError(f"Vulkan MSE failed: {self.lib.vk_a2_error().decode(errors='replace')}")
+        return result
+
+    def waveform(self, weights, inputs, targets, coefficients):
+        weights, inputs, targets, coefficients = [np.ascontiguousarray(v,np.float32)
+                                                  for v in (weights,inputs,targets,coefficients)]
+        if (self.ir_taps or weights.shape != (self.count,) or
+                inputs.shape != (self.batch,self.frames+RECEPTIVE_FIELD) or
+                targets.shape != (self.batch,self.frames) or coefficients.shape != (self.batch,8)):
+            raise ValueError("Vulkan waveform shape mismatch")
+        result = np.empty(self.count,np.float32)
+        if self.lib.vk_a2_waveform(self.handle,weights,inputs,targets,coefficients,result):
+            raise RuntimeError(f"Vulkan waveform failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
     def step(self, weights, inputs, target, coefficients):
@@ -903,6 +918,31 @@ class VulkanPair:
         self.last_mse_count = count
         self.last_mse = True
         return result
+
+    def waveform_step(self, weights, samples, targets, coefficients):
+        """One waveform-only GPU submission per active width/device, retaining global norms."""
+        count = len(samples)
+        if (self.ir_taps or not 0 < count <= self.batch or
+                any(np.ndim(weights[s]) != 1 for s in self.active_sides) or
+                not all(hasattr(e.lib,"vk_a2_waveform") for s in self.active_sides for e in self._side_engines(s))):
+            return None
+        x = self._inputs(samples)
+        y = np.asarray(targets,np.float32)
+        co = np.zeros((self.batch,8),np.float32)
+        co[:count] = coefficients
+        if count < self.batch:
+            x[count:] = x[count-1]
+            y = np.concatenate((y,np.repeat(y[-1:],self.batch-count,axis=0)))
+        self.last_mse = False
+        def chain(side):
+            if not self.devices:
+                return self.engines[side].waveform(weights[side],x,y,co)
+            def run(i):
+                cut = slice(*self.bounds[i])
+                return self.parts[side][i].waveform(weights[side],x[cut],y[cut],co[cut])
+            return np.sum(list(self._devices.map(run,[i for i,(start,_) in enumerate(self.bounds)
+                                                       if start<count])),axis=0)
+        return self._both(chain,self._chains)
 
     def step_resident(self, weights, offsets, coefficients):
         def chain(side):

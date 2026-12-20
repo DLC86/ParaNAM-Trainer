@@ -1214,3 +1214,58 @@ def test_specialized_cpu_library_matches_baseline(monkeypatch, isa):
     for a,b in ((y1,y),(g1,g)):
         assert np.isfinite(a).all()
         assert np.linalg.norm(a-b)<=1e-4*max(np.linalg.norm(b),1e-12)
+
+
+def test_amx_outer_product_gate_and_numerics(monkeypatch):
+    import ctypes
+    if not library_path().exists():
+        pytest.skip("native Fast CPU library not built")
+    lib=ctypes.CDLL(str(library_path().resolve()))
+    if not hasattr(lib,"paranam_amx_outer"):
+        pytest.skip("AMX not built for this target")
+    outer=lib.paranam_amx_outer
+    outer.argtypes=[ctypes.c_void_p]*3+[ctypes.c_size_t,ctypes.c_int,ctypes.c_int]
+    outer.restype=ctypes.c_int
+    rng=np.random.default_rng(529)
+    monkeypatch.setenv("PARANAM_FAST_CPU_AMX","0")
+    rows=rng.normal(0,.2,(257,8)).astype(np.float32)
+    cols=rng.normal(0,.2,(257,16)).astype(np.float32)
+    out=np.full((16,8),.25,np.float32)
+    args=(rows.ctypes.data,cols.ctypes.data,out.ctypes.data,257,8,16)
+    assert not outer(*args)
+    assert (out==.25).all()
+    monkeypatch.setenv("PARANAM_FAST_CPU_AMX","1")
+    if not outer(*args):
+        pytest.skip("CPU/OS AMX unavailable")
+    np.testing.assert_allclose(out,.25+cols.T@rows,atol=2e-5,rtol=2e-4)
+    rows[0,0]=np.inf
+    saved=out.copy()
+    assert not outer(*args)
+    np.testing.assert_array_equal(out,saved)
+
+
+def test_auto_isa_selection_uses_measured_speed_and_gradient_gate(monkeypatch):
+    from paranam import fast_cpu_model as module
+    from pathlib import Path
+    monkeypatch.delenv("PARANAM_FAST_CPU_LIBRARY",raising=False)
+    monkeypatch.delenv("PARANAM_FAST_CPU_AMX",raising=False)
+    monkeypatch.setenv("PARANAM_FAST_CPU_ISA","auto")
+    monkeypatch.setattr(module,"_isa_path",lambda isa: Path(__file__) if isa in ("baseline","avx512") else None)
+    class Fake:
+        count=4
+        def __init__(self,*args,**kwargs): pass
+        def forward(self,w,x): return w.copy()
+        def backward(self,g): return np.ones(4,np.float32)
+    monkeypatch.setattr(module,"Kernel",Fake)
+    import time
+    durations=iter([10,10,10,2,2,2])
+    ticks=[0.]
+    def clock():
+        if len(ticks)%2:
+            ticks.append(ticks[-1])
+        else:
+            ticks.append(ticks[-1]+next(durations))
+        return ticks[-1]
+    monkeypatch.setattr(time,"perf_counter",clock)
+    choice,timings=module.calibrate_native_isa([8],257,[.01],"LeakyReLU")
+    assert choice=="avx512" and timings["avx512"]<timings["baseline"]

@@ -133,6 +133,34 @@ class VulkanFilm:
         self.branch = branch
         self.engine = VulkanHyper(branch, device, film=True)
 
+    def calibrate(self, controls, *, force=False):
+        """Check CPU/GPU equivalence and avoid an overhead regression on small MLPs."""
+        import time
+        from statistics import median
+        rng = np.random.default_rng(726)
+        ref = self.branch.forward(controls)
+        grads = [rng.normal(0,.01,w.shape).astype(np.float32) for w in ref]
+        expected = self.branch.backward(*grads)
+        trial = self.forward(controls)
+        actual = self.backward(*grads)
+        for a,b in zip([*trial,*actual],[*ref,*expected]):
+            if not np.isfinite(a).all() or np.linalg.norm(a-b)>2e-4*max(np.linalg.norm(b),1e-12):
+                print("Vulkan FiLM calibration: gradient mismatch; using CPU",flush=True)
+                return False
+        def timing(forward,backward):
+            values=[]
+            for _ in range(3):
+                start=time.perf_counter()
+                forward(controls); backward(*grads)
+                values.append(time.perf_counter()-start)
+            return median(values)
+        cpu=timing(self.branch.forward,self.branch.backward)
+        gpu=timing(self.forward,self.backward)
+        chosen=force or gpu<cpu*.95
+        print(f"Vulkan FiLM calibration: CPU {cpu*1000:.3f} ms; GPU {gpu*1000:.3f} ms; "
+              f"{'GPU' if chosen else 'CPU'} selected",flush=True)
+        return chosen
+
     def forward(self, controls):
         self.engine.update()
         full = self.engine.forward(controls)
@@ -424,7 +452,7 @@ class DeviceConditioner:
                 os.environ.update(wanted)
                 try:
                     batch = int(pair.bounds[idx][1]-pair.bounds[idx][0]) if self.split else pair.batch
-                    args = ((3, 8)[side], pair.frames, batch, pair.scales[side],
+                    args = (getattr(pair, "channels", (3, 8))[side], pair.frames, batch, pair.scales[side],
                             -1 if device is None else device, pair.activation == "Fasttanh", floor_dbfs)
                     if self.split:
                         args += (pair.batch,)

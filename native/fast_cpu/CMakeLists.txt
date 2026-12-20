@@ -24,9 +24,38 @@ endforeach()
 file(READ "${grad}/cpugrad/BackpropModel.h" backprop_header)
 string(REPLACE "#include <format>" "" backprop_header "${backprop_header}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/BackpropModel.h" "${backprop_header}")
+# Make the pinned cpugrad weight-gradient template call the optional AMX
+# backend. Only Linux x86-64 compilers that support isolated AMX intrinsics
+# build it; every other target retains the upstream FP32 SIMD path.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles([=[
+        #include <immintrin.h>
+        __attribute__((target("amx-tile,amx-bf16"))) void test() {
+            _tile_zero(0); _tile_dpbf16ps(0,1,2); _tile_release();
+        }
+        int main() { return 0; }
+    ]=] PARANAM_HAS_AMX)
+    if(PARANAM_HAS_AMX)
+        list(APPEND fast_cpu_sources amx_outer.cpp)
+    endif()
+endif()
+file(READ "${grad}/cpugrad/OuterProduct.h" outer_header)
+if(PARANAM_HAS_AMX)
+    string(REPLACE "#include <Eigen/Core>" "#include <Eigen/Core>\n#include <type_traits>\n#include \"amx_outer.h\"" outer_header "${outer_header}")
+    set(outer_marker "// Rows are loaded at the padded width")
+    string(FIND "${outer_header}" "${outer_marker}" outer_at)
+    if(outer_at EQUAL -1)
+        message(FATAL_ERROR "Pinned cpugrad OuterProduct hook no longer matches")
+    endif()
+    string(REPLACE "${outer_marker}"
+        "if constexpr (std::is_same_v<T, float>) {\n if (paranam_amx::accumulate(rows, columns, output, numFrames, NumRows, NumCols)) return;\n }\n ${outer_marker}"
+        outer_header "${outer_header}")
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/OuterProduct.h" "${outer_header}")
 function(configure_fast_cpu target)
     add_library(${target} SHARED ${fast_cpu_sources})
-    target_include_directories(${target} BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_include_directories(${target} BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_include_directories(${target} PRIVATE "${grad}/cpugrad" "${MIKE_TRAINER}/deps/cpugrad/deps/AudioFFT" "${MIKE_TRAINER}/deps/cpugrad/deps/pffft" "${audio}/NeuralAudio" "${audio}/deps/eigen")
     if(MSVC)

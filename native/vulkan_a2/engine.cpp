@@ -1421,7 +1421,7 @@ struct Engine : Base {
     Region derivative[23]{};
     Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;
-    int prefetchBase = -1, waveformCommand = -1, waveformDataCommand = -1, mseCommand = -1;
+    int prefetchBase = -1, waveformCommand = -1, waveformDataCommand = -1, mseCommand = -1, acousticWaveformCommand = -1;
     int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
@@ -1554,7 +1554,9 @@ struct Engine : Base {
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(B)+":"+
             std::to_string(N)+":"+std::to_string(requestedPacked)+":"+std::to_string(packedAcc32)+":"+
             std::to_string(requestedCoop)+":"+std::to_string(fastTanh)+":"+std::to_string(wgShared)+":"+
-            std::to_string(wgSplit)+":"+std::to_string(wgTile)+":"+std::to_string(S)+":"+std::to_string(dxTarget);
+            std::to_string(wgSplit)+":"+std::to_string(wgTile)+":"+std::to_string(S)+":"+std::to_string(dxTarget)+":"+
+            std::to_string(adaptiveChunks)+":"+std::to_string(weightLayout)+":"+
+            std::to_string(hierarchicalReduce)+":"+std::to_string(forwardWG);
         std::lock_guard<std::mutex> lock(mutex);
         auto select = [&](bool passed) {
             packed = passed ? requestedPacked : 0;
@@ -1812,10 +1814,10 @@ struct Engine : Base {
 
     // MSE-only step for a static or CPU-conditioned model. Every window in
     // this capture uses the same weights, uploaded just once per device.
-    void recordMse() {
+    void recordMse(bool waveform = false) {
         const uint32_t stride = W.stride;
         W.stride = 0;
-        begin(mseCommand);
+        begin(waveform ? acousticWaveformCommand : mseCommand);
         copy(sW, W.base, count, true);
         copy(sIn, in.base, uint64_t(B) * L0, true);
         copy(sTgt, tgt.base, uint64_t(B) * mseFrames(), true);
@@ -1831,6 +1833,10 @@ struct Engine : Base {
             dispatch("ir_mse", {1}, pc, groups(N), B);
             dispatch("ir_mse", {2}, pc, irTaps-1, 1);
         } else {
+            if (waveform) {
+                uint32_t level[] = {out.base, co.base, N};
+                dispatch("loss_level", {}, level, 1, B);
+            }
             uint32_t pc[] = {out.base, tgt.base, out.base, e.base, co.base, N};
             dispatch("loss", {}, pc, groups(N), B);
         }
@@ -2166,7 +2172,7 @@ struct Engine : Base {
                 waveformCommand = commands++;
                 if (samples) waveformDataCommand = commands++;
             }
-            if (!spec) mseCommand = commands++;
+            if (!spec) { mseCommand = commands++; acousticWaveformCommand = commands++; }
             if (uploadQueue) { prefetchBase = commands; commands += 2; }
             openBuffers(commands);
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
@@ -2179,8 +2185,9 @@ struct Engine : Base {
             autoTuneMRSTFT(out,tgt,mrg,sOut,sTgt,sE);
             checkCooperative();
             configureChunks();
-            checkExperimentalPrecision();
             autoTune();
+            checkExperimentalPrecision();
+            if (precisionCheck == 2) autoTune(); // retune the actual conventional fallback
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
             if (!spec || !splitStep()) recordStep();
             if (samples && !spec) recordStep(true);
@@ -2198,14 +2205,17 @@ struct Engine : Base {
                 layoutIRFFT();
             }
             mseCommand = 3;
-            openBuffers(4, irRawFFT, &irFFTSize);
+            if (!irTaps) acousticWaveformCommand = 4;
+            openBuffers(irTaps ? 4 : 5, irRawFFT, &irFFTSize);
             checkCooperative();
             configureChunks();
-            checkExperimentalPrecision();
             autoTune();
+            checkExperimentalPrecision();
+            if (precisionCheck == 2) autoTune(); // retune the actual conventional fallback
         }
         recordForward(); recordBackward(); recordBackward(true);
         if (mseCommand >= 0) recordMse();
+        if (acousticWaveformCommand >= 0) recordMse(true);
     }
 };
 
@@ -2421,6 +2431,27 @@ PUBLIC int vk_a2_mse_masked(Engine* e, const float* weights, const float* inputs
         if (e->irTaps > 1) std::memcpy(gradient + e->count, e->mapped + e->sIRGrad, size_t(e->irTaps-1)*4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+// Whole waveform loss (ESR, level or MSE) with precomputed batch-global
+// coefficients; no spectral work or CPU waveform gradient.
+PUBLIC int vk_a2_waveform(Engine* e, const float* weights, const float* inputs,
+                         const float* targets, const float* coeffs, float* gradient) noexcept {
+    try {
+        if (e->acousticWaveformCommand < 0 || e->selectedUpload >= 0)
+            throw std::runtime_error("acoustic waveform engine unavailable");
+        for (int b=0;b<e->B;++b)
+            if (coeffs[size_t(b)*Engine::kCoeffs+3] != 0.f)
+                throw std::runtime_error("waveform-only step requires zero spectral weight");
+        std::memcpy(e->mapped+e->sW,weights,size_t(e->count)*4);
+        std::memcpy(e->mapped+e->sIn,inputs,size_t(e->B)*e->L0*4);
+        std::memcpy(e->mapped+e->sTgt,targets,size_t(e->B)*e->N*4);
+        float* co=e->mapped+e->sCo;
+        std::memcpy(co,coeffs,size_t(e->B)*Engine::kCoeffs*4);
+        for (int b=0;b<e->B;++b) co[size_t(b)*Engine::kCoeffs+6]*=e->scale;
+        e->run(e->acousticWaveformCommand,"acoustic waveform");
+        std::memcpy(gradient,e->mapped+e->sG,size_t(e->count)*4);
+        return 0;
+    } catch (const std::exception& ex) { lastError=ex.what(); return -1; }
 }
 PUBLIC int vk_a2_mse(Engine* e, const float* weights, const float* inputs, const float* targets,
                       float factor, float* gradient) noexcept {
