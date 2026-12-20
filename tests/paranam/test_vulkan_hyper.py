@@ -1,6 +1,7 @@
 """The Vulkan conditioner prototype against the NumPy HyperBranch (needs the library and a Vulkan device)."""
 import json
 from types import SimpleNamespace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -55,6 +56,8 @@ def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None
     spec = read(job / "spec.json")
     spec["model"]["optimizer"]["class"] = optimizer
     spec["preferences"]["advanced_training"]["a2_flavor"] = flavor
+    if flavor != "packed":  # same frozen network config as a real queued job
+        spec["model"]["net"]["config"].update(sizes=[flavor], size=flavor)
     spec["preferences"]["advanced_training"]["fast_cpu_vulkan_double_buffer"] = double_buffer
     spec["preferences"]["advanced_training"]["fast_cpu_vulkan_mrstft_residual"] = residual
     if mute:  # a second capture that the device step leaves to the CPU path, in the middle of the epoch
@@ -275,6 +278,23 @@ def test_single_width_device_conditioner(tmp_path, monkeypatch, capsys, flavor, 
     assert "two submissions per device" in out
     _close(reference, one)
     _close(one, split)
+    # Verify both the real export and the same snapshot with a legacy packed
+    # network config (only the flavor was stored by older/native test jobs).
+    from paranam.export_metadata import finalize_native_export
+    job = tmp_path / "one" / "job"
+    spec = read(job / "spec.json")
+    legacy = spec["model"]["net"]["config"]
+    legacy.pop("sizes")
+    legacy.pop("size")
+    checkpoint_model = read(job / "member-0" / "model_parametric.pnam")
+    progress = read(job / "progress.json")
+    exported = read(Path(progress["export"]))
+    recovered = finalize_native_export(checkpoint_model, spec)
+    assert exported["architecture"] == recovered["architecture"] == "HyperWaveNet"
+    child = next(c for c in checkpoint_model["config"]["submodels"] if c["name"] == flavor)
+    assert len(exported["weights"]) == len(recovered["weights"]) == child["weight_count"]
+    np.testing.assert_array_equal(exported["weights"], recovered["weights"])
+
     for name, result in (("cpu", reference), ("one", one), ("split", split)):
         initial = Model(read(tmp_path / name / "job" / "fast-cpu-template.json"))
         boundary = len(initial.groups[0])

@@ -82,10 +82,18 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
         else:
             config = deepcopy(spec["model"]["net"]["config"])
             config["sample_rate"] = payload["sample_rate"]
+            flavor = flavor_for(spec)
+            if flavor != "packed":
+                # Native checkpoints keep both widths for their ABI, but the
+                # payload above has already been trimmed to the selected one.
+                # Older specs may still describe a two-branch training net.
+                # Reconstruct only the exported width, with a freshly derived
+                # layout rather than any stale packed submodel offsets.
+                config.update(sizes=[flavor], size=flavor)
+                config.pop("submodels", None)
             cls = FiLMA2 if "conditioning" in config else HyperA2
             net = cls.init_from_config(config).cpu().eval()
             net.import_weights(payload["weights"])
-            flavor = flavor_for(spec)
             net.set_size(net.sizes[-1])
             for key in ("loudness", "gain"):
                 metadata.pop(key, None)

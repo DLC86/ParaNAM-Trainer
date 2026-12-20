@@ -1170,16 +1170,7 @@ struct Engine : Base {
     void recordStep(bool fromData = false, int slot = -1) {
         begin(slot >= 0 ? prefetchBase + slot : fromData ? 6 : 3);
         copy(sW, W.base, uint64_t(B) * count, true);
-        if (fromData) {
-            copy(sOffs, offs.base, uint64_t(B) * 2, true);
-        } else if (slot >= 0) {
-            copyPrefetched(slot);
-        } else if (slot >= 0) {
-            copyPrefetched(slot);
-        } else {
-            copy(sIn, in.base, uint64_t(B) * L0, true);
-            copy(sTgt, tgt.base, uint64_t(B) * N, true);
-        }
+        copyBatchAudio(fromData, slot);
         copyTargetIndices();
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         barrier(); stamp("upload");
@@ -1230,12 +1221,7 @@ struct Engine : Base {
         const uint32_t stride = W.stride;
         W.stride = 0;  // every window reads the one weight vector the conditioner writes
         begin(slot >= 0 ? prefetchBase + slot : fromData ? 8 : 6);
-        if (fromData) {
-            copy(sOffs, offs.base, uint64_t(B) * 2, true);
-        } else {
-            copy(sIn, in.base, uint64_t(B) * L0, true);
-            copy(sTgt, tgt.base, uint64_t(B) * N, true);
-        }
+        copyBatchAudio(fromData, slot);
         copyTargetIndices();
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         copy(sCtl, h.h[0].base, h.size[0], true);
@@ -1325,6 +1311,17 @@ struct Engine : Base {
         recordHyperStep();
         if (dataSamples) recordHyperStep(true);
         if (splitStep()) recordSplitHyperBackward();
+    }
+
+    // Both fused step recorders must agree with the streamed API: when a
+    // slot is selected the ordinary host staging input is NOT populated.
+    void copyBatchAudio(bool fromData, int slot) {
+        if (fromData) copy(sOffs, offs.base, uint64_t(B) * 2, true);
+        else if (slot >= 0) copyPrefetched(slot);
+        else {
+            copy(sIn, in.base, uint64_t(B) * L0, true);
+            copy(sTgt, tgt.base, uint64_t(B) * N, true);
+        }
     }
 
     uint64_t inputBytes() const { return uint64_t(B) * L0 * 4; }
