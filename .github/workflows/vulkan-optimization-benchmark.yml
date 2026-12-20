@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/vulkan-optimization-benchmark.yml'
       - 'scripts/bench_vulkan_optimizations.py'
+      - 'native/vulkan_a2/**'
+      - 'paranam/vulkan_model.py'
+      - 'paranam/vulkan_hyper.py'
   workflow_dispatch:
     inputs:
       runner:

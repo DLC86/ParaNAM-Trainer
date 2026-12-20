@@ -1411,6 +1411,7 @@ class Workspace:
         include_optimizer=True,
         include_gradient_safety=True,
         include_hypernetwork_controls=True,
+        legacy_vulkan_runtime=False,
     ):
         """Reject checkpoints when captures, controls, calibration or training choices change."""
         from nam.capture.export import (
@@ -1496,6 +1497,11 @@ class Workspace:
             # existing fingerprints or include unused native-only controls.
             for key, default in FAST_CPU_DEFAULTS.items():
                 if not uses_native_training(self.preferences) or options[key] == default:
+                    options.pop(key, None)
+            # Pure scheduling/transfer choices do not invalidate checkpoints.
+            # The legacy switch is only used to verify an exact old fingerprint.
+            if not legacy_vulkan_runtime:
+                for key in ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation"):
                     options.pop(key, None)
             for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
                 if options.get(key, 1) == 1:

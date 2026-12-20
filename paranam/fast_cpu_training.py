@@ -444,7 +444,9 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
     samples = [x[pos:pos+frames+context] for _, pos in windows]
     if offsets is None and (hyper or fused) and data is not None:
         from .vulkan_hyper import rounded_audio
-        samples, targets = rounded_audio(samples), rounded_audio(targets)
+        from .vulkan_model import resident_audio_dtype
+        dtype = resident_audio_dtype(gpu)
+        samples, targets = rounded_audio(samples, dtype), rounded_audio(targets, dtype)
     # For streamed GPU batches, this is the second host buffer: pack on the
     # producer rather than copying on the submission thread. Short final batches
     # still use the existing padding path.
@@ -473,8 +475,10 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             else:
                 if round_streamed_audio:
                     from .vulkan_hyper import rounded_audio
-                    samples = rounded_audio(samples)
-                    targets = rounded_audio(targets)
+                    from .vulkan_model import resident_audio_dtype
+                    dtype = resident_audio_dtype(audio.gpu)
+                    samples = rounded_audio(samples, dtype)
+                    targets = rounded_audio(targets, dtype)
                 by_side = fused_step(weights, samples, targets, coefficients)
         return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if audio.gpu is not None and audio.gpu_spectral is not None:
@@ -767,6 +771,25 @@ def train_esr_due(every, epoch, last_epoch, method):
     of the selected model is calculated once at final export."""
     return (every <= 1 or method != "validation" or epoch == 1 or epoch >= last_epoch
             or epoch % every == 0)
+
+
+def update_selected_train_esr(history, training):
+    """Late scores belong to the selected width's epoch, not the last epoch.
+    Full and Lite may come from different checkpoints. Never replace a score
+    already measured at that epoch, or invent an epoch in the history."""
+    changed = False
+    for side in ("full", "lite"):
+        value = training.get(f"train_esr_{side}")
+        epoch = training.get(f"epoch_{side}", training.get("epoch"))
+        if value is None or epoch is None:
+            continue
+        key = f"train_{side}"
+        for row in history:
+            if row["epoch"] == epoch and row.get(key) is None:
+                row[key] = value
+                changed = True
+                break
+    return changed
 
 
 def _select_native(frontier, candidate, method, alpha):
@@ -1073,7 +1096,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 and os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1"):
             from .vulkan_hyper import audio_cache_candidates, print_audio_cache
             try:
-                for block, inputs, targets in audio_cache_candidates(train):
+                for block, inputs, targets in audio_cache_candidates(train, pair=audio.gpu):
                     try:
                         audio.gpu.attach_data(block)
                         resident_data = inputs, targets
@@ -1599,6 +1622,35 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if training.get(f"train_esr_{side}") is None:
                         training[f"train_esr_{side}"] = value
                 save(best_path, selected)
+            if not model.static and update_selected_train_esr(history, training):
+                # Persist the history as part of the resumable checkpoint, not
+                # only in progress.json. Candidate files must also preserve the
+                # matching width's metric when a later resume rebuilds best_path.
+                if modern:
+                    for side in ("full", "lite"):
+                        selected_epoch = training.get(f"epoch_{side}", training.get("epoch"))
+                        value = training.get(f"train_esr_{side}")
+                        if selected_epoch is None or value is None:
+                            continue
+                        path = candidates / f"epoch-{selected_epoch:06d}.json"
+                        if path.exists():
+                            candidate = read(path)
+                            meta = candidate["metadata"]["training"]
+                            if meta.get(f"train_esr_{side}") is None:
+                                meta[f"train_esr_{side}"] = value
+                                save(path, candidate)
+                if checkpoint.exists():
+                    with np.load(checkpoint, allow_pickle=False) as saved_state:
+                        state = {key: saved_state[key] for key in saved_state.files}
+                    state["history"] = json.dumps(history)
+                    atomic(checkpoint, lambda stream: np.savez(stream, **state))
+                best_train = min((row["train_full"] for row in history if row.get("train_full") is not None),
+                                 default=None)
+                resume_path = job / f"resume-{member}.json"
+                resume_info = read(resume_path, {})
+                resume_info.update(esr_history=list(history), best_train_esr=best_train)
+                save(resume_path, resume_info)
+                progress_write(esr_history=list(history), esr_history_member=member, best_train_esr=best_train)
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)

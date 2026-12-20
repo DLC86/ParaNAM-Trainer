@@ -5,7 +5,8 @@ import os
 
 import numpy as np
 
-from .vulkan_model import _library, prepare_resident_spectra, enable_batch_uploads, prefetch_batch_uploads
+from .vulkan_model import (_library, prepare_resident_spectra, enable_batch_uploads, prefetch_batch_uploads,
+                           resident_sample_count, upload_resident_audio, resident_audio_dtype, resident_audio_budget)
 
 NONE = 0xFFFFFFFF
 
@@ -188,7 +189,7 @@ class VulkanHyperEngine:
         sizes = np.array([net.params[0].shape[1]] + [p.shape[0] for p in net.params[::2]], np.int32)
         fwd, bwd = tables(branch)
         tail = (scale, fast_tanh, floor_dbfs, branch.base.size, len(sizes) - 1, sizes, float(net.slope),
-                fwd, bwd, np.ascontiguousarray(net.anchor, np.float32), 0 if data is None else data.size)
+                fwd, bwd, np.ascontiguousarray(net.anchor, np.float32), resident_sample_count(lib, data))
         if peer is not None:
             if not hasattr(lib, "vk_a2_create_shared_hyper"):
                 raise RuntimeError("Rebuild Vulkan library for shared resident audio")
@@ -209,7 +210,7 @@ class VulkanHyperEngine:
         self.spectral_data = data if self.residual_enabled else None
         self.state = np.zeros(lib.vk_a2_hyper_state_size(self.handle), np.float32)
         if data is not None and peer is None:
-            self._check(lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size))
+            self._check(upload_resident_audio(lib, self.handle, data))
 
     def __del__(self):
         if getattr(self, "handle", None):
@@ -296,7 +297,7 @@ def device_conditioner(pair, model, moments, optimizer, clip, floor_dbfs, captur
     """
     if captures is not None:
         try:
-            for block, inputs, targets in audio_cache_candidates(captures):
+            for block, inputs, targets in audio_cache_candidates(captures, pair=pair):
                 try:
                     conditioner = DeviceConditioner(pair, model, moments, optimizer, clip, floor_dbfs, block)
                     print_audio_cache(block, inputs, "GPU optimizer")
@@ -313,7 +314,7 @@ def device_conditioner(pair, model, moments, optimizer, clip, floor_dbfs, captur
         return None, None
 
 
-def training_data(captures, max_samples=None):
+def training_data(captures, max_samples=None, dtype=np.float32):
     """Deduplicate inputs, cache complete capture pairs up to a sample budget.
     Excluded captures have offset -1 and use the ordinary streaming path.
     """
@@ -327,26 +328,36 @@ def training_data(captures, max_samples=None):
             continue
         if key not in seen:
             seen[key] = at
-            parts.append(x.astype(np.float16))
+            parts.append(x.astype(dtype))
             at += x.size
         inputs.append(seen[key])
         targets.append(at)
-        parts.append(y.astype(np.float16))
+        parts.append(y.astype(dtype))
         at += y.size
-    block = np.concatenate(parts) if parts else np.empty(0, np.float16)
+    block = np.concatenate(parts) if parts else np.empty(0, dtype)
     return block, np.array(inputs, np.int64), np.array(targets, np.int64)
 
 
-def audio_cache_candidates(captures):
-    """Try the full dataset, then successively smaller complete-capture caches.
-    A diagnostic MB ceiling also allows reproducible partial-cache tests.
-    """
+def audio_cache_candidates(captures, *, pair=None, max_bytes=None, dtype=None):
+    """Start from the safe free-memory budget on the least available GPU,
+    then halve on allocation errors. The diagnostic ceiling cannot bypass it."""
+    dtype = np.dtype(dtype if dtype is not None else
+                     resident_audio_dtype(pair) if pair is not None else np.float32)
+    if pair is not None:
+        safe = resident_audio_budget(pair)
+        max_bytes = safe if max_bytes is None else min(safe, max_bytes)
     limit = os.environ.get("PARANAM_VULKAN_AUDIO_CACHE_MB")
-    budget = min((1 << 32)-1, int(float(limit)*1024**2/2)) if limit else (1 << 32)-1
+    if limit is not None:
+        try:
+            cap = max(0, int(float(limit)*1024**2))
+        except (ValueError, OverflowError):
+            cap = 0
+        max_bytes = cap if max_bytes is None else min(max_bytes, cap)
+    budget = min((1 << 32)-1, max_bytes//dtype.itemsize) if max_bytes is not None else (1 << 32)-1
     for _ in range(8):
         if budget <= 0:
             return
-        block, inputs, targets = training_data(captures, budget)
+        block, inputs, targets = training_data(captures, budget, dtype)
         if not block.size:
             return
         yield block, inputs, targets
@@ -357,7 +368,7 @@ def audio_cache_candidates(captures):
 def print_audio_cache(block, inputs, mode):
     cached = int(np.count_nonzero(inputs >= 0))
     print(f"Fast CPU: training audio on Vulkan ({block.nbytes/1e9:.2f} GB per GPU, shared Lite/Full; "
-          f"{cached}/{len(inputs)} captures; {mode})", flush=True)
+          f"{cached}/{len(inputs)} captures; {mode}) - {block.dtype.name}", flush=True)
 
 
 def cache_offsets(data, index, windows, context):
@@ -367,9 +378,9 @@ def cache_offsets(data, index, windows, context):
                      for _, pos in windows], np.uint32)
 
 
-def rounded_audio(value):
+def rounded_audio(value, dtype=np.float32):
     """Keep uncached streamed windows in the same precision as resident audio."""
-    return np.asarray(value, np.float16).astype(np.float32)
+    return np.asarray(value, dtype).astype(np.float32, copy=False)
 
 
 class DeviceConditioner:

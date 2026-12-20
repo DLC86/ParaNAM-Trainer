@@ -691,15 +691,16 @@ def test_residual_spectrum_cache_eviction_and_budget_fallback(monkeypatch):
                                atol=1e-3*np.abs(reference).max())
 
 
-def test_residual_fused_and_resident_steps_match(monkeypatch):
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_residual_fused_and_resident_steps_match(monkeypatch, dtype):
     monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
     monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_CACHE_MB", "8")
     monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
     device = _default_device_index()
     rng = np.random.default_rng(42)
     frames, batch = 2048, 3
-    x = rng.normal(0, .1, (batch, frames+vulkan_model.RECEPTIVE_FIELD)).astype(np.float16)
-    y = rng.normal(0, .1, (batch, frames)).astype(np.float16)
+    x = rng.normal(0, .1, (batch, frames+vulkan_model.RECEPTIVE_FIELD)).astype(dtype)
+    y = rng.normal(0, .1, (batch, frames)).astype(dtype)
     block = np.concatenate((x.ravel(), y.ravel()))
     offsets = np.array([(i*x.shape[1], x.size+i*frames) for i in range(batch)], np.uint32)
     one = vulkan_model.VulkanA2(3, frames, batch, .01, device, single_submit=True)

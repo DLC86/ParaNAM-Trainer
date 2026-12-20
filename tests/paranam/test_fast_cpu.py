@@ -930,3 +930,38 @@ def test_double_buffer_environment_is_opt_in(monkeypatch, value, override, expec
     with _requested_residual_mrstft({"fast_cpu_vulkan_double_buffer": value}):
         assert os.environ.get(key) == expected
     assert os.environ.get(key) == override
+
+
+@pytest.mark.parametrize("saved, current", [((False, False), (True, True)),
+    ((True, True), (False, False)), ((True, False), (False, True))])
+def test_vulkan_runtime_toggles_keep_resume_compatible(tmp_path, saved, current):
+    from paranam.workspace import Workspace
+    from paranam.training import _matches_legacy_fingerprint
+    workspace = Workspace.create(tmp_path / "rig", "Rig")
+    workspace.preferences["device"] = "vulkan"
+    advanced = workspace.preferences[f"advanced_{workspace.project.capture_type}"]
+    keys = ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation")
+    advanced.update(zip(keys, saved))
+    canonical = workspace.fingerprint()
+    spec = dict(fingerprint=workspace.fingerprint(legacy_vulkan_runtime=True),
+                preferences=dict(advanced_training=workspace.training_options()))
+    advanced.update(zip(keys, current))
+    assert workspace.fingerprint() == canonical
+    assert _matches_legacy_fingerprint(workspace, spec)
+    # A true training change must never be accepted as a runtime-only change.
+    advanced["learning_rate"] = workspace.training_options()["learning_rate"] * 2
+    assert not _matches_legacy_fingerprint(workspace, spec)
+
+
+def test_late_selected_train_esr_goes_to_each_widths_epoch():
+    from paranam.fast_cpu_training import update_selected_train_esr
+    history = [dict(epoch=1, full=.4, lite=.5, train_full=.3, train_lite=.4),
+               dict(epoch=2, full=.1, lite=.3),
+               dict(epoch=3, full=.2, lite=.1),
+               dict(epoch=4, full=.3, lite=.3, train_full=.2, train_lite=.2)]
+    selected = dict(epoch=2, epoch_full=2, epoch_lite=3, train_esr_full=.1, train_esr_lite=.15)
+    assert update_selected_train_esr(history, selected)
+    assert history[1]["train_full"] == .1 and "train_lite" not in history[1]
+    assert history[2]["train_lite"] == .15 and "train_full" not in history[2]
+    assert history[3]["train_full"] == .2
+    assert not update_selected_train_esr(history, selected)

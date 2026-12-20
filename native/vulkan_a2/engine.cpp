@@ -164,7 +164,7 @@ struct DeviceContext {
     ~DeviceContext() { if (dev) vkDestroyDevice(dev, nullptr); if (inst) vkDestroyInstance(inst, nullptr); }
 };
 struct AudioStorage {
-    VkDevice dev{}; VkBuffer buffer{}; VkDeviceMemory memory{}; uint64_t samples = 0;
+    VkDevice dev{}; VkBuffer buffer{}; VkDeviceMemory memory{}; uint64_t samples = 0; bool fp32 = false;
     ~AudioStorage() { if (buffer) vkDestroyBuffer(dev, buffer, nullptr); if (memory) vkFreeMemory(dev, memory, nullptr); }
 };
 // Shared host cache, independent of GPU, width and model. Exact sample comparison
@@ -493,7 +493,56 @@ struct Base {
         throw std::runtime_error("no memory type");
     }
 
-    void makeBuffer(uint64_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& buf, VkDeviceMemory& mem, VkMemoryPropertyFlags avoid = 0, bool sharedUpload = false) {
+    uint64_t heapFree(uint32_t heapIndex, bool& tracked) {
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        tracked = false;
+#ifdef VK_EXT_memory_budget
+        uint32_t n = 0;
+        if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr) == VK_SUCCESS) {
+            std::vector<VkExtensionProperties> extensions(n);
+            if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, extensions.data()) == VK_SUCCESS &&
+                std::any_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties& e) {
+                    return std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+                })) {
+                VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+                VkPhysicalDeviceMemoryProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+                props.pNext = &budget;
+                vkGetPhysicalDeviceMemoryProperties2(phys, &props);
+                if (budget.heapBudget[heapIndex]) {
+                    tracked = true;
+                    return budget.heapBudget[heapIndex] > budget.heapUsage[heapIndex] ?
+                        budget.heapBudget[heapIndex] - budget.heapUsage[heapIndex] : 0;
+                }
+            }
+        }
+#endif
+        // Without live usage data, budget only a quarter of the heap, not its full capacity.
+        return mp.memoryHeaps[heapIndex].size / 4;
+    }
+
+    uint64_t audioBudget() {
+        // Query the heap of a storage buffer, as selected by makeBuffer.
+        VkBuffer buffer{};
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = 4;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        CHECK(vkCreateBuffer(dev, &bi, nullptr, &buffer));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, buffer, &req);
+        vkDestroyBuffer(dev, buffer, nullptr);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        uint32_t type = memType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        bool tracked;
+        uint64_t free = heapFree(mp.memoryTypes[type].heapIndex, tracked);
+        // Keep 20% and a minimum 128 MiB of headroom. The host subtracts
+        // additional arenas that coexist with the current training engine.
+        uint64_t reserve = std::max<uint64_t>(128ull << 20, free / 5);
+        return free > reserve ? free - reserve : 0;
+    }
+
+    void makeBuffer(uint64_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& buf, VkDeviceMemory& mem, VkMemoryPropertyFlags avoid = 0, bool sharedUpload = false, bool residentAudio = false) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = bytes; bi.usage = usage;
         uint32_t families[] = {family, uploadFamily};
         if (sharedUpload && family != uploadFamily) {
@@ -504,6 +553,18 @@ struct Base {
         VkMemoryRequirements req; vkGetBufferMemoryRequirements(dev, buf, &req);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = req.size;
         ai.memoryTypeIndex = memType(req.memoryTypeBits, props, avoid);
+        if (residentAudio) {
+            VkPhysicalDeviceMemoryProperties mp{};
+            vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+            bool tracked;
+            uint64_t free = heapFree(mp.memoryTypes[ai.memoryTypeIndex].heapIndex, tracked);
+            uint64_t reserve = std::max<uint64_t>(128ull << 20, free / 5);
+            // Recheck the actual allocation immediately before vkAllocateMemory,
+            // including alignment and the upcoming arena/staging allocations.
+            uint64_t needed = req.size + 4*(arenaFloats+stagingFloats);
+            if (free <= reserve || needed > free-reserve)
+                throw std::runtime_error("resident audio exceeds safe Vulkan memory budget");
+        }
         CHECK(vkAllocateMemory(dev, &ai, nullptr, &mem));
         CHECK(vkBindBufferMemory(dev, buf, mem, 0));
     }
@@ -1420,9 +1481,9 @@ struct Engine : Base {
         barrier(); stamp("upload");
         if (fromData) {
             { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
-              dispatch("gather", {}, pc, groups(L0, 256), B, false); }
+              dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(L0, 256), B, false); }
             { uint32_t pc[] = {offs.base, 1, data.base, tgt.base, N, N};
-              dispatch("gather", {}, pc, groups(N, 256), B); }
+              dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(N, 256), B); }
         }
         forwardPasses();
         spectralForward(out, tgt);
@@ -1465,9 +1526,9 @@ struct Engine : Base {
         barrier(); stamp("upload");
         if (fromData) {
             { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
-              dispatch("gather", {}, pc, groups(L0, 256), B, false); }
+              dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(L0, 256), B, false); }
             uint32_t pc[] = {offs.base, 1, data.base, tgt.base, N, N};
-            dispatch("gather", {}, pc, groups(N, 256), B);
+            dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(N, 256), B);
         }
         h.adam(*this, G.base);
         h.forward(*this, W.base);
@@ -1589,15 +1650,19 @@ struct Engine : Base {
         uploads[slot].pending = false;
     }
 
-    // Upload the training data (IEEE 16-bit floats) in chunks through the staging buffer
-    void setData(const uint16_t* values, uint64_t samples) {
-        if (!dataSamples || samples > dataSamples) throw std::runtime_error("engine without room for this data");
-        for (uint64_t at = 0; at < samples; at += 2 * kChunk) {
-            const uint64_t n = std::min<uint64_t>(2 * kChunk, samples - at);
-            mapped[sData + (n - 1) / 2] = 0;  // an odd count leaves half a float
-            std::memcpy(mapped + sData, values + at, size_t(n) * 2);
+    // Upload FP16 or FP32 samples in bounded, word-aligned staging chunks.
+    void setData(const void* values, uint64_t samples, bool fp32 = false) {
+        if (!dataSamples || samples > dataSamples || fp32 != audioStorage->fp32)
+            throw std::runtime_error("engine without room for this data or audio format mismatch");
+        const uint64_t item = fp32 ? 4 : 2, perChunk = kChunk*4/item;
+        const auto* bytes = static_cast<const uint8_t*>(values);
+        for (uint64_t at = 0; at < samples; at += perChunk) {
+            const uint64_t n = std::min(perChunk, samples-at);
+            const uint64_t words = (n*item+3)/4;
+            mapped[sData + words-1] = 0;
+            std::memcpy(mapped+sData, bytes+at*item, size_t(n*item));
             begin(9);
-            VkBufferCopy upload{sData * 4, (at / 2) * 4, ((n + 1) / 2) * 4};
+            VkBufferCopy upload{sData*4, at*item, words*4};
             vkCmdCopyBuffer(cur, staging, audioStorage->buffer, 1, &upload);
             barrier();
             end();
@@ -1686,18 +1751,23 @@ struct Engine : Base {
                 stagingFloats = sHyper + hyper->constants.size();
             }
             if (samples) {
-                if (samples >= (1ull << 32)) throw std::runtime_error("training data too large");
+                // ABI extension: bit 32 requests FP32 audio; the lower 32 bits
+                // remain the number of samples. Old callers still request FP16.
+                const bool audioFP32 = (samples & (1ull << 32)) != 0;
+                samples &= ~(1ull << 32);
+                if (!samples || samples >= (1ull << 32)) throw std::runtime_error("training data too large");
                 dataSamples = samples;
                 if (peer) {
-                    if (audioStorage->samples != samples) throw std::runtime_error("shared audio capacity mismatch");
+                    if (audioStorage->samples != samples || audioStorage->fp32 != audioFP32) throw std::runtime_error("shared audio capacity mismatch");
                 } else {
-                    if (((samples + 1) / 2) * 4 > limits.maxStorageBufferRange)
+                    const uint64_t audioBytes = audioFP32 ? samples*4 : ((samples+1)/2)*4;
+                    if (audioBytes > limits.maxStorageBufferRange)
                         throw std::runtime_error("resident audio exceeds storage buffer range");
                     audioStorage = std::make_shared<AudioStorage>();
-                    audioStorage->dev = dev; audioStorage->samples = samples;
-                    makeBuffer(((samples + 1) / 2) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    audioStorage->dev = dev; audioStorage->samples = samples; audioStorage->fp32 = audioFP32;
+                    makeBuffer(audioBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, audioStorage->buffer, audioStorage->memory,
-                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false, true);
                 }
                 data.base = 0; offs.base = allocOnce(uint64_t(B) * 2);
                 sOffs = stagingFloats; sData = sOffs + uint64_t(B) * 2; stagingFloats = sData + kChunk;
@@ -2234,6 +2304,18 @@ PUBLIC int vk_a2_prepare_resident_spectra(Engine* e, const float* target) noexce
 PUBLIC int vk_a2_set_data(Engine* e, const uint16_t* values, uint64_t samples) noexcept {
     try { e->setData(values, samples); return 0; }
     catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_set_data_f32(Engine* e, const float* values, uint64_t samples) noexcept {
+    try { e->setData(values, samples, true); return 0; }
+    catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC uint64_t vk_a2_audio_budget(Engine* e) noexcept {
+    try { return e->audioBudget(); }
+    catch (const std::exception&) { return 0; }
+}
+PUBLIC uint64_t vk_a2_audio_range(Engine* e) noexcept { return e->limits.maxStorageBufferRange; }
+PUBLIC uint64_t vk_a2_engine_bytes(Engine* e) noexcept {
+    return (e->arenaFloats + e->stagingFloats)*4;
 }
 // As vk_a2_hyper_step with the windows taken from the data on the device. offsets: batch x 2, the first sample of
 // each window's input and of its target.

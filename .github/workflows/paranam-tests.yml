@@ -112,12 +112,14 @@ jobs:
         run: |
           python packaging/build_fast_cpu.py
           python packaging/build_vulkan_a2.py
-      - name: Vulkan engine against the Fast CPU library (no Vulkan test may be skipped)
+      - name: Vulkan engine against Fast CPU (only unsupported Cooperative Matrix may be skipped)
         timeout-minutes: 30
         shell: bash
         run: |
           python -m pytest tests/paranam/test_vulkan_a2.py tests/paranam/test_vulkan_hyper.py tests/paranam/test_fast_cpu.py -v -o addopts= --basetemp .test-temp | tee pytest.txt
-          ! grep -E "test_vulkan_(a2|hyper).py::.* SKIPPED" pytest.txt
+          # The hosted runner uses llvmpipe and does not expose Cooperative
+          # Matrix. All other Vulkan skips still fail the job.
+          ! grep -E "test_vulkan_(a2|hyper).py::.* SKIPPED" pytest.txt | grep -v -E 'test_vulkan_a2.py::test_cooperative_backward_against_storage16\[(8|16)\] SKIPPED'
       - name: Verify single-width native exports with the built library
         run: python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-single-width
 

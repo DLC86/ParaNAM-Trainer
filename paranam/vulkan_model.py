@@ -117,6 +117,13 @@ def _library():
                 lib.vk_a2_shares_audio.argtypes = [handle, handle]
                 lib.vk_a2_shares_audio.restype = ctypes.c_int
             lib.vk_a2_set_data.argtypes = [handle, np.ctypeslib.ndpointer(np.uint16, flags="C_CONTIGUOUS"), ctypes.c_uint64]
+        if hasattr(lib, "vk_a2_set_data_f32"):
+            lib.vk_a2_set_data_f32.argtypes = [handle, array, ctypes.c_uint64]
+            lib.vk_a2_set_data_f32.restype = ctypes.c_int
+        if hasattr(lib, "vk_a2_audio_budget"):
+            for fn in (lib.vk_a2_audio_budget, lib.vk_a2_engine_bytes, lib.vk_a2_audio_range):
+                fn.argtypes = [handle]
+                fn.restype = ctypes.c_uint64
         if hasattr(lib, "vk_a2_residual_enabled"):
             lib.vk_a2_residual_enabled.argtypes = [handle]
             lib.vk_mrstft_residual_enabled.argtypes = [handle]
@@ -188,8 +195,55 @@ def _library():
     return _lib
 
 
+def resident_sample_count(lib, data):
+    """Native ABI: bit 32 selects FP32; old libraries support FP16 only."""
+    if data is None:
+        return 0
+    if not 0 < data.size < (1 << 32) or not data.flags.c_contiguous:
+        raise ValueError("Invalid resident audio buffer")
+    if data.dtype == np.float16:
+        return data.size
+    if data.dtype == np.float32:
+        if not hasattr(lib, "vk_a2_set_data_f32"):
+            raise RuntimeError("Rebuild Vulkan library for FP32 resident audio")
+        return data.size | (1 << 32)
+    raise ValueError("Resident audio must be FP16 or FP32")
+
+
+def upload_resident_audio(lib, handle, data):
+    if data.dtype == np.float32:
+        return lib.vk_a2_set_data_f32(handle, data, data.size)
+    return lib.vk_a2_set_data(handle, data.view(np.uint16), data.size)
+
+
+def resident_audio_dtype(pair):
+    # Use FP16 only when all active replicas actually use 16-bit storage;
+    # if a driver falls back to FP32, audio must not be silently quantized.
+    engines = [e for side in pair.active_sides for e in pair._side_engines(side)]
+    return np.dtype(np.float16 if engines and all((e.precision_flags or 0) & 4 for e in engines)
+                    else np.float32)
+
+
+def resident_audio_budget(pair):
+    """Bytes for one shared cache on every selected GPU, including headroom
+    for new acoustic/conditioner engines while the old engines are alive."""
+    budgets = []
+    for i in range(len(pair.devices) if pair.devices else 1):
+        engines = [pair._side_engines(side)[i] for side in pair.active_sides]
+        if not all(hasattr(e.lib, "vk_a2_audio_budget") for e in engines):
+            # No trustworthy capacity query: prefer streaming with old libraries.
+            return 0
+        available = min(e.lib.vk_a2_audio_budget(e.handle) for e in engines)
+        # New replicas coexist with the old ones. Include optimizer/cache/staging
+        # overhead in addition to the current measured arena sizes.
+        replacement = sum(e.lib.vk_a2_engine_bytes(e.handle) for e in engines)
+        budgets.append(min(max(0, available - replacement - (64 << 20)),
+                           min(e.lib.vk_a2_audio_range(e.handle) for e in engines)))
+    return min(budgets, default=0)
+
+
 def prepare_resident_spectra(engine, offsets):
-    """Use exactly the rounded targets uploaded to the resident audio buffer.
+    """Use exactly the FP16 or FP32 targets uploaded to the resident audio buffer.
 
     Retain the shared NumPy allocation only while the experimental cache is active.
     The native LRU uploads only misses; the usual GPU gather remains unchanged.
@@ -261,7 +315,7 @@ class VulkanA2:
             if not single_submit or not hasattr(lib, "vk_a2_create_resident_step"):
                 raise RuntimeError("Rebuild Vulkan library for resident audio")
             args = (-1 if device is None else device, channels, frames, batch, self.total, scale,
-                    activation == "Fasttanh", floor_dbfs, data.size)
+                    activation == "Fasttanh", floor_dbfs, resident_sample_count(lib, data))
             if peer is not None:
                 if not hasattr(lib, "vk_a2_create_shared_resident_step"):
                     raise RuntimeError("Rebuild Vulkan library for shared resident audio")
@@ -283,7 +337,7 @@ class VulkanA2:
                            else _require_devices(lib).vk_a2_create_on(device, channels, frames, batch, scale))
         if not self.handle:
             raise RuntimeError(f"Vulkan A2 engine unavailable: {lib.vk_a2_error().decode(errors='replace')}")
-        if data is not None and peer is None and lib.vk_a2_set_data(self.handle, data.view(np.uint16), data.size):
+        if data is not None and peer is None and upload_resident_audio(lib, self.handle, data):
             raise RuntimeError(f"Vulkan training audio upload failed: {lib.vk_a2_error().decode(errors='replace')}")
         self.residual_enabled = bool(hasattr(lib, "vk_a2_residual_enabled") and lib.vk_a2_residual_enabled(self.handle))
         self.spectral_data = data if self.residual_enabled else None

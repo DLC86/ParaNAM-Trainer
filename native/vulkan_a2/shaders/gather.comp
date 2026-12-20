@@ -1,7 +1,8 @@
-// Each window of a batch from the training data kept on the device as 16-bit floats:
+// Each window of a batch from the training data kept on the device as FP16 or FP32 floats:
 // dst[window][t] = data[offsets[2 * window + which] + t].
 #version 450
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool FP32 = false;
 layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
 layout(std430, set = 0, binding = 0) buffer ArenaU { uint mu[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Audio { uint samples[]; };
@@ -9,6 +10,6 @@ layout(push_constant) uniform Push { uint offsets, which, data, dst, stride, n; 
 void main() {
     uint i = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
     if (i >= p.n) return;
-    uint s = mu[p.offsets + 2u * b + p.which] + i;  // in 16-bit samples from the start of the data
-    m[p.dst + b * p.stride + i] = unpackHalf2x16(samples[p.data + (s >> 1)])[s & 1u];
+    uint s = mu[p.offsets + 2u * b + p.which] + i;  // sample index, independent of storage format
+    m[p.dst + b * p.stride + i] = FP32 ? uintBitsToFloat(samples[p.data+s]) : unpackHalf2x16(samples[p.data + (s >> 1)])[s & 1u];
 }

@@ -149,12 +149,23 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
     from .fast_cpu_options import uses_native_training
     legacy_flags = {key: True for key in ("fast_cpu_vulkan_on_device", "fast_cpu_vulkan_defer_wgrad")
                     if old_options.get(key) is True and uses_native_training(workspace.preferences)}
-    if legacy_flags:
+    # Recreate old hashes using the saved runtime values, not the current
+    # toggles. Keep capture, architecture, loss and every other setting strict.
+    runtime = ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation")
+    if uses_native_training(workspace.preferences):
         import copy
         legacy = copy.copy(workspace)
-        legacy.training_options = lambda kind=None: dict(workspace.training_options(kind), **legacy_flags)
-        if saved == legacy.fingerprint(batch_size=batch_size):
+        saved_runtime = {key: old_options.get(key) is True for key in runtime}
+        legacy.training_options = lambda kind=None: dict(workspace.training_options(kind), **saved_runtime)
+        if saved == legacy.fingerprint(batch_size=batch_size, legacy_vulkan_runtime=True):
             return True
+        if legacy_flags:
+            legacy.training_options = lambda kind=None: dict(
+                workspace.training_options(kind), **saved_runtime, **legacy_flags)
+            if saved == legacy.fingerprint(batch_size=batch_size, legacy_vulkan_runtime=True):
+                return True
+            if saved == legacy.fingerprint(batch_size=batch_size):
+                return True
     if old_recipe and old_recipe != normalize_training_architecture({"hypernetwork_recipe": old_recipe})["hypernetwork_recipe"] and current["hypernetwork_recipe"] == "HyperA2":
         import copy
         legacy = copy.copy(workspace)

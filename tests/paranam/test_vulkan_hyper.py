@@ -227,10 +227,11 @@ def test_partial_audio_cache_keeps_complete_capture_pairs(monkeypatch):
     assert candidates[1][0].size == 30
 
 
-def test_resident_widths_share_physical_audio_allocation():
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_resident_widths_share_physical_audio_allocation(dtype):
     from paranam.vulkan_model import VulkanA2, RECEPTIVE_FIELD
     frames = 2048
-    block = np.linspace(-.1, .1, frames+RECEPTIVE_FIELD+frames, dtype=np.float16)
+    block = np.linspace(-.1, .1, frames+RECEPTIVE_FIELD+frames, dtype=dtype)
     first = VulkanA2(3, frames, 1, .01, single_submit=True, data=block)
     with pytest.raises(RuntimeError, match="same Vulkan device"):
         VulkanA2(8, frames, 1, .01, device=999, single_submit=True, data=block, peer=first)
@@ -456,3 +457,32 @@ def test_shared_film_conditioner_matches_numpy():
             np.testing.assert_allclose(actual, ref, rtol=1e-5, atol=2e-6)
         for param in [base, *branch.net.params]:
             param += .005
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_audio_cache_budget_uses_smallest_gpu_and_actual_precision(monkeypatch, half):
+    from paranam.vulkan_hyper import audio_cache_candidates
+    from paranam.vulkan_model import resident_audio_budget, resident_audio_dtype
+    MiB = 1 << 20
+    # 2 devices, 2 widths; each old engine needs 32 MiB to replace.
+    lib = SimpleNamespace(vk_a2_audio_budget=lambda h: h,
+                          vk_a2_engine_bytes=lambda h: 32*MiB,
+                          vk_a2_audio_range=lambda h: 1024*MiB)
+    parts = [[SimpleNamespace(lib=lib, handle=b*MiB, precision_flags=4 if half else 0)
+              for b in (512, 132)] for _ in range(2)]
+    pair = SimpleNamespace(active_sides=(0, 1), devices=[0, 1], _side_engines=lambda side: parts[side])
+    assert resident_audio_budget(pair) == 4*MiB
+    assert resident_audio_dtype(pair) == np.dtype(np.float16 if half else np.float32)
+    monkeypatch.setenv("PARANAM_VULKAN_AUDIO_CACHE_MB", "4096")
+    # Use small captures with a diagnostic limit; the budget is in bytes,
+    # and FP32 must preserve values that cannot be represented in FP16.
+    monkeypatch.setenv("PARANAM_VULKAN_AUDIO_CACHE_MB", str(80/MiB))
+    x = np.linspace(.00123456, .02345678, 10, dtype=np.float32)
+    captures = [(x, x), (x, x*2)]
+    block, inputs, targets = next(audio_cache_candidates(captures, pair=pair))
+    assert block.nbytes <= 80
+    assert block.dtype == resident_audio_dtype(pair)
+    np.testing.assert_array_equal(block[:10], x.astype(block.dtype))
+    assert (inputs >= 0).sum() == (2 if half else 1)
+    parts[0][1].handle = 128*MiB
+    assert list(audio_cache_candidates(captures, pair=pair)) == []

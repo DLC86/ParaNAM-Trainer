@@ -1841,9 +1841,9 @@ class WizardWindow(
         profile.toggled.connect(self.save_preferences)
         half = QCheckBox("16-bit GPU training (experimental)")
         half.setToolTip(
-            "Vulkan only. Stores intermediate activations in FP16 and layer gradients in BF16. "
+            "Vulkan only. Stores resident training audio and intermediate activations in FP16, and layer gradients in BF16. "
             "On compatible GPUs, parts of A2 Full also use packed FP16 arithmetic. "
-            "Weights and optimizer state remain FP32. Off by default; results may differ from FP32."
+            "Weights and optimizer state remain FP32. When off, resident audio also stays FP32. Results may differ from FP32."
         )
         self.advanced_fields["fast_cpu_vulkan_16bit"] = half
         advanced_form.addRow(half)
