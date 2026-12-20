@@ -161,6 +161,15 @@ constexpr int kRes[3][3] = {{1024, 120, 600}, {2048, 240, 1200}, {512, 50, 240}}
 constexpr uint32_t kWG = 64;
 uint32_t groups(uint32_t n, uint32_t size = kWG) { return (n + size - 1) / size; }
 
+// Keep the verified production candidate set. The additional microbenchmark
+// choices are explicitly opt-in: a faster isolated submission can reduce
+// occupancy or increase contention in the resident multi-model training step.
+bool extendedAutotune(const char* mode) {
+    if (const char* value = std::getenv("PARANAM_VULKAN_EXTENDED_AUTOTUNE"))
+        return std::atoi(value) != 0;
+    return mode && std::atoi(mode) == 2;  // explicit benchmark/test mode
+}
+
 // One device, one storage buffer ("arena") holding every array, a host-visible staging buffer, and command
 // buffers recorded once and resubmitted. Kernels address the arena by float index (push constants).
 // A resident audio allocation is shared by the two widths of one physical GPU.
@@ -1076,7 +1085,7 @@ struct Base {
                         uint64_t hostPred, uint64_t hostTgt, uint64_t hostGrad) {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         const char* deterministic = std::getenv("PARANAM_VULKAN_DETERMINISTIC");
-        if (std::getenv("PARANAM_VULKAN_MRSTFT_WG") || (deterministic && std::atoi(deterministic)) ||
+        if (!extendedAutotune(mode) || std::getenv("PARANAM_VULKAN_MRSTFT_WG") || (deterministic && std::atoi(deterministic)) ||
             (mode && std::atoi(mode)==0) || (!physicalGPU && (!mode || std::atoi(mode)!=2)) ||
             (!mode && uint64_t(B)*pred.stride<8192)) return;
         static std::mutex mutex;
@@ -1525,6 +1534,7 @@ struct Engine : Base {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
+        const bool extended = extendedAutotune(mode);
         using Choice = std::array<int, 7>; // split, tiled, adaptive chunks, weight layout, shared reduction, hierarchical final reduction, forward workgroup
         static std::mutex mutex;
         static std::map<std::string, Choice> cache;
@@ -1532,7 +1542,8 @@ struct Engine : Base {
             std::to_string(hardwareID) + ":" + std::to_string(hardwareDriver) + ":" +
             std::to_string(C) + ":" + std::to_string(N) + ":" + std::to_string(B) + ":" +
             std::to_string(h16) + ":" + std::to_string(packed) + ":" + std::to_string(packedAcc32) + ":" + std::to_string(fastTanh) + ":" +
-            std::to_string(wgShared) + ":" + std::to_string(subgroupSize) + ":" + std::to_string(cooperative);
+            std::to_string(wgShared) + ":" + std::to_string(subgroupSize) + ":" + std::to_string(cooperative) +
+            ":" + std::to_string(extended);
         std::lock_guard<std::mutex> lock(mutex);
         auto found = cache.find(key);
         auto apply = [&](const Choice& c) {
@@ -1618,14 +1629,17 @@ struct Engine : Base {
                 // The occupancy heuristic is not necessarily optimal for
                 // every physical GPU: measure both fixed variants as well.
                 Choice chunkBase = winner;
-                for (int chunks : {1, 32, 64}) {
+                Choice adaptive = chunkBase;
+                adaptive[2] = 1;
+                trial(adaptive);
+                if (extended) for (int chunks : {32, 64}) {
                     Choice alternative = chunkBase;
                     alternative[2] = chunks;
                     trial(alternative);
                 }
                 // Subgroups smaller than 32 need the shared-memory path;
                 // C16/tiled reductions have a different fixed layout.
-                if (subgroupSize >= 32 && C < 16 && !winner[1]) {
+                if (extended && subgroupSize >= 32 && C < 16 && !winner[1]) {
                     Choice reduction = winner;
                     reduction[4] = 1 - reduction[4];
                     trial(reduction);
@@ -1636,12 +1650,12 @@ struct Engine : Base {
                 layoutChoice[3] = 1;
                 trial(layoutChoice);
             }
-            if (uint64_t(B)*NCH >= 8) {
+            if (extended && uint64_t(B)*NCH >= 8) {
                 Choice hierarchy = winner;
                 hierarchy[5] = 1;
                 trial(hierarchy);
             }
-            if (!(h16 && cooperative && C >= 8)) {
+            if (extended && !(h16 && cooperative && C >= 8)) {
                 Choice forwardBase = winner;
                 for (int wg : {32, 128, 256}) {
                     if (uint32_t(wg)>limits.maxComputeWorkGroupSize[0] || uint32_t(wg)>limits.maxComputeWorkGroupInvocations) continue;
@@ -1653,8 +1667,9 @@ struct Engine : Base {
         }
         apply(winner);
         cache[key] = winner;
-        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d\n",
-                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG);
+        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d (%s candidates)\n",
+                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG,
+                     extended ? "extended" : "stable");
         if (adaptiveChunks) {
             std::fprintf(stderr, "Vulkan weight gradient samples per thread (C=%d):", C);
             for (int i = 0; i < 23; ++i) std::fprintf(stderr, " %d", layerSamples[i]);

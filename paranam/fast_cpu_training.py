@@ -638,7 +638,7 @@ def available_cpu_workers():
     return max(1, min(logical, physical))
 
 
-def effective_native_options(options, batch, deterministic):
+def effective_native_options(options, batch, deterministic, *, vulkan=False):
     """Freeze GUI settings per job; explicit developer env overrides remain supported."""
     from .fast_cpu_options import FAST_CPU_DEFAULTS, FAST_CPU_MRSTFT_CHOICES
 
@@ -648,7 +648,11 @@ def effective_native_options(options, batch, deterministic):
     requested = options.get("fast_cpu_threads", 0)
     if type(requested) is not int or not 0 <= requested <= 256:
         raise ValueError("Fast CPU training threads must be between 0 and 256")
-    workers = 1 if deterministic else requested or min(32, batch, available_cpu_workers())
+    # The larger physical-core worker pool is for CPU training only. Vulkan
+    # already executes the acoustic kernels on the GPU; keep its previous
+    # host-thread budget to avoid oversubscription and driver contention.
+    automatic_workers = min(8, batch, os.cpu_count() or 1) if vulkan else min(32, batch, available_cpu_workers())
+    workers = 1 if deterministic else requested or automatic_workers
     if not deterministic and os.environ.get("PARANAM_FAST_CPU_THREADS"):
         workers = max(1, int(os.environ["PARANAM_FAST_CPU_THREADS"]))
     profile = options.get("fast_cpu_profile", False)
@@ -982,10 +986,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     alpha = options.get("checkpoint_alpha", .75)
     train_esr_every = options.get("train_esr_every", 5)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
-    backend, workers, profile = effective_native_options(options, batch, deterministic)
     from .fast_cpu_options import uses_cloud_vulkan
     cloud_vulkan = uses_cloud_vulkan(prefs)
     engine = "vulkan" if cloud_vulkan or require_vulkan else effective_engine(options, prefs.get("device"))
+    backend, workers, profile = effective_native_options(options, batch, deterministic, vulkan=engine == "vulkan")
     gpu_mrstft = os.environ.get("PARANAM_VULKAN_MRSTFT", "gpu").lower()
     if gpu_mrstft not in ("gpu", "cpu"):
         raise ValueError("PARANAM_VULKAN_MRSTFT must be gpu or cpu")

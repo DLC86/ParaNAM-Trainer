@@ -1154,3 +1154,14 @@ def test_cpu_contiguous_window_reuse_and_16_channels(monkeypatch):
     for a,b in zip(actual,ref):
         assert np.isfinite(a).all()
         assert np.linalg.norm(a-b) <= 5e-5*max(np.linalg.norm(b),1e-12)
+
+
+def test_vulkan_auto_workers_keep_previous_host_budget(monkeypatch):
+    from paranam.fast_cpu_training import effective_native_options
+    monkeypatch.setattr("paranam.fast_cpu_training.available_cpu_workers", lambda: 24)
+    monkeypatch.setattr("paranam.fast_cpu_training.os.cpu_count", lambda: 48)
+    monkeypatch.delenv("PARANAM_FAST_CPU_THREADS", raising=False)
+    assert effective_native_options({}, 16, False, vulkan=True)[1] == 8
+    assert effective_native_options({}, 16, False)[1] == 16
+    assert effective_native_options({"fast_cpu_threads":12},16,False,vulkan=True)[1] == 12
+    assert effective_native_options({},16,True,vulkan=True)[1] == 1

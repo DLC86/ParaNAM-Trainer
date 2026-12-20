@@ -1220,3 +1220,21 @@ def test_16_channel_fused_mrstft_step(monkeypatch):
     actual = trial.step(w,x,y,co)
     assert np.isfinite(actual).all()
     assert np.linalg.norm(actual-expected) <= 5e-4*max(np.linalg.norm(expected),1e-12)
+
+
+def test_stable_autotune_keeps_previous_build_kernel_choices(monkeypatch):
+    # Force calibration on software Vulkan, but use the production candidate
+    # set. Tiny C3 has insufficient work for the adaptive heuristic's 32/64
+    # chunks, so selecting one here would indicate a fixed-chunk regression.
+    for name in ("FP16", "COOP"):
+        monkeypatch.setenv("PARANAM_VULKAN_"+name, "0")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "2")
+    monkeypatch.setenv("PARANAM_VULKAN_EXTENDED_AUTOTUNE", "0")
+    index = _default_device_index()
+    engine = vulkan_model.VulkanA2(3, 257, 1, .01, index)
+    config = engine.kernel_config()
+    assert config["layer_samples"] == [16]*23
+    assert config["forward_wg"] == 64
+    assert config["hierarchical_reduce"] == 0
+    spectral = vulkan_model.VulkanSpectral(1153, 1, device=index)
+    assert spectral.workgroup == 256
