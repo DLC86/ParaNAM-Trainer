@@ -43,7 +43,7 @@ def test_conditioner_matches_numpy(slope):
         gpu.update()
 
 
-def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False, batch=1, residual=False, flavor="packed"):
+def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None, optimizer="Adam", mute=False, batch=1, residual=False, flavor="packed", double_buffer=False):
     """A small HyperA2 job through the real worker; returns the checkpoint arrays."""
     from paranam import fast_cpu_training as T
     from tests.paranam.test_vulkan_a2 import _parametric_job, read, save
@@ -55,6 +55,7 @@ def _train(root, monkeypatch, *, device, data=False, epochs=2, resume_after=None
     spec = read(job / "spec.json")
     spec["model"]["optimizer"]["class"] = optimizer
     spec["preferences"]["advanced_training"]["a2_flavor"] = flavor
+    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_double_buffer"] = double_buffer
     spec["preferences"]["advanced_training"]["fast_cpu_vulkan_mrstft_residual"] = residual
     if mute:  # a second capture that the device step leaves to the CPU path, in the middle of the epoch
         spec["data"]["train"] = spec["data"]["train"]*2
@@ -345,3 +346,24 @@ def test_prefetch_prepares_next_batch_before_gpu_step_returns(tmp_path, monkeypa
     assert len(calls) == 3
     assert all(name.startswith("vulkan-prefetch") for name in calls)
     assert "hypernetwork and Adam on Vulkan" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flavor, split", [("packed", False), ("full", False), ("lite", True)])
+def test_vram_double_buffer_preserves_device_adam(tmp_path, monkeypatch, capsys, flavor, split):
+    from tests.paranam.test_vulkan_a2 import _default_device_index
+
+    monkeypatch.delenv("PARANAM_VULKAN_DOUBLE_BUFFER", raising=False)
+    monkeypatch.setenv("PARANAM_VULKAN_TEST_UPLOAD_QUEUE", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_PREFETCH", "1")
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    if split:
+        index = _default_device_index()
+        monkeypatch.setenv("PARANAM_VULKAN_DEVICES", f"{index},{index}")
+    kwargs = dict(device=True, data=False, flavor=flavor, batch=2 if split else 1, epochs=1,
+                  optimizer="AdamW", residual=True)
+    baseline = _train(tmp_path / "baseline", monkeypatch, **kwargs)
+    buffered = _train(tmp_path / "buffered", monkeypatch, double_buffer=True, **kwargs)
+    out = capsys.readouterr().out
+    assert "Vulkan VRAM double buffering:" in out
+    assert out.count("hypernetwork and Adam on Vulkan") == 2
+    _equal(baseline, buffered)

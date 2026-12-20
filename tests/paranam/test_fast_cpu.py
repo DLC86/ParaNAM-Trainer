@@ -914,3 +914,19 @@ def test_removed_barrier_option_preserves_legacy_fingerprint(tmp_path):
                 preferences=dict(advanced_training=legacy.training_options()))
     assert spec["fingerprint"] != current
     assert _matches_legacy_fingerprint(workspace, spec)
+
+
+@pytest.mark.parametrize("value, override, expected", [
+    (False, None, None), (True, None, "1"), (True, "0", "0"),
+    (False, "1", "1"), ("true", None, None),
+])
+def test_double_buffer_environment_is_opt_in(monkeypatch, value, override, expected):
+    import os
+    from paranam.fast_cpu_training import _requested_residual_mrstft
+    key = "PARANAM_VULKAN_DOUBLE_BUFFER"
+    monkeypatch.delenv(key, raising=False)
+    if override is not None:
+        monkeypatch.setenv(key, override)
+    with _requested_residual_mrstft({"fast_cpu_vulkan_double_buffer": value}):
+        assert os.environ.get(key) == expected
+    assert os.environ.get(key) == override

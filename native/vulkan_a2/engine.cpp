@@ -241,7 +241,7 @@ struct TargetRealFFT {
 struct Base {
     std::shared_ptr<DeviceContext> context;
     std::shared_ptr<AudioStorage> audioStorage;
-    VkInstance inst{}; VkPhysicalDevice phys{}; VkDevice dev{}; VkQueue queue{}; uint32_t family = 0;
+    VkInstance inst{}; VkPhysicalDevice phys{}; VkDevice dev{}; VkQueue queue{}, uploadQueue{}; uint32_t family = 0, uploadFamily = 0;
     VkBuffer arena{}, staging{}; VkDeviceMemory arenaMem{}, stagingMem{}; float* mapped = nullptr;
     VkDescriptorSetLayout dsl{}; VkDescriptorPool pool{}; VkDescriptorSet set{}; VkPipelineLayout layout{};
     std::map<std::string, VkShaderModule> modules;
@@ -265,6 +265,14 @@ struct Base {
     VkPhysicalDeviceLimits limits{};
     int B = 1;
     int deviceIndex = -1;  // Vulkan device to open; -1: PARANAM_VULKAN_DEVICE, else the first discrete GPU
+    struct UploadSlot {
+        VkBuffer gpu{}, host{}; VkDeviceMemory gpuMem{}, hostMem{}; void* data{};
+        VkCommandBuffer cmd{}; VkSemaphore ready{}; bool pending = false;
+    };
+    std::array<UploadSlot, 2> uploads{};
+    VkCommandPool uploadPool{};
+    bool uploadEnabled = false;
+    int selectedUpload = -1;
 
     uint32_t alloc(uint64_t perWindow, Region& r) {
         r.base = uint32_t(arenaFloats); r.stride = uint32_t(perWindow);
@@ -283,6 +291,7 @@ struct Base {
             if (deviceIndex != peer->deviceIndex) throw std::runtime_error("shared resident audio must use the same Vulkan device");
             context = peer->context; audioStorage = peer->audioStorage;
             inst = peer->inst; phys = peer->phys; dev = peer->dev; queue = peer->queue; family = peer->family;
+            uploadQueue = peer->uploadQueue; uploadFamily = peer->uploadFamily;
             limits = peer->limits; tsPeriod = peer->tsPeriod; deviceName = peer->deviceName;
             driver = peer->driver; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
             half16 = peer->half16; float16 = peer->float16;
@@ -348,8 +357,29 @@ struct Base {
         family = UINT32_MAX;
         for (uint32_t i = 0; i < nq; i++) if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits) { family = i; break; }
         if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
-        float prio = 1;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+        float prio[] = {1.f, 1.f};
+        VkDeviceQueueCreateInfo qci[2]{};
+        qci[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci[0].queueFamilyIndex = family; qci[0].queueCount = 1; qci[0].pQueuePriorities = prio;
+        uint32_t queueInfos = 1;
+        uploadFamily = family;
+        bool wantUpload = false;
+        if (const char* v = std::getenv("PARANAM_VULKAN_DOUBLE_BUFFER")) wantUpload = std::atoi(v) != 0;
+        if (wantUpload) {
+            // Prefer a dedicated transfer family, otherwise a second handle
+            // in the compute family. A single queue cannot overlap submissions.
+            for (uint32_t i = 0; i < nq; ++i)
+                if (qf[i].queueCount && (qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+                    !(qf[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT))) {
+                    uploadFamily = i; break;
+                }
+            if (uploadFamily != family) {
+                qci[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+                qci[1].queueFamilyIndex = uploadFamily; qci[1].queueCount = 1; qci[1].pQueuePriorities = prio;
+                queueInfos = 2;
+            } else if (qf[family].queueCount >= 2) qci[0].queueCount = 2;
+            else wantUpload = false;
+        }
         VkPhysicalDeviceShaderFloat16Int8Features f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
         VkPhysicalDevice16BitStorageFeatures s16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
         s16.pNext = &f16;
@@ -362,7 +392,7 @@ struct Base {
         VkPhysicalDeviceShaderFloat16Int8Features onF16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
         onF16.shaderFloat16 = f16.shaderFloat16;
         on16.pNext = &onF16;
-        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = queueInfos; dci.pQueueCreateInfos = qci;
         dci.pNext = &on16;
         // Preserve the Vulkan 1.2 FP16 feature chain and also enable the
         // mandatory portability subset extension when the driver advertises it.
@@ -374,8 +404,20 @@ struct Base {
             if (!std::strcmp(x.extensionName, subset)) {
                 dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &subset;
             }
-        CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
+        VkResult created = vkCreateDevice(phys, &dci, nullptr, &dev);
+        if (created != VK_SUCCESS && wantUpload) {
+            wantUpload = false; uploadFamily = family; qci[0].queueCount = 1;
+            dci.queueCreateInfoCount = 1;
+            CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
+        } else CHECK(created);
         vkGetDeviceQueue(dev, family, 0, &queue);
+        if (wantUpload) vkGetDeviceQueue(dev, uploadFamily, uploadFamily == family ? 1 : 0, &uploadQueue);
+        // Software Vulkan CI can exercise the exact slot and semaphore path
+        // on one queue. This is diagnostic only and never enabled by the UI.
+        if (!uploadQueue && std::getenv("PARANAM_VULKAN_TEST_UPLOAD_QUEUE") &&
+            std::getenv("PARANAM_VULKAN_DOUBLE_BUFFER") && std::atoi(std::getenv("PARANAM_VULKAN_DOUBLE_BUFFER"))) {
+            uploadQueue = queue; uploadFamily = family;
+        }
         context = std::make_shared<DeviceContext>();
         context->inst = inst; context->dev = dev;
     }
@@ -390,8 +432,13 @@ struct Base {
         throw std::runtime_error("no memory type");
     }
 
-    void makeBuffer(uint64_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& buf, VkDeviceMemory& mem, VkMemoryPropertyFlags avoid = 0) {
+    void makeBuffer(uint64_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& buf, VkDeviceMemory& mem, VkMemoryPropertyFlags avoid = 0, bool sharedUpload = false) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = bytes; bi.usage = usage;
+        uint32_t families[] = {family, uploadFamily};
+        if (sharedUpload && family != uploadFamily) {
+            bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bi.queueFamilyIndexCount = 2; bi.pQueueFamilyIndices = families;
+        }
         CHECK(vkCreateBuffer(dev, &bi, nullptr, &buf));
         VkMemoryRequirements req; vkGetBufferMemoryRequirements(dev, buf, &req);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = req.size;
@@ -478,6 +525,7 @@ struct Base {
             std::lock_guard<std::mutex> lock(context->queueMutex);
             vkDeviceWaitIdle(dev);
         } else vkDeviceWaitIdle(dev);
+        destroyUploads();
         for (auto& p : pipes) vkDestroyPipeline(dev, p.second, nullptr);
         for (auto& m : modules) vkDestroyShaderModule(dev, m.second, nullptr);
         if (fence) vkDestroyFence(dev, fence, nullptr);
@@ -492,6 +540,99 @@ struct Base {
         if (stagingMem) vkFreeMemory(dev, stagingMem, nullptr);
         audioStorage.reset();
         if (!context) { vkDestroyDevice(dev, nullptr); vkDestroyInstance(inst, nullptr); }
+    }
+
+    // Only the two streamed input/target slots are duplicated, never the
+    // activation arena, model, moments or resident dataset.
+    void destroyUploads() {
+        for (auto& u : uploads) {
+            if (u.ready) vkDestroySemaphore(dev, u.ready, nullptr);
+            if (u.data) vkUnmapMemory(dev, u.hostMem);
+            if (u.host) vkDestroyBuffer(dev, u.host, nullptr);
+            if (u.hostMem) vkFreeMemory(dev, u.hostMem, nullptr);
+            if (u.gpu) vkDestroyBuffer(dev, u.gpu, nullptr);
+            if (u.gpuMem) vkFreeMemory(dev, u.gpuMem, nullptr);
+            u = UploadSlot{};
+        }
+        if (uploadPool) vkDestroyCommandPool(dev, uploadPool, nullptr);
+        uploadPool = VK_NULL_HANDLE; uploadEnabled = false;
+    }
+
+    bool allocateUploads(uint64_t bytes) {
+        if (!uploadQueue) return false;
+        if (uploadEnabled) return true;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        uint64_t heap = 0;
+        uint32_t heapIndex = 0;
+        for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
+            if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[i].size > heap) {
+                heap = mp.memoryHeaps[i].size; heapIndex = i;
+            }
+        // Per width/device, cap both slots together to 32 MiB and 1/128
+        // of the largest local heap. Allocation is attempted after audio residency.
+        uint64_t budget = std::min<uint64_t>(32ull << 20, heap / 128);
+#ifdef VK_EXT_memory_budget
+        uint32_t n = 0;
+        if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr) == VK_SUCCESS) {
+            std::vector<VkExtensionProperties> extensions(n);
+            if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, extensions.data()) == VK_SUCCESS &&
+                std::any_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties& e) {
+                    return std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+                })) {
+                VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+                VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+                mp2.pNext = &budgetInfo;
+                vkGetPhysicalDeviceMemoryProperties2(phys, &mp2);
+                const uint64_t free = budgetInfo.heapBudget[heapIndex] > budgetInfo.heapUsage[heapIndex] ?
+                    budgetInfo.heapBudget[heapIndex] - budgetInfo.heapUsage[heapIndex] : 0;
+                budget = std::min(budget, free / 16);
+            }
+        }
+#endif
+        if (!bytes || bytes * 2 > budget) return false;
+        try {
+            VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.queueFamilyIndex = uploadFamily;
+            CHECK(vkCreateCommandPool(dev, &pi, nullptr, &uploadPool));
+            for (auto& u : uploads) {
+                makeBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, u.gpu, u.gpuMem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, true);
+                makeBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                           u.host, u.hostMem);
+                CHECK(vkMapMemory(dev, u.hostMem, 0, VK_WHOLE_SIZE, 0, &u.data));
+                VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                CHECK(vkCreateSemaphore(dev, &si, nullptr, &u.ready));
+                VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                ci.commandPool = uploadPool; ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ci.commandBufferCount = 1;
+                CHECK(vkAllocateCommandBuffers(dev, &ci, &u.cmd));
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                CHECK(vkBeginCommandBuffer(u.cmd, &bi));
+                VkBufferCopy region{0, 0, bytes};
+                vkCmdCopyBuffer(u.cmd, u.host, u.gpu, 1, &region);
+                CHECK(vkEndCommandBuffer(u.cmd));
+            }
+            uploadEnabled = true; return true;
+        } catch (const std::exception&) {
+            destroyUploads(); return false;
+        }
+    }
+
+    bool enqueueUpload(int slot, const float* input, uint64_t inBytes, const float* target, uint64_t targetBytes) {
+        if (!uploadEnabled || slot < 0 || slot > 1 || !input || !target) return false;
+        auto& u = uploads[slot];
+        // The caller can reuse a slot only after its consuming compute fence.
+        if (u.pending) return false;
+        std::memcpy(u.data, input, size_t(inBytes));
+        std::memcpy(static_cast<char*>(u.data) + inBytes, target, size_t(targetBytes));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1;
+        si.pCommandBuffers = &u.cmd; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &u.ready;
+        {
+            std::lock_guard<std::mutex> lock(context->queueMutex);
+            CHECK(vkQueueSubmit(uploadQueue, 1, &si, VK_NULL_HANDLE));
+        }
+        u.pending = true;
+        return true;
     }
 
     // Pipeline of a shader with specialization constants 0..n-1
@@ -797,13 +938,15 @@ struct Base {
         qnames[curIdx].push_back("end");
         CHECK(vkEndCommandBuffer(cur));
     }
-    void run(int idx, const char* label) {
+    void run(int idx, const char* label, VkSemaphore uploadReady = VK_NULL_HANDLE) {
         VkCommandBuffer submission[2] = {cmds[idx], VK_NULL_HANDLE};
         uint32_t count = 1;
         if (cacheUploadPending && idx != cacheCommand) {
             submission[1] = submission[0]; submission[0] = cmds[cacheCommand]; count = 2;
         }
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = count; si.pCommandBuffers = submission;
+        VkPipelineStageFlags uploadStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (uploadReady) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &uploadReady; si.pWaitDstStageMask = &uploadStage; }
         CHECK(vkResetFences(dev, 1, &fence));
         {
             std::lock_guard<std::mutex> lock(context->queueMutex);
@@ -943,6 +1086,7 @@ struct Engine : Base {
     Region derivative[23]{};
     Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;
+    int prefetchBase = -1;
     int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
@@ -1023,11 +1167,15 @@ struct Engine : Base {
 
     // A whole training step in one submission: forward, the batch MRSTFT gradient, the waveform loss gradient
     // (loss.comp, from per-window coefficients) and backward.
-    void recordStep(bool fromData = false) {
-        begin(fromData ? 6 : 3);
+    void recordStep(bool fromData = false, int slot = -1) {
+        begin(slot >= 0 ? prefetchBase + slot : fromData ? 6 : 3);
         copy(sW, W.base, uint64_t(B) * count, true);
         if (fromData) {
             copy(sOffs, offs.base, uint64_t(B) * 2, true);
+        } else if (slot >= 0) {
+            copyPrefetched(slot);
+        } else if (slot >= 0) {
+            copyPrefetched(slot);
         } else {
             copy(sIn, in.base, uint64_t(B) * L0, true);
             copy(sTgt, tgt.base, uint64_t(B) * N, true);
@@ -1050,6 +1198,7 @@ struct Engine : Base {
                 offset += uint64_t(B) * r.count * 2;
             }
             end();
+            if (slot >= 0) return;  // the existing split-finish command is reused
             // The host gathers every device's sums in batch order. Keep the
             // forward activations and spectra resident for the second submit.
             begin(5);
@@ -1076,11 +1225,11 @@ struct Engine : Base {
 
     // The step with the conditioner on the device: first Adam from the previous step's gradients (the host gives the
     // clip factor, which needs both widths), then the weights, forward, loss, backward down to the conditioner.
-    void recordHyperStep(bool fromData = false) {
+    void recordHyperStep(bool fromData = false, int slot = -1) {
         HyperPart& h = *hyper;
         const uint32_t stride = W.stride;
         W.stride = 0;  // every window reads the one weight vector the conditioner writes
-        begin(fromData ? 8 : 6);
+        begin(slot >= 0 ? prefetchBase + slot : fromData ? 8 : 6);
         if (fromData) {
             copy(sOffs, offs.base, uint64_t(B) * 2, true);
         } else {
@@ -1176,6 +1325,32 @@ struct Engine : Base {
         recordHyperStep();
         if (dataSamples) recordHyperStep(true);
         if (splitStep()) recordSplitHyperBackward();
+    }
+
+    uint64_t inputBytes() const { return uint64_t(B) * L0 * 4; }
+    uint64_t targetBytes() const { return uint64_t(B) * N * 4; }
+    void copyPrefetched(int slot) {
+        VkBufferCopy regions[] = {{0, uint64_t(in.base) * 4, inputBytes()},
+                                  {inputBytes(), uint64_t(tgt.base) * 4, targetBytes()}};
+        vkCmdCopyBuffer(cur, uploads[slot].gpu, arena, 2, regions);
+    }
+    bool enablePrefetch() {
+        if (!hasStep || prefetchBase < 0) return false;
+        if (uploadEnabled) return true;
+        if (!allocateUploads(inputBytes() + targetBytes())) return false;
+        for (int slot = 0; slot < 2; ++slot) {
+            if (hyper) recordHyperStep(false, slot);
+            else recordStep(false, slot);
+        }
+        return true;
+    }
+    void runStreamed(int normal, const char* label) {
+        const int slot = selectedUpload;
+        selectedUpload = -1;
+        if (slot < 0) { run(normal, label); return; }
+        run(prefetchBase + slot, label, uploads[slot].ready);
+        lastMs[normal] = lastMs[prefetchBase + slot];
+        uploads[slot].pending = false;
     }
 
     // Upload the training data (IEEE 16-bit floats) in chunks through the staging buffer
@@ -1281,7 +1456,9 @@ struct Engine : Base {
                 data.base = 0; offs.base = allocOnce(uint64_t(B) * 2);
                 sOffs = stagingFloats; sData = sOffs + uint64_t(B) * 2; stagingFloats = sData + kChunk;
             }
-            openBuffers(spec && splitStep() ? 12 : samples ? 10 : spec ? 8 : splitStep() ? 6 : 5);
+            int commands = spec && splitStep() ? 12 : samples ? 10 : spec ? 8 : splitStep() ? 6 : 5;
+            if (uploadQueue) { prefetchBase = commands; commands += 2; }
+            openBuffers(commands);
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
             if (spec) std::memcpy(mapped + sHyper, hyper->constants.data(), hyper->constants.size() * 4);
             begin(4);
@@ -1499,6 +1676,22 @@ PUBLIC Engine* vk_a2_create_step(int device, int channels, int frames, int batch
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 
+// Opt-in: use only for complete streamed batches. The producer owns one slot,
+ // the consumer the other; the normal compute fence makes each consumed slot reusable.
+PUBLIC int vk_a2_enable_prefetch(Engine* e) noexcept {
+    try { return e->enablePrefetch() ? 1 : 0; }
+    catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_prefetch(Engine* e, int slot, const float* input, const float* target) noexcept {
+    try { return e->enqueueUpload(slot, input, e->inputBytes(), target, e->targetBytes()) ? 1 : 0; }
+    catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_select_prefetch(Engine* e, int slot) noexcept {
+    if (!e->uploadEnabled || slot < 0 || slot > 1 || !e->uploads[slot].pending || e->selectedUpload >= 0) return -1;
+    e->selectedUpload = slot;
+    return 0;
+}
+
 // vk_a2_forward, the loss gradient and vk_a2_backward_sum (one weight vector for all windows) in one submission. target: batch x frames. coeffs: batch x 8,
 // per window: waveform error factor, pre-emphasised error factor, pre-emphasis, MRSTFT factor, RMS level factor
 // (0: none), target level in dB, factor of the whole gradient, unused. result: count, the summed gradient.
@@ -1507,13 +1700,15 @@ PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const
     try {
         if (!e->hasStep || e->splitStep()) throw std::runtime_error("vk_a2_step needs a whole-batch step engine");
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
-        std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
-        std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        if (e->selectedUpload < 0) {
+            std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+            std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        }
         e->prepareSpectra(target);
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;  // head scale, as vk_a2_backward
-        e->run(3, "step");
+        e->runStreamed(3, "step");
         std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -1535,13 +1730,15 @@ PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* inp
     try {
         if (!e->splitStep()) throw std::runtime_error("split step engine required");
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
-        std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
-        std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        if (e->selectedUpload < 0) {
+            std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+            std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        }
         e->prepareSpectra(target);
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(3, "step partials");
+        e->runStreamed(3, "step partials");
         std::memcpy(partials, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -1698,13 +1895,15 @@ PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* contr
         if (!e->hyper) throw std::runtime_error("engine without a conditioner");
         std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
         std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
-        std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
-        std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        if (e->selectedUpload < 0) {
+            std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+            std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+        }
         e->prepareSpectra(target);
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(6, "hyper-step");
+        e->runStreamed(6, "hyper-step");
         double sum = 0;
         for (uint32_t i = 0; i < HyperPart::kSums; i++) sum += e->mapped[e->sSums + i];
         *squares = sum;
@@ -1774,14 +1973,17 @@ PUBLIC int vk_a2_hyper_partials(Engine* e, const float* settings, const float* c
             e->prepareResidentSpectra();
         } else {
             if (!input || !target) throw std::runtime_error("missing batch audio");
-            std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
-            std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+            if (e->selectedUpload < 0) {
+                std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
+                std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
+            }
             e->prepareSpectra(target);
         }
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(offsets ? 8 : 6, "hyper partials");
+        if (offsets) e->run(8, "hyper partials");
+        else e->runStreamed(6, "hyper partials");
         std::memcpy(partials, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }

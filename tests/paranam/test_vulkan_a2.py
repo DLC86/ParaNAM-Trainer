@@ -877,3 +877,35 @@ def test_residual_host_cache_shared_and_no_stale_spectra(monkeypatch):
     result = second.gradient(pred, changed)
     assert second.cache_counters() == (3, 3, 2, 1)
     np.testing.assert_array_equal(first.gradient(pred, changed), result)
+
+
+@pytest.mark.parametrize("channels", [3, 8])
+@pytest.mark.parametrize("residual", [False, True])
+def test_vram_double_buffer_matches_streamed_gradients(monkeypatch, channels, residual):
+    monkeypatch.setenv("PARANAM_VULKAN_DOUBLE_BUFFER", "1")
+    # Exercise buffer/queue synchronization even on single-queue lavapipe.
+    monkeypatch.setenv("PARANAM_VULKAN_TEST_UPLOAD_QUEUE", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", str(int(residual)))
+    rng = np.random.default_rng(42)
+    frames, batch = 2048, 2
+    engine = vulkan_model.VulkanA2(channels, frames, batch, .01, single_submit=True)
+    assert vulkan_model.enable_batch_uploads([engine]) == 1
+    w = np.repeat(_weights(engine.count, channels, rng)[None, :], batch, axis=0)
+    inputs = [rng.normal(0, .1, (batch, frames+6346)).astype(np.float32) for _ in range(3)]
+    targets = [rng.normal(0, .1, (batch, frames)).astype(np.float32) for _ in range(3)]
+    co = np.zeros((batch, 8), np.float32)
+    co[:, 0], co[:, 3], co[:, 6] = .01, .02, 1
+    expected = [engine.step(w, x, y, co) for x, y in zip(inputs, targets)]
+    def prefetch(i):
+        tickets = vulkan_model.prefetch_batch_uploads([[engine]], [(0, batch)], inputs[i], targets[i], i % 2)
+        assert len(tickets) == 1
+        return tickets
+    first = prefetch(0)
+    second = prefetch(1)
+    vulkan_model.select_batch_uploads(first)
+    np.testing.assert_array_equal(engine.step(w, inputs[0], targets[0], co), expected[0])
+    third = prefetch(2)  # reuse slot zero only after its compute fence
+    vulkan_model.select_batch_uploads(second)
+    np.testing.assert_array_equal(engine.step(w, inputs[1], targets[1], co), expected[1])
+    vulkan_model.select_batch_uploads(third)
+    np.testing.assert_array_equal(engine.step(w, inputs[2], targets[2], co), expected[2])

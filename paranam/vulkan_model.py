@@ -89,6 +89,12 @@ def _library():
             lib.vk_a2_step.argtypes = [handle, array, array, array, array, array]
             lib.vk_a2_step_ms.argtypes = [handle]
             lib.vk_a2_step_ms.restype = ctypes.c_double
+        if hasattr(lib, "vk_a2_enable_prefetch"):
+            lib.vk_a2_enable_prefetch.argtypes = [handle]
+            lib.vk_a2_prefetch.argtypes = [handle, ctypes.c_int, array, array]
+            lib.vk_a2_select_prefetch.argtypes = [handle, ctypes.c_int]
+            for name in ("vk_a2_enable_prefetch", "vk_a2_prefetch", "vk_a2_select_prefetch"):
+                getattr(lib, name).restype = ctypes.c_int
         if hasattr(lib, "vk_a2_create_split_step"):
             lib.vk_a2_create_split_step.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                                     ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float]
@@ -187,6 +193,42 @@ def prepare_resident_spectra(engine, offsets):
         np.stack([engine.spectral_data[i:i+engine.frames] for i in starts]), dtype=np.float32)
     if engine.lib.vk_a2_prepare_resident_spectra(engine.handle, targets):
         raise RuntimeError(f"Vulkan target spectra failed: {engine.lib.vk_a2_error().decode(errors='replace')}")
+
+
+def enable_batch_uploads(engines):
+    """Allocate transfer slots only after all training/audio arenas are ready."""
+    enabled = 0
+    for engine in engines:
+        result = engine.lib.vk_a2_enable_prefetch(engine.handle) if hasattr(engine.lib, "vk_a2_enable_prefetch") else 0
+        engine.batch_upload_enabled = result == 1
+        enabled += int(engine.batch_upload_enabled)
+    return enabled
+
+
+def prefetch_batch_uploads(parts, bounds, samples, targets, slot):
+    """The producer owns this slot until its future publishes the upload tickets."""
+    tickets = []
+    for side in parts:
+        for i, engine in enumerate(side or ()):
+            if not getattr(engine, "batch_upload_enabled", False):
+                continue
+            cut = slice(*bounds[i])
+            x = np.ascontiguousarray(samples[cut], np.float32)
+            y = np.ascontiguousarray(targets[cut], np.float32)
+            if x.shape != (engine.batch, engine.frames + RECEPTIVE_FIELD) or y.shape != (engine.batch, engine.frames):
+                continue
+            result = engine.lib.vk_a2_prefetch(engine.handle, slot, x, y)
+            if result == 1:
+                tickets.append((engine, slot))
+            elif result < 0:
+                raise RuntimeError(f"Vulkan batch upload failed: {engine.lib.vk_a2_error().decode(errors='replace')}")
+    return tickets
+
+
+def select_batch_uploads(tickets):
+    for engine, slot in tickets:
+        if engine.lib.vk_a2_select_prefetch(engine.handle, slot):
+            raise RuntimeError("Invalid Vulkan prefetch slot")
 
 
 class VulkanA2:
@@ -666,6 +708,16 @@ class VulkanPair:
         if self.devices:
             self.parts = new_parts
         self.engines = [p[0] if p else None for p in new_parts]
+
+    def enable_batch_uploads(self):
+        if not (self.single_submit or self.split_submit):
+            return 0
+        return enable_batch_uploads([engine for side in self.active_sides for engine in self._side_engines(side)])
+
+    def prefetch_batch(self, samples, targets, slot):
+        parts = [self._side_engines(side) for side in self.active_sides]
+        bounds = self.bounds if self.devices else [(0, self.batch)]
+        return prefetch_batch_uploads(parts, bounds, samples, targets, slot)
 
     def step_resident(self, weights, offsets, coefficients):
         def chain(side):

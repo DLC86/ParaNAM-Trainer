@@ -1859,6 +1859,10 @@ class WizardWindow(
         residual.toggled.connect(self.save_preferences)
         self.advanced_fields["fit_mrstft"].toggled.connect(residual.setEnabled)
         for key, title, hint in (
+            ("fast_cpu_vulkan_double_buffer", "VRAM double buffering (experimental)",
+             "Prefetch streamed audio into two GPU-local buffers using a separate Vulkan queue. "
+             "Uses additional VRAM and falls back to host prefetch if the device or memory cannot support it. "
+             "Resident audio does not need these transfers. Off by default."),
             ("fast_cpu_vulkan_async_validation", "Asynchronous CPU ESR (experimental)",
              "Calculate Validation ESR and Train ESR on the CPU while the GPU trains the next epoch. "
              "Uses a separate epoch snapshot and CPU threads. Automatically falls back to GPU ESR if faster; periodically rechecks CPU overlap. May change ESR slightly."),
@@ -1869,7 +1873,7 @@ class WizardWindow(
             advanced_form.addRow(option)
             option.toggled.connect(self.save_preferences)
         for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
-                    "fast_cpu_vulkan_mrstft_residual", "fast_cpu_vulkan_async_validation"):
+                    "fast_cpu_vulkan_mrstft_residual", "fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_double_buffer"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
         weight_mode.addItem("Full", "full")
@@ -2201,7 +2205,7 @@ class WizardWindow(
                   or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
                   or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
-                    "fast_cpu_vulkan_async_validation"):
+                    "fast_cpu_vulkan_async_validation", "fast_cpu_vulkan_double_buffer"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()

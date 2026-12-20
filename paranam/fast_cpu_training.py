@@ -680,7 +680,8 @@ def _requested_residual_mrstft(options):
     As with GPU storage precision, an explicit developer environment override wins.
     Restore the worker's previous environment on exit (also after errors or pause).
     """
-    keys = {"PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual"}
+    keys = {"PARANAM_VULKAN_MRSTFT_RESIDUAL": "fast_cpu_vulkan_mrstft_residual",
+            "PARANAM_VULKAN_DOUBLE_BUFFER": "fast_cpu_vulkan_double_buffer"}
     extra = ("PARANAM_VULKAN_MRSTFT_HOST_CACHE_MB", "PARANAM_VULKAN_MRSTFT_THREADS")
     previous = {key: os.environ.get(key) for key in (*keys, *extra)}
     for key, option in keys.items():
@@ -1306,13 +1307,34 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if prefetch_enabled:
             print("Vulkan: asynchronous batch preparation (two host buffers)", flush=True)
 
-        def prepare(windows):
-            return prepare_training_batch(
+        gpu_uploads = False
+        if prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER") == "1":
+            from .vulkan_model import select_batch_uploads
+            upload_owner = device_net if device_net is not None else audio.gpu
+            cached_data = device_data if device_net is not None else resident_data
+            all_resident = cached_data is not None and all(np.all(offsets >= 0) for offsets in cached_data)
+            count = 0 if all_resident else upload_owner.enable_batch_uploads()
+            gpu_uploads = count > 0
+            if all_resident:
+                print("Vulkan VRAM double buffering unnecessary: training audio is resident", flush=True)
+            else:
+                print(f"Vulkan VRAM double buffering: {count} engines enabled" if gpu_uploads else
+                      "Vulkan VRAM double buffering unavailable; using host prefetch", flush=True)
+
+        def prepare(windows, slot=0):
+            prepared = prepare_training_batch(
                 windows, train, context, frames, batch, gpu=audio.gpu, gpu_spectral=audio.gpu_spectral is not None,
                 hyper_data=device_data, device_hyper=device_net is not None, resident_data=resident_data,
                 use_recipe=use_recipe, modern=modern, waveform=waveform, spectral_weight=spectral_weight,
                 synthetic_indices=synthetic_indices, learning=learning, energies=energies, scales=scales,
                 spectral_scales=spectral_scales, reduction=reduction)
+            _, _, samples, targets, offsets, coefficients, hyper = prepared
+            tickets = []
+            if gpu_uploads and offsets is None and coefficients is not None:
+                owner = device_net if hyper else audio.gpu
+                if owner is upload_owner:
+                    tickets = owner.prefetch_batch(samples, targets, slot)
+            return prepared, tickets
 
         if async_validation:
             label_esr = "Validation ESR" if model.static else "Validation ESR / Train ESR"
@@ -1361,7 +1383,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         last_report = time.monotonic()
 
                 last_check = 0.
-                next_batch = prefetch_pool.submit(prepare, batches[0]) if prefetch_pool is not None and batches else None
+                next_batch = prefetch_pool.submit(prepare, batches[0], 0) if prefetch_pool is not None and batches else None
                 for done, windows in enumerate(batches, 1):
                     # interrupted() reads two request files (~0.1 ms, about 0.5% of a GPU step): at each epoch's
                     # start, then at most four times a second.
@@ -1384,10 +1406,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     # next one. At most one future is in flight, and the GPU sees
                     # batches in exactly the original shuffled order.
                     with timer("batch preparation wait"):
-                        index, p, samples, targets, offsets, coefficients, hyper = (
-                            next_batch.result() if next_batch is not None else prepare(windows))
+                        prepared, tickets = next_batch.result() if next_batch is not None else prepare(windows)
+                        index, p, samples, targets, offsets, coefficients, hyper = prepared
+                    if tickets:
+                        select_batch_uploads(tickets)
                     if prefetch_pool is not None and done < total:
-                        next_batch = prefetch_pool.submit(prepare, batches[done])
+                        next_batch = prefetch_pool.submit(prepare, batches[done], done % 2)
                     else:
                         next_batch = None
                     if hyper:

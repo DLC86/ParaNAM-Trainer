@@ -5,7 +5,7 @@ import os
 
 import numpy as np
 
-from .vulkan_model import _library, prepare_resident_spectra
+from .vulkan_model import _library, prepare_resident_spectra, enable_batch_uploads, prefetch_batch_uploads
 
 NONE = 0xFFFFFFFF
 
@@ -373,6 +373,13 @@ class DeviceConditioner:
                     raise RuntimeError("The conditioner engine's precision differs from the training engine's")
                 self.replicas[side].append(engine)
             self.engines[side] = self.replicas[side][0]
+
+    def enable_batch_uploads(self):
+        return enable_batch_uploads([engine for side in self.active_sides for engine in self.replicas[side]])
+
+    def prefetch_batch(self, samples, targets, slot):
+        bounds = self.pair.bounds if self.split else [(0, self.pair.batch)]
+        return prefetch_batch_uploads(self.replicas, bounds, samples, targets, slot)
 
     def _run_sides(self, call):
         # A single width needs no extra submission-thread rendezvous. The

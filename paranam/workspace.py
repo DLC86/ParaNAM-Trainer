@@ -1349,6 +1349,8 @@ class Workspace:
             options["fast_cpu_vulkan_mrstft_residual"] = False
         if type(options["fast_cpu_vulkan_async_validation"]) is not bool:
             options["fast_cpu_vulkan_async_validation"] = False
+        if type(options["fast_cpu_vulkan_double_buffer"]) is not bool:
+            options["fast_cpu_vulkan_double_buffer"] = False
         # Deferred backward scheduling is unconditional; ignore old checkbox values.
         options.pop("fast_cpu_vulkan_defer_wgrad", None)
         # Legacy serialized key: runtime residency is automatic; keep new fingerprints canonical.
