@@ -1,0 +1,68 @@
+#version 450
+// Large FIR training using a zero-padded complex FFT, with all spectra
+// and both adjoints kept in the same device arena.
+layout(local_size_x = 64) in;
+layout(std430, set=0, binding=0) buffer Arena { float m[]; };
+layout(constant_id=0) const int MODE=0;
+layout(push_constant) uniform P {
+    uint rawB,targetB,errorB,tailB,gradB,coB,rawN,N,taps,B;
+    uint L,logL,rawFFT,resFFT,tmpFFT,twB,len,inverse,fftB;
+} p;
+vec2 loadz(uint base,uint i) { return vec2(m[base+2*i],m[base+2*i+1]); }
+void storez(uint base,uint i,vec2 z) { m[base+2*i]=z.x; m[base+2*i+1]=z.y; }
+vec2 cmul(vec2 a,vec2 b) { return vec2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x); }
+vec2 conjz(vec2 a) { return vec2(a.x,-a.y); }
+uint rev(uint i) { return bitfieldReverse(i) >> (32-p.logL); }
+void main() {
+    uint i=gl_GlobalInvocationID.x,b=gl_WorkGroupID.y;
+    if (MODE==0) { // bit-reversed raw windows and shared impulse response
+        if (i>=p.L) return;
+        float x=0.0;
+        if (b==p.B) {
+            if (i==0) x=1.0;
+            else if (i<p.taps) x=m[p.tailB+i-1];
+        } else if (i<p.rawN) x=m[p.rawB+b*p.rawN+i];
+        storez(p.rawFFT,b*p.L+rev(i),vec2(x,0));
+    } else if (MODE==1) { // common twiddles
+        if (i>=p.L/2) return;
+        float angle=-6.283185307179586*float(i)/float(p.L);
+        storez(p.twB,i,vec2(cos(angle),sin(angle)));
+    } else if (MODE==2) { // independent radix-2 butterflies, one stage per dispatch
+        if (i>=p.L/2) return;
+        uint halfLen=p.len/2, j=i%halfLen;
+        uint a=b*p.L+(i/halfLen)*p.len+j, z=a+halfLen;
+        vec2 w=loadz(p.twB,j*(p.L/p.len));
+        if (p.inverse!=0) w=conjz(w);
+        vec2 u=loadz(p.fftB,a),v=cmul(w,loadz(p.fftB,z));
+        storez(p.fftB,a,u+v); storez(p.fftB,z,u-v);
+    } else if (MODE==3) { // X*H
+        if (i>=p.L) return;
+        storez(p.tmpFFT,b*p.L+rev(i),cmul(loadz(p.rawFFT,b*p.L+i),loadz(p.rawFFT,p.B*p.L+i)));
+    } else if (MODE==4) { // waveform derivative, valid convolution slice
+        if (i>=p.L) return;
+        float r=0.0;
+        if (i<p.N) {
+            float factor=m[p.coB+b*8];
+            if (factor!=0.0) {
+                float y=loadz(p.tmpFFT,b*p.L+i+p.taps-1).x/float(p.L);
+                r=factor*(y-m[p.targetB+b*p.N+i]);
+            }
+        }
+        storez(p.resFFT,b*p.L+rev(i),vec2(r,0));
+    } else if (MODE==5) { // E*conj(H), adjoint of the audio
+        if (i>=p.L) return;
+        storez(p.tmpFFT,b*p.L+rev(i),cmul(loadz(p.resFFT,b*p.L+i),conjz(loadz(p.rawFFT,p.B*p.L+i))));
+    } else if (MODE==6) { // circular correlation shifted to linear full convolution
+        if (i>=p.rawN) return;
+        uint j=(i+p.L-(p.taps-1))%p.L;
+        m[p.errorB+b*p.rawN+i]=loadz(p.tmpFFT,b*p.L+j).x/float(p.L)*m[p.coB+b*8+6];
+    } else if (MODE==7) { // sum X*conj(E) across windows before one inverse FFT
+        if (i>=p.L) return;
+        vec2 g=vec2(0);
+        for (uint j=0;j<p.B;j++) g+=cmul(loadz(p.rawFFT,j*p.L+i),conjz(loadz(p.resFFT,j*p.L+i)));
+        storez(p.tmpFFT,rev(i),g);
+    } else { // valid raw/error correlation, tap zero fixed at one
+        if (i>=p.taps-1) return;
+        m[p.gradB+i]=loadz(p.tmpFFT,p.taps-2-i).x/float(p.L);
+    }
+}

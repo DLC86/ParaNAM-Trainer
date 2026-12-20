@@ -1132,3 +1132,25 @@ def test_cpu_mse_scheduling_preserves_window_reduction(sides):
         result = audio.cpu_mse_gradients(weights,samples,targets,.7,pool)
     for a,b in zip(result,ref):
         np.testing.assert_array_equal(a,b)
+
+
+@pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
+def test_cpu_contiguous_window_reuse_and_16_channels(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from paranam.fast_cpu_training import Audio
+    rng = np.random.default_rng(128)
+    frames = 73
+    audio = Audio(SimpleNamespace(scales=[.01,.01], channels=(3,16)), frames)
+    weights = [rng.normal(0,.015,Kernel(c,frames,.01).count).astype(np.float32) for c in (3,16)]
+    capture = rng.normal(0,.1,6346+frames*4).astype(np.float32)
+    samples = [capture[i*frames:i*frames+6346+frames] for i in (0,1,2,3)]
+    targets = rng.normal(0,.1,(4,frames)).astype(np.float32)
+    monkeypatch.setenv("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "0")
+    with ThreadPoolExecutor(2) as pool:
+        ref = audio.cpu_mse_gradients(weights,samples,targets,.7,pool)
+        monkeypatch.setenv("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "1")
+        actual = audio.cpu_mse_gradients(weights,samples,targets,.7,pool)
+    for a,b in zip(actual,ref):
+        assert np.isfinite(a).all()
+        assert np.linalg.norm(a-b) <= 5e-5*max(np.linalg.norm(b),1e-12)

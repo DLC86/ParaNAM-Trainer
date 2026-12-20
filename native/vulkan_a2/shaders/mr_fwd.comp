@@ -19,7 +19,7 @@ void main() {
     bool residual = slot != 0xffffffffu;
     uint targetSpec = residual ? p.cacheB + slot*p.stride + p.shift + f*bins*2 : 0u;
     uint tsrc = p.tgtB + b * p.N, psrc = p.predB + b * p.N;
-    for (uint j = lid; j < uint(NF); j += 256) {
+    for (uint j = lid; j < uint(NF); j += gl_WorkGroupSize.x) {
         float w = m[p.winB + j];
         int q = int(f * p.hop + j);
         float t = padded(tsrc, q), y = padded(psrc, q);
@@ -27,7 +27,7 @@ void main() {
     }
     fft();
     vec2 acc = vec2(0.0);
-    for (uint k = lid; k < bins; k += 256) {
+    for (uint k = lid; k < bins; k += gl_WorkGroupSize.x) {
         vec2 z = buf[k], y = buf[(uint(NF) - k) & uint(NF - 1)];
         vec2 t = 0.5 * vec2(z.x + y.x, z.y - y.y), c = 0.5 * vec2(z.y + y.y, y.x - z.x);
         vec2 delta = z;

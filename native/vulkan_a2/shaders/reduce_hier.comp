@@ -1,0 +1,31 @@
+#version 450
+#include "common.glsl"
+// Eight lanes reduce independent partials for each of eight neighbouring
+// serialized weights. No atomics, no extra arena, one fixed tree.
+layout(push_constant) uniform P { uint pB,count,NCH,gB,windows; uint layerChunks[23]; } p;
+shared float scratch[64];
+void main() {
+    uint lane=gl_LocalInvocationID.x, weightLane=lane%8, partialLane=lane/8;
+    uint w=gl_WorkGroupID.x*8+weightLane, b=gl_WorkGroupID.y;
+    uint chunks=p.NCH;
+    const uint small=uint(7*C*C+3*C), large=uint(16*C*C+3*C);
+    if (w>=uint(C)) {
+        uint off=w-uint(C);
+        if (off<14*small) chunks=p.layerChunks[off/small];
+        else if (off<14*small+2*large) chunks=p.layerChunks[14+(off-14*small)/large];
+        else if (off<21*small+2*large) chunks=p.layerChunks[16+(off-14*small-2*large)/small];
+    }
+    float total=0.0;
+    if (w<p.count) for (uint j=partialLane;j<p.windows*chunks;j+=8) {
+        uint window=j/chunks, ch=j%chunks;
+        total+=m[p.pB+((b+window)*p.NCH+ch)*p.count+w];
+    }
+    scratch[lane]=total;
+    barrier();
+    for (uint stride=32;stride>0;stride/=2) {
+        if (stride<8) break;
+        if (lane<stride) scratch[lane]+=scratch[lane+stride];
+        barrier();
+    }
+    if (partialLane==0 && w<p.count) m[p.gB+b*p.count+w]=scratch[lane];
+}

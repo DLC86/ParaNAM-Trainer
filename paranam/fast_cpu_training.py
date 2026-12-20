@@ -74,6 +74,7 @@ class Model:
         self.activation = activations.pop()
         self.film = bool(template["layout"])
         self.bases, self.scales, self.groups, self.branches = [], [], [], []
+        self.channels = []
         packed = np.asarray(self.payload["weights"], np.float32)
         for i, sub in enumerate(self.children):
             if self.static:
@@ -84,6 +85,10 @@ class Model:
                 start = sub["weight_offset"]
                 flat = packed[start:start + sub["weight_count"]]
                 count = sub["base_weight_count"]
+            width = next((c for c in (3, 8, 16) if count-1 == 179*c*c+86*c+1), None)
+            if width is None:
+                raise ValueError(f"Unsupported A2 weight count: {count-1}")
+            self.channels.append(width)
             base = flat[:count-1].copy()
             if self.static and ir is not None:
                 if ir["weights"][0] != 1.0 or ir["config"]["receptive_field"] != self.ir_taps or ir["config"].get("bias"):
@@ -103,6 +108,7 @@ class Model:
                 self.branches.append(branch)
                 group.extend(net.params)
             self.groups.append(group)
+        self.channels = tuple(self.channels)
         self.params = [v for group in self.groups for v in group]
 
     def forward(self, p):
@@ -133,7 +139,7 @@ class Model:
                     ir["weights"][1:] = base[-(self.ir_taps-1):].tolist()
             return payload
         chunks = []
-        for i, c in enumerate((3, 8)):
+        for i, c in enumerate(self.channels):
             branch = self.branches[0 if self.film else i]
             base = branch.base[branch.lite] if self.film and i == 0 else branch.base
             net = branch.net
@@ -141,8 +147,8 @@ class Model:
             anchor = net.anchor
             if self.film and i == 0:
                 w, b = state[-2:]
-                state[-2:] = [w.reshape(23, 8, 2, -1)[:, :c], b.reshape(23, 8, 2)[:, :c]]
-                anchor = anchor.reshape(23, 8, 2)[:, :c]
+                state[-2:] = [w.reshape(23, self.channels[1], 2, -1)[:, :c], b.reshape(23, self.channels[1], 2)[:, :c]]
+                anchor = anchor.reshape(23, self.channels[1], 2)[:, :c]
             chunks.extend([base, np.array([self.scales[i]], np.float32), *state, anchor])
         payload["weights"] = np.concatenate([v.ravel() for v in chunks]).tolist()
         return payload
@@ -221,7 +227,7 @@ class Audio:
         """One Lite/Full kernel pair per batch window, so a backward reuses
         the state of that window's forward whichever thread runs it."""
         while len(self.batch) < count:
-            self.batch.append([self.kernel(c, self.frames, scale) for c, scale in zip((3, 8), self.model.scales)])
+            self.batch.append([self.kernel(c, self.frames, scale) for c, scale in zip(getattr(self.model, "channels", (3, 8)), self.model.scales)])
         return self.batch[:count]
 
     def spectral_states(self, count):
@@ -258,21 +264,56 @@ class Audio:
 
     def cpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
         """Schedule independent Full/Lite windows largest first, reduce in input order."""
-        tasks = [(side, i) for side in (1, 0) if side in self.active_sides for i in range(len(samples))]
+        # Coalesce neighbouring slices from the same capture only within this
+        # optimizer step. We retain each original target and its MSE weight.
+        groups = [(i,) for i in range(len(samples))]
+        if (os.environ.get("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "1") != "0"
+                and not getattr(self, "deterministic", False)
+                and not getattr(self.model, "ir_taps", 0) and self.frames <= 8192):
+            pointers = {x.ctypes.data: i for i, x in enumerate(samples)
+                        if x.ndim == 1 and x.flags.c_contiguous
+                        and len(x) == self.frames+6346 and x.dtype == np.float32
+                        and len(targets[i]) == self.frames}
+            used = set()
+            grouped = []
+            for i, x in enumerate(samples):
+                if i in used:
+                    continue
+                j = pointers.get(x.ctypes.data+self.frames*4)
+                if (j is not None and j != i and j not in used
+                        and x.ctypes.data in pointers and np.shares_memory(x, samples[j])):
+                    grouped.append((i,j))
+                    used.add(j)
+                else:
+                    grouped.append((i,))
+                used.add(i)
+            # If coalescing leaves insufficient tasks, use the normal path.
+            if len(grouped)*len(self.active_sides) >= min(len(samples)*len(self.active_sides),
+                                                           getattr(pool, "_max_workers", 1)):
+                groups = grouped
+        tasks = [(side, indices) for side in (1, 0) if side in self.active_sides for indices in groups]
 
         def gradient(task):
-            side, i = task
-            size = len(targets[i])
+            side, indices = task
+            i = indices[0]
+            x, target = samples[i], targets[i]
+            if len(indices) == 2:
+                j = indices[1]
+                x = np.concatenate((x, samples[j][-self.frames:]))
+                target = np.concatenate((target, targets[j]))
+            size = len(target)
             kernel = self.window_kernel(side, size)
             if hasattr(kernel, "mse"):
-                return kernel.mse(weights[side], samples[i], targets[i], mse_multiplier)
-            error = (kernel.forward(weights[side], samples[i])-targets[i])*(2*mse_multiplier/size)
+                return kernel.mse(weights[side], x, target, mse_multiplier)
+            error = (kernel.forward(weights[side], x)-target)*(2*mse_multiplier/size)
             return kernel.backward(error)
 
         by_side = [[], []]
-        for (side, _), grad in zip(tasks, pool.map(gradient, tasks)):
-            by_side[side].append(grad)
-        return [np.mean(by_side[i], axis=0) if by_side[i] else np.zeros_like(weights[i]) for i in range(2)]
+        for (side, indices), grad in zip(tasks, pool.map(gradient, tasks)):
+            by_side[side].append(grad if len(indices) == 1 else grad*len(indices))
+        if all(len(indices) == 1 for indices in groups):
+            return [np.mean(by_side[i], axis=0) if by_side[i] else np.zeros_like(weights[i]) for i in range(2)]
+        return [np.sum(by_side[i], axis=0)/len(samples) if by_side[i] else np.zeros_like(weights[i]) for i in range(2)]
 
     def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
         """Mean MSE gradient of a batch per side, as audio.window(..., True) averaged over windows."""
@@ -306,7 +347,7 @@ class Audio:
                 cache.pop(next(n for n in cache if n != self.frames))
             cache[size] = [None, None]
         if cache[size][side] is None:
-            cache[size][side] = self.kernel((3, 8)[side], size, self.model.scales[side])
+            cache[size][side] = self.kernel(getattr(self.model, "channels", (3, 8))[side], size, self.model.scales[side])
         return cache[size][side]
 
     def window(self, weights, x, target, train, output_gradient=None, mse_multiplier=1.):
@@ -689,6 +730,9 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
             taps = getattr(audio.model, "ir_taps", 0)
             if taps:
                 kwargs["ir_taps"] = taps
+            widths = getattr(audio.model, "channels", (3,8))
+            if tuple(widths) != (3,8):
+                kwargs["channels"] = widths
             gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices, **kwargs)
             if spectral:  # here, not later: it may rebuild the engines, which must get the same storage options
                 gpu.attach_spectral(audio.mrstft_floor_dbfs)
@@ -975,6 +1019,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         member_template = read(job / f"member-{member}" / "native-template.json", template)
         model = Model(member_template)
         audio = Audio(model, frames)
+        audio.deterministic = deterministic
         context = model.context
         if model.ir_taps:
             print(f"Trainable IR: {model.ir_taps} taps (CPU FIR, first tap fixed)", flush=True)
@@ -1136,7 +1181,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         wanted = "1"  # Automatic for old and new jobs; environment overrides are for diagnostics.
         hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
         eligible = (hyper_on_device and (audio.gpu.single_submit or audio.gpu.split_submit) and not model.film and not model.static
-                    and active_views is None)
+                    and active_views is None and model.channels == (3, 8))
         film_net = None
         if hyper_on_device and model.film and os.environ.get("PARANAM_VULKAN_FILM", "0") == "1":
             from .vulkan_hyper import VulkanFilm

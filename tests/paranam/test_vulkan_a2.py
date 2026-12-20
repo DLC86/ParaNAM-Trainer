@@ -1135,3 +1135,88 @@ def test_cooperative_backward_against_storage16(monkeypatch, channels):
     for result, ref in ((y1, y0), (g1, g0)):
         assert np.isfinite(result).all()
         assert np.linalg.norm(result-ref) <= .05*max(np.linalg.norm(ref), 1e-12)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_long_ir_fft_matches_direct(monkeypatch, count):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_IR_FFT", "0")
+    frames, batch, taps = 257, 2, 1024
+    index = _default_device_index()
+    rng = np.random.default_rng(128)
+    def pair():
+        return vulkan_model.VulkanPair(frames, batch, (.01, .02), active_sides=(0,),
+                                       devices=[index], ir_taps=taps)
+    ref = pair()
+    w = [np.concatenate((_weights(ref.engines[0].count, 3, rng),
+                         rng.normal(0, .003, taps-1).astype(np.float32))), None]
+    x = rng.normal(0, .1, (count, frames+6346+taps-1)).astype(np.float32)
+    y = rng.normal(0, .1, (count, frames)).astype(np.float32)
+    g = ref.mse_step(w, x, y, .7)[0]
+    monkeypatch.setenv("PARANAM_VULKAN_IR_FFT", "1")
+    trial = pair()
+    assert trial.engines[0].kernel_config()["ir_fft_size"] > 0
+    f = trial.mse_step(w, x, y, .7)[0]
+    assert np.isfinite(f).all()
+    for a, b in ((f[:-taps+1], g[:-taps+1]), (f[-taps+1:], g[-taps+1:])):
+        assert np.linalg.norm(a-b) <= 5e-4*max(np.linalg.norm(b), 1e-12)
+
+
+@pytest.mark.parametrize("wg", [32, 128])
+def test_forward_workgroup_and_hierarchical_gradient(monkeypatch, wg):
+    for name in ("FP16", "COOP", "AUTOTUNE", "HIERARCHICAL_REDUCE"):
+        monkeypatch.setenv("PARANAM_VULKAN_"+name, "0")
+    monkeypatch.setenv("PARANAM_VULKAN_FORWARD_WG", "64")
+    frames, batch, c = 257, 2, 3
+    rng = np.random.default_rng(161)
+    ref = vulkan_model.VulkanA2(c, frames, batch, .01, _default_device_index())
+    w = np.stack([_weights(ref.count, c, rng) for _ in range(batch)])
+    x = rng.normal(0, .1, (batch, frames+6346)).astype(np.float32)
+    e = rng.normal(0, .01, (batch, frames)).astype(np.float32)
+    y, g = ref.forward(w, x), ref.backward(e)
+    monkeypatch.setenv("PARANAM_VULKAN_FORWARD_WG", str(wg))
+    monkeypatch.setenv("PARANAM_VULKAN_HIERARCHICAL_REDUCE", "1")
+    trial = vulkan_model.VulkanA2(c, frames, batch, .01, _default_device_index())
+    cfg = trial.kernel_config()
+    assert cfg["forward_wg"] == wg and cfg["hierarchical_reduce"] == 1
+    for a, b in ((trial.forward(w, x), y), (trial.backward(e), g)):
+        assert np.linalg.norm(a-b) <= 2e-5*max(np.linalg.norm(b), 1e-12)
+
+
+@pytest.mark.parametrize("wg", [64, 128])
+def test_spectral_workgroup_preserves_gradient(monkeypatch, wg):
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_WG", "256")
+    rng = np.random.default_rng(435)
+    pred, target = rng.normal(0, .1, (2, 2, 1153)).astype(np.float32)
+    ref = vulkan_model.VulkanSpectral(1153, 2, device=_default_device_index())
+    grad = ref.gradient(pred, target)
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_WG", str(wg))
+    trial = vulkan_model.VulkanSpectral(1153, 2, device=_default_device_index())
+    assert trial.workgroup == wg
+    g = trial.gradient(pred, target)
+    assert np.linalg.norm(g-grad) <= 5e-4*max(np.linalg.norm(grad), 1e-12)
+
+
+def test_16_channel_fused_mrstft_step(monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "0")
+    frames, batch, c = 1153, 1, 16
+    index = _default_device_index()
+    rng = np.random.default_rng(42)
+    ref = vulkan_model.VulkanA2(c, frames, batch, .01, index)
+    w = _weights(ref.count, c, rng)[None]
+    x = rng.normal(0, .1, (batch, frames+6346)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    spectral = vulkan_model.VulkanSpectral(frames, batch, device=index)
+    pred = ref.forward(w,x)
+    expected = ref.backward_sum(spectral.gradient(pred,y)*.0005)
+    trial = vulkan_model.VulkanA2(c, frames, batch, .01, index, single_submit=True)
+    co = np.zeros((batch,8), np.float32)
+    co[:,3] = .0005
+    co[:,6] = 1.
+    actual = trial.step(w,x,y,co)
+    assert np.isfinite(actual).all()
+    assert np.linalg.norm(actual-expected) <= 5e-4*max(np.linalg.norm(expected),1e-12)

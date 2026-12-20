@@ -3,6 +3,7 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #endif
+#define FORWARD_WG
 #include "common.glsl"
 layout(constant_id = 3) const bool FASTTANH = false;
 #ifdef PACKED
@@ -41,7 +42,7 @@ void main() {
         w[dst] = m[p.wB + b * p.wS + i];
     }
 #if defined(PACKED) && !defined(COOP)
-    for (uint i = gl_LocalInvocationID.x; i < PAIRS * C * K; i += 64) {
+    for (uint i = gl_LocalInvocationID.x; i < PAIRS * C * K; i += gl_WorkGroupSize.x) {
         uint c = 2 * (i / (C * K)), at = p.wB + b * p.wS + (c * C) * K + i % (C * K);
         float second = c + 1 < C ? m[at + C * K] : 0.0;
         wp[i] = f16vec2(float16_t(m[at]), float16_t(second));

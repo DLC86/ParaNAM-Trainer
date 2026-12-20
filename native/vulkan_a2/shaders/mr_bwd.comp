@@ -30,7 +30,7 @@ void main() {
     norm = m[p.normB]; gnorm = m[p.normB + 1];
     size = float(p.batch * p.count * bins);
     uint sa = p.specB + (b * p.count + f) * bins * 3, sb = sa + bins * 3;
-    for (uint k = lid; k < bins; k += 256) {
+    for (uint k = lid; k < bins; k += gl_WorkGroupSize.x) {
         vec2 a = bin(sa, k, bins, residual), c = two ? bin(sb, k, bins, residual) : vec2(0.0);
         // Inverse FFT as conj(FFT(conj(Z))), Z = A + iC with A and C Hermitian.
         buf[fft_input_index(k)] = vec2(a.x - c.y, -a.y - c.x);
@@ -38,7 +38,7 @@ void main() {
     }
     fft();
     uint fb = p.frameB + (b * p.count + f) * NF;
-    for (uint j = lid; j < uint(NF); j += 256) {
+    for (uint j = lid; j < uint(NF); j += gl_WorkGroupSize.x) {
         float w = (1.0 / float(NF)) * m[p.winB + j] * float(NF / 2);
         m[fb + j] = buf[j].x * w;
         if (two) m[fb + NF + j] = -buf[j].y * w;

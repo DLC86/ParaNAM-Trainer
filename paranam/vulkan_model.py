@@ -157,6 +157,12 @@ def _library():
         if hasattr(lib, "vk_a2_kernel_config"):
             lib.vk_a2_kernel_config.argtypes = [handle, np.ctypeslib.ndpointer(np.int32)]
             lib.vk_a2_kernel_config.restype = None
+        for name in ("vk_a2_forward_wg", "vk_a2_hierarchical_reduce", "vk_a2_ir_fft_size",
+                     "vk_a2_mrstft_wg", "vk_mrstft_wg"):
+            if hasattr(lib, name):
+                fn = getattr(lib, name)
+                fn.argtypes = [handle]
+                fn.restype = ctypes.c_uint32
         if hasattr(lib, "vk_a2_precision_flags"):
             lib.vk_a2_precision_flags.argtypes = [handle]
             lib.vk_a2_precision_flags.restype = ctypes.c_uint32
@@ -474,8 +480,13 @@ class VulkanA2:
             return None
         out = np.empty(27, np.int32)
         self.lib.vk_a2_kernel_config(self.handle, out)
-        return dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
-                    layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
+        result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
+                      layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
+        for field in ("forward_wg", "hierarchical_reduce", "ir_fft_size", "mrstft_wg"):
+            fn = getattr(self.lib, "vk_a2_"+field, None)
+            if fn is not None:
+                result[field] = int(fn(self.handle))
+        return result
 
     def gpu_ms(self):
         out = np.zeros(2)
@@ -509,6 +520,11 @@ class VulkanSpectral:
     def __del__(self):
         if getattr(self, "handle", None):
             self.lib.vk_mrstft_destroy(self.handle)
+
+    @property
+    def workgroup(self):
+        fn = getattr(self.lib, "vk_mrstft_wg", None)
+        return int(fn(self.handle)) if fn is not None else 256
 
     def gradient(self, pred, target):
         pred = np.ascontiguousarray(pred, np.float32)
@@ -655,7 +671,10 @@ class VulkanPair:
     single_submit = False  # step_single() available (set by attach_spectral)
     split_submit = False   # step_split() available (two submissions per device)
 
-    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU", ir_taps=0):
+    def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None, activation="LeakyReLU", ir_taps=0, channels=CHANNELS):
+        self.channels = tuple(channels)
+        if len(self.channels) != 2 or any(c not in (3,8,16) for c in self.channels):
+            raise ValueError("Unsupported A2 widths")
         self.frames, self.batch, self.active_sides = frames, batch, tuple(active_sides)
         self.ir_taps = ir_taps
         self.engine_frames = frames + max(0, ir_taps-1)
@@ -669,7 +688,7 @@ class VulkanPair:
                 raise ValueError("More Vulkan devices than windows in the batch")
             def build_parts(sizes):
                 return [[VulkanA2(c, self.engine_frames, n, s, d, activation, **ir_kwargs) for n, d in zip(sizes, self.devices)]
-                        if side in self.active_sides else None for side, (c, s) in enumerate(zip(CHANNELS, scales))]
+                        if side in self.active_sides else None for side, (c, s) in enumerate(zip(self.channels, scales))]
             self.parts = build_parts(sizes)
             names = [e.device for e in next(p for p in self.parts if p)]
             if len(set(names)) > 1 and os.environ.get("PARANAM_VULKAN_BALANCE", "1") != "0":
@@ -695,7 +714,7 @@ class VulkanPair:
         else:
             device = self.device_index = devices[0] if devices else None
             self.engines = [VulkanA2(c, self.engine_frames, batch, s, device, activation, **ir_kwargs) if side in self.active_sides else None
-                            for side, (c, s) in enumerate(zip(CHANNELS, scales))]
+                            for side, (c, s) in enumerate(zip(self.channels, scales))]
             self.device = next(e.device for e in self.engines if e is not None)
         self.driver = next(e.driver for e in self.engines if e is not None)
         self.spectral = [None, None]  # per side, so both sides can run their MRSTFT at once (attach_spectral)
@@ -764,7 +783,7 @@ class VulkanPair:
             device = self.device_index
             for side in self.active_sides:
                 self.engines[side] = None  # free the device memory before the larger engine
-                self.engines[side] = VulkanA2(CHANNELS[side], self.frames, self.batch, self.scales[side], device,
+                self.engines[side] = VulkanA2(self.channels[side], self.frames, self.batch, self.scales[side], device,
                                               self.activation, True, floor_dbfs)
             self.single_submit = True
         elif split_candidate:
@@ -775,7 +794,7 @@ class VulkanPair:
             sizes = self.sizes
             try:
                 for side in self.active_sides:
-                    self.parts[side] = [VulkanA2(CHANNELS[side], self.frames, n, self.scales[side], d,
+                    self.parts[side] = [VulkanA2(self.channels[side], self.frames, n, self.scales[side], d,
                                                 self.activation, True, floor_dbfs, total=self.batch)
                                         for n, d in zip(sizes, self.devices)]
                 self.split_submit = True
@@ -784,7 +803,7 @@ class VulkanPair:
                 self.parts = [None, None]
             if not self.split_submit:
                 for side in self.active_sides:
-                    self.parts[side] = [VulkanA2(CHANNELS[side], self.frames, n, self.scales[side], d,
+                    self.parts[side] = [VulkanA2(self.channels[side], self.frames, n, self.scales[side], d,
                                                 self.activation) for n, d in zip(sizes, self.devices)]
                     self.spectral[side].parts  # verify the fallback spectral engine too
             self.engines = [p[0] if p else None for p in self.parts]
@@ -805,7 +824,7 @@ class VulkanPair:
                 os.environ.update(wanted)
                 try:
                     device = self.devices[i] if self.devices else self.device_index
-                    engine = VulkanA2(CHANNELS[side], self.frames, original.batch, self.scales[side],
+                    engine = VulkanA2(self.channels[side], self.frames, original.batch, self.scales[side],
                                       device, self.activation, True, self.floor_dbfs, total=self.batch, data=block, peer=owners.get(i))
                     owners.setdefault(i, engine)
                 finally:

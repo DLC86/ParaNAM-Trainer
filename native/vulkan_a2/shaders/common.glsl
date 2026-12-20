@@ -8,6 +8,8 @@
 #endif
 #ifdef COOP
 layout(local_size_x = 32) in;
+#elif defined(FORWARD_WG)
+layout(local_size_x = 64, local_size_x_id = 5) in;
 #else
 layout(local_size_x = 64) in;
 #endif

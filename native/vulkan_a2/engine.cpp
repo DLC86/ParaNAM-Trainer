@@ -66,6 +66,9 @@ SHADER(rech_wgrad)
 SHADER(reduce)
 #include "reduce.inc"
 ;
+SHADER(reduce_hier)
+#include "reduce_hier.inc"
+;
 SHADER(mr_fwd)
 #include "mr_fwd.inc"
 ;
@@ -89,6 +92,9 @@ SHADER(loss_peak)
 ;
 SHADER(ir_mse)
 #include "ir_mse.inc"
+;
+SHADER(ir_fft)
+#include "ir_fft.inc"
 ;
 SHADER(hyper)
 #include "hyper.inc"
@@ -134,11 +140,11 @@ SHADER(rech_wgrad_h16)
 #define ENTRY(name) {#name, kSpv_##name, sizeof kSpv_##name}
 struct Spirv { const char* name; const uint32_t* code; size_t bytes; };
 const Spirv kShaders[] = {ENTRY(rechannel), ENTRY(layer_fwd), ENTRY(head_fwd), ENTRY(head_bwd), ENTRY(layer_dpre),
-                          ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce),
+                          ENTRY(layer_dx), ENTRY(layer_wgrad), ENTRY(head_wgrad), ENTRY(rech_wgrad), ENTRY(reduce), ENTRY(reduce_hier),
                           ENTRY(mr_fwd), ENTRY(mr_norm), ENTRY(mr_bwd), ENTRY(mr_ola), ENTRY(layer_fwd_p16), ENTRY(layer_dx_p16),
                           ENTRY(rechannel_h16), ENTRY(layer_fwd_h16), ENTRY(layer_dpre_h16),
                           ENTRY(layer_dx_h16), ENTRY(layer_wgrad_h16), ENTRY(rech_wgrad_h16),
-                          ENTRY(loss), ENTRY(ir_mse), ENTRY(loss_level), ENTRY(loss_peak), ENTRY(hyper), ENTRY(gather)
+                          ENTRY(loss), ENTRY(ir_mse), ENTRY(ir_fft), ENTRY(loss_level), ENTRY(loss_peak), ENTRY(hyper), ENTRY(gather)
 #if defined(PARANAM_COOP_SHADER) && defined(VK_KHR_cooperative_matrix)
                           , ENTRY(layer_fwd_coop), ENTRY(layer_dx_coop), ENTRY(layer_wgrad_coop)
 #endif
@@ -571,7 +577,7 @@ struct Base {
     }
 
     // Buffers, descriptor set, pipeline layout, command buffers; after the arena layout is known.
-    void openBuffers(int commandBuffers) {
+    void openBuffers(int commandBuffers, uint64_t optionalArenaStart=0, uint32_t* optionalSize=nullptr) {
         const uint64_t originalArena = arenaFloats, originalStaging = stagingFloats;
         layoutTargetCache(commandBuffers);
         if (arenaFloats >= (1ull << 32)) throw std::runtime_error("arena too large");
@@ -585,15 +591,21 @@ struct Base {
         };
         try { allocateBuffers(); }
         catch (const std::runtime_error&) {
-            if (!residualEnabled()) throw;
+            if (!residualEnabled() && !(optionalSize && *optionalSize)) throw;
             if (staging) vkDestroyBuffer(dev, staging, nullptr);
             if (stagingMem) vkFreeMemory(dev, stagingMem, nullptr);
             if (arena) vkDestroyBuffer(dev, arena, nullptr);
             if (arenaMem) vkFreeMemory(dev, arenaMem, nullptr);
             staging = arena = VK_NULL_HANDLE; stagingMem = arenaMem = VK_NULL_HANDLE;
-            disableTargetCache(originalArena, originalStaging);
-            --commandBuffers;
-            std::fprintf(stderr, "WARNING: MRSTFT target cache allocation failed; using dual-real FFT.\n");
+            if (optionalSize && *optionalSize) {
+                arenaFloats = optionalArenaStart;
+                *optionalSize = 0;
+                std::fprintf(stderr, "WARNING: IR FFT allocation failed; using direct FIR.\n");
+            } else {
+                disableTargetCache(originalArena, originalStaging);
+                --commandBuffers;
+                std::fprintf(stderr, "WARNING: MRSTFT target cache allocation failed; using dual-real FFT.\n");
+            }
             allocateBuffers();
         }
         if (residualEnabled())
@@ -784,6 +796,7 @@ struct Base {
     // Batch MRSTFT gradient (kRes): windows and twiddles (`constants`, at constBase), per-frame buffers, passes.
     struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all, compact, floorBits; } res[3];
     bool compactPartials = false;
+    int mrWG = 256;
     uint32_t partialSize(const Res& r) const { return compactPartials ? 2 : 2 * r.count; }
     std::vector<float> constants;
     uint32_t constBase = 0;
@@ -942,6 +955,12 @@ struct Base {
     void spectralLayout(uint32_t samples, uint32_t total, float floorDbfs) {
         if (!std::isfinite(floorDbfs) || floorDbfs < -300.f || floorDbfs > 0.f) throw std::runtime_error("invalid MRSTFT soft floor");
         cacheSamples = samples;
+        if (const char* v = std::getenv("PARANAM_VULKAN_MRSTFT_WG")) {
+            int value = std::atoi(v);
+            if (value == 64 || value == 128 || value == 256) mrWG = value;
+        }
+        if (const char* d = std::getenv("PARANAM_VULKAN_DETERMINISTIC"))
+            if (std::atoi(d)) mrWG = 256;
         const char* compact = std::getenv("PARANAM_VULKAN_COMPACT_PARTIALS");
         compactPartials = total != uint32_t(B) && (!compact || std::atoi(compact) != 0);
         for (int i = 0; i < 3; i++) {
@@ -986,7 +1005,7 @@ struct Base {
         for (auto& r : res) {
             uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part,
                              residualEnabled() ? cacheIndex : UINT32_MAX, cacheBase, uint32_t(cacheStride), shift};
-            dispatch("mr_fwd", {r.fft, r.log}, pc, r.count, B, false);
+            dispatch("mr_fwd", {r.fft, r.log, mrWG}, pc, r.count, B, false);
             shift += r.count * r.bins * 2;
         }
         barrier(); stamp("spectra");
@@ -998,7 +1017,7 @@ struct Base {
         if (compactPartials) {
             for (auto& r : res) {
                 uint32_t pc[] = {r.part, r.count, r.compact, 1u};
-                dispatch("mr_norm", {r.fft, r.log}, pc, B, 1, false);
+                dispatch("mr_norm", {r.fft, r.log, mrWG}, pc, B, 1, false);
             }
             barrier(); stamp("compact partials");
         }
@@ -1019,12 +1038,12 @@ struct Base {
     void spectralBackward(Region grad, uint32_t N, uint32_t total) {
         for (auto& r : res) {
             uint32_t pc[] = {r.all, total * (compactPartials ? 1u : r.count), r.norm, 0u};
-            dispatch("mr_norm", {r.fft, r.log}, pc, 1, 1, false);
+            dispatch("mr_norm", {r.fft, r.log, mrWG}, pc, 1, 1, false);
         }
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, total, r.floorBits, residualEnabled() ? cacheIndex : UINT32_MAX};
-            dispatch("mr_bwd", {r.fft, r.log}, pc, (r.count + 1) / 2, B, false);
+            dispatch("mr_bwd", {r.fft, r.log, mrWG}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
         const char* fused = std::getenv("PARANAM_VULKAN_FUSED_OLA");
@@ -1048,6 +1067,79 @@ struct Base {
     void spectralPasses(Region pred, Region tgt, Region grad) {
         spectralForward(pred, tgt);
         spectralBackward(grad, pred.stride, uint32_t(B));
+    }
+
+    // Tune MRSTFT independently of the acoustic network, on the actual
+    // window/batch shape. Local partials are sufficient to exercise the
+    // same kernels even when the real job exchanges norms across devices.
+    void autoTuneMRSTFT(Region pred, Region tgt, Region grad,
+                        uint64_t hostPred, uint64_t hostTgt, uint64_t hostGrad) {
+        const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
+        const char* deterministic = std::getenv("PARANAM_VULKAN_DETERMINISTIC");
+        if (std::getenv("PARANAM_VULKAN_MRSTFT_WG") || (deterministic && std::atoi(deterministic)) ||
+            (mode && std::atoi(mode)==0) || (!physicalGPU && (!mode || std::atoi(mode)!=2)) ||
+            (!mode && uint64_t(B)*pred.stride<8192)) return;
+        static std::mutex mutex;
+        static std::map<std::string,int> cache;
+        const std::string key=deviceName+"|"+driver+"|"+std::to_string(vendorID)+":"+std::to_string(hardwareID)+":"+
+            std::to_string(hardwareDriver)+":"+std::to_string(B)+":"+std::to_string(pred.stride)+":"+
+            std::to_string(res[0].floorBits)+":"+std::to_string(residualEnabled());
+        std::lock_guard<std::mutex> lock(mutex);
+        auto hit=cache.find(key);
+        if (hit!=cache.end()) { mrWG=hit->second; return; }
+        const uint64_t n=uint64_t(B)*pred.stride;
+        uint32_t seed=0x9e3779b9u;
+        auto sample=[&]() { seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;return float(seed&65535u)/32768.f-1.f; };
+        for (uint64_t i=0;i<n;++i) {
+            float y=.1f*sample();
+            mapped[hostTgt+i]=y; mapped[hostPred+i]=.7f*y+.01f*sample();
+        }
+        struct Restore {
+            Base& self; bool compact, profile, layers, groups, dispatches;
+            std::array<uint32_t,3> all;
+            ~Restore() {
+                self.compactPartials=compact; self.profile=profile; self.profileLayers=layers;
+                self.profileGroups=groups;self.profileDispatches=dispatches;
+                for(int i=0;i<3;i++) self.res[i].all=all[i];
+            }
+        } restore{*this,compactPartials,profile,profileLayers,profileGroups,profileDispatches,
+                  {res[0].all,res[1].all,res[2].all}};
+        compactPartials=false;
+        profile=profileLayers=profileGroups=profileDispatches=false;
+        for(auto& r:res) r.all=r.part;
+        if(residualEnabled()) for(int i=0;i<B;i++) {
+            const uint32_t invalid=UINT32_MAX;
+            std::memcpy(mapped+sCacheIndex+i,&invalid,4);
+        }
+        std::vector<float> reference;
+        int winner=256;
+        double best=std::numeric_limits<double>::infinity();
+        for(int wg:{256,128,64}) {
+            mrWG=wg;
+            try {
+                begin(0);
+                copy(hostPred,pred.base,n,true); copy(hostTgt,tgt.base,n,true);
+                copyTargetIndices(); barrier();
+                spectralPasses(pred,tgt,grad);
+                copy(grad.base,hostGrad,n,false);
+                end(); run(0,"MRSTFT autotune warmup");
+                const float* values=mapped+hostGrad;
+                if(!std::all_of(values,values+n,[](float x){ return std::isfinite(x); })) continue;
+                if(wg==256) reference.assign(values,values+n);
+                else {
+                    if(reference.empty()) break;
+                    double diff=0,norm=0;
+                    for(uint64_t i=0;i<n;i++) { double d=double(values[i])-reference[i];diff+=d*d;norm+=double(reference[i])*reference[i]; }
+                    if(diff>4e-10*norm) continue;
+                }
+                std::array<double,3> times{};
+                for(auto& ms:times) { run(0,"MRSTFT autotune");ms=lastMs[0]; }
+                std::sort(times.begin(),times.end());
+                if(times[1]>0 && times[1]<best*.95) { best=times[1];winner=wg; }
+            } catch(const std::runtime_error&) { vkResetCommandBuffer(cmds[0],0); if(wg==256) break; }
+        }
+        mrWG=winner; cache[key]=winner;
+        std::fprintf(stderr,"Vulkan MRSTFT autotune (%s, batch=%d, NY=%u): workgroup=%d\n",deviceName.c_str(),B,pred.stride,mrWG);
     }
 
     // Recording helpers
@@ -1261,6 +1353,7 @@ struct Engine : Base {
     Region data, offs;
     Region tgt, mrg, co, irTail, irResidual, irGrad;
     uint32_t irTaps = 0;
+    uint32_t irFFTSize = 0, irFFTLog = 0, irRawFFT = 0, irResFFT = 0, irTmpFFT = 0, irTw = 0;
     uint64_t sIR = 0, sIRGrad = 0;
     uint32_t mseFrames() const { return N - (irTaps ? irTaps - 1 : 0); }
     uint64_t sTgt = 0, sCo = 0, sPart = 0, sAll = 0;
@@ -1273,7 +1366,7 @@ struct Engine : Base {
     }
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
-    int adaptiveChunks = 0, weightLayout = 0;
+    int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64;
     bool deterministicKernels = false;
     int layerSamples[23]{};
     uint32_t layerChunks[23]{};
@@ -1325,9 +1418,12 @@ struct Engine : Base {
             layerTag = i;
             const bool cm = h16 && cooperative && C >= 8;
             std::vector<int> specialization{C, kK[i], S, fastTanh ? 1 : 0};
-            if (!cm) specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
+            if (!cm) {
+                specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
+                specialization.push_back(forwardWG);
+            }
             dispatch(cm ? "layer_fwd_coop" : packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"),
-                     specialization, pc, cm ? groups(n[i], 16) : groups(n[i]), B);
+                     specialization, pc, cm ? groups(n[i], 16) : groups(n[i], uint32_t(forwardWG)), B);
         }
         layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
@@ -1387,7 +1483,8 @@ struct Engine : Base {
           dispatch(kernel("rech_wgrad", "rech_wgrad_h16"), spec(6), pc, NCH, B); }
         { uint32_t pc[28] = {part.base, count, NCH, G.base, summed ? uint32_t(B) : 1u};
           std::copy(layerChunks, layerChunks+23, pc+5);
-          dispatch("reduce", spec(6), pc, groups(count), summed ? 1u : uint32_t(B)); }
+          dispatch(hierarchicalReduce ? "reduce_hier" : "reduce", spec(6), pc,
+                   groups(count, hierarchicalReduce ? 8u : kWG), summed ? 1u : uint32_t(B)); }
         if (profileGroups) stamp("backward");
     }
 
@@ -1424,11 +1521,11 @@ struct Engine : Base {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         if ((mode && std::atoi(mode) == 0) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
             deterministicKernels || (!mode && uint64_t(B)*N < 8192)) return;
-        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT"}) {
+        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG"}) {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
-        using Choice = std::array<int, 5>; // split, tiled, adaptive chunks, weight layout, shared reduction
+        using Choice = std::array<int, 7>; // split, tiled, adaptive chunks, weight layout, shared reduction, hierarchical final reduction, forward workgroup
         static std::mutex mutex;
         static std::map<std::string, Choice> cache;
         const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
@@ -1439,7 +1536,7 @@ struct Engine : Base {
         std::lock_guard<std::mutex> lock(mutex);
         auto found = cache.find(key);
         auto apply = [&](const Choice& c) {
-            wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4];
+            wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4]; hierarchicalReduce = c[5]; forwardWG = c[6];
             configureChunks();
         };
         if (found != cache.end()) { apply(found->second); return; }
@@ -1454,13 +1551,13 @@ struct Engine : Base {
             }
         } restore{*this, profile, profileLayers, profileGroups, profileDispatches};
         profile = profileLayers = profileGroups = profileDispatches = false;
-        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared}, winner = initial;
+        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG}, winner = initial;
         // Limit startup cost: one warm-up and three timed submissions per
         // alternative. A 5% margin keeps the default on marginal results.
         std::vector<Choice> candidates{initial};
         if (C != 16 && !(h16 && cooperative && C >= 8)) {
-            candidates.push_back({1 - wgSplit, 0, 0, 0, wgShared});
-            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0, wgShared});
+            candidates.push_back({1 - wgSplit, 0, 0, 0, wgShared, hierarchicalReduce, forwardWG});
+            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0, wgShared, hierarchicalReduce, forwardWG});
         }
         uint32_t rng = 0x7f4a7c15u;
         auto sample = [&]() {
@@ -1539,16 +1636,79 @@ struct Engine : Base {
                 layoutChoice[3] = 1;
                 trial(layoutChoice);
             }
+            if (uint64_t(B)*NCH >= 8) {
+                Choice hierarchy = winner;
+                hierarchy[5] = 1;
+                trial(hierarchy);
+            }
+            if (!(h16 && cooperative && C >= 8)) {
+                Choice forwardBase = winner;
+                for (int wg : {32, 128, 256}) {
+                    if (uint32_t(wg)>limits.maxComputeWorkGroupSize[0] || uint32_t(wg)>limits.maxComputeWorkGroupInvocations) continue;
+                    Choice alternative = forwardBase;
+                    alternative[6] = wg;
+                    trial(alternative);
+                }
+            }
         }
         apply(winner);
         cache[key] = winner;
-        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d\n",
-                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared);
+        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d\n",
+                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG);
         if (adaptiveChunks) {
             std::fprintf(stderr, "Vulkan weight gradient samples per thread (C=%d):", C);
             for (int i = 0; i < 23; ++i) std::fprintf(stderr, " %d", layerSamples[i]);
             std::fprintf(stderr, "\n");
         }
+    }
+
+    void layoutIRFFT() {
+        const char* mode = std::getenv("PARANAM_VULKAN_IR_FFT");
+        // Explicit trial until physical GPU timing and numerical parity have
+        // been verified. Deterministic jobs retain the direct FIR.
+        if (deterministicKernels || !(mode && std::atoi(mode) == 1)) return;
+        uint64_t needed = uint64_t(N)+irTaps-1, L = 1;
+        uint32_t lg = 0;
+        while (L < needed && L < (1u<<20)) { L <<= 1; ++lg; }
+        if (L < needed || groups(uint32_t(L)) > limits.maxComputeWorkGroupCount[0]
+            || uint64_t(B)+1 > limits.maxComputeWorkGroupCount[1]) return;
+        const uint64_t extra = (uint64_t(6)*B+3)*L;
+        if ((arenaFloats+extra)*4 > limits.maxStorageBufferRange || extra*4 > (128ull<<20)) return;
+        // The extra FFT workspace must fit the current heap without
+        // consuming the reserve used by streaming/resident training.
+        try { if ((arenaFloats+stagingFloats+extra)*4 > audioBudget()) return; }
+        catch (const std::runtime_error&) { return; }
+        irFFTSize = uint32_t(L); irFFTLog = lg;
+        irRawFFT = allocOnce(uint64_t(2)*(B+1)*L);
+        irResFFT = allocOnce(uint64_t(2)*B*L);
+        irTmpFFT = allocOnce(uint64_t(2)*B*L);
+        irTw = allocOnce(L);
+        std::fprintf(stderr, "Vulkan trainable IR: FFT length %u (%u taps)\n", irFFTSize, irTaps);
+    }
+
+    void recordIRFFT() {
+        uint32_t pc[] = {out.base, tgt.base, e.base, irTail.base, irGrad.base, co.base,
+            N, mseFrames(), irTaps, uint32_t(B), irFFTSize, irFFTLog, irRawFFT, irResFFT, irTmpFFT, irTw, 0, 0, 0};
+        auto fft = [&](uint32_t base, uint32_t windows, bool inverse) {
+            pc[17] = inverse ? 1u : 0u; pc[18] = base;
+            for (uint32_t len = 2; len <= irFFTSize; len <<= 1) {
+                pc[16] = len;
+                dispatch("ir_fft", {2}, pc, groups(irFFTSize/2), windows);
+            }
+        };
+        dispatch("ir_fft", {0}, pc, groups(irFFTSize), B+1);
+        dispatch("ir_fft", {1}, pc, groups(irFFTSize/2), 1);
+        fft(irRawFFT, B+1, false);
+        dispatch("ir_fft", {3}, pc, groups(irFFTSize), B);
+        fft(irTmpFFT, B, true);
+        dispatch("ir_fft", {4}, pc, groups(irFFTSize), B);
+        fft(irResFFT, B, false);
+        dispatch("ir_fft", {5}, pc, groups(irFFTSize), B);
+        fft(irTmpFFT, B, true);
+        dispatch("ir_fft", {6}, pc, groups(N), B);
+        dispatch("ir_fft", {7}, pc, groups(irFFTSize), 1);
+        fft(irTmpFFT, 1, true);
+        dispatch("ir_fft", {8}, pc, groups(irTaps-1), 1);
     }
 
     // MSE-only step for a static or CPU-conditioned model. Every window in
@@ -1564,7 +1724,8 @@ struct Engine : Base {
         if (irTaps > 1) copy(sIR, irTail.base, irTaps-1, true);
         barrier(); stamp("upload");
         forwardPasses();
-        if (irTaps > 1) {
+        if (irFFTSize) recordIRFFT();
+        else if (irTaps > 1) {
             uint32_t pc[] = {out.base, tgt.base, irResidual.base, e.base, irTail.base, irGrad.base,
                              co.base, N, mseFrames(), irTaps, uint32_t(B)};
             dispatch("ir_mse", {0}, pc, groups(mseFrames()), B);
@@ -1791,7 +1952,7 @@ struct Engine : Base {
             : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
               total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
         if (C != 3 && C != 8 && C != 16) throw std::runtime_error("A2 channels must be 3, 8 or 16");
-        if (C == 16 && (step || spec)) throw std::runtime_error("A2 16-channel support is currently forward/backward only");
+        if (C == 16 && spec) throw std::runtime_error("A2 16-channel device conditioner is not yet supported");
         if (frames < 1 || batch < 1 || batch > 4096) throw std::runtime_error("invalid frames or batch");
         if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
         if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
@@ -1843,7 +2004,13 @@ struct Engine : Base {
             if (value == 1 || value == 32 || value == 64) adaptiveChunks = value;
         }
         if (const char* v = tune("PARANAM_VULKAN_WEIGHT_LAYOUT")) weightLayout = std::atoi(v) != 0;
-        if (deterministicKernels) { adaptiveChunks = 0; weightLayout = 0; }
+        if (const char* v = tune("PARANAM_VULKAN_HIERARCHICAL_REDUCE")) hierarchicalReduce = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_FORWARD_WG")) {
+            int value = std::atoi(v);
+            if ((value == 32 || value == 64 || value == 128 || value == 256) &&
+                uint32_t(value) <= limits.maxComputeWorkGroupSize[0] && uint32_t(value) <= limits.maxComputeWorkGroupInvocations) forwardWG = value;
+        }
+        if (deterministicKernels) { adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         configureChunks();
         alloc(L0, in);
@@ -1910,6 +2077,7 @@ struct Engine : Base {
             if (spec) hyper->copyConstants(*this, sHyper);
             end();
             run(4, "constants");
+            autoTuneMRSTFT(out,tgt,mrg,sOut,sTgt,sE);
             checkCooperative();
             configureChunks();
             autoTune();
@@ -1927,9 +2095,10 @@ struct Engine : Base {
                 irGrad.base = allocOnce(irTaps-1);
                 sIR = stagingFloats; sIRGrad = sIR + irTaps-1;
                 stagingFloats = sIRGrad + irTaps-1;
+                layoutIRFFT();
             }
             mseCommand = 3;
-            openBuffers(4);
+            openBuffers(4, irRawFFT, &irFFTSize);
             checkCooperative();
             configureChunks();
             autoTune();
@@ -2001,6 +2170,7 @@ struct Mrstft : Base {
         copy(sConst, constBase, constants.size(), true);
         end();
         run(1, "constants");
+        autoTuneMRSTFT(pred,tgt,grad,sPred,sTgt,sGrad);
         record();
     }
 };
@@ -2086,6 +2256,11 @@ PUBLIC void vk_a2_kernel_config(Engine* e, int32_t* out) {
     for (int i = 0; i < 23; ++i) out[3+i] = e->layerSamples[i];
     out[26] = e->S;
 }
+PUBLIC uint32_t vk_a2_ir_fft_size(Engine* e) { return e->irFFTSize; }
+PUBLIC int vk_a2_hierarchical_reduce(Engine* e) { return e->hierarchicalReduce; }
+PUBLIC int vk_a2_forward_wg(Engine* e) { return e->forwardWG; }
+PUBLIC int vk_a2_mrstft_wg(Engine* e) { return e->mrWG; }
+PUBLIC int vk_mrstft_wg(Mrstft* e) { return e->mrWG; }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }
 PUBLIC size_t vk_a2_input_length(Engine* e) { return e->L0; }

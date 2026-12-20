@@ -5,7 +5,7 @@ layout(push_constant) uniform P { uint partB, frames, normB, raw; } p;
 void main() {
     uint start = p.partB + 2 * gl_WorkGroupID.x * p.frames;
     vec2 acc = vec2(0.0);
-    for (uint i = gl_LocalInvocationID.x; i < p.frames; i += 256) acc += vec2(m[start + 2 * i], m[start + 2 * i + 1]);
+    for (uint i = gl_LocalInvocationID.x; i < p.frames; i += gl_WorkGroupSize.x) acc += vec2(m[start + 2 * i], m[start + 2 * i + 1]);
     acc = reduce2(acc);
     if (gl_LocalInvocationID.x == 0) {
         uint dst = p.normB + 2 * gl_WorkGroupID.x;
