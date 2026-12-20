@@ -1827,11 +1827,11 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_mrstft"] = fft
         advanced_form.addRow("MRSTFT backend", fft)
         fft.currentIndexChanged.connect(self.save_preferences)
-        cpu_residual = QCheckBox("MRSTFT residual FFT (experimental)")
+        cpu_residual = QCheckBox("MRSTFT residual FFT (experimental - significantly slows down training)")
         cpu_residual.setToolTip(
             "Fast CPU only. Uses native AudioFFT or PFFFT to transform the prediction error "
             "and reuse cached target spectra, improving numerical accuracy near convergence. "
-            "May use more RAM or change performance. Off by default; has no effect with NumPy."
+            "May use more RAM and significantly slow training. Off by default; has no effect with NumPy."
         )
         self.advanced_fields["fast_cpu_mrstft_residual"] = cpu_residual
         advanced_form.addRow(cpu_residual)
@@ -1864,11 +1864,11 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_vulkan_16bit"] = half
         advanced_form.addRow(half)
         half.toggled.connect(self.save_preferences)
-        residual = QCheckBox("MRSTFT residual FFT (experimental)")
+        residual = QCheckBox("MRSTFT residual FFT (experimental - significantly slows down training)")
         residual.setToolTip(
             "Vulkan only. Precalculates target spectra in double precision and uses the FFT of the "
             "prediction error to improve numerical accuracy near convergence. Uses an adaptive GPU cache "
-            "and may slow training on cache misses. Off by default; only affects GPU MRSTFT."
+            "and may significantly slow training, especially on cache misses. Off by default; only affects GPU MRSTFT."
         )
         self.advanced_fields["fast_cpu_vulkan_mrstft_residual"] = residual
         advanced_form.addRow(residual)

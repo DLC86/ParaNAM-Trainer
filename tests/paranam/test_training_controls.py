@@ -650,6 +650,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert "fast_cpu_vulkan_on_device" not in fields
     fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     residual = fields["fast_cpu_mrstft_residual"]
+    assert residual.text() == "MRSTFT residual FFT (experimental - significantly slows down training)"
     assert not residual.isChecked()
     fields["fit_mrstft"].setChecked(True)
     assert residual.isEnabled()
@@ -796,6 +797,7 @@ def test_vulkan_experimental_option_is_opt_in_and_visible_for_automatic(window, 
         assert not form.isRowVisible(field)
     window.accelerator.setCurrentIndex(window.accelerator.findData("auto"))
     if key == "fast_cpu_vulkan_mrstft_residual":
+        assert field.text() == "MRSTFT residual FFT (experimental - significantly slows down training)"
         fit = window.advanced_fields["fit_mrstft"]
         fit.setChecked(False)
         assert not field.isEnabled() and field.isChecked()
