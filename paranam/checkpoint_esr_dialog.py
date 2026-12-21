@@ -7,7 +7,7 @@ import tempfile
 from PySide6.QtCore import QPointF, QRectF, Qt, QProcess, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
-                               QVBoxLayout, QWidget, QToolTip)
+                               QVBoxLayout, QWidget, QToolTip, QSizePolicy)
 
 from .checkpoint_esr import checkpoint_stamp
 from .workspace import read_json
@@ -36,6 +36,14 @@ class CaptureScatter(QWidget):
         lo, hi = float(control.get("min", 0)), float(control.get("max", 1))
         if hi <= lo:
             hi = lo + 1
+        # Standard knob ranges (e.g. 0–10) get a grid line at every integer.
+        # Avoid thousands of overlapping labels for unusually broad ranges;
+        # sub-unit ranges still need fractional ticks to remain meaningful.
+        if hi - lo >= 1:
+            step = max(1, math.ceil((hi - lo) / 20))
+            first = math.ceil(lo / step) * step
+            last = math.floor(hi)
+            return lo, hi, [(value, str(value)) for value in range(first, last + 1, step)]
         return lo, hi, [(lo + (hi-lo)*i/4, f"{lo+(hi-lo)*i/4:g}") for i in range(5)]
 
     @staticmethod
@@ -145,6 +153,7 @@ class CheckpointESRDialog(QDialog):
         self.status.setWordWrap(True)
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
+        controls.setSpacing(6)
         self.x, self.y, self.width_choice = QComboBox(), QComboBox(), QComboBox()
         definitions = spec["model"]["net"]["config"].get("params", [])
         for control in definitions:
@@ -160,10 +169,20 @@ class CheckpointESRDialog(QDialog):
         for size in ("full", "lite"):
             if flavor in ("packed", size):
                 self.width_choice.addItem(size.title(), size)
-        for name, widget in (("X axis", self.x), ("Y axis", self.y), ("Model", self.width_choice)):
-            controls.addWidget(QLabel(name))
+        for index, (name, widget) in enumerate(
+            (("X axis", self.x), ("Y axis", self.y), ("Model", self.width_choice))
+        ):
+            if index:
+                controls.addSpacing(12)
+            caption = QLabel(name)
+            caption.setBuddy(widget)
+            caption.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+            controls.addWidget(caption)
+            widget.setMinimumWidth(110)
+            widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             controls.addWidget(widget)
             widget.currentIndexChanged.connect(self.update_axes)
+        controls.addStretch(1)
         layout.addLayout(controls)
         layout.addWidget(self.status)
         layout.addWidget(self.chart, 1)

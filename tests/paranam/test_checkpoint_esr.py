@@ -46,3 +46,56 @@ def test_complete_train_esr_preserves_existing_score(monkeypatch, tmp_path):
     calls.clear()
     assert complete_train_esr(spec, object(), {"full": .04, "lite": .20}) == {"full": .04, "lite": .20}
     assert not calls
+
+
+
+def test_scatter_axis_integer_grid_and_special_ranges():
+    from paranam.checkpoint_esr_dialog import CaptureScatter
+
+    lo, hi, ticks = CaptureScatter.axis({"min": 0, "max": 10})
+    assert (lo, hi) == (0, 10)
+    assert ticks == [(i, str(i)) for i in range(11)]
+    assert CaptureScatter.axis({"min": -2.5, "max": 3.5})[2] == [
+        (i, str(i)) for i in range(-2, 4)
+    ]
+    assert CaptureScatter.axis({"min": 0, "max": 0.5})[2] == [
+        (0, "0"), (0.125, "0.125"), (0.25, "0.25"), (0.375, "0.375"), (0.5, "0.5")
+    ]
+    assert CaptureScatter.axis({"enum_names": ["Clean", "Drive"]})[2] == [
+        (0, "Clean"), (1, "Drive")
+    ]
+    assert CaptureScatter.axis(None)[2] == [(0.5, "—")]
+    assert len(CaptureScatter.axis({"min": 0, "max": 1000})[2]) <= 21
+
+
+def test_checkpoint_dialog_selectors_stay_next_to_their_captions(window, qapp, tmp_path, monkeypatch):
+    import json
+    from PySide6.QtWidgets import QLabel
+    from paranam.checkpoint_esr_dialog import CheckpointESRDialog
+
+    spec = {"preferences": {"device": "cpu"}, "model": {"net": {"config": {"params": [
+        {"name": "HI", "min": 0, "max": 10},
+        {"name": "LO", "min": 0, "max": 10},
+    ]}}}}
+    (tmp_path / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setattr(CheckpointESRDialog, "refresh", lambda self: None)
+    dialog = CheckpointESRDialog(tmp_path, "Test", window)
+    try:
+        for width in (790, 1180):
+            dialog.resize(width, 560)
+            dialog.show()
+            qapp.processEvents()
+            captions = {label.text(): label for label in dialog.findChildren(QLabel)}
+            for name, combo in (("X axis", dialog.x), ("Y axis", dialog.y), ("Model", dialog.width_choice)):
+                caption = captions[name]
+                assert caption.buddy() is combo
+                assert 0 < combo.x() - caption.geometry().right() <= 10
+        assert dialog.chart.axes[0]["name"] == "HI"
+        assert dialog.chart.axes[1]["name"] == "LO"
+        dialog.width_choice.setCurrentIndex(dialog.width_choice.findData("lite"))
+        assert dialog.chart.size == "lite"
+        dialog.x.setCurrentIndex(dialog.x.findText("LO"))
+        assert dialog.chart.axes[0]["name"] == "LO"
+        assert dialog.chart.axes[1]["name"] == "HI"
+    finally:
+        dialog.close()

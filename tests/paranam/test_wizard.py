@@ -117,6 +117,36 @@ def test_capture_list_expands_with_window(window, workspace, qapp):
     assert window.capture_table.height() >= original + 100
 
 
+@pytest.mark.parametrize("width", [1100, 1700])
+def test_capture_toolbar_filters_are_left_aligned_and_short_choices_fit(window, workspace, qapp, width):
+    from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
+
+    window._attach(workspace)
+    window.navigate(2)
+    window.resize(width, 850)
+    window.show()
+    qapp.processEvents()
+    caption = window.capture_filter_label
+    first = window.capture_filter_control
+    assert 0 < first.x() - caption.geometry().right() <= 8
+    toolbar = (*window._capture_filters, window.capture_passes, window.capture_order)
+    assert len({field.height() for field in toolbar}) == 1
+    assert len({field.geometry().center().y() for field in toolbar}) == 1
+    assert all(left.geometry().right() < right.geometry().left()
+               for left, right in zip(toolbar, toolbar[1:]))
+    for combo in (window.capture_filter_operator, window.capture_passes):
+        option = QStyleOptionComboBox()
+        combo.initStyleOption(option)
+        editable = combo.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option,
+            QStyle.SubControl.SC_ComboBoxEditField, combo,
+        )
+        assert editable.width() >= max(
+            combo.fontMetrics().horizontalAdvance(combo.itemText(i))
+            for i in range(combo.count())
+        )
+
+
 def test_loopback_stays_enabled_when_mono_device_is_discovered(window, monkeypatch):
     from types import SimpleNamespace
     from paranam import wizard

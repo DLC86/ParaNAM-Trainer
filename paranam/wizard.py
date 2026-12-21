@@ -1467,7 +1467,9 @@ class WizardWindow(
         )
         filters = QHBoxLayout()
         filters.setSpacing(4)
-        filters.addWidget(QLabel("Filter:"))
+        self.capture_filter_label = QLabel("Filter:")
+        self.capture_filter_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        filters.addWidget(self.capture_filter_label)
         self.capture_filter_control = QComboBox()
         self.capture_filter_control.addItem("All controls", None)
         self.capture_filter_operator = QComboBox()
@@ -1488,19 +1490,28 @@ class WizardWindow(
         toolbar_fields = (*self._capture_filters, self.capture_passes, self.capture_order)
         layout.addLayout(filters)
         for widget in toolbar_fields:
-            filters.addWidget(widget)
+            if widget is self.capture_passes:
+                # Any surplus space separates the two groups, never the label
+                # from its filters. Passes and order remain on the right.
+                filters.addStretch(1)
+            filters.addWidget(widget, 1)
             widget.ensurePolished()
         field_height = max(widget.sizeHint().height() for widget in self._capture_filters)
-        widths = ((90, 160), (34, 45), (54, 100), (85, 145),
-                  (100, 160), (80, 120), (140, 280))
+        widths = ((90, 160), (88, 110), (54, 100), (85, 145),
+                  (100, 160), (150, 180), (140, 280))
         for widget, (minimum, maximum) in zip(toolbar_fields, widths):
             widget.setFixedHeight(field_height)
             widget.setMinimumWidth(minimum)
             widget.setMaximumWidth(maximum)
             widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             if isinstance(widget, QComboBox):
-                widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-                widget.setMinimumContentsLength(1)
+                # Preserve the complete selected text in the two short combos,
+                # accounting for the final inherited style and font metrics.
+                if widget in (self.capture_filter_operator, self.capture_passes):
+                    widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+                else:
+                    widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                    widget.setMinimumContentsLength(1)
                 # The native popup must remain readable even when its field is narrow.
                 widget.view().setMinimumWidth(maximum)
         for widget in self._capture_filters:
