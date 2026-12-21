@@ -642,6 +642,17 @@ def test_mixed_and_async_resident_preserve_optimizer(tmp_path,monkeypatch,wavefo
             devices=[_default_device_index()],channels=model.channels)
         trainer=DeviceConditioner(pair,model,moments,{"class":"AdamW","weight_decay":.00004},None,-60.,data)
         controls=np.array([.25],np.float32)
+        if mode=="probe":
+            arrays=[*model.params,*(a for mv in moments for a in mv)]
+            initial=[a.copy() for a in arrays]
+            def probe_steps():
+                for step in (1,2):
+                    squares=trainer._raw_resident(controls,offsets,co,waveform)
+                    trainer.update(squares,step,1e-4,2e-4)
+            measured=native_autotune.isolated_optimizer_probe(arrays,probe_steps,trainer.release)
+            assert any(not np.array_equal(a,b) for a,b in zip(measured,initial))
+            for a,b in zip(arrays,initial):
+                np.testing.assert_array_equal(a,b)
         if mode=="mixed":
             # A rare shuffled geometry must not allocate or tune anything.
             for _ in range(2):
@@ -657,7 +668,7 @@ def test_mixed_and_async_resident_preserve_optimizer(tmp_path,monkeypatch,wavefo
         trainer.release()
         return [*model.params,*[x for mv in moments for x in mv]]
     reference=run("normal")
-    for mode in ("mixed","async"):
+    for mode in ("mixed","async","probe"):
         actual=run(mode)
         for a,b in zip(reference,actual):
             np.testing.assert_allclose(a,b,rtol=3e-3,atol=2e-5)

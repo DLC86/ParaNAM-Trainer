@@ -226,3 +226,44 @@ def test_vulkan_probe_scope_skips_recursive_native_tuning(monkeypatch):
         assert os.environ["PARANAM_VULKAN_HEURISTIC"]=="1"
     assert os.environ["PARANAM_VULKAN_AUTOTUNE"]=="2"
     assert "PARANAM_VULKAN_HEURISTIC" not in os.environ
+
+
+def test_full_step_probe_restores_params_and_moments_even_on_failure():
+    arrays=[np.array([.5, .25],np.float32),np.array([.1,.2],np.float32)]
+    initial=[x.copy() for x in arrays]
+    releases=[]
+    def release():
+        releases.append(True)
+    def run():
+        for v in arrays:
+            v+=1.
+    output=tune.isolated_optimizer_probe(arrays,run,release)
+    for result,original,value in zip(output,initial,arrays):
+        np.testing.assert_array_equal(result,original+1.)
+        np.testing.assert_array_equal(value,original)
+    import pytest
+    def fail():
+        run()
+        raise RuntimeError("failed probe")
+    with pytest.raises(RuntimeError,match="failed probe"):
+        tune.isolated_optimizer_probe(arrays,fail,release)
+    for a,b in zip(arrays,initial):
+        np.testing.assert_array_equal(a,b)
+
+
+def test_legacy_profile_and_ablation_do_not_override_user_settings(monkeypatch):
+    pair=SimpleNamespace(device="NVIDIA GeForce RTX 4060",devices=None)
+    profiles=dict((name,(options,submit)) for name,options,submit in tune.vulkan_audit_profiles(pair))
+    legacy,submit=profiles["legacy-kernels"]
+    assert legacy["PARANAM_VULKAN_WGRAD_SPLIT_C8"]=="0"
+    assert legacy["PARANAM_VULKAN_WEIGHT_LAYOUT_C8"]=="1"
+    assert legacy["PARANAM_VULKAN_GATHER_FUSED"]=="0" and submit=="sync"
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_SPLIT_C8","1")
+    assert "legacy-kernels" not in [n for n,_,_ in tune.vulkan_audit_profiles(pair)]
+    report=[{"width":"Full","config":{"split":False,"weight_layout":True,"dx_wg":64,"fused_ola":1}}]
+    frozen=tune.report_profile(report,(3,8))
+    assert "PARANAM_VULKAN_WGRAD_SPLIT_C8" not in frozen
+    assert frozen["PARANAM_VULKAN_WEIGHT_LAYOUT_C8"]=="1"
+    merged=tune.merge_profile(frozen,{"PARANAM_VULKAN_DX_WG":"128"})
+    assert "PARANAM_VULKAN_DX_WG_C8" not in merged
+    assert merged["PARANAM_VULKAN_DX_WG"]=="128"

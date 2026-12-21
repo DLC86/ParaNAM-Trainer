@@ -230,8 +230,11 @@ class MixedReuseBudget:
     def __init__(self):
         self.seen = {}
         self.claimed = None
+        self.observed = 0
+        self.claim_frequency = 0.
 
     def claim(self, key, saved_windows, batch):
+        self.observed += 1
         if self.claimed is not None or saved_windows < max(2, batch//4):
             return False
         # A rare shape cannot amortize engine construction. Bound bookkeeping.
@@ -241,6 +244,7 @@ class MixedReuseBudget:
         if self.seen[key] < 3:
             return False
         self.claimed = key
+        self.claim_frequency = self.seen[key]/max(1,self.observed)
         self.seen.clear()
         return True
 
@@ -260,3 +264,135 @@ def vulkan_probe_scope():
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def vulkan_audit_profiles(pair, residual=False):
+    """Bounded real-workload alternatives, including the pre-extended kernel path.
+    Never change precision, loss, user overrides or deterministic policy here.
+    """
+    prefix = "PARANAM_VULKAN_"
+    # The old 148 it/s RTX 4060 configuration: the previous serial reduction,
+    # separate gather, full forward barriers, fixed backward workgroups.
+    legacy = dict(WGRAD_ADAPTIVE=0, WGRAD_S=16, FORWARD_WG=64, DX_WG=64,
+                  DPRE_WG=64, WGRAD_TREE=0, WGRAD_TAP_GROUP=1,
+                  WGRAD_TILE_ROWS=4, SCOPED_FORWARD=0, COOP_DIRECT=0,
+                  COOP_DX_CACHE=0, GATHER_FUSED=0, LAZY_TIMING=0,
+                  WEIGHT_VEC4=0, HIERARCHICAL_REDUCE=0,
+                  MRSTFT_WG=256, MRSTFT_WG_2048=256, MRSTFT_WG_512=256,
+                  OLA_WG=256, FUSED_OLA=1, TARGET_INDEX=0)
+    if "RTX 40" in pair.device:
+        legacy.update(WGRAD_SPLIT_C8=0, WGRAD_TILE_C8=0, WEIGHT_LAYOUT_C8=1,
+                      WGRAD_SHARED_C8=1)
+    profiles = [
+        ("legacy-kernels", legacy, "sync"),
+        ("full-barriers", dict(DEFER_WGRAD=0, SCOPED_FORWARD=0), None),
+        ("scoped-barriers", dict(DEFER_WGRAD=1, SCOPED_FORWARD=1), None),
+        ("split-backward", dict(WGRAD_SPLIT_C8=1), None),
+        ("fused-gather", dict(GATHER_FUSED=1, LAZY_TIMING=1), "async"),
+        ("separate-ola", dict(FUSED_OLA=0), None),
+        ("fused-ola", dict(FUSED_OLA=1), None),
+    ]
+    if residual:
+        profiles.extend([
+            ("content-cache", dict(TARGET_INDEX=0, MRSTFT_THREADS=1), None),
+            ("resident-cache", dict(TARGET_INDEX=1, MRSTFT_THREADS=4), None),
+            ("compact-cache", dict(MRSTFT_CACHE_MB=32, MRSTFT_HOST_CACHE_MB=128), None),
+            ("default-cache", dict(MRSTFT_CACHE_MB=256, MRSTFT_HOST_CACHE_MB=512), None),
+        ])
+    if pair.devices:
+        profiles.append(("legacy-multi-gpu-partials", dict(COMPACT_PARTIALS=0), None))
+    # Do not silently override an explicit diagnostic setting, including a
+    # per-width override of a global switch.
+    for name, options, submit in profiles:
+        if any(os.environ.get(prefix+k) is not None or any(
+                os.environ.get(prefix+k+"_C"+str(c)) is not None for c in (3,8,16))
+                or (k.endswith(("_C3","_C8","_C16")) and os.environ.get(prefix+k.rsplit("_C",1)[0]) is not None)
+                for k in options):
+            continue
+        yield name, {prefix+k:str(v) for k,v in options.items()}, submit
+
+
+@contextmanager
+def vulkan_profile_scope(overrides):
+    previous = {key: os.environ.get(key) for key in overrides}
+    try:
+        os.environ.update(overrides)
+        with vulkan_probe_scope():
+            yield
+    finally:
+        for key,value in previous.items():
+            if value is None:
+                os.environ.pop(key,None)
+            else:
+                os.environ[key]=value
+
+
+def isolated_optimizer_probe(arrays, run, release, gradient=None):
+    """Return post-update state while restoring the exact host checkpoint.
+    The input device must have been flushed before entry. No pending Adam
+    update or probe result is left live, including on an exception.
+    """
+    saved = [a.copy() for a in arrays]
+    try:
+        run()
+        release()
+        state = [a.copy() for a in arrays]
+        if gradient is not None:
+            state.extend(gradient())
+        return state
+    finally:
+        try:
+            release()
+        finally:
+            for a,b in zip(arrays,saved):
+                a[...] = b
+
+def report_profile(report, channels):
+    """Freeze reported native knobs so a timed ablation changes only its
+    intended configuration. Heterogeneous replicas are not forced to share
+    a setting that differed between them.
+    """
+    prefix="PARANAM_VULKAN_"
+    width_keys={"split":"WGRAD_SPLIT","tiled":"WGRAD_TILE","head_samples":"WGRAD_S",
+                "adaptive_chunks":"WGRAD_ADAPTIVE","weight_layout":"WEIGHT_LAYOUT",
+                "wgrad_shared":"WGRAD_SHARED","forward_wg":"FORWARD_WG",
+                "weight_vec4":"WEIGHT_VEC4","hierarchical_reduce":"HIERARCHICAL_REDUCE",
+                "dx_wg":"DX_WG","dpre_wg":"DPRE_WG","wgrad_tree":"WGRAD_TREE",
+                "tile_rows":"WGRAD_TILE_ROWS","tap_group":"WGRAD_TAP_GROUP",
+                "scoped_forward":"SCOPED_FORWARD","coop_direct":"COOP_DIRECT",
+                "coop_dx_cache":"COOP_DX_CACHE"}
+    global_keys={"defer_wgrad":"DEFER_WGRAD","fused_gather":"GATHER_FUSED","lazy_timing":"LAZY_TIMING",
+                 "target_index":"TARGET_INDEX","mrstft_wg":"MRSTFT_WG",
+                 "mrstft_wg_2048":"MRSTFT_WG_2048","mrstft_wg_512":"MRSTFT_WG_512",
+                 "ola_wg":"OLA_WG","fused_ola":"FUSED_OLA","compact_partials":"COMPACT_PARTIALS"}
+    configs={}
+    for row in report:
+        c=channels[1 if row["width"]=="Full" else 0]
+        if row.get("config"):
+            configs.setdefault(c,[]).append(row["config"])
+    result={}
+    def add(key,field,rows):
+        values={r.get(field) for r in rows}
+        if len(values)==1 and None not in values:
+            v=values.pop()
+            if isinstance(v,(bool,int)) and v>=0 and not (field=="tile_rows" and v==0):
+                if os.environ.get(prefix+key) is None and not (key.endswith(("_C3","_C8","_C16")) and
+                        os.environ.get(prefix+key.rsplit("_C",1)[0]) is not None):
+                    result[prefix+key]=str(int(v))
+    for c,rows in configs.items():
+        for field,key in width_keys.items():
+            add(key+"_C"+str(c),field,rows)
+    rows=[r for group in configs.values() for r in group]
+    for field,key in global_keys.items():
+        add(key,field,rows)
+    return result
+
+
+def merge_profile(base, overrides):
+    """Global overrides supersede frozen width-specific selections."""
+    result=dict(base)
+    for k in overrides:
+        for c in (3,8,16):
+            result.pop(k+"_C"+str(c),None)
+    result.update(overrides)
+    return result

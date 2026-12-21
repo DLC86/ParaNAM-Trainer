@@ -1175,6 +1175,16 @@ struct Base {
         if (const char* d = std::getenv("PARANAM_VULKAN_DETERMINISTIC"))
             if (std::atoi(d)) mrWG = 256;
         mrResolutionWG.fill(mrWG);
+        for (int i=1;i<3;i++) {
+            const char* key=i==1 ? "PARANAM_VULKAN_MRSTFT_WG_2048" : "PARANAM_VULKAN_MRSTFT_WG_512";
+            if (const char* v=std::getenv(key)) {
+                int value=std::atoi(v);
+                if ((value==64 || value==128 || value==256) &&
+                    uint32_t(value)<=limits.maxComputeWorkGroupInvocations &&
+                    uint32_t(value)<=limits.maxComputeWorkGroupSize[0]) mrResolutionWG[i]=value;
+            }
+        }
+        if (const char* d=std::getenv("PARANAM_VULKAN_DETERMINISTIC")) if(std::atoi(d)) mrResolutionWG.fill(256);
         if (const char* v=std::getenv("PARANAM_VULKAN_FUSED_OLA")) fusedOLA=std::atoi(v)!=0;
         if (const char* v=std::getenv("PARANAM_VULKAN_OLA_WG")) {
             int value=std::atoi(v);
@@ -1295,7 +1305,8 @@ struct Base {
                         uint64_t hostPred, uint64_t hostTgt, uint64_t hostGrad) {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         const char* deterministic = std::getenv("PARANAM_VULKAN_DETERMINISTIC");
-        if (!extendedAutotune(mode) || std::getenv("PARANAM_VULKAN_MRSTFT_WG") || std::getenv("PARANAM_VULKAN_FUSED_OLA") || std::getenv("PARANAM_VULKAN_OLA_WG") || (deterministic && std::atoi(deterministic)) ||
+        if (!extendedAutotune(mode) || std::getenv("PARANAM_VULKAN_MRSTFT_WG") || std::getenv("PARANAM_VULKAN_MRSTFT_WG_2048") ||
+            std::getenv("PARANAM_VULKAN_MRSTFT_WG_512") || std::getenv("PARANAM_VULKAN_FUSED_OLA") || std::getenv("PARANAM_VULKAN_OLA_WG") || (deterministic && std::atoi(deterministic)) ||
             (mode && std::atoi(mode)==0) || (!physicalGPU && (!mode || std::atoi(mode)!=2)) ||
             (!mode && uint64_t(B)*pred.stride<8192)) return;
         static std::mutex mutex;
@@ -3040,6 +3051,8 @@ PUBLIC int vk_a2_tap_group(Engine* e) { return e->wgTile && !(e->h16 && e->coope
 PUBLIC int vk_a2_coop_dx_cache(Engine* e) { return e->cooperative && e->h16 && e->C>=8 ? e->coopDXCache : 0; }
 PUBLIC int vk_a2_coop_direct(Engine* e) { return e->cooperative && e->h16 && e->C>=8 ? e->coopDirect : 0; }
 PUBLIC int vk_a2_scoped_forward(Engine* e) { return e->scopedForward; }
+PUBLIC int vk_a2_defer_wgrad(Engine* e) { return e->deferWgrad; }
+PUBLIC int vk_a2_compact_partials(Engine* e) { return e->compactPartials; }
 PUBLIC int vk_a2_fused_gather(Engine* e) { return e->dataSamples ? e->fusedGather : 0; }
 PUBLIC int vk_a2_lazy_timing(Engine* e) { return e->dataSamples && e->hyper && !e->profile && !e->splitStep() ? e->lazyTiming : 0; }
 PUBLIC int vk_a2_target_index(Engine* e) { return e->residualEnabled() && e->dataSamples ? e->targetIndexPolicy : 0; }

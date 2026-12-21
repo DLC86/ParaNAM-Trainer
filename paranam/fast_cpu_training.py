@@ -979,7 +979,8 @@ def live_arithmetic_candidates(pair):
 
 def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                        device_net, device_data, resident_data, spectral_weight, learning, energies, scales,
-                       spectral_scales, reduction, synthetic_indices, use_recipe, modern, waveform, *, recheck=False, film_net=None, pool=None, conventional=False, split_gradient=None):
+                       spectral_scales, reduction, synthetic_indices, use_recipe, modern, waveform, *, recheck=False, film_net=None, pool=None, conventional=False, split_gradient=None,
+                       probe_batches=None, probe_step=None, probe_rates=None, profile_name=None, submit_mode=None, remaining_batches=None):
     """Only invoked between epochs, after pending Adam has been flushed.
     Construct all replacement data/conditioner arenas before swapping owners,
     compare a real batch including loss/global reduction and preserve old
@@ -995,6 +996,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
         return old is None or (new is not None and
             np.all((np.asarray(old[0])<0)|(np.asarray(new[0])>=0)))
     candidate_net=None
+    setup_started=time.perf_counter()
     previous_async=getattr(device_net,"allow_async",False)
     if device_net is not None:
         device_net.allow_async=False  # complete-step trial must return its actual norm
@@ -1024,6 +1026,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
             if candidate_net is None or not same_coverage(device_data,candidate_data):
                 return None
             candidate_net.allow_mixed=getattr(device_net,"allow_mixed",True)
+            candidate_net.async_choices=dict(getattr(device_net,"async_choices",{}))
         elif resident_data is not None:
             for block,inputs,targets in audio_cache_candidates(train,pair=candidate):
                 if not same_coverage(resident_data,(inputs,targets)):
@@ -1041,14 +1044,15 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
         # non-fused FiLM paths must compare the actual loss/backward, not
         # substitute MSE or call an unsupported fused waveform entry point.
         special = bool(model.ir_taps or model.film)
-        def trial(gpu,net,data,resident):
-            prepared=prepare_training_batch(windows,train,model.context,audio.frames,gpu.batch,
+        def prepare_probe(gpu,net,data,resident,probe_windows):
+            return prepare_training_batch(probe_windows,train,model.context,audio.frames,gpu.batch,
                 gpu=gpu,gpu_spectral=any(s is not None for s in gpu.spectral),hyper_data=data,
                 device_hyper=net is not None,resident_data=resident,use_recipe=use_recipe,modern=modern,
                 waveform=waveform,spectral_weight=spectral_weight,synthetic_indices=synthetic_indices,
                 learning=learning,energies=energies,scales=scales,spectral_scales=spectral_scales,
                 reduction=reduction,device_waveform=bool(net and net.waveform_supported))
-            idx,controls,x,y,offsets,co,hyper=prepared
+        def trial(gpu,net,data,resident,probe_windows=windows):
+            idx,controls,x,y,offsets,co,hyper=prepare_probe(gpu,net,data,resident,probe_windows)
             if hyper:
                 if offsets is not None:
                     # Compare the base resident engines, not nested mixed/joined
@@ -1106,7 +1110,65 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
             if not spectral_weight or idx in synthetic_indices:
                 return lambda:gpu.mse_step(weights,x,y,scales[idx]*reduction if modern else 1.)
             raise RuntimeError("no complete fused step to compare")
+        setup_seconds=time.perf_counter()-setup_started
+        use_batches=probe_batches or [windows]
         def measured(gpu,net,data,resident):
+            if net is not None and probe_step is not None and probe_rates is not None:
+                arrays=[*model.params,*(a for mv in moments for a in mv)]
+                def run():
+                    for offset,probe_windows in enumerate(use_batches):
+                        _,controls,x,y,offsets,co,hyper=prepare_probe(gpu,net,data,resident,probe_windows)
+                        if not hyper:
+                            raise RuntimeError("ineligible resident optimizer probe batch")
+                        wave=bool(net.waveform_supported and not np.any(co[:,3]))
+                        net._switch_joined(False)
+                        if offsets is None:
+                            squares=net.waveform_step(controls,x,y,None,co) if wave else net.step(controls,x,y,co)
+                        else:
+                            # Compare the real submission policy, without creating
+                            # nested calibration engines during the probe.
+                            selected=getattr(net,"async_choices",{}).get(wave)=="async"
+                            if net is candidate_net and submit_mode is not None:
+                                selected=submit_mode=="async"
+                            if net is device_net:
+                                permitted=previous_async
+                            else:
+                                permitted=previous_async and not net.split
+                            async_submit=bool(selected and permitted and not net.split and clip is None
+                                and all(hasattr(e.lib,"vk_a2_hyper_wait") for e in net.engines if e is not None))
+                            squares=net._raw_resident(controls,offsets,co,wave,async_submit=async_submit)
+                        if not np.isfinite(squares):
+                            raise RuntimeError("nonfinite probe gradient")
+                        net.update(squares,probe_step+offset+1,*probe_rates)
+                def gradients():
+                    return [net.base_replicas[i][0].gradient_snapshot() for i in net.active_sides]
+                def release_probe():
+                    try:
+                        net.release()
+                    except Exception:
+                        # Never leave a failed probe's pending Adam on the live
+                        # owner; the restored host snapshot is authoritative.
+                        net.resident=False
+                        net.pending[:]=0
+                        raise
+                output,seconds=autotune.measure(lambda:autotune.isolated_optimizer_probe(arrays,run,release_probe,gradients))
+                return output,seconds/len(use_batches)
+            # Other architectures: compare preparation, conditioner and the
+            # actual acoustic loss/gradient over identical distinct batches.
+            # Do not update the live optimizer in this path.
+            if probe_batches is not None:
+                def call():
+                    outputs=[]
+                    for w in use_batches:
+                        value=trial(gpu,net,data,resident,w)()
+                        if net is None and not special and isinstance(value,(list,tuple)):
+                            value=[value[i] for i in gpu.active_sides]
+                        outputs.append(value)
+                    if net is not None:
+                        outputs.extend(net.replicas[i][0].gradient_snapshot() for i in gpu.active_sides)
+                    return outputs
+                output,seconds=autotune.measure(call)
+                return output,seconds/len(use_batches)
             call=trial(gpu,net,data,resident)
             output,seconds=autotune.measure(call)
             if output is None:
@@ -1122,11 +1184,24 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
         def variant(choice):
             return measured(pair,device_net,device_data,resident_data) if choice=="old" else measured(candidate,candidate_net,candidate_data,candidate_resident)
         label = "vulkan-live-arithmetic" if conventional else "vulkan-live-wgrad" if split_gradient is not None else "vulkan-live-partition"
+        if profile_name:
+            label="vulkan-full-step-"+profile_name
         selection,times=autotune.choose(label,[],"old",["new"],variant,tolerance=.005 if conventional else 1e-5,margin=.03,cache=False)
+        if selection=="new" and remaining_batches is not None:
+            gain=(times.get("old",0)-times.get("new",0))*remaining_batches
+            # Account for engine allocation/upload and calibration rather than
+            # selecting a variant which cannot repay its startup overhead.
+            if gain <= time.perf_counter()-setup_started:
+                selection="old"
+        if profile_name:
+            print(f"Vulkan full-step {profile_name}: {selection}; {len(use_batches)} distinct batches; setup {setup_seconds:.2f}s; seconds/batch {times}",flush=True)
         if selection!="new":
             print(f"Vulkan live autotune retained {getattr(pair,'sizes',[pair.batch])}: {times}",flush=True)
             return None
         print(f"Vulkan live autotune: {getattr(pair,'sizes',[pair.batch])} -> {sizes or [pair.batch]}; complete step: {times}",flush=True)
+        if candidate_net is not None and submit_mode is not None:
+            # The exact policy compared above is used on subsequent real steps.
+            candidate_net.async_choices={False:submit_mode,True:submit_mode}
         return candidate,candidate_net,candidate_data,candidate_resident
     except (RuntimeError,MemoryError,OSError,ValueError) as error:
         print(f"Vulkan adaptive partition retained: {error}",flush=True)
@@ -1800,6 +1875,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             from threadpoolctl import threadpool_limits
         timing = BatchTiming()
         tune_watch = autotune.ThroughputWatch()
+        audit_profiles = None
+        audit_overrides = {}
+        audited_arithmetic = False
         timer = PhaseTimer(enabled=profile)
         # HyperA2 conditioner and Adam, and the training audio, on the Vulkan device as well (experimental option;
         # PARANAM_VULKAN_HYPER and PARANAM_VULKAN_DATA override it)
@@ -2095,8 +2173,6 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   + f" | Full={full:.6g} | Lite={lite:.6g}"
                   + (f" | Train ESR Full={tf:.6g} | Lite={tl:.6g}" if tf is not None else "")
                   + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
-            if epoch_rate is not None:
-                print(f"Training throughput epoch {epoch}: {epoch_rate:.2f} it/s (epoch average)", flush=True)
             completed_epoch = epoch
 
         def log_placement(change, train_due):
@@ -2186,6 +2262,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     batches.extend(windows[j:j+batch] for j in range(0, end, batch))
                 rng.shuffle(batches)
                 total = len(batches)
+                if device_net is not None:
+                    device_net.reuse_remaining=max(0,epoch_limit()-epoch)*total
                 skipped = 0
                 epoch_batch_seconds = 0.
                 epoch_batch_count = 0
@@ -2361,6 +2439,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     print(f"Fast CPU MRSTFT cache: {stats['hits']} hits, {stats['misses']} misses, "
                           f"{stats['entries']} windows, {stats['bytes']/1048576:.1f} MiB", flush=True)
                 epoch_rate = epoch_batch_count / epoch_batch_seconds if epoch_batch_seconds > 0 else None
+                # Report as soon as the training batches finish, independently
+                # of the autotuner and of deferred/asynchronous validation.
+                if epoch_rate is not None:
+                    print(f"\nTraining throughput epoch {epoch+1}: {epoch_rate:.2f} it/s (epoch average)",flush=True)
                 cumulative_rate = timing.iterations_per_second
                 # Finalize the previous epoch before deciding this epoch's Train ESR
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
@@ -2404,7 +2486,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     progress_write(status="paused", eta=None, batch_fraction=1,
                                    message="Device switch: complete native epoch checkpoint saved")
                     return
-                recheck = tune_watch.observe(epoch_rate, periodic=bool(audio.gpu is not None and audio.gpu.devices))
+                if audio.gpu is not None and autotune.enabled() and not deterministic and audit_profiles is None:
+                    audit_profiles=list(autotune.vulkan_audit_profiles(audio.gpu,
+                        residual=os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL")=="1"))
+                    audit_overrides=autotune.report_profile(
+                        device_net.kernel_report() if device_net is not None else audio.gpu.kernel_report(),
+                        audio.gpu.channels)
+                recheck = tune_watch.observe(epoch_rate, periodic=bool(audio.gpu is not None and
+                    (audit_profiles or audio.gpu.devices)))
                 # ThroughputWatch counts epochs in this worker, including a
                 # resumed job. Never bypass its cooldown using absolute epochs.
                 active_job = epoch<epoch_limit() and action not in ("stop","pause","switch_device")
@@ -2420,23 +2509,34 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             finish_pending()
                             print(f"Vulkan live autotune: epoch {epoch}, {epoch_rate:.2f} it/s; fresh comparison at epoch boundary",flush=True)
                         probe_windows=next((w for w in batches if len(w)==batch and w[0][0] not in synthetic_indices),None)
-                        # At most one replacement engine per audit. Keep the
-                        # job cache and use a cheap heuristic candidate, then
-                        # validate it on the actual loss and full gradient.
-                        conventional=False
-                        split_gradient=None
-                        if recheck:
-                            conventional=live_arithmetic_candidates(audio.gpu)[0]
-                            if not conventional and not audio.gpu.devices:
-                                report=(device_net.kernel_report() if device_net is not None else audio.gpu.kernel_report())
-                                configs=[r["config"] for r in report]
-                                if configs and all(c is not None and "split" in c for c in configs):
-                                    split_gradient=not bool(configs[0]["split"])
-                        with autotune.vulkan_probe_scope():
-                            result=rebalance_training(audio,model,moments,optimizer,clip,train,probe_windows,
-                                device_net,device_data,resident_data,spectral_weight,learning,energies,scales,
-                                spectral_scales,reduction,synthetic_indices,use_recipe,modern,waveform,recheck=recheck,
-                                film_net=film_net,pool=pool,conventional=conventional,split_gradient=split_gradient)
+                        # Several representative windows, not the same warm cache
+                        # hit repeated for every measured step.
+                        relevant=[w for w in batches if len(w)==batch and w[0][0] not in synthetic_indices]
+                        probe_batches=[relevant[i] for i in sorted({0,len(relevant)//2,len(relevant)-1})] if relevant else []
+                        conventional=bool(recheck and not audited_arithmetic and live_arithmetic_candidates(audio.gpu)[0])
+                        if conventional:
+                            audited_arithmetic=True
+                        name,overrides,submit_mode=(None,{},None)
+                        if recheck and not conventional and audit_profiles:
+                            name,overrides,submit_mode=audit_profiles.pop(0)
+                        current_overrides=autotune.merge_profile(audit_overrides,overrides)
+                        # No nested kernel calibration or per-batch engine
+                        # reconstruction, and no global cache across jobs.
+                        if not probe_batches:
+                            result=None
+                        else:
+                            lr=rates_for_update(model_config.get("lr_scheduler"),base_rates,epoch,
+                                schedule_step if modern else step)
+                            with autotune.vulkan_profile_scope(current_overrides):
+                                result=rebalance_training(audio,model,moments,optimizer,clip,train,probe_windows,
+                                    device_net,device_data,resident_data,spectral_weight,learning,energies,scales,
+                                    spectral_scales,reduction,synthetic_indices,use_recipe,modern,waveform,recheck=recheck,
+                                    film_net=film_net,pool=pool,conventional=conventional,
+                                    probe_batches=probe_batches if recheck else None,probe_step=step if recheck else None,
+                                    probe_rates=lr if recheck else None,profile_name=name,
+                                    submit_mode=submit_mode,remaining_batches=max(0,epoch_limit()-epoch)*total)
+                            if result is not None:
+                                audit_overrides=current_overrides
                     else:
                         result=None
                     if result is not None:

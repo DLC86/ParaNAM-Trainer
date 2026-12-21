@@ -620,6 +620,10 @@ class DeviceConditioner:
         self.allow_mixed = True
         from .native_autotune import MixedReuseBudget
         self.mixed_budget = MixedReuseBudget()
+        self.joined_sample_count=0
+        self.joined_eligible_count=0
+        self.joined_trial=None
+        self.joined_accepted=False
         self.last_mixed = False
         self.optimizer, self.clip = optimizer, clip
         self.resident = False
@@ -707,7 +711,9 @@ class DeviceConditioner:
                         args = (self.pair.channels[side],source.frames*segments,source.batch//segments,self.pair.scales[side],
                                 -1 if device is None else device,self.pair.activation=="Fasttanh",self.floor_dbfs,
                                 source.total//segments)
-                        engine = VulkanHyperEngine(args,self.model.branches[side],joined_peer=source)
+                        from .native_autotune import vulkan_probe_scope
+                        with vulkan_probe_scope():
+                            engine = VulkanHyperEngine(args,self.model.branches[side],joined_peer=source)
                         if engine.precision_flags != source.precision_flags:
                             raise RuntimeError("joined engine precision mismatch")
                         replicas[side].append(engine)
@@ -750,11 +756,20 @@ class DeviceConditioner:
         # arithmetic whose scaling may depend on the joined window geometry.
         if mode=="1" and any(e.precision_flags & (8|16|32) for side in self.active_sides for e in self.base_replicas[side]):
             mode="auto"
-        # Compare longer runs on their first eligible real batch. Explicit
-        # diagnostic mode keeps the original pair-only behavior.
+        # Bound the scan and arena changes during randomized batches.
+        # Explicit diagnostic mode keeps the original pair-only behavior.
+        from time import perf_counter
+        started=perf_counter()
+        if mode=="auto":
+            if ((self.joined_trial is not None and not self.joined_accepted) or
+                    (self.joined_sample_count>=128 and self.joined_trial is None)):
+                self._switch_joined(False)
+                return offsets,coefficients
+            self.joined_sample_count+=1
         groups = None
         if mode!="0" and (mode=="1" or tune.enabled()):
-            for segments in ((2,) if mode=="1" else (4,3,2)):
+            variants=(2,) if mode=="1" else ((self.joined_trial[0],) if self.joined_trial else (4,3,2))
+            for segments in variants:
                 if segments in self.joined_unavailable or any(
                     e.batch % segments for side in self.active_sides for e in self.base_replicas[side]):
                     continue
@@ -764,6 +779,12 @@ class DeviceConditioner:
         segments = groups.shape[1] if groups is not None else 0
         use_joined = groups is not None
         if use_joined and mode=="auto":
+            self.joined_eligible_count+=1
+            if self.joined_trial is not None and self.joined_trial!=(segments,waveform):
+                self._switch_joined(False)
+                return offsets,coefficients
+            self.joined_trial=(segments,waveform)
+            plan_seconds=perf_counter()-started
             key=[tune.binary_identity(library_path()),self.pair.device,self.pair.driver,
                  self.pair.devices,self.pair.frames,self.pair.batch,self.active_sides,self.pair.channels,
                  self.floor_dbfs,waveform,segments,os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL"),
@@ -771,7 +792,7 @@ class DeviceConditioner:
             decisions=getattr(self,"joined_choices",{})
             self.joined_choices=decisions
             token=repr(key)
-            selected=decisions.get(token) or tune.cached("resident-joined",key,["normal","joined"])
+            selected=decisions.get(token)  # tied to this exact engine/arena
             if selected=="normal":
                 use_joined=False
             elif not self._build_joined(segments):
@@ -797,7 +818,17 @@ class DeviceConditioner:
                     # Read only one per active width, outside the measured interval.
                     gradients=[self.base_replicas[side][0].gradient_snapshot() for side in self.active_sides]
                     return [norm,*gradients],elapsed
-                selected,times=tune.choose("resident-joined",key,"normal",["joined"],trial,tolerance=1e-5)
+                selected,times=tune.choose("resident-joined",key,"normal",["joined"],trial,tolerance=1e-5,cache=False)
+                remaining=getattr(self,"reuse_remaining",None)
+                if selected=="joined" and remaining is not None:
+                    frequency=self.joined_eligible_count/max(1,self.joined_sample_count)
+                    gain=(times.get("normal",0)-times.get("joined",0))*remaining*frequency
+                    if gain<=perf_counter()-started+plan_seconds*remaining:
+                        selected="normal"
+                self.joined_accepted=selected=="joined"
+                if not self.joined_accepted:
+                    self.joined_replicas=None
+                    self.joined_segments=0
                 print(f"Vulkan resident activation reuse: {selected}; calibration: {times}",flush=True)
                 use_joined=selected=="joined"
             else:
@@ -827,9 +858,18 @@ class DeviceConditioner:
                 not all(physical_engine(e) and hasattr(e.lib,"vk_a2_create_grouped_hyper")
                         for side in self.active_sides for e in self.base_replicas[side])):
             return None
+        # No geometry scan on every batch once the single calibration was
+        # rejected, or after the initial sample budget yielded no recurring shape.
+        decisions=getattr(self,"mixed_choices",{})
+        if (self.mixed_budget.claimed is not None or self.mixed_budget.observed>=128) and "mixed" not in decisions.values():
+            return None
+        from time import perf_counter
+        started=perf_counter()
         bounds=self.pair.bounds if self.split else [(0,self.pair.batch)]
         plan=mixed_resident_groups(offsets,self.pair.frames,bounds)
+        plan_seconds=perf_counter()-started
         if not any(n>1 for _,n,_ in plan) or len({n for _,n,_ in plan})<2:
+            self.mixed_budget.observed+=1
             return None  # uniform geometry uses the simpler existing path
         shape=tuple((d,n,len(g)) for d,n,g in plan)
         key=(shape,waveform)
@@ -923,6 +963,15 @@ class DeviceConditioner:
                 gradients=[self.base_replicas[side][0].gradient_snapshot() for side in self.active_sides]
                 return [norm,*gradients],elapsed
             selection,times=tune.choose("resident-mixed",list(key),"normal",["mixed"],trial,tolerance=1e-5,cache=False)
+            remaining=getattr(self,"reuse_remaining",None)
+            if selection=="mixed" and remaining is not None:
+                # The rare geometry's savings must cover planning on all
+                # batches, allocation, and the complete calibration itself.
+                gain=(times.get("normal",0)-times.get("mixed",0))*remaining*self.mixed_budget.claim_frequency
+                cost=perf_counter()-started+plan_seconds*remaining
+                if gain<=cost:
+                    selection="normal"
+                    print(f"Vulkan mixed reuse rejected: predicted savings {gain:.2f}s, overhead {cost:.2f}s",flush=True)
             decisions[key]=selection
             if selection=="normal":
                 self.mixed_engines=None
