@@ -818,14 +818,21 @@ class VulkanPair:
             return candidate
         return None
 
-    def clone_partition(self,sizes):
-        """Allocate replacement engines before releasing the old ones."""
+    def clone_partition(self,sizes, *, conventional=False):
+        """Allocate replacement engines before releasing the old ones.
+        A live full-step comparison may trial FP32 arithmetic with the same
+        16-bit storage; explicit user/diagnostic arithmetic overrides remain."""
         flags=[e.precision_flags for side in self.active_sides for e in self._side_engines(side)]
         previous={k:os.environ.get(k) for k in ("PARANAM_VULKAN_FP16","PARANAM_VULKAN_PACKED","PARANAM_VULKAN_COOP")}
         try:
             os.environ["PARANAM_VULKAN_FP16"]="1" if all(f&4 for f in flags) else "0"
-            # Keep explicit diagnostic modes; normal automatic mode can tune
-            # the new geometry, but below we reject a change of precision.
+            if conventional:
+                if any(previous[k] not in (None,"auto") for k in ("PARANAM_VULKAN_PACKED","PARANAM_VULKAN_COOP")):
+                    raise RuntimeError("explicit arithmetic override")
+                os.environ["PARANAM_VULKAN_PACKED"]="0"
+                os.environ["PARANAM_VULKAN_COOP"]="0"
+            # Ordinary repartition must retain arithmetic. The explicit FP32
+            # trial is compared on the real loss and gradients by the caller.
             candidate=VulkanPair(self.frames,self.batch,self.scales,self.active_sides,self.devices or ([self.device_index] if self.device_index is not None else None),
                 self.activation,self.ir_taps,self.channels,fixed_sizes=sizes)
             if any(s is not None for s in self.spectral):
@@ -837,8 +844,9 @@ class VulkanPair:
                 else:
                     os.environ[k]=v
         new_flags=[e.precision_flags for side in self.active_sides for e in candidate._side_engines(side)]
-        if flags!=new_flags or candidate.split_submit!=self.split_submit:
-            raise RuntimeError("repartition changes the selected arithmetic or fusion")
+        expected = [f & ~(8|16|32) for f in flags] if conventional else flags
+        if expected!=new_flags or candidate.split_submit!=self.split_submit:
+            raise RuntimeError("repartition changes storage, requested arithmetic or fusion")
         return candidate
 
     def _side_engines(self, side):

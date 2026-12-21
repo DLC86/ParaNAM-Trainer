@@ -1409,3 +1409,63 @@ def test_readonly_vector_weights(monkeypatch, channels, half):
     assert trial.kernel_config()["weight_vec4"]==1
     np.testing.assert_array_equal(trial.forward(w,x),y)
     np.testing.assert_array_equal(trial.backward_sum(e),g)
+
+
+@pytest.mark.parametrize("kind", ["static-ir", "linear"])
+def test_live_recheck_native_special_paths(tmp_path, monkeypatch, kind):
+    """Replacement engines produce the same real loss gradient and leave
+    the existing checkpoint/FiLM Adam tensors untouched."""
+    from concurrent.futures import ThreadPoolExecutor
+    from paranam.fast_cpu_training import Audio, Model, rebalance_training
+    from paranam.vulkan_hyper import VulkanFilm
+    from paranam import native_autotune as tune
+
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")  # test replacement, not timings
+    monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_REUSE_ACTIVATIONS", "0")
+    monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
+                        classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    frames, batch = 2048, 2
+    job = (_static_job(tmp_path, frames, batch, 2, ir_taps=16) if kind == "static-ir"
+           else _parametric_job(tmp_path, frames, batch, 2, kind="linear"))
+    model = Model(read(job / "fast-cpu-template.json"))
+    audio = Audio(model, frames)
+    audio.active_sides = (1,)
+    audio.gpu = vulkan_model.VulkanPair(frames, batch, model.scales, audio.active_sides,
+        activation=model.activation, ir_taps=model.ir_taps, channels=model.channels)
+    audio.gpu.attach_spectral()
+    audio.gpu_spectral = audio.gpu.spectral
+    original = audio.gpu
+    moments = [(np.full_like(p, .0001), np.full_like(p, .0002)) for p in model.params]
+    optimizer = {"class": "Adam", "weight_decay": 0.}
+    rng = np.random.default_rng(42)
+    x = rng.normal(0,.1,model.context+frames*batch).astype(np.float32)
+    y = np.tanh(x*3)*.5
+    controls = np.array([.25], np.float32)
+    film = None
+    if model.film:
+        film = VulkanFilm(model.branches[0], original.device_index)
+        film.configure_optimizer(model.params, moments, optimizer, 1.)
+    state = [*model.params, *(a for mv in moments for a in mv)]
+    previous = [a.copy() for a in state]
+
+    # Execute both real paths, but do not assert speed on software Vulkan/CI.
+    monkeypatch.setattr(tune, "measure", lambda call: (call(),1.))
+    def select(kind,key,baseline,candidates,trial,**kwargs):
+        a,_ = trial(baseline)
+        b,_ = trial(candidates[0])
+        assert tune.equivalent(a,b,kwargs["tolerance"])
+        return candidates[0], {}
+    monkeypatch.setattr(tune, "choose", select)
+    with ThreadPoolExecutor(2) as pool:
+        result = rebalance_training(audio,model,moments,optimizer,1.,[(x,y,controls)],
+            [(0,0),(0,frames)],None,None,None,.0005,
+            {"waveform_loss":"dual_file_esr"},[(.05,.05)],[1.],[1.],
+            1.,set(),True,True,"dual_file_esr",recheck=True,film_net=film,pool=pool)
+    assert result is not None and result[0] is not original
+    for a,b in zip(state,previous):
+        np.testing.assert_array_equal(a,b)
+    if film is not None:
+        assert not film.resident and not np.any(film.pending)

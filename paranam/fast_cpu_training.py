@@ -964,9 +964,22 @@ def _engine_storage(half, *, force_fp32=False):
                 os.environ[key] = value
 
 
+def live_arithmetic_candidates(pair):
+    """Retry conventional arithmetic on the real training step if native
+    synthetic tuning selected packed/cooperative arithmetic. Preserve storage,
+    and never override explicit developer settings."""
+    if any(os.environ.get(k) not in (None, "auto") for k in
+           ("PARANAM_VULKAN_PACKED", "PARANAM_VULKAN_COOP")):
+        return (False,)
+    if any((e.precision_flags or 0) & (8|16|32)
+           for side in pair.active_sides for e in pair._side_engines(side)):
+        return (True, False)
+    return (False,)
+
+
 def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                        device_net, device_data, resident_data, spectral_weight, learning, energies, scales,
-                       spectral_scales, reduction, synthetic_indices, use_recipe, modern, waveform, *, recheck=False):
+                       spectral_scales, reduction, synthetic_indices, use_recipe, modern, waveform, *, recheck=False, film_net=None, pool=None, conventional=False):
     """Only invoked between epochs, after pending Adam has been flushed.
     Construct all replacement data/conditioner arenas before swapping owners,
     compare a real batch including loss/global reduction and preserve old
@@ -983,7 +996,9 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
             np.all((np.asarray(old[0])<0)|(np.asarray(new[0])>=0)))
     candidate_net=None
     try:
-        candidate=pair.clone_partition(sizes)
+        candidate=pair.clone_partition(sizes, conventional=True) if conventional else pair.clone_partition(sizes)
+        if conventional:
+            print("Vulkan live autotune: comparing conventional FP32 arithmetic with unchanged storage precision",flush=True)
         candidate_data=None
         candidate_resident=None
         if device_net is not None:
@@ -1003,6 +1018,11 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                     continue
             if candidate_resident is None:
                 return None
+        # FiLM has its own conditioner/Adam arena: keep it on its original
+        # device (partitioning only changes acoustic window shares). IR and
+        # non-fused FiLM paths must compare the actual loss/backward, not
+        # substitute MSE or call an unsupported fused waveform entry point.
+        special = bool(model.ir_taps or model.film)
         def trial(gpu,net,data,resident):
             prepared=prepare_training_batch(windows,train,model.context,audio.frames,gpu.batch,
                 gpu=gpu,gpu_spectral=any(s is not None for s in gpu.spectral),hyper_data=data,
@@ -1017,6 +1037,37 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 if offsets is not None:
                     return lambda:net.step_data(controls,offsets,co)
                 return lambda:net.step(controls,x,y,co)
+            if special:
+                # The probe has independent loss/auxiliary caches. Never swap
+                # audio.gpu temporarily: evaluation may still own the old audio.
+                probe = Audio(model, audio.frames)
+                probe.active_sides = audio.active_sides
+                probe.gpu = gpu
+                probe.gpu_spectral = gpu.spectral if any(s is not None for s in gpu.spectral) else None
+                probe.mrstft_floor_dbfs = audio.mrstft_floor_dbfs
+                probe.mrstft_backend = getattr(audio, "mrstft_backend", "native-audiofft")
+                probe.deterministic = getattr(audio, "deterministic", False)
+                synthetic = idx in synthetic_indices
+                def call():
+                    weights = film_net.forward(controls) if film_net is not None else model.forward(controls)
+                    if modern and (waveform == "mse" or synthetic) and (not spectral_weight or synthetic):
+                        scale = (1. if synthetic and waveform != "mse" else scales[idx]) * reduction
+                        acoustic = probe.gpu_mse_gradients(weights,x,y,scale,pool)
+                    elif use_recipe:
+                        acoustic = parametric_gradients(pool,probe,weights,x,y,learning,energies[idx],
+                            synthetic,scales[idx],spectral_weight,reduction,spectral_scales[idx],
+                            device_offsets=offsets,prepared_coefficients=co)
+                    else:
+                        acoustic = probe.gpu_mse_gradients(weights,x,y,1.,pool)
+                    result = [acoustic[i] for i in gpu.active_sides]
+                    # Check the full IR tail and the shared FiLM derivative,
+                    # including the clipping norm if Adam is resident. Never
+                    # schedule an optimizer update during a calibration.
+                    if model.film:
+                        gradients = film_net.backward(*acoustic) if film_net is not None else model.backward(acoustic)
+                        result.append(gradients)
+                    return result
+                return call
             weights=model.forward(controls)
             if offsets is not None and co is not None:
                 return lambda:gpu.step_resident(weights,offsets,co)
@@ -1036,14 +1087,18 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
             output,seconds=autotune.measure(call)
             if output is None:
                 raise RuntimeError("ineligible batch")
-            if isinstance(output,(list,tuple)):
+            if special and net is None:
+                # Already filtered by side, with the shared FiLM gradient.
+                pass
+            elif isinstance(output,(list,tuple)):
                 output=[output[i] for i in gpu.active_sides]
             elif net is not None:
                 output=[output,*[net.replicas[i][0].gradient_snapshot() for i in gpu.active_sides]]
             return output,seconds
         def variant(choice):
             return measured(pair,device_net,device_data,resident_data) if choice=="old" else measured(candidate,candidate_net,candidate_data,candidate_resident)
-        selection,times=autotune.choose("vulkan-live-partition",[],"old",["new"],variant,tolerance=.005,cache=False)
+        label = "vulkan-live-arithmetic" if conventional else "vulkan-live-partition"
+        selection,times=autotune.choose(label,[],"old",["new"],variant,tolerance=.005,cache=False)
         if selection!="new":
             print(f"Vulkan live autotune retained {getattr(pair,'sizes',[pair.batch])}: {times}",flush=True)
             return None
@@ -1057,6 +1112,10 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
             device_net.release()
         if candidate_net is not None:
             candidate_net.release()
+        if film_net is not None:
+            # Epoch-end release has already committed the real pending Adam
+            # update. The probe only did forward/backward; flush no new update.
+            film_net.release()
 
 
 def calibrate_buffering(owner, audio, model, controls, spectral_weight):
@@ -2300,7 +2359,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     from .vulkan_model import physical_engine
                     # Explicit overrides and software Vulkan retain their choices.
                     real_gpu=all(physical_engine(e) for side in audio.gpu.active_sides for e in audio.gpu._side_engines(side))
-                    recheck=bool(recheck and real_gpu and not model.ir_taps and film_net is None
+                    recheck=bool(recheck and real_gpu
                         and os.environ.get("PARANAM_VULKAN_AUTOTUNE","1")!="0")
                     if recheck or audio.gpu.devices:
                         if recheck:
@@ -2310,14 +2369,20 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         # Candidate engines recalibrate in a new temporary scope. No
                         # optimizer update is scheduled until the trial is complete.
                         with (autotune.native_cache_scope() if recheck else nullcontext()):
-                            result=rebalance_training(audio,model,moments,optimizer,clip,train,probe_windows,
-                                device_net,device_data,resident_data,spectral_weight,learning,energies,scales,
-                                spectral_scales,reduction,synthetic_indices,use_recipe,modern,waveform,recheck=recheck)
+                            result=None
+                            for conventional in (live_arithmetic_candidates(audio.gpu) if recheck else (False,)):
+                                result=rebalance_training(audio,model,moments,optimizer,clip,train,probe_windows,
+                                    device_net,device_data,resident_data,spectral_weight,learning,energies,scales,
+                                    spectral_scales,reduction,synthetic_indices,use_recipe,modern,waveform,recheck=recheck,
+                                    film_net=film_net,pool=pool,conventional=conventional)
+                                if result is not None:
+                                    break
                     else:
                         result=None
                     if result is not None:
                         audio.gpu,device_net,device_data,resident_data=result
                         audio.gpu_spectral=audio.gpu.spectral if any(s is not None for s in audio.gpu.spectral) else None
+                        print("Vulkan live autotune selected precision: "+json.dumps(audio.gpu.precision_report(),separators=(",",":")),flush=True)
                         audio._joined_gpu=None
                         audio._joined_mse_rejected=False
                         audio._joined_spectral_rejected=False
