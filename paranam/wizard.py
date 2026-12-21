@@ -1933,10 +1933,8 @@ class WizardWindow(
         cpu_residual.toggled.connect(self.save_preferences)
 
         def refresh_cpu_residual(*_):
-            cpu_residual.setEnabled(self.advanced_fields["fit_mrstft"].isChecked()
-                                    and fft.currentData() != "numpy")
+            cpu_residual.setEnabled(self.advanced_fields["fit_mrstft"].isChecked())
 
-        fft.currentIndexChanged.connect(refresh_cpu_residual)
         self.advanced_fields["fit_mrstft"].toggled.connect(refresh_cpu_residual)
         threads = QSpinBox()
         threads.setRange(0, 256)

@@ -855,11 +855,15 @@ def test_static_never_evaluates_train_esr(tmp_path, monkeypatch):
         sf.write(root / "x.wav", x, 48000, subtype="FLOAT")
         sf.write(root / "y.wav", x*.8, 48000, subtype="FLOAT")
         config = _get_packed_model_config()
-        template = build_template(config, {}, 48000)
+        template = build_template(config, {}, 48000, seed=0)
         template["native_recipe_version"] = 2  # as jobs queued by the app: Lite and Full keep their own best
         template["capture_paths"] = {"test": ["y.wav"]}
         row = dict(x_path="x.wav", y_path="y.wav")
-        spec = dict(project=str(root), model=config, static_captures=[dict(id="test", name="Test")],
+        # Compare exact weights and ESR using the same fixed numerical execution.
+        # Async validation and non-deterministic native reductions otherwise
+        # introduce harmless sub-ULP differences between independent runs.
+        spec = dict(project=str(root), model=config, learning=dict(seed=0, trainer=dict(deterministic=True)),
+                    static_captures=[dict(id="test", name="Test")],
                     data={key: [row] for key in ("train", "validation")},
                     preferences=dict(device="fast_cpu", batch_size=1, epochs=6,
                                      advanced_training=dict(ny=2048, learning_rate=.001, train_esr_every=every)))
