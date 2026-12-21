@@ -422,13 +422,27 @@ def _vulkan(deadline, directory):
     return rows
 
 
+# Developer overrides of a kernel choice skip its native search, so a benchmark
+# started from an app with such a variable would not measure the alternatives.
+VULKAN_KERNEL_KNOBS = tuple("PARANAM_VULKAN_"+k for k in (
+    "WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE",
+    "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG",
+    "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT",
+    "COOP_DX_CACHE", "MRSTFT_WG", "MRSTFT_WG_2048", "MRSTFT_WG_512", "FUSED_OLA", "OLA_WG",
+    "GATHER_FUSED", "LAZY_TIMING"))
+
+
+def without_kernel_overrides():
+    return {k+suffix: None for k in VULKAN_KERNEL_KNOBS for suffix in ("", "_C3", "_C8", "_C16")}
+
+
 def run(backend):
     if backend not in ("cpu", "vulkan"):
         raise ValueError("Invalid benchmark backend")
     from . import native_autotune as tune
     deadline=time.monotonic()+180
     with tempfile.TemporaryDirectory(prefix="paranam-hardware-") as directory, tune.native_cache_scope(), env({
-        "PARANAM_NATIVE_AUTOTUNE":1, "PARANAM_VULKAN_AUTOTUNE":1,
+        **without_kernel_overrides(), "PARANAM_NATIVE_AUTOTUNE":1, "PARANAM_VULKAN_AUTOTUNE":1,
         "PARANAM_VULKAN_HEURISTIC":1, ENV_READONLY:None,
         "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":None, "PARANAM_VULKAN_PACKED":None,
         "PARANAM_VULKAN_COOP":None, "PARANAM_VULKAN_DETERMINISTIC":None,

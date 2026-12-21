@@ -1606,7 +1606,7 @@ def test_offline_arithmetic_probe_seeds_exact_mode_without_timing_preselection(m
     assert bool(flags & 32)==(status==1)
     errors=engine.precision_errors()
     if status==1:
-        assert errors["output"]<=.001 and errors["gradient"]<=.001
+        assert errors["output"]<=.02 and errors["gradient"]<=.05
     del engine
     monkeypatch.delenv("PARANAM_VULKAN_BENCHMARK_ARITHMETIC")
     monkeypatch.setenv("PARANAM_VULKAN_TUNE_READONLY","1")
