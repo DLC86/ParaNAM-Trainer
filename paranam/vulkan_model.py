@@ -509,11 +509,14 @@ class VulkanA2:
 
 
 def physical_engine(engine):
-    if not hasattr(engine.lib,"vk_a2_physical_gpu"):
+    # Engines without the native capability report (including test doubles
+    # and older libraries) must not be treated as physical GPUs.
+    fn = getattr(getattr(engine, "lib", None), "vk_a2_physical_gpu", None)
+    if fn is None:
         return False
-    engine.lib.vk_a2_physical_gpu.argtypes=[ctypes.c_void_p]
-    engine.lib.vk_a2_physical_gpu.restype=ctypes.c_int
-    return bool(engine.lib.vk_a2_physical_gpu(engine.handle))
+    fn.argtypes = [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    return bool(fn(engine.handle))
 
 
 def native_kernel_config(self):

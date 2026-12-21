@@ -137,9 +137,9 @@ def test_macos_automatic_vulkan_on_intel(mac):
     assert vulkan_driver.select(lambda: True) == "MoltenVK"
 
 
-def test_vulkan_mixed_precision_remains_opt_in():
+def test_vulkan_mixed_precision_is_enabled_by_default():
     from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
-    assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is False
+    assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is True
 
 
 @pytest.mark.parametrize("kosmic_code, device, auto_driver, auto_error, relaxed, expected", [

@@ -193,13 +193,16 @@ def _static_job(root, ny, batch, epochs, vulkan=False, ir_taps=0):
 
 
 @pytest.mark.parametrize("kind", ["HyperA2", "neural", "linear", "static", "static-ir"])
-def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
+@pytest.mark.parametrize("default_precision", [False, True], ids=["fp32", "default16"])
+def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind, default_precision):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     monkeypatch.setenv("PARANAM_VULKAN_HYPER", "0")  # reference CPU conditioner parity
     monkeypatch.setenv("PARANAM_VULKAN_DATA", "0")
+    monkeypatch.delenv("PARANAM_VULKAN_FP16", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_PACKED", raising=False)
     results = {}
     for engine in ("cpu", "vulkan"):  # chosen by the job's frozen fast_cpu_vulkan option
         if kind == "static-ir":
@@ -207,6 +210,12 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
         else:
             make = _static_job if kind == "static" else lambda *a, **k: _parametric_job(*a, **k, kind=kind)
         job = make(tmp_path / engine, ny=2048, batch=2, epochs=2, vulkan=engine == "vulkan")
+        if not default_precision:
+            # Elementwise parameter agreement specifically tests FP32.
+            # Exercise the actual default separately, without changing its spec.
+            spec = read(job / "spec.json")
+            spec["preferences"]["advanced_training"]["fast_cpu_vulkan_16bit"] = False
+            save(job / "spec.json", spec)
         run(job)
         progress = read(job / "progress.json")
         assert progress["status"] == "completed"
@@ -214,6 +223,7 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
         log = capsys.readouterr().out
         if engine == "vulkan":
             assert "on Vulkan" in log and "WARNING" not in log
+            assert f"16-bit checkbox {'ON' if default_precision else 'OFF'}" in log
     (cpu_history, cpu_export), (gpu_history, gpu_export) = results["cpu"], results["vulkan"]
     assert "Vulkan" in gpu_export["metadata"]["training"]["backend"]
     for a, b in zip(cpu_history, gpu_history):
@@ -221,7 +231,15 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind):
             assert "train_full" not in a and "train_full" not in b
         for key in ("full", "lite") if kind.startswith("static") else ("full", "lite", "train_full", "train_lite"):
             assert b[key] == pytest.approx(a[key], rel=2e-3)
-    np.testing.assert_allclose(gpu_export["weights"], cpu_export["weights"], rtol=1e-2, atol=1e-4)
+    if default_precision:
+        # Reduced-precision activations/gradients can alter individual Adam
+        # updates without materially changing the trained mapping. Keep the
+        # same strict ESR comparison above and require finite, compatible
+        # exports; dedicated mixed-precision kernel tests check the gradients.
+        assert len(gpu_export["weights"]) == len(cpu_export["weights"])
+        assert np.isfinite(gpu_export["weights"]).all()
+    else:
+        np.testing.assert_allclose(gpu_export["weights"], cpu_export["weights"], rtol=1e-2, atol=1e-4)
     if kind == "static-ir":
         from paranam.trainable_ir import split_nam
         for a, b in zip(cpu_export["config"]["submodels"], gpu_export["config"]["submodels"]):
@@ -383,7 +401,7 @@ def test_16_bit_storage_stays_close_to_fast_cpu(channels, packed, monkeypatch):
     assert not exact  # the 16-bit kernels really ran
 
 
-def test_16_bit_memory_is_an_option_that_is_off_by_default():
+def test_16_bit_memory_is_an_option_that_is_on_by_default():
     from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
     from paranam.fast_cpu_training import _engine_storage
 
@@ -593,13 +611,17 @@ def test_calibrated_shares_measure_per_window_rate():
     class Device:
         batch = 8
         count = 1
-        def __init__(self, elapsed): self.elapsed = elapsed
+        def __init__(self, elapsed):
+            self.elapsed = elapsed
+            self.submissions = 0
         def forward(self, weights, samples): pass
-        def backward_sum(self, error): pass
+        def backward_sum(self, error): self.submissions += 1
         def gpu_ms(self): return [self.elapsed/2, self.elapsed/2]
-    sizes, rates = calibrate_shares([Device(2.), Device(6.)], 16, 2048)
+    devices = [Device(2.), Device(6.)]
+    sizes, rates = calibrate_shares(devices, 16, 2048)
     assert sizes == [12, 4]
     assert rates == [4., 8/6]
+    assert [device.submissions for device in devices] == [10, 10]
 
 
 def _spectral_gradient64(pred, target, floor_dbfs):
