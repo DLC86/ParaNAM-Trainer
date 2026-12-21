@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-SCHEMA = 2
+SCHEMA = 3
 ENV_CACHE = "PARANAM_VULKAN_TUNE_CACHE_DIR"
 ENV_READONLY = "PARANAM_VULKAN_TUNE_READONLY"
 
@@ -222,6 +222,66 @@ def vulkan_step_tolerance(baseline_flags, candidate_flags):
     return 1e-4
 
 
+# Native arithmetic IDs and actual precision-flag bits (not requested flags).
+VULKAN_ARITHMETICS = (
+    ("fp32", 0, 0), ("packed_fp16", 1, 8),
+    ("packed_fp32_accumulation", 2, 8 | 32), ("cooperative_matrix", 3, 16),
+)
+ARITHMETIC_MASK = 8 | 16 | 32
+STEP_MARGIN = .01
+
+
+def relative_error(value, reference):
+    """JSON-safe relative L2 error; None means non-finite or incompatible."""
+    import numpy as np
+    if isinstance(reference, (tuple, list)):
+        if not isinstance(value, (tuple, list)) or len(value) != len(reference):
+            return None
+        values = [relative_error(a, b) for a, b in zip(value, reference)]
+        return max(values, default=0.) if all(v is not None for v in values) else None
+    a, b = np.asarray(value, dtype=np.float64), np.asarray(reference, dtype=np.float64)
+    if a.shape != b.shape or not np.isfinite(a).all() or not np.isfinite(b).all():
+        return None
+    result = float(np.linalg.norm(a-b)/max(np.linalg.norm(b), 1e-12))
+    return result if np.isfinite(result) else None
+
+
+def arithmetic_supported(channels, half, flags, mode):
+    if mode == 0:
+        return True
+    if not half or not flags & 2:
+        return False
+    return (channels == 8 if mode == 1 else channels in (3, 8)
+            if mode == 2 else channels >= 8)
+
+
+def compare_vulkan_step(baseline, candidate, measure, reference, tolerance):
+    """Compare every valid arithmetic against the same conventional baseline.
+
+    Record the actual elapsed samples even when the numerical or stability
+    guard rejects the candidate. A non-finite diagnostic is never serialized.
+    """
+    import math
+    from statistics import median
+    from . import native_autotune as tune
+    errors, samples = [], {"default": [], "candidate": []}
+    def trial(which):
+        output, seconds = measure(baseline if which == "default" else candidate)
+        if math.isfinite(seconds) and seconds > 0:
+            samples[which].append(seconds)
+        if which == "candidate":
+            errors.append(relative_error(output, reference))
+        return output, seconds
+    faster, valid, times, reason = tune.compare(
+        trial, "default", "candidate", reference, tolerance, STEP_MARGIN)
+    observed = {k: median(v) for k,v in samples.items() if v}
+    status = ("eligible" if faster else "below_margin" if valid else
+              "numerical_mismatch" if reason == "numerical mismatch" else reason)
+    return dict(status=status, reason=reason, seconds=times,
+                observed_seconds=observed, gradient_error=(max(errors)
+                if errors and all(e is not None for e in errors) else None))
+
+
 def _vulkan(deadline, directory):
     import numpy as np
     from . import native_autotune as tune
@@ -229,8 +289,7 @@ def _vulkan(deadline, directory):
     rng = np.random.default_rng(952402)
     rows = []
     devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",") if x.strip()] or [None]
-    # Prioritize the most common full-width geometry, then other precisions,
-    # Lite and 16-channel models. Each cache key includes the actual driver.
+    # Finish all arithmetic modes of a shape before checking the soft deadline.
     cases = [(8,8192,16,1),(8,8192,16,0),(3,8192,16,1),
              (8,4096,8,1),(3,2048,4,0),(16,4096,8,1),(8,16384,16,1),(8,48000,4,1)]
     for c, frames, batch, half in cases:
@@ -246,41 +305,120 @@ def _vulkan(deadline, directory):
                 co[:,0]=2./(batch*frames)
                 co[:,3]=.0005
                 co[:,6]=1.
+                common={"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1}
+                def engine(cache, autotune, arithmetic=None):
+                    with env({**common, ENV_CACHE:cache, ENV_READONLY:None if autotune or cache is None else "1",
+                              "PARANAM_VULKAN_AUTOTUNE":int(autotune),
+                              "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":arithmetic}):
+                        return VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
+                baseline=None
                 try:
-                    with env({"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1,
-                              ENV_CACHE:None,"PARANAM_VULKAN_AUTOTUNE":0}):
-                        baseline=VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
-                        if not physical_engine(baseline):
-                            raise RuntimeError("No physical Vulkan GPU")
-                        w=np.stack([_weights(c,baseline.count,rng) for _ in range(batch)])
-                        # Warm this actual workload before native kernel search.
-                        start=time.monotonic()
-                        while time.monotonic()-start<3:
-                            baseline.resident_step(w,offsets,co)
-                    with env({"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1,
-                              ENV_CACHE:case,"PARANAM_VULKAN_AUTOTUNE":1}):
-                        calibrated=VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
-                        del calibrated
-                    with env({"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1,
-                              ENV_CACHE:case,ENV_READONLY:"1","PARANAM_VULKAN_AUTOTUNE":0}):
-                        candidate=VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
-                    engines={"default":baseline,"calibrated":candidate}
-                    def trial(which):
-                        return tune.measure(lambda: engines[which].resident_step(w,offsets,co))
-                    winner, timings=tune.choose("offline-vulkan-step",[], "default",["calibrated"],
-                                                trial, cache=False,
-                                                tolerance=vulkan_step_tolerance(baseline.precision_flags, candidate.precision_flags),
-                                                margin=.03)
-                    if winner=="calibrated":
-                        for path in Path(case).glob("*.tune"):
-                            shutil.copyfile(path,Path(directory)/path.name)
+                    baseline=engine(None,False)
+                    if not physical_engine(baseline):
+                        raise RuntimeError("No physical Vulkan GPU")
+                    if baseline.precision_flags is None or baseline.precision_flags & ARITHMETIC_MASK:
+                        raise RuntimeError("Conventional precision reference unavailable")
+                    w=np.stack([_weights(c,baseline.count,rng) for _ in range(batch)])
+                    def step(e):
+                        return e.resident_step(w,offsets,co)
+                    def measure(e):
+                        return tune.measure(lambda: step(e))
+                    start=time.monotonic()
+                    while time.monotonic()-start<3:
+                        step(baseline)
+                    reference, initial=measure(baseline)
+                    reference_output=baseline.forward(w,x)
+                    if not tune.equivalent(reference,reference,0.) or not np.isfinite(reference_output).all():
+                        raise RuntimeError("Invalid benchmark reference")
+                    import math
+                    seconds={"default":initial} if math.isfinite(initial) and initial>0 else {}
+                    reports={}
+                    eligible=[]
+                    winner="default"
+                    selected_flags=baseline.precision_flags
+                    selected_kernels=baseline.kernel_config()
+                    # Keep only baseline + one candidate in VRAM at a time.
+                    for name, mode, requested in VULKAN_ARITHMETICS:
+                        report=reports[name]={"mode":mode, "requested_arithmetic_flags":requested,
+                                              "status":"not_supported"}
+                        if not arithmetic_supported(c,half,baseline.precision_flags,mode):
+                            report["reason"]="storage, FP16 arithmetic or channel geometry unsupported"
+                            continue
+                        folder=Path(case)/name
+                        folder.mkdir()
+                        calibrated=candidate=None
+                        try:
+                            calibrated=engine(str(folder),True,mode)
+                            flags=calibrated.precision_flags
+                            report.update(precision_flags=flags, kernels=calibrated.kernel_config(),
+                                          native_errors=calibrated.precision_errors())
+                            check=report["kernels"].get("precision_check",0)
+                            if flags is None or flags & ARITHMETIC_MASK != requested or (requested and check!=1):
+                                report.update(status="native_precision_rejected" if check==2 else "not_supported",
+                                              reason="native arithmetic unavailable or failed self-check")
+                                continue
+                            del calibrated
+                            calibrated=None
+                            # Test exactly the read-only profile that training will load.
+                            candidate=engine(str(folder),False)
+                            if candidate.precision_flags!=flags or candidate.kernel_config()!=report["kernels"]:
+                                report.update(status="profile_mismatch",reason="cached configuration differs from calibration")
+                                continue
+                            tolerance=vulkan_step_tolerance(baseline.precision_flags,flags)
+                            output_error=relative_error(candidate.forward(w,x),reference_output)
+                            report.update(tolerance=tolerance,output_error=output_error)
+                            report.update(compare_vulkan_step(baseline,candidate,measure,reference,tolerance))
+                            if output_error is None or output_error>tolerance:
+                                report.update(status="numerical_mismatch",reason="forward output exceeds tolerance")
+                            if report["status"]=="eligible":
+                                t=report["seconds"]
+                                seconds[name]=t["candidate"]
+                                eligible.append((t["candidate"]/t["default"],name))
+                        except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+                            report.update(status="unavailable",reason=str(exc))
+                        finally:
+                            del candidate,calibrated
+                            print(f"Vulkan {c}ch {frames}/{batch} {name}: {report['status']}",flush=True)
+                    # Compare all candidates before ranking; confirm the best again.
+                    for _,name in sorted(eligible):
+                        report=reports[name]
+                        candidate=None
+                        try:
+                            candidate=engine(str(Path(case)/name),False)
+                            if candidate.precision_flags!=report["precision_flags"] or candidate.kernel_config()!=report["kernels"]:
+                                report.update(status="profile_mismatch",reason="confirmation profile differs")
+                                continue
+                            confirm=compare_vulkan_step(baseline,candidate,measure,reference,report["tolerance"])
+                            report["confirmation"]=confirm
+                            if confirm["status"]!="eligible":
+                                report.update(status="confirmation_rejected",reason=confirm["status"])
+                                continue
+                            seconds.update(default=confirm["seconds"]["default"])
+                            seconds[name]=confirm["seconds"]["candidate"]
+                            for path in (Path(case)/name).glob("*.tune"):
+                                shutil.copyfile(path,Path(directory)/path.name)
+                            winner=name
+                            report["status"]="selected"
+                            selected_flags=candidate.precision_flags
+                            selected_kernels=candidate.kernel_config()
+                            break
+                        except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+                            report.update(status="unavailable",reason=str(exc))
+                        finally:
+                            del candidate
+                    for report in reports.values():
+                        if report["status"]=="eligible":
+                            report.update(status="not_selected",reason="another valid candidate was faster")
                     rows.append(dict(channels=c,frames=frames,batch=batch,storage16=bool(half),
                                      device=baseline.device,driver=baseline.driver,winner=winner,
-                                     seconds=timings,kernels=engines[winner].kernel_config()))
-                    print(f"Vulkan {c}ch {frames}/{batch}: {winner} {timings}",flush=True)
-                    del engines, candidate, baseline
+                                     selected_arithmetic="fp32" if winner=="default" else winner,
+                                     precision_flags=selected_flags, default_precision_flags=baseline.precision_flags,
+                                     seconds=seconds,kernels=selected_kernels,candidates=reports))
+                    print(f"Vulkan {c}ch {frames}/{batch}: {winner} {seconds}",flush=True)
                 except (RuntimeError, ValueError, MemoryError, OSError) as exc:
                     print(f"Skipped Vulkan {c}ch {frames}/{batch}: {exc}",flush=True)
+                finally:
+                    del baseline
     return rows
 
 
@@ -291,7 +429,10 @@ def run(backend):
     deadline=time.monotonic()+180
     with tempfile.TemporaryDirectory(prefix="paranam-hardware-") as directory, tune.native_cache_scope(), env({
         "PARANAM_NATIVE_AUTOTUNE":1, "PARANAM_VULKAN_AUTOTUNE":1,
-        "PARANAM_VULKAN_HEURISTIC":1, ENV_READONLY:None}):
+        "PARANAM_VULKAN_HEURISTIC":1, ENV_READONLY:None,
+        "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":None, "PARANAM_VULKAN_PACKED":None,
+        "PARANAM_VULKAN_COOP":None, "PARANAM_VULKAN_DETERMINISTIC":None,
+        "PARANAM_VULKAN_PRECISION_CHECK":1}):
         rows = _cpu(deadline) if backend=="cpu" else _vulkan(deadline,directory)
         _publish(backend,rows,directory if backend=="vulkan" else None)
     print("Hardware optimization completed.",flush=True)

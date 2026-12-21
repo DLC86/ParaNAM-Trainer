@@ -179,6 +179,11 @@ def _library():
             if fn is not None:
                 fn.argtypes = [handle]
                 fn.restype = ctypes.c_int
+        for name in ("vk_a2_precision_output_error", "vk_a2_precision_gradient_error"):
+            if hasattr(lib, name):
+                fn = getattr(lib, name)
+                fn.argtypes = [handle]
+                fn.restype = ctypes.c_double
         if hasattr(lib, "vk_a2_precision_flags"):
             lib.vk_a2_precision_flags.argtypes = [handle]
             lib.vk_a2_precision_flags.restype = ctypes.c_uint32
@@ -530,6 +535,16 @@ class VulkanA2:
 
     def kernel_config(self):
         return native_kernel_config(self)
+
+    def precision_errors(self):
+        """Native self-check errors, including rejected arithmetic candidates."""
+        import math
+        errors = {}
+        for key in ("output", "gradient"):
+            fn = getattr(self.lib, "vk_a2_precision_"+key+"_error", None)
+            value = float(fn(self.handle)) if fn is not None else float("nan")
+            errors[key] = value if math.isfinite(value) else None
+        return errors
 
     def gpu_ms(self):
         out = np.zeros(2)

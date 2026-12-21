@@ -1576,3 +1576,40 @@ def test_cooperative_backward_cached_weights(monkeypatch,channels):
     assert trial.kernel_config()["coop_dx_cache"]==1
     np.testing.assert_array_equal(trial.forward(w,x),y)
     np.testing.assert_array_equal(trial.backward_sum(e),g)
+
+
+def test_offline_arithmetic_probe_seeds_exact_mode_without_timing_preselection(monkeypatch, tmp_path):
+    """The standalone benchmark can exercise packed FP16 even when it is slow."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
+    monkeypatch.delenv("PARANAM_VULKAN_PACKED", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_COOP", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_DETERMINISTIC", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_TUNE_READONLY", raising=False)
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "2")
+    monkeypatch.setenv("PARANAM_VULKAN_PRECISION_CHECK", "2")
+    # Keep the native kernel search out of this focused arithmetic-cache test.
+    monkeypatch.setenv("PARANAM_VULKAN_WGRAD_SPLIT", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_TUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("PARANAM_VULKAN_BENCHMARK_ARITHMETIC", "2")
+    engine = vulkan_model.VulkanA2(8,257,1,.01,_default_device_index())
+    flags=engine.precision_flags
+    if not flags & 2:
+        assert not flags & 8
+        return
+    files=list(tmp_path.glob("arithmetic-v3-*.tune"))
+    assert len(files)==1
+    assert files[0].read_text().split()[-1]=="2"
+    status=engine.kernel_config()["precision_check"]
+    assert status in (1,2)
+    assert bool(flags & 32)==(status==1)
+    errors=engine.precision_errors()
+    if status==1:
+        assert errors["output"]<=.001 and errors["gradient"]<=.001
+    del engine
+    monkeypatch.delenv("PARANAM_VULKAN_BENCHMARK_ARITHMETIC")
+    monkeypatch.setenv("PARANAM_VULKAN_TUNE_READONLY","1")
+    # Mode 2 permits the CI software GPU; read-only still forbids calibration.
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","2")
+    reloaded=vulkan_model.VulkanA2(8,257,1,.01,_default_device_index())
+    assert reloaded.precision_flags==flags
+    assert reloaded.precision_errors()==errors

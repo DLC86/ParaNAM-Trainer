@@ -240,7 +240,7 @@ TuneComparison compareTune(const char* label, Choice reference, Choice candidate
         // Both repeated blocks must agree; don't persist unstable results.
         result.stable=std::max(a,d)<=1.10*std::min(a,d) &&
                       std::max(b,c)<=1.10*std::min(b,c);
-        result.faster=result.stable && b<a*.95 && c<d*.95;
+        result.faster=result.stable && b<a*.99 && c<d*.99;
         std::fprintf(stderr,"Vulkan %s comparison: reference %.3f/%.3f ms, candidate %.3f/%.3f ms (%s)\n",
             label,a,d,b,c,result.stable?(result.faster?"faster":"retained"):"unstable");
         if(result.stable) return result;
@@ -398,6 +398,7 @@ struct Base {
     uint32_t subgroupSize = 64;
     uint32_t vendorID = 0, hardwareID = 0, hardwareDriver = 0;
     bool physicalGPU = false, cooperative = false, cooperativeAvailable = false;
+    std::string spectralTuneShape = "spectral";
     uint32_t deviceGroupSize = 1;
     bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
     bool float16 = false;  // fp16 arithmetic, likewise
@@ -1104,7 +1105,7 @@ struct Base {
                         else {
                             indexedLookupNs+=indexNs; referenceLookupNs+=refNs;
                             if(++lookupTrials>=16) {
-                                targetIndexPolicy=indexedLookupNs<referenceLookupNs*.95 ? 1 : 0;
+                                targetIndexPolicy=indexedLookupNs<referenceLookupNs*.99 ? 1 : 0;
                                 std::fprintf(stderr,"Vulkan resident spectrum index autotune: %s\n",targetIndexPolicy ? "offset" : "content");
                             }
                         }
@@ -1320,7 +1321,7 @@ struct Base {
         static std::mutex mutex;
         const std::string key=deviceName+"|"+driver+"|"+std::to_string(vendorID)+":"+std::to_string(hardwareID)+":"+
             std::to_string(hardwareDriver)+":"+std::to_string(B)+":"+std::to_string(pred.stride)+":"+
-            std::to_string(res[0].floorBits)+":"+std::to_string(residualEnabled())+":"+std::to_string(deviceIndex);
+            std::to_string(res[0].floorBits)+":"+std::to_string(residualEnabled())+":"+std::to_string(deviceIndex)+":"+spectralTuneShape;
         std::lock_guard<std::mutex> lock(mutex);
         using Choice=std::array<int,5>; // each FFT resolution, fused OLA, OLA workgroup
         auto validWG=[&](int wg) { return (wg==64 || wg==128 || wg==256) &&
@@ -1712,6 +1713,8 @@ struct Engine : Base {
     uint32_t tiledParts(int k) const { return (k+tapGroup-1)/tapGroup+1; }
     bool deterministicKernels = false;
     int precisionCheck = 0; // 0 unavailable/not requested, 1 passed, 2 conventional fallback
+    double precisionOutputError = std::numeric_limits<double>::quiet_NaN();
+    double precisionGradientError = std::numeric_limits<double>::quiet_NaN();
     int layerSamples[23]{};
     uint32_t layerChunks[23]{};
 
@@ -1906,7 +1909,8 @@ struct Engine : Base {
         const int requestedPacked = packed;
         const bool requestedCoop = cooperative;
         static std::mutex mutex;
-        static std::map<std::string,bool> results;
+        struct PrecisionResult { bool pass; double output, gradient; };
+        static std::map<std::string,PrecisionResult> results;
         const auto key = deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(B)+":"+
             std::to_string(N)+":"+std::to_string(requestedPacked)+":"+std::to_string(packedAcc32)+":"+
@@ -1922,7 +1926,11 @@ struct Engine : Base {
             configureChunks();
         };
         auto cached = results.find(key);
-        if(cached != results.end()) { select(cached->second); return; }
+        if(cached != results.end()) {
+            precisionOutputError=cached->second.output;
+            precisionGradientError=cached->second.gradient;
+            select(cached->second.pass); return;
+        }
         uint32_t rng=0x9e3779b9u;
         auto sample=[&](){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return float(rng&65535u)/32768.f-1.f;};
         // Use the serialized layer layout and a nonzero stimulus.
@@ -1964,7 +1972,8 @@ struct Engine : Base {
         } catch(const std::runtime_error&) {
             vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0);
         }
-        select(pass); results[key]=pass;
+        precisionOutputError=yError; precisionGradientError=gError;
+        select(pass); results[key]={pass,yError,gError};
         std::fprintf(stderr,"Vulkan precision self-check (%s C=%d): %s; output L2=%g gradient L2=%g\n",
                      deviceName.c_str(),C,pass?"passed":"fallback to storage16",yError,gError);
     }
@@ -1983,8 +1992,25 @@ struct Engine : Base {
         std::string key=deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(N)+":"+std::to_string(B)+":"+
             std::to_string(fastTanh)+":"+std::to_string(cooperativeAvailable)+":"+std::to_string(subgroupSize)+":"+std::to_string(deviceIndex);
+        // The standalone benchmark evaluates each mode on the complete resident
+        // step. Do not preselect by isolated forward/backward timing. This
+        // temporary cache is published only after the Python benchmark verifies
+        // the actual arithmetic, numerical self-check and complete step.
+        if (!readOnlyTune()) {
+            if (const char* requested=std::getenv("PARANAM_VULKAN_BENCHMARK_ARITHMETIC")) {
+                const int m=std::atoi(requested);
+                if (std::find(modes.begin(),modes.end(),m)!=modes.end()) {
+                    select(m);
+                    saveTune("arithmetic-v3",key,std::array<int,1>{m});
+                } else {
+                    select(0);
+                    std::fprintf(stderr,"Vulkan benchmark arithmetic mode %d unavailable\n",m);
+                }
+                return;
+            }
+        }
         std::array<int,1> stored{};
-        if (loadTune("arithmetic-v2",key,stored) && std::find(modes.begin(),modes.end(),stored[0])!=modes.end()) {
+        if (loadTune("arithmetic-v3",key,stored) && std::find(modes.begin(),modes.end(),stored[0])!=modes.end()) {
             select(stored[0]); std::fprintf(stderr,"Vulkan arithmetic autotune cache hit: mode=%d\n",stored[0]); return;
         }
         if (readOnlyTune()) return;
@@ -2036,7 +2062,7 @@ struct Engine : Base {
             if(winner) { auto r=compareTune("arithmetic confirm",0,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=0; }
         } else stable=false;
         select(winner);
-        if (stable || baselineMeasured) saveTune("arithmetic-v2",key,std::array<int,1>{winner});
+        if (stable || baselineMeasured) saveTune("arithmetic-v3",key,std::array<int,1>{winner});
         std::fprintf(stderr,"Vulkan arithmetic autotune (%s, C=%d): mode=%d\n",deviceName.c_str(),C,winner);
     }
 
@@ -2726,6 +2752,7 @@ struct Engine : Base {
         // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
         if (const char* v = std::getenv("PARANAM_VULKAN_FP16")) h16 = std::atoi(v) != 0;
         if (h16 && !half16) throw std::runtime_error(deviceName + ": 16-bit memory needs 16-bit storage buffer access");
+        spectralTuneShape=std::to_string(C)+":"+std::to_string(h16)+":"+std::to_string(fastTanh);
         // Trial: the Full width's forward conv and input gradient in packed fp16; needs 16-bit memory.
         if (const char* v = std::getenv("PARANAM_VULKAN_DX_SCALE")) dxTarget = std::atoi(v);  // tuning only
         // Not on NVIDIA: on an L4 the packed input gradient slowed training (memory-only 16 bit was 8.5% faster than
@@ -3072,6 +3099,8 @@ PUBLIC uint32_t vk_a2_ir_fft_size(Engine* e) { return e->irFFTSize; }
 PUBLIC int vk_a2_hierarchical_reduce(Engine* e) { return e->hierarchicalReduce; }
 PUBLIC uint32_t vk_a2_device_group_size(Engine* e) { return e->deviceGroupSize; }
 PUBLIC int vk_a2_precision_check(Engine* e) { return e->precisionCheck; }
+PUBLIC double vk_a2_precision_output_error(Engine* e) { return e->precisionOutputError; }
+PUBLIC double vk_a2_precision_gradient_error(Engine* e) { return e->precisionGradientError; }
 PUBLIC int vk_a2_wgrad_shared(Engine* e) { return e->wgShared; }
 PUBLIC int vk_a2_adaptive_chunks(Engine* e) { return e->adaptiveChunks; }
 PUBLIC int vk_a2_forward_wg(Engine* e) { return e->forwardWG; }

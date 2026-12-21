@@ -12,8 +12,8 @@ def test_job_scoped_guarded_choice(tmp_path, monkeypatch):
     with tune.native_cache_scope():
         directory=Path(os.environ["PARANAM_VULKAN_TUNE_CACHE_DIR"])
         selected,times=tune.choose("test",[123],"normal",["wrong","fast","near"],trial)
-        assert selected=="fast" and "wrong" not in times
-        assert tune.choose("test",[123],"normal",["wrong","fast","near"],lambda _:1/0)==("fast",{})
+        assert selected=="near" and "wrong" not in times
+        assert tune.choose("test",[123],"normal",["wrong","fast","near"],lambda _:1/0)==("near",{})
         assert tune.cached("test",[321],["fast"]) is None
         (directory/"test.tune").write_text("no persistence")
     assert not directory.exists()

@@ -103,3 +103,78 @@ def test_offline_vulkan_step_guard_retains_precision_policy(monkeypatch, flags, 
     choice, _ = tune.choose("offline-vulkan-step", [], "default", ["calibrated"],
         trial, cache=False, tolerance=opt.vulkan_step_tolerance(7, flags), margin=.03)
     assert choice == expected
+
+
+@pytest.mark.parametrize("duration,error,status", [
+    (.98, 0., "eligible"), (.995, 0., "below_margin"),
+    (.5, .0011, "numerical_mismatch"), (.5, float("nan"), "numerical_mismatch"),
+])
+def test_complete_step_reports_rejected_modes(duration, error, status):
+    import numpy as np
+    reference = np.ones(8)
+    def measure(engine):
+        return (reference.copy(), 1.) if engine == "baseline" else (reference*(1+error), duration)
+    report = opt.compare_vulkan_step("baseline", "candidate", measure, reference, .001)
+    assert report["status"] == status
+    assert report["observed_seconds"]["candidate"] == duration
+    assert report["gradient_error"] is None if np.isnan(error) else abs(report["gradient_error"]-error)<1e-10
+    json.dumps(report, allow_nan=False)
+
+
+def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypatch, tmp_path):
+    import numpy as np
+    from paranam import vulkan_model, native_autotune as tune
+    tested = []
+    # Advance only one shape, finishing all four arithmetic modes.
+    clock = iter([0.,0.,4.,1000.])
+    monkeypatch.setattr(opt.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(opt, "_weights", lambda c,count,rng: np.ones(count,np.float32))
+    monkeypatch.setattr(vulkan_model, "physical_engine", lambda e: True)
+    class Fake:
+        count = 2
+        device = "GPU"
+        driver = "driver"
+        def __init__(self,*args,**kwargs):
+            path = os.environ.get(opt.ENV_CACHE)
+            if path and os.environ.get(opt.ENV_READONLY) != "1":
+                mode = int(os.environ["PARANAM_VULKAN_BENCHMARK_ARITHMETIC"])
+                tested.append(mode)
+                from pathlib import Path
+                (Path(path)/"test.tune").write_text(str(mode))
+            elif path:
+                from pathlib import Path
+                mode = int((Path(path)/"test.tune").read_text())
+            else:
+                mode = 0
+            self.mode=mode
+            self.is_default=path is None
+            self.precision_flags=[7,15,47,23][mode]
+        def kernel_config(self):
+            return {"precision_check": int(self.mode!=0)}
+        def precision_errors(self):
+            return {"output":0., "gradient":0.}
+        def forward(self,w,x):
+            return np.ones((1,2))
+        def resident_step(self,*args):
+            return np.ones(2)*(1.002 if self.mode==3 else 1.)
+    monkeypatch.setattr(vulkan_model,"VulkanA2",Fake)
+    # Timing is determined by the engine being measured, not by launch order.
+    def measure(call):
+        e=call.__defaults__[0] if call.__defaults__ else None
+        # The callback closes over that engine in _vulkan.measure.
+        if e is None:
+            e=next(cell.cell_contents for cell in call.__closure__ if isinstance(cell.cell_contents,Fake))
+        return call(), 1. if e.is_default else [1.01,.98,.85,.7][e.mode]
+    monkeypatch.setattr(tune,"measure",measure)
+    monkeypatch.setenv("PARANAM_VULKAN_DEVICES", "")
+    rows=opt._vulkan(180.,tmp_path)
+    assert tested==[0,1,2,3]
+    assert len(rows)==1
+    row=rows[0]
+    assert row["winner"]=="packed_fp32_accumulation"
+    assert row["precision_flags"]==47
+    assert row["candidates"]["packed_fp16"]["status"]=="not_selected"
+    assert row["candidates"]["cooperative_matrix"]["status"]=="numerical_mismatch"
+    assert row["candidates"]["fp32"]["status"]=="below_margin"
+    assert (tmp_path/"test.tune").read_text()=="2"
+    json.dumps(rows,allow_nan=False)

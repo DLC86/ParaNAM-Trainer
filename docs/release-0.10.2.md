@@ -8,4 +8,7 @@
 - The standalone hardware benchmark applies the same 0.1% limit when comparing a different arithmetic mode at unchanged storage precision. Kernel scheduling, layout, barriers and transfer-only comparisons use a maximum relative L2 error of 0.01%, including in the final benchmark comparison. Unrelated precision and loss settings are unchanged.
 - Non-finite results and arithmetic candidates exceeding the tolerance are still rejected, with fallback to conventional arithmetic. Rerun Hardware Optimization to calibrate the new native library; profiles from the previous release are no longer compatible.
 
+- Hardware Optimization compares each supported arithmetic mode separately on the complete resident acoustic step, without an isolated-kernel speed preselection. Stable improvements of at least 1% are eligible for kernel tuning and the final benchmark comparison.
+- Detailed benchmark results now include each arithmetic candidate, actual precision flags, native and full-step numerical errors, timing, rejection reasons and the selected mode. Unsupported or numerically invalid modes cannot be saved.
+
 **Full changelog:** https://github.com/DLC86/ParaNAM-Trainer/compare/v0.10.1...v0.10.2
