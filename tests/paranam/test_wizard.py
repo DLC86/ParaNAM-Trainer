@@ -107,6 +107,10 @@ def test_capture_list_expands_with_window(window, workspace, qapp):
     window.show()
     qapp.processEvents()
     assert not window.findChildren(RoutingDiagram)
+    assert window.capture_status.text() == ""
+    toolbar = (*window._capture_filters, window.capture_passes, window.capture_order)
+    assert len({widget.height() for widget in toolbar}) == 1
+    assert len({widget.geometry().center().y() for widget in toolbar}) == 1
     original = window.capture_table.height()
     window.resize(1100, 1050)
     qapp.processEvents()

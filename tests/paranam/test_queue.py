@@ -1084,7 +1084,8 @@ def test_queue_rename_context_targets_right_clicked_job(window, workspace, monke
 
         def exec(self, point):
             assert [action.label for action in self.actions] == [
-                "Rename…", "Change total epochs…", "Switch training device"
+                "Rename…", "Change total epochs…",
+                "Best checkpoint ESR by controls…", "Switch training device"
             ]
             return self.actions[0]
 

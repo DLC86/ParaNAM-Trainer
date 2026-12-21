@@ -1353,9 +1353,6 @@ class WizardWindow(
         self.capture_order.addItem("Fewer knob moves (knobs ×10)", "knobs")
         self.capture_order.addItem("Knobs low → high (reset from below)", "monotonic")
         self.capture_order.addItem("Alternate high / low gain and volume", "alternate")
-        self.capture_order.setFixedWidth(225)
-        self.capture_order.setFixedHeight(26)
-        self.capture_order.setStyleSheet("QComboBox { min-height: 0; padding: 0 4px; }")
         self.capture_order.setToolTip("Knob moves cost 10 switch flips. Low → high sweeps require resetting inner knobs from below. Alternate estimates gain / volume levels.")
         self.capture_order.currentIndexChanged.connect(self._capture_order_changed)
         self.capture_order.setAccessibleName("Capture order")
@@ -1430,29 +1427,25 @@ class WizardWindow(
         layout.addLayout(row)
         self.capture_progress = QProgressBar()
         self.capture_progress.setRange(0, 100)
-        layout.addWidget(self.capture_progress)
-        self.capture_status = label(
-            "Select a capture below. Set the real controls to match the diagram.",
-            "muted",
-        )
-        capture_heading = QHBoxLayout()
-        capture_heading.addWidget(self.capture_status, 1)
-        capture_heading.addWidget(self.capture_order, 0, Qt.AlignmentFlag.AlignRight)
-        layout.addLayout(capture_heading)
+        # Keep operation feedback, but don't dedicate a row to idle instructions.
+        progress_row = QHBoxLayout()
+        progress_row.setSpacing(8)
+        self.capture_status = label("", "muted")
+        self.capture_status.setMaximumWidth(360)
+        progress_row.addWidget(self.capture_progress, 1)
+        progress_row.addWidget(self.capture_status)
+        layout.addLayout(progress_row)
         self.capture_passes = QComboBox()
         for title, count in (("Single pass", 1), ("2 passes", 2), ("4 passes", 4)):
             self.capture_passes.addItem(title, count)
-        self.capture_passes.setFixedHeight(self.capture_order.maximumHeight())
-        self.capture_passes.setStyleSheet(self.capture_order.styleSheet())
         self.capture_passes.setAccessibleName("Capture passes")
         self.capture_passes.setToolTip("Record the same setting repeatedly, check and align each recording, then average the samples. Volume calibration keeps its dedicated procedure.")
         self.capture_passes.currentIndexChanged.connect(self._capture_passes_changed)
-        capture_heading.insertWidget(capture_heading.count() - 1, self.capture_passes)
         self.capture_repeat = QCheckBox("Tube drift/wear check")
         self.capture_repeat.setFixedHeight(26)
         self.capture_repeat.setToolTip("Drift check: repeat the first training setting at the end with exactly the same input. Kept for comparison and excluded from training.")
         self.capture_repeat.toggled.connect(self._capture_repeat_changed)
-        capture_heading.insertWidget(capture_heading.count() - 1, self.capture_repeat)
+        options.insertWidget(0, self.capture_repeat)
         self.mark_mute_button = button(
             "Mark as mute", lambda: self.classify_selected_capture("mute")
         )
@@ -1473,6 +1466,7 @@ class WizardWindow(
             self.mark_mute_button, self.mark_avoid_button,
         )
         filters = QHBoxLayout()
+        filters.setSpacing(4)
         filters.addWidget(QLabel("Filter:"))
         self.capture_filter_control = QComboBox()
         self.capture_filter_control.addItem("All controls", None)
@@ -1480,7 +1474,6 @@ class WizardWindow(
         self.capture_filter_operator.addItems(["=", "<", ">"])
         self.capture_filter_value = QLineEdit()
         self.capture_filter_value.setPlaceholderText("Value")
-        self.capture_filter_value.setMaximumWidth(110)
         self.capture_filter_status = QComboBox()
         self.capture_filter_status.addItem("All statuses", None)
         self.capture_filter_warning = QComboBox()
@@ -1489,12 +1482,30 @@ class WizardWindow(
         self._capture_filters = (self.capture_filter_control, self.capture_filter_operator,
                                  self.capture_filter_value, self.capture_filter_status,
                                  self.capture_filter_warning)
-        for widget in self._capture_filters:
+        # The filters and capture options share a single, compact toolbar.
+        # Let the fields shrink at smaller window sizes, while keeping the
+        # complete options available in the drop-down lists.
+        toolbar_fields = (*self._capture_filters, self.capture_passes, self.capture_order)
+        layout.addLayout(filters)
+        for widget in toolbar_fields:
             filters.addWidget(widget)
+            widget.ensurePolished()
+        field_height = max(widget.sizeHint().height() for widget in self._capture_filters)
+        widths = ((90, 160), (34, 45), (54, 100), (85, 145),
+                  (100, 160), (80, 120), (140, 280))
+        for widget, (minimum, maximum) in zip(toolbar_fields, widths):
+            widget.setFixedHeight(field_height)
+            widget.setMinimumWidth(minimum)
+            widget.setMaximumWidth(maximum)
+            widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            if isinstance(widget, QComboBox):
+                widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                widget.setMinimumContentsLength(1)
+                # The native popup must remain readable even when its field is narrow.
+                widget.view().setMinimumWidth(maximum)
+        for widget in self._capture_filters:
             signal = widget.textChanged if isinstance(widget, QLineEdit) else widget.currentIndexChanged
             signal.connect(lambda *_: self._apply_capture_filters())
-        filters.addStretch()
-        layout.addLayout(filters)
         self.capture_table = CaptureTable(0, 7)
         corner = self.capture_table.findChild(QAbstractButton)
         if corner:
@@ -4799,7 +4810,7 @@ class WizardWindow(
             self.capture_status.setText(
                 "Select a named capture to record, or load one or more aligned WAV returns for the input selected in Plan."
                 if static
-                else "Select a capture below. Set the real controls to match the diagram."
+                else ""
             )
         self.rig_ready.setText(
             "My rig is set for this named capture"
