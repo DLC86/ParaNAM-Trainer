@@ -1784,9 +1784,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         def epoch_limit():
             return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
         best_path = job / f"member-{member}" / ("model.nam" if capture else "model_parametric.pnam")
-        candidates = best_path.parent / "native-selection"
+        checkpoint_candidates_dir = best_path.parent / "native-selection"
         if modern and frontier["full"]:
-            save(best_path, _selected_payload(candidates, frontier, method, alpha, model.film))
+            save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film))
         # A fresh shuffle from canonical windows each epoch makes native resume
         # independent of how many epochs ran in this process.
         from contextlib import nullcontext
@@ -2040,7 +2040,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if modern:
                     training.update(checkpoint_method=method, checkpoint_alpha=alpha,
                                     deterministic_training=deterministic)
-                    save(candidates / f"epoch-{epoch:06d}.json", payload)
+                    save(checkpoint_candidates_dir / f"epoch-{epoch:06d}.json", payload)
                 else:
                     save(best_path, payload)
             history = [r for r in history if r["epoch"] < epoch] + [record]
@@ -2055,9 +2055,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
             atomic(checkpoint, lambda stream: np.savez(stream, **state))
             if modern and changed:
-                save(best_path, _selected_payload(candidates, frontier, method, alpha, model.film))
+                save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film))
                 retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
-                for path in candidates.glob("epoch-*.json"):
+                for path in checkpoint_candidates_dir.glob("epoch-*.json"):
                     if path.name not in retained:
                         path.unlink(missing_ok=True)
             resume_info = dict(completed_epoch=epoch, restart_epoch=epoch+1,
@@ -2420,7 +2420,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         # optimizer update is scheduled until the trial is complete.
                         with (autotune.native_cache_scope() if recheck else nullcontext()):
                             result=None
-                            candidates=[(v,None) for v in (live_arithmetic_candidates(audio.gpu) if recheck else (False,))]
+                            arithmetic_candidates=[(v,None) for v in (live_arithmetic_candidates(audio.gpu) if recheck else (False,))]
                             if recheck and not audio.gpu.devices:
                                 # Explicitly compare split vs unsplit. A fresh
                                 # synthetic calibration alone can pick the
@@ -2429,11 +2429,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 configs=[r["config"] for r in report]
                                 if configs and all(c is not None and "split" in c for c in configs):
                                     alternate=not bool(configs[0]["split"])
-                                    candidates.insert(1 if candidates[0][0] else 0,(False,alternate))
+                                    arithmetic_candidates.insert(1 if arithmetic_candidates[0][0] else 0,(False,alternate))
                             # Also challenge the new extended search with the
                             # previous stable-only candidate set on the complete step.
                             ext_key="PARANAM_VULKAN_EXTENDED_AUTOTUNE"
-                            trials=[(a,b,False) for a,b in candidates]
+                            trials=[(a,b,False) for a,b in arithmetic_candidates]
                             if recheck and os.environ.get(ext_key) is None:
                                 trials.append((False,None,True))
                             for conventional,split_gradient,stable_only in trials:
@@ -2520,7 +2520,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         value = training.get(f"train_esr_{side}")
                         if selected_epoch is None or value is None:
                             continue
-                        path = candidates / f"epoch-{selected_epoch:06d}.json"
+                        path = checkpoint_candidates_dir / f"epoch-{selected_epoch:06d}.json"
                         if path.exists():
                             candidate = read(path)
                             meta = candidate["metadata"]["training"]
