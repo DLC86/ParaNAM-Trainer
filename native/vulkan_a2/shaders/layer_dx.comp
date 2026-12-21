@@ -9,6 +9,10 @@
 #include "common.glsl"
 #ifdef COOP
 #include "coop_backward.glsl"
+// Optional coalesced preload of serialized FP32 weights, rounded exactly
+// as in the direct matrix load. No change to accumulation or scale.
+layout(constant_id = 3) const bool CACHE_COOP_WEIGHTS = false;
+shared float16_t convWeights[CACHE_COOP_WEIGHTS ? C*C*K : 1];
 layout(push_constant) uniform P { uint dpB, dpS, n, dOB, dOS, dxB, dxS, Lin, D, wB, wS, last, scB; } p;
 float derivative(uint db, uint u, uint q) {
     int t = int(u) - int(p.D * (q % uint(K)));
@@ -18,6 +22,11 @@ float derivative(uint db, uint u, uint q) {
 void main() {
     uint lane = gl_LocalInvocationID.x, b = gl_WorkGroupID.y;
     uint start = gl_WorkGroupID.x * 16, db = p.dpB + b * p.dpS;
+    if (CACHE_COOP_WEIGHTS) {
+        for (uint i=lane; i<uint(C*C*K); i+=32)
+            convWeights[i]=float16_t(m[p.wB+b*p.wS+i]);
+        barrier();
+    }
     float peak = 0.0;
     for (uint i = lane; i < uint(16*C*K); i += 32)
         peak = max(peak, abs(derivative(db, start + i / uint(C*K), i % uint(C*K))));
@@ -28,8 +37,9 @@ void main() {
             uint q = base + i % 16;
             cmA[i] = float16_t(derivative(db, start + i / 16, q) * scale);
             uint k = base + i / 16, j = i % 16;
+            uint wi=((k/uint(K))*uint(C)+j)*uint(K)+k%uint(K);
             cmB[i] = k < uint(C*K) && j < uint(C)
-                ? float16_t(m[p.wB + b*p.wS + ((k/uint(K))*uint(C)+j)*uint(K)+k%uint(K)]) : float16_t(0.0);
+                ? (CACHE_COOP_WEIGHTS ? convWeights[wi] : float16_t(m[p.wB+b*p.wS+wi])) : float16_t(0.0);
         }
         multiplyTile(acc);
     }

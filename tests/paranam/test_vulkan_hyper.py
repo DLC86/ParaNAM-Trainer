@@ -590,3 +590,69 @@ def test_resident_joined_preserves_loss_and_pending_adam(tmp_path,monkeypatch,sp
     for av,bv in zip(a[2],b[2]):
         for x,y in zip(av,bv):
             assert np.linalg.norm(x-y)<.02*max(np.linalg.norm(x),1e-9)
+
+
+def test_mixed_resident_partition_keeps_every_loss_row():
+    from paranam.vulkan_hyper import mixed_resident_groups
+    n=1153
+    rows=np.array([(i*n,8000+i*n) for i in (0,1,2,4,7,8,8,11)],np.uint32)
+    plan=mixed_resident_groups(rows,n,[(0,4),(4,8)])
+    assert sorted(i for _,_,g in plan for i in g.ravel())==list(range(8))
+    assert [(d,n,len(g)) for d,n,g in plan]==[(0,1,1),(0,3,1),(1,1,4)]
+    for _,segments,g in plan:
+        if segments>1:
+            assert np.all(np.diff(rows[g],axis=1)==n)
+
+
+@pytest.mark.parametrize("waveform", [False, True])
+def test_mixed_and_async_resident_preserve_optimizer(tmp_path,monkeypatch,waveform):
+    from paranam.fast_cpu_training import Model
+    from paranam.fast_cpu_loss import waveform_coefficients
+    from paranam.vulkan_hyper import DeviceConditioner
+    from paranam import native_autotune
+    from tests.paranam.test_vulkan_a2 import _parametric_job,read,_default_device_index
+    for name in ("FP16","PACKED","COOP","AUTOTUNE"):
+        monkeypatch.setenv("PARANAM_VULKAN_"+name,"0")
+    monkeypatch.setenv("PARANAM_NATIVE_AUTOTUNE","1")
+    monkeypatch.setenv("PARANAM_VULKAN_REUSE_ACTIVATIONS","auto")
+    monkeypatch.setattr(vulkan_model,"physical_engine",lambda e: True)
+    n,batch=1153,4
+    job=_parametric_job(tmp_path,n,batch,1,vulkan=True)
+    template=read(job/"fast-cpu-template.json")
+    rng=np.random.default_rng(945)
+    size=6346+n*6
+    data=rng.normal(0,.08,size*2).astype(np.float32)
+    offsets=np.array([[i*n,size+6346+i*n] for i in (0,1,2,4)],np.uint32)
+    targets=np.stack([data[int(i):int(i)+n] for i in offsets[:,1]])
+    settings=dict(waveform_loss="dual_file_esr",dual_raw_weight=.5,dual_pre_emphasis=.85)
+    co=waveform_coefficients(targets,settings,(.01,.02),False,.7)
+    co[:,3]=0 if waveform else .0005
+    def choose(kind,key,reference,candidates,trial,**kwargs):
+        # Exercise candidate on software Vulkan regardless of its speed.
+        a,_=trial(reference)
+        b,_=trial(candidates[0])
+        assert native_autotune.equivalent(a,b,kwargs["tolerance"])
+        return candidates[0],{}
+    monkeypatch.setattr(native_autotune,"choose",choose)
+    monkeypatch.setattr(native_autotune,"measure",lambda call:(call(),1.))
+    def run(mode):
+        model=Model(template)
+        moments=[(np.zeros_like(p),np.zeros_like(p)) for p in model.params]
+        pair=vulkan_model.VulkanPair(n,batch,model.scales,active_sides=(0,),
+            devices=[_default_device_index()],channels=model.channels)
+        trainer=DeviceConditioner(pair,model,moments,{"class":"AdamW","weight_decay":.00004},None,-60.,data)
+        controls=np.array([.25],np.float32)
+        for step in (1,2):
+            if mode=="mixed":
+                squares=trainer._mixed_resident(controls,offsets,co,waveform)
+                assert squares is not None
+            else:
+                squares=trainer._raw_resident(controls,offsets,co,waveform,async_submit=mode=="async")
+            trainer.update(squares,step,1e-4,2e-4)
+        trainer.release()
+        return [*model.params,*[x for mv in moments for x in mv]]
+    reference=run("normal")
+    for mode in ("mixed","async"):
+        actual=run(mode)
+        for a,b in zip(reference,actual):
+            np.testing.assert_allclose(a,b,rtol=3e-3,atol=2e-5)

@@ -1855,6 +1855,15 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
+        native_tune = QCheckBox("Enable autotuning")
+        native_tune.setToolTip(
+            "Fast CPU and Vulkan: measure numerically equivalent kernel and scheduling variants. "
+            "When disabled, use hardware-based defaults without startup or live performance benchmarks. "
+            "Safety fallbacks and the selected precision remain unchanged."
+        )
+        self.advanced_fields["fast_cpu_autotune"] = native_tune
+        advanced_form.addRow(native_tune)
+        native_tune.toggled.connect(self.save_preferences)
         half = QCheckBox("16-bit GPU training")
         half.setToolTip(
             "Vulkan only. Stores resident training audio and intermediate activations in FP16, and layer gradients in BF16. "
@@ -1884,7 +1893,7 @@ class WizardWindow(
             self.advanced_fields[key] = option
             advanced_form.addRow(option)
             option.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_mrstft_residual", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
+        for key in ("fast_cpu_mrstft", "fast_cpu_mrstft_residual", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_autotune", "fast_cpu_vulkan_16bit",
                     "fast_cpu_vulkan_mrstft_residual", "fast_cpu_vulkan_async_validation"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
@@ -2211,7 +2220,7 @@ class WizardWindow(
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile"):
+        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_autotune"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], device == "fast_cpu")
         vulkan = (device in VULKAN_TRAINING_DEVICES
@@ -2221,6 +2230,7 @@ class WizardWindow(
                     "fast_cpu_vulkan_async_validation"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
+        self.advanced_fields["fast_cpu_autotune"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 
     def _cuda_training_available(self):

@@ -222,3 +222,28 @@ policy. The old engine is retained on an invalid/numerically different or
 slower trial. After a successful switch, precision and the actual resident
 kernel configuration are logged. Physical results, especially cooperative
 matrix measurements and absolute throughput, require compatible real GPUs.
+
+Mixed resident HyperA2 batches are optionally bucketed into acoustic groups
+of one to four consecutive windows per physical device. The original loss
+rows are reassembled in their original order for global MRSTFT normalization.
+Each bucket receives the same optimizer state, applies pending Adam once and
+returns its acoustic gradient; only the globally summed conditioner gradient
+is retained. Real complete-step timing and a 1e-5 relative gradient guard
+select this path; the ordinary path is retained if slower or resource limited.
+Packed and cooperative precision are checked at the same storage/arithmetic
+mode rather than silently switching them. Cooperative input-gradient kernels
+also compare a coalesced shared pre-load of convolution weights against
+direct matrix loads, with identical half conversion and FP32 accumulation.
+
+If clipping, nonfinite gradient skipping, profiling and cross-device reduction
+are all inactive, resident HyperA2 may submit asynchronously and reap its
+fence before the next staging access or checkpoint. Full gradient parity and
+steady-step timing are required. Necessary CPU/GPU dependencies remain
+synchronous. Cooperative matrix hardware coverage still requires capable GPUs.
+
+The Advanced Training **Enable autotuning** checkbox is enabled by default for
+Fast CPU, Vulkan and cloud Vulkan. Unchecking it disables timed native ISA,
+kernel, FFT, partition and live tuning for the job. The hardware defaults use
+compatible installed ISA variants, physical-core worker limits, conventional
+GPU arithmetic at the requested storage precision and vendor/subgroup kernel
+heuristics. Explicit loss/precision settings and safety checks are not relaxed.

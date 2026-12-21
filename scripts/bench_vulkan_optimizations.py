@@ -51,7 +51,7 @@ def main():
         print(json.dumps(row), flush=True)
     def env(**options):
         for key in ("FP16","PACKED","COOP","AUTOTUNE","DEFER_WGRAD","WGRAD_TILE",
-                    "WGRAD_SPLIT","WGRAD_ADAPTIVE","WEIGHT_LAYOUT","WEIGHT_VEC4","WGRAD_S","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA","DX_WG","DPRE_WG","WGRAD_TREE","WGRAD_SHARED","WGRAD_TILE_ROWS","WGRAD_TAP_GROUP","SCOPED_FORWARD","COOP_DIRECT","OLA_WG"):
+                    "WGRAD_SPLIT","WGRAD_ADAPTIVE","WEIGHT_LAYOUT","WEIGHT_VEC4","WGRAD_S","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA","DX_WG","DPRE_WG","WGRAD_TREE","WGRAD_SHARED","WGRAD_TILE_ROWS","WGRAD_TAP_GROUP","SCOPED_FORWARD","COOP_DIRECT","COOP_DX_CACHE","OLA_WG"):
             os.environ.pop(prefix+key,None)
         os.environ.update({prefix+k:str(v) for k,v in options.items()})
     x = rng.normal(0,.1,(args.batch,args.frames+RECEPTIVE_FIELD)).astype(np.float32)
@@ -79,8 +79,9 @@ def main():
             ("packed32", {"FP16":1,"PACKED":3},"storage16",32,.1),
             ("cooperative", {"FP16":1,"COOP":1},"storage16",16,.05),
             ("cooperative-direct", {"FP16":1,"COOP":1,"COOP_DIRECT":1},"cooperative",16,1e-5),
+            ("cooperative-dx-cache", {"FP16":1,"COOP":1,"COOP_DX_CACHE":1},"cooperative",16,1e-5),
         ):
-            if (label=="tile2-tap2" and c==3) or (label=="tiled" and c!=8) or (label=="split-off" and c==16) or (label in ("packed","packed32","cooperative","cooperative-direct") and c==3) or (label=="packed" and c==16):
+            if (label=="tile2-tap2" and c==3) or (label=="tiled" and c!=8) or (label=="split-off" and c==16) or (label in ("packed","packed32","cooperative","cooperative-direct","cooperative-dx-cache") and c==3) or (label=="packed" and c==16):
                 continue
             env(**dict({"FP16":0,"PACKED":0,"COOP":0,"AUTOTUNE":0},**opts))
             if base and base not in refs:

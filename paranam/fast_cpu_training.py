@@ -995,6 +995,9 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
         return old is None or (new is not None and
             np.all((np.asarray(old[0])<0)|(np.asarray(new[0])>=0)))
     candidate_net=None
+    previous_async=getattr(device_net,"allow_async",False)
+    if device_net is not None:
+        device_net.allow_async=False  # complete-step trial must return its actual norm
     try:
         candidate=(pair.clone_partition(sizes, conventional=True) if conventional else
                    pair.clone_partition(sizes, split_gradient=split_gradient) if split_gradient is not None else
@@ -1020,6 +1023,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                     os.environ[split_key]=previous_split
             if candidate_net is None or not same_coverage(device_data,candidate_data):
                 return None
+            candidate_net.allow_mixed=getattr(device_net,"allow_mixed",True)
         elif resident_data is not None:
             for block,inputs,targets in audio_cache_candidates(train,pair=candidate):
                 if not same_coverage(resident_data,(inputs,targets)):
@@ -1124,6 +1128,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
     finally:
         if device_net is not None:
             device_net.release()
+            device_net.allow_async=previous_async
         if candidate_net is not None:
             candidate_net.release()
         if film_net is not None:
@@ -1411,11 +1416,35 @@ def _native_cpu_isa_scope():
                 os.environ[k] = v
 
 
+@contextmanager
+def _native_autotune_policy(options, deterministic=False):
+    """Disable every timed native calibration for this invocation only."""
+    keys=("PARANAM_NATIVE_AUTOTUNE","PARANAM_VULKAN_AUTOTUNE","PARANAM_VULKAN_BALANCE",
+          "PARANAM_VULKAN_HEURISTIC")
+    previous={k:os.environ.get(k) for k in keys}
+    if options.get("fast_cpu_autotune", True) is False or deterministic:
+        for key in keys[:3]:
+            os.environ[key]="0"
+        if not deterministic:
+            os.environ[keys[3]]="1"
+    try:
+        yield
+    finally:
+        for key,value in previous.items():
+            if value is None:
+                os.environ.pop(key,None)
+            else:
+                os.environ[key]=value
+
+
 def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     device = spec["preferences"].get("device")
-    with (_native_cpu_isa_scope(), autotune.native_cache_scope(), _requested_mac_driver(device),
+    with (_native_cpu_isa_scope(),
+          _native_autotune_policy(spec["preferences"].get("advanced_training", {}),
+              spec.get("learning", {}).get("trainer", {}).get("deterministic", False)),
+          autotune.native_cache_scope(), _requested_mac_driver(device),
           _deterministic_vulkan(spec),
           _requested_residual_mrstft(spec["preferences"].get("advanced_training", {})),
           FileLock(str(project / "training" / "worker.lock"), timeout=0)):
@@ -1569,7 +1598,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         raise ValueError("PARANAM_VULKAN_MRSTFT must be gpu or cpu")
     gpu_mrstft = gpu_mrstft == "gpu"
     print(f"Fast CPU options: MRSTFT {backend} | Workers {workers} | Profiling {'on' if profile else 'off'}"
-          f" | Vulkan GPU {'requested' if engine == 'vulkan' else 'off'}", flush=True)
+          f" | Vulkan GPU {'requested' if engine == 'vulkan' else 'off'}"
+          f" | Autotuning {'on' if autotune.enabled() else 'off (hardware defaults)'}", flush=True)
     if engine == "vulkan" and spectral_weight and frames > 1024 and gpu_mrstft:
         print(f"Vulkan MRSTFT residual FFT: {'requested' if os.environ.get('PARANAM_VULKAN_MRSTFT_RESIDUAL') == '1' else 'off'}",
               flush=True)
@@ -1799,6 +1829,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 audio.gpu, model, moments, optimizer, clip, audio.mrstft_floor_dbfs,
                 train if os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1" else None)
             if device_net is not None:
+                device_net.allow_async = not profile and clip is None and not model_config.get("check_nonfinite_gradients")
+                device_net.allow_mixed = not profile
                 print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
                 if device_net.waveform_supported:
                     print("Vulkan: waveform-only batches keep the conditioner and Adam resident", flush=True)
@@ -2422,6 +2454,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         result=None
                     if result is not None:
                         audio.gpu,device_net,device_data,resident_data=result
+                        if device_net is not None:
+                            device_net.allow_async = not profile and clip is None and not model_config.get("check_nonfinite_gradients")
+                            device_net.allow_mixed = not profile
                         audio.gpu_spectral=audio.gpu.spectral if any(s is not None for s in audio.gpu.spectral) else None
                         print("Vulkan live autotune selected precision: "+json.dumps(audio.gpu.precision_report(),separators=(",",":")),flush=True)
                         print("Vulkan live autotune selected kernels: "+json.dumps(

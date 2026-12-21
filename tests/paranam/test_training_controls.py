@@ -665,6 +665,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert residual.isEnabled() and residual.isChecked()
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
+    fields["fast_cpu_autotune"].setChecked(False)
     fields["deterministic_training"].setChecked(True)
     assert not fields["fast_cpu_threads"].isEnabled()
     fields["deterministic_training"].setChecked(False)
@@ -673,6 +674,7 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     opts = reopened.training_options()
     assert (opts["fast_cpu_mrstft"], opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == ("native-pffft", 12, True)
     assert opts["fast_cpu_mrstft_residual"] is True
+    assert opts["fast_cpu_autotune"] is False
     for other in ("cpu", "gpu", "vulkan", "auto", "kaggle", "colab_auto", "colab"):
         engine.setCurrentIndex(engine.findData(other))
         assert not form.isRowVisible(residual)

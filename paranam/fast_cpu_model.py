@@ -73,6 +73,13 @@ def calibrate_native_isa(channels, frames, scales, activation, deterministic=Fal
     if not baseline.is_file() or (not candidates and not amx):
         return native_isa(), {}
     from . import native_autotune as tune
+    if not tune.enabled():
+        # Prefer an installed, CPUID-compatible native implementation.
+        # Do not enable reduced-precision AMX solely from feature detection.
+        selected = candidates[0][0] if candidates else "baseline"
+        os.environ["PARANAM_FAST_CPU_ISA"] = selected
+        os.environ["PARANAM_FAST_CPU_AMX"] = "0"
+        return native_isa(), {}
     key=[channels,frames,scales,activation,choice,amx,tune.binary_identity(baseline),
          [(isa,tune.binary_identity(path)) for isa,path in candidates]]
     rng = np.random.default_rng(952701)

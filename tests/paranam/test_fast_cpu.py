@@ -1270,3 +1270,19 @@ def test_auto_isa_selection_uses_measured_speed_and_gradient_gate(monkeypatch):
     monkeypatch.setattr(tune,"measure",lambda call:(call(),.2 if fixture[0] else 1.))
     choice,timings=module.calibrate_native_isa([8],257,[.01],"LeakyReLU")
     assert choice=="avx512" and timings["avx512"]<timings["baseline"]
+
+
+@pytest.mark.parametrize("device",["fast_cpu","vulkan"])
+def test_autotune_default_and_resume_compatibility(tmp_path, device):
+    from paranam.workspace import Workspace
+    workspace=Workspace.create(tmp_path/"rig","Rig")
+    workspace.preferences["device"]=device
+    advanced=workspace.preferences[f"advanced_{workspace.project.capture_type}"]
+    advanced.pop("fast_cpu_autotune",None)
+    assert workspace.training_options()["fast_cpu_autotune"] is True
+    fingerprint=workspace.fingerprint()
+    advanced["fast_cpu_autotune"]=False
+    assert workspace.training_options()["fast_cpu_autotune"] is False
+    assert workspace.fingerprint()==fingerprint
+    advanced["fast_cpu_autotune"]="false"
+    assert workspace.training_options()["fast_cpu_autotune"] is True

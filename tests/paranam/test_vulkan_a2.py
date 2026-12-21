@@ -1553,3 +1553,26 @@ def test_joined_resident_groups_keep_input_target_pairs():
         broken=rows.copy()
         broken[1,1]+=1
         assert joined_group_offsets(broken,1153,segments) is None
+
+
+@pytest.mark.parametrize("channels",[8,16])
+def test_cooperative_backward_cached_weights(monkeypatch,channels):
+    for name,value in dict(FP16=1,PACKED=0,COOP=1,AUTOTUNE=0,COOP_DX_CACHE=0).items():
+        monkeypatch.setenv("PARANAM_VULKAN_"+name,str(value))
+    try:
+        base=vulkan_model.VulkanA2(channels,337,1,.01,_default_device_index())
+    except RuntimeError as err:
+        if "16-bit storage" in str(err): pytest.skip(str(err))
+        raise
+    if not base.precision_flags&16:
+        pytest.skip("physical cooperative matrix support unavailable")
+    rng=np.random.default_rng(789)
+    w=_weights(base.count,channels,rng)[None]
+    x=rng.normal(0,.1,(1,337+6346)).astype(np.float32)
+    e=rng.normal(0,.01,(1,337)).astype(np.float32)
+    y=base.forward(w,x);g=base.backward_sum(e)
+    monkeypatch.setenv("PARANAM_VULKAN_COOP_DX_CACHE","1")
+    trial=vulkan_model.VulkanA2(channels,337,1,.01,_default_device_index())
+    assert trial.kernel_config()["coop_dx_cache"]==1
+    np.testing.assert_array_equal(trial.forward(w,x),y)
+    np.testing.assert_array_equal(trial.backward_sum(e),g)

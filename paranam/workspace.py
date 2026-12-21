@@ -1341,6 +1341,8 @@ class Workspace:
             options["fast_cpu_threads"] = 0
         if type(options["train_esr_every"]) is not int or not 1 <= options["train_esr_every"] <= 10:
             options["train_esr_every"] = 5
+        if type(options["fast_cpu_autotune"]) is not bool:
+            options["fast_cpu_autotune"] = True
         if type(options["fast_cpu_profile"]) is not bool:
             options["fast_cpu_profile"] = False
         if type(options["fast_cpu_vulkan"]) is not bool:
@@ -1508,7 +1510,7 @@ class Workspace:
             # Pure scheduling/transfer choices do not invalidate checkpoints.
             # The legacy switch is only used to verify an exact old fingerprint.
             if not legacy_vulkan_runtime:
-                for key in ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation"):
+                for key in ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation", "fast_cpu_autotune"):
                     options.pop(key, None)
             for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
                 if options.get(key, 1) == 1:

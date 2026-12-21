@@ -177,3 +177,22 @@ def test_live_arithmetic_retry_keeps_storage_and_overrides(monkeypatch):
     with pytest.raises(RuntimeError, match="explicit arithmetic override"):
         clone(pair,None,conventional=True)
     assert os.environ["PARANAM_VULKAN_PACKED"] == "2"
+
+
+def test_disabled_native_policy_no_timed_trials(monkeypatch):
+    import os
+    from paranam.fast_cpu_training import _native_autotune_policy
+    from paranam import native_autotune as tune
+    monkeypatch.setenv("PARANAM_NATIVE_AUTOTUNE","1")
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","2")
+    monkeypatch.delenv("PARANAM_VULKAN_HEURISTIC",raising=False)
+    def trial(_):
+        raise AssertionError("disabled autotuning must not measure")
+    with _native_autotune_policy({"fast_cpu_autotune":False}):
+        assert not tune.enabled()
+        assert os.environ["PARANAM_VULKAN_AUTOTUNE"]=="0"
+        assert os.environ["PARANAM_VULKAN_BALANCE"]=="0"
+        assert os.environ["PARANAM_VULKAN_HEURISTIC"]=="1"
+        assert tune.choose("vulkan-test",[],"safe",["fast"],trial)==("safe",{})
+    assert tune.enabled() and os.environ["PARANAM_VULKAN_AUTOTUNE"]=="2"
+    assert "PARANAM_VULKAN_HEURISTIC" not in os.environ

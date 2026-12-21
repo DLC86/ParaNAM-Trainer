@@ -173,7 +173,7 @@ def _library():
                 fn.argtypes = [handle]
                 fn.restype = ctypes.c_uint32
         for name in ("dx_wg","dpre_wg","wgrad_tree","tile_rows","tap_group","scoped_forward",
-                     "coop_direct","fused_gather","lazy_timing","target_index","mrstft_wg_2048",
+                     "coop_direct","coop_dx_cache","fused_gather","lazy_timing","target_index","mrstft_wg_2048",
                      "mrstft_wg_512","ola_wg","fused_ola"):
             fn = getattr(lib,"vk_a2_"+name,None)
             if fn is not None:
@@ -556,7 +556,7 @@ def native_kernel_config(self):
     self.lib.vk_a2_kernel_config(self.handle, out)
     result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
                   layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
-    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size", "dx_wg", "dpre_wg", "wgrad_tree", "tile_rows", "tap_group", "scoped_forward", "coop_direct", "fused_gather", "lazy_timing", "target_index", "mrstft_wg_2048", "mrstft_wg_512", "ola_wg", "fused_ola"):
+    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size", "dx_wg", "dpre_wg", "wgrad_tree", "tile_rows", "tap_group", "scoped_forward", "coop_direct", "coop_dx_cache", "fused_gather", "lazy_timing", "target_index", "mrstft_wg_2048", "mrstft_wg_512", "ola_wg", "fused_ola"):
         fn = getattr(self.lib, "vk_a2_"+field, None)
         if fn is not None:
             result[field] = int(fn(self.handle))
@@ -809,7 +809,7 @@ class VulkanPair:
                 os.environ.get("PARANAM_VULKAN_BALANCE","1")=="0" or
                 os.environ.get("PARANAM_VULKAN_DETERMINISTIC")=="1"):
             return
-        if owner is not None and getattr(owner,"active_joined",False):
+        if owner is not None and (getattr(owner,"active_joined",False) or getattr(owner,"last_mixed",False)):
             return  # different geometry, do not mix samples
         times=[]
         for i in range(len(self.devices)):

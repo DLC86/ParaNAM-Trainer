@@ -1453,7 +1453,16 @@ struct Base {
         qnames[curIdx].push_back("end");
         CHECK(vkEndCommandBuffer(cur));
     }
-    void run(int idx, const char* label, VkSemaphore uploadReady = VK_NULL_HANDLE, bool deferTiming=false) {
+    int pendingFenceCommand = -1;
+    void waitPending() {
+        if(pendingFenceCommand<0) return;
+        CHECK(vkWaitForFences(dev,1,&fence,VK_TRUE,UINT64_MAX));
+        timingPending[pendingFenceCommand]=1;
+        pendingFenceCommand=-1;
+        cacheUploadPending=false;
+    }
+    void run(int idx, const char* label, VkSemaphore uploadReady = VK_NULL_HANDLE, bool deferTiming=false, bool deferFence=false) {
+        waitPending();
         VkCommandBuffer submission[2] = {cmds[idx], VK_NULL_HANDLE};
         uint32_t count = 1;
         if (cacheUploadPending && idx != cacheCommand) {
@@ -1467,6 +1476,7 @@ struct Base {
             std::lock_guard<std::mutex> lock(context->queueMutex);
             CHECK(vkQueueSubmit(queue, 1, &si, fence));
         }
+        if (deferFence && !profile) { pendingFenceCommand=idx; return; }
         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         cacheUploadPending = false;
         if(deferTiming && !profile) { timingPending[idx]=1; return; }
@@ -1493,6 +1503,7 @@ struct Base {
     // The compute fence has already completed. Do not fetch query results
     // on every batch unless profiling/balancing actually requests them.
     double timing(int idx) noexcept {
+        try { waitPending(); } catch (...) { return 0.; }
         if(idx<0 || size_t(idx)>=lastMs.size()) return 0.;
         if(timingPending[idx]) {
             const auto& names=qnames[idx];
@@ -1612,9 +1623,10 @@ struct Engine : Base {
     static constexpr uint32_t kCoeffs = 8;  // per window: see vk_a2_step
     bool hasStep = false;
     int lossSegments = 1, stateCopyCommand = -1;
+    uint32_t wholeLossRows = 0;
     uint32_t lossFrames() const { return N / lossSegments; }
     uint32_t lossBatch() const { return B * lossSegments; }
-    uint32_t lossTotal() const { return total * lossSegments; }
+    uint32_t lossTotal() const { return wholeLossRows ? wholeLossRows : total * lossSegments; }
     // Acoustic passes see concatenated windows; loss/FFT passes see their
     // original independent rows. No receptive-field samples enter the loss.
     struct LossBatchScope {
@@ -1627,6 +1639,7 @@ struct Engine : Base {
     void prepareLossSpectra(const float* target) { LossBatchScope scope(*this); prepareSpectra(target); }
     void prepareResidentLossSpectra() { LossBatchScope scope(*this); prepareResidentSpectra(); }
     void copyHyperStateFrom(Engine& source) {
+        waitPending(); source.waitPending();
         if (!hyper || !source.hyper || dev != source.dev || C != source.C ||
             hyper->count != source.hyper->count || hyper->size != source.hyper->size)
             throw std::runtime_error("incompatible resident conditioner state");
@@ -1656,7 +1669,7 @@ struct Engine : Base {
     uint32_t mseFrames() const { return N - (irTaps ? irTaps - 1 : 0); }
     uint64_t sTgt = 0, sCo = 0, sPart = 0, sAll = 0;
     uint32_t total = 0;
-    bool splitStep() const { return hasStep && total != uint32_t(B); }
+    bool splitStep() const { return hasStep && lossTotal() != lossBatch(); }
     uint64_t partialFloats() const {
         uint64_t n = 0;
         for (auto& r : res) n += partialSize(r);
@@ -1665,7 +1678,7 @@ struct Engine : Base {
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64, weightVec4 = 0;
-    int dxWG = 64, dpreWG = 64, wgradTree = 0, tileRows = 4, tapGroup = 1, scopedForward = 0, coopDirect = 0;
+    int dxWG = 64, dpreWG = 64, wgradTree = 0, tileRows = 4, tapGroup = 1, scopedForward = 0, coopDirect = 0, coopDXCache = 0;
     int fusedGather = 0, lazyTiming = 0;
     bool validWG(int v) const {
         return (v == 32 || v == 64 || v == 128 || v == 256) &&
@@ -1804,6 +1817,7 @@ struct Engine : Base {
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
               auto specialization = spec(kK[i]);
               if (h16 && cooperative && C >= 8) {
+                  specialization.push_back(coopDXCache);
                   dispatch("layer_dx_coop", specialization, pc, groups(L[i], 16), B, deferWgrad);
               } else {
               specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
@@ -2004,12 +2018,12 @@ struct Engine : Base {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         if ((mode && std::atoi(mode) == 0) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
             deterministicKernels || (!mode && uint64_t(B)*N < 8192)) return;
-        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG", "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT"}) {
+        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG", "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT", "COOP_DX_CACHE"}) {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
         const bool extended = extendedAutotune(mode);
-        using Choice = std::array<int, 15>; // old knobs, dx/dpre workgroups, tree, tile rows, tap group, scoped barriers
+        using Choice = std::array<int, 16>; // old knobs, dx/dpre workgroups, tree, tile rows, tap group, scoped barriers
         static std::mutex mutex;
         const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
             std::to_string(hardwareID) + ":" + std::to_string(hardwareDriver) + ":" +
@@ -2020,11 +2034,11 @@ struct Engine : Base {
         std::lock_guard<std::mutex> lock(mutex);
         auto apply = [&](const Choice& c) {
             wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4]; hierarchicalReduce = c[5]; forwardWG = c[6]; weightVec4=c[7];
-            dxWG=c[8]; dpreWG=c[9]; wgradTree=c[10]; tileRows=c[11]; tapGroup=c[12]; scopedForward=c[13]; coopDirect=c[14];
+            dxWG=c[8]; dpreWG=c[9]; wgradTree=c[10]; tileRows=c[11]; tapGroup=c[12]; scopedForward=c[13]; coopDirect=c[14]; coopDXCache=c[15];
             configureChunks();
         };
         Choice stored{};
-        if (loadTune("acoustic-v4",key,stored) && (stored[0]==0 || stored[0]==1) &&
+        if (loadTune("acoustic-v5",key,stored) && (stored[0]==0 || stored[0]==1) &&
             (stored[1]==0 || stored[1]==1) && (C!=16 || stored[1]==1) && (C!=3 || !stored[1]) &&
             (stored[2]==0 || stored[2]==1 || stored[2]==32 || stored[2]==64) &&
             (stored[3]==0 || stored[3]==1) && (stored[4]==0 || stored[4]==1) &&
@@ -2034,7 +2048,7 @@ struct Engine : Base {
             uint32_t(stored[6])<=limits.maxComputeWorkGroupInvocations && (stored[7]==0 || stored[7]==1) &&
             validWG(stored[8]) && validWG(stored[9]) && (stored[10]==0 || stored[10]==1) &&
             (stored[1] ? validTile(stored[11]) : stored[11]==4) &&
-            (stored[12]==1 || (stored[12]==2 && stored[1])) && (stored[13]==0 || stored[13]==1) && (stored[14]==0 || stored[14]==1)) {
+            (stored[12]==1 || (stored[12]==2 && stored[1])) && (stored[13]==0 || stored[13]==1) && (stored[14]==0 || stored[14]==1) && (stored[15]==0 || stored[15]==1)) {
             apply(stored);
             std::fprintf(stderr,"Vulkan acoustic autotune current job cache hit C=%d: split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d\n",C,stored[0],stored[1],stored[2],stored[3],stored[4],stored[5],stored[6],stored[7]); return;
         }
@@ -2049,7 +2063,7 @@ struct Engine : Base {
             }
         } restore{*this, profile, profileLayers, profileGroups, profileDispatches};
         profile = profileLayers = profileGroups = profileDispatches = false;
-        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect}, winner = initial;
+        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect,coopDXCache}, winner = initial;
         // Compare warmed candidates against the current winner in alternating order.
         std::vector<Choice> candidates{initial};
         if (C != 16 && !(h16 && cooperative && C >= 8)) {
@@ -2176,12 +2190,12 @@ struct Engine : Base {
                     if (winner[1] && !winner[10]) { Choice alt=winner;alt[10]=1;trial(alt); }
                 }
                 Choice alt=winner;alt[13]=1;trial(alt);
-                if (h16 && cooperative && C>=8) { alt=winner; alt[14]=1;trial(alt); }
+                if (h16 && cooperative && C>=8) { alt=winner; alt[14]=1;trial(alt); alt=winner;alt[15]=1;trial(alt); }
             }
             if(winner!=initial) { auto r=compareTune("acoustic confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
         } else stable=false;
         apply(winner);
-        if(stable) { saveTune("acoustic-v4",key,winner); }
+        if(stable) { saveTune("acoustic-v5",key,winner); }
         std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d (%s candidates)\n",
                      deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,
                      extended ? "extended" : "stable");
@@ -2246,6 +2260,7 @@ struct Engine : Base {
     void autoTuneIR() {
         const char* force=std::getenv("PARANAM_VULKAN_IR_FFT");
         if(!irFFTSize || (force && std::string(force)!="auto")) return;
+        if (const char* tune=std::getenv("PARANAM_VULKAN_AUTOTUNE")) if(!std::atoi(tune)) return;
         const uint32_t fft=irFFTSize;
         std::string key=deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(N)+":"+std::to_string(B)+":"+
@@ -2614,7 +2629,7 @@ struct Engine : Base {
 
     Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
            bool step = false, float floorDbfs = -300.f, int wholeBatch = 0, const HyperSpec* spec = nullptr,
-           uint64_t samples = 0, Engine* peer = nullptr, int taps = 0, int segments = 1)
+           uint64_t samples = 0, Engine* peer = nullptr, int taps = 0, int segments = 1, uint32_t groupedRows = 0)
             : C(channels), N(frames), scale(headScale), fastTanh(smooth), hasStep(step),
               total(wholeBatch > 0 ? uint32_t(wholeBatch) : uint32_t(batch)) {
         if (C != 3 && C != 8 && C != 16) throw std::runtime_error("A2 channels must be 3, 8 or 16");
@@ -2623,8 +2638,12 @@ struct Engine : Base {
         if (step && frames <= 1024) throw std::runtime_error("MRSTFT requires NY greater than 1024 samples");
         if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
         if (taps < 0 || taps > frames || (taps && (step || spec))) throw std::runtime_error("invalid MSE IR length");
-        lossSegments = segments;
-        if (segments != 1 && (segments < 2 || segments > 4 || !spec || !peer || !samples ||
+        lossSegments = segments; wholeLossRows = groupedRows;
+        if (groupedRows && (!spec || !peer || !samples || segments<1 || segments>4 ||
+                            groupedRows>4096 || uint64_t(batch)*segments>=groupedRows ||
+                            frames%segments || frames/segments<=1024))
+            throw std::runtime_error("invalid mixed resident groups");
+        if (!groupedRows && segments != 1 && (segments < 2 || segments > 4 || !spec || !peer || !samples ||
                               frames % segments || frames/segments <= 1024 || total*segments > 4096))
             throw std::runtime_error("invalid joined resident windows");
         irTaps = taps;
@@ -2645,6 +2664,12 @@ struct Engine : Base {
         // Weight-gradient sums through shared memory on 32-lane subgroups for the Full width (measured on a T4:
         // layer_wgrad 17 -> 10 ms); subgroupAdd elsewhere (RX 7600, and Lite everywhere). Overrides for tuning only.
         wgShared = subgroupSize < 64 && C >= 8;
+        // The user can opt out of measurements. Use the existing vendor and
+        // subgroup policy, with unsplit full gradients on NVIDIA (less launch
+        // overhead in resident jobs); keep FP32 arithmetic at unchanged storage.
+        const char* heur=std::getenv("PARANAM_VULKAN_HEURISTIC");
+        if (heur && std::atoi(heur) && physicalGPU && vendorID==0x10DE && C==8)
+            wgSplit=0;
         if (const char* v = tune("PARANAM_VULKAN_WGRAD_SHARED")) wgShared = std::atoi(v) != 0;
         if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = tune("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
@@ -2696,10 +2721,11 @@ struct Engine : Base {
         if (const char* v=tune("PARANAM_VULKAN_WGRAD_TAP_GROUP")) if(wgTile && std::atoi(v)==2) tapGroup=2;
         if (const char* v=tune("PARANAM_VULKAN_SCOPED_FORWARD")) scopedForward=std::atoi(v)!=0;
         if (const char* v=tune("PARANAM_VULKAN_COOP_DIRECT")) coopDirect=std::atoi(v)!=0;
+        if (const char* v=tune("PARANAM_VULKAN_COOP_DX_CACHE")) coopDXCache=std::atoi(v)!=0;
         if (const char* v=std::getenv("PARANAM_VULKAN_GATHER_FUSED")) fusedGather=std::atoi(v)!=0;
         if (const char* v=std::getenv("PARANAM_VULKAN_LAZY_TIMING")) lazyTiming=std::atoi(v)!=0;
         if (deterministicKernels) { fusedGather=lazyTiming=0; adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; weightVec4=0;
-            dxWG=dpreWG=64; wgradTree=0; tileRows=4; tapGroup=1; scopedForward=0; coopDirect=0; }
+            dxWG=dpreWG=64; wgradTree=0; tileRows=4; tapGroup=1; scopedForward=0; coopDirect=0; coopDXCache=0; }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         configureChunks();
         alloc(L0, in);
@@ -2775,7 +2801,7 @@ struct Engine : Base {
             checkExperimentalPrecision();
             if (precisionCheck == 2) autoTune(); // retune the actual conventional fallback
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
-            if (!spec || (!splitStep() && lossSegments == 1)) recordStep();
+            if (!spec || (!splitStep() && lossSegments == 1 && !wholeLossRows)) recordStep();
             if (samples && !spec) recordStep(true);
             if (spec) recordHyper();
         } else {
@@ -3002,6 +3028,7 @@ PUBLIC int vk_a2_dpre_wg(Engine* e) { return e->dpreWG; }
 PUBLIC int vk_a2_wgrad_tree(Engine* e) { return (e->wgShared || e->wgTile) ? e->wgradTree : 0; }
 PUBLIC int vk_a2_tile_rows(Engine* e) { return e->wgTile ? e->tileRows : 0; }
 PUBLIC int vk_a2_tap_group(Engine* e) { return e->wgTile && !(e->h16 && e->cooperative && e->C>=8) ? e->tapGroup : 1; }
+PUBLIC int vk_a2_coop_dx_cache(Engine* e) { return e->cooperative && e->h16 && e->C>=8 ? e->coopDXCache : 0; }
 PUBLIC int vk_a2_coop_direct(Engine* e) { return e->cooperative && e->h16 && e->C>=8 ? e->coopDirect : 0; }
 PUBLIC int vk_a2_scoped_forward(Engine* e) { return e->scopedForward; }
 PUBLIC int vk_a2_fused_gather(Engine* e) { return e->dataSamples ? e->fusedGather : 0; }
@@ -3380,6 +3407,7 @@ PUBLIC Engine* vk_a2_create_split_hyper(int device, int channels, int frames, in
 PUBLIC size_t vk_a2_hyper_state_size(Engine* e) { return e->hyper ? size_t(e->hyper->stateFloats()) : 0; }
 PUBLIC int vk_a2_hyper_upload(Engine* e, const float* state) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper) throw std::runtime_error("engine without a conditioner");
         std::memcpy(e->mapped + e->sState, state, size_t(e->hyper->stateFloats()) * 4);
         e->run(5, "upload-state");
@@ -3389,6 +3417,7 @@ PUBLIC int vk_a2_hyper_upload(Engine* e, const float* state) noexcept {
 // The pending Adam update (settings[0] != 0), then the state back to the host
 PUBLIC int vk_a2_hyper_flush(Engine* e, const float* settings, float* state) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper) throw std::runtime_error("engine without a conditioner");
         std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
         e->run(7, "flush");
@@ -3400,6 +3429,7 @@ PUBLIC int vk_a2_hyper_flush(Engine* e, const float* settings, float* state) noe
 PUBLIC int vk_a2_hyper_step(Engine* e, const float* settings, const float* controls, const float* input,
                             const float* target, const float* coeffs, double* squares) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper) throw std::runtime_error("engine without a conditioner");
         std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
         std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
@@ -3428,6 +3458,7 @@ PUBLIC void vk_mrstft_cache_counters(Mrstft* e, uint64_t* out) noexcept {
 // A resident target is passed as float32 after the same fp16 rounding as gather.comp.
 PUBLIC int vk_a2_prepare_resident_spectra(Engine* e, const float* target) noexcept {
     try {
+        e->waitPending();
         e->residentSpectraPrepared = false;
         e->prepareLossSpectra(target);
         e->residentSpectraPrepared = true;
@@ -3437,6 +3468,7 @@ PUBLIC int vk_a2_prepare_resident_spectra(Engine* e, const float* target) noexce
 // starts contains one target offset per original loss row (also for joined windows).
 PUBLIC int vk_a2_prepare_resident_spectra_cached(Engine* e,const uint32_t* starts,uint32_t count) noexcept {
     try {
+        e->waitPending();
         if(!e->audioStorage || count!=e->lossBatch()) throw std::runtime_error("invalid target offsets");
         for(uint32_t i=0;i<count;i++) if(uint64_t(starts[i])+e->lossFrames()>e->audioStorage->uploaded)
             throw std::runtime_error("target offset outside uploaded audio");
@@ -3447,6 +3479,7 @@ PUBLIC int vk_a2_prepare_resident_spectra_cached(Engine* e,const uint32_t* start
 }
 PUBLIC int vk_a2_prepare_resident_spectra_indexed(Engine* e,const float* target,const uint32_t* starts,uint32_t count) noexcept {
     try {
+        e->waitPending();
         if(!e->audioStorage || count!=e->lossBatch()) throw std::runtime_error("invalid target offsets");
         for(uint32_t i=0;i<count;i++) if(uint64_t(starts[i])+e->lossFrames()>e->audioStorage->uploaded)
             throw std::runtime_error("target offset outside uploaded audio");
@@ -3478,6 +3511,7 @@ PUBLIC uint64_t vk_a2_engine_bytes(Engine* e) noexcept {
 PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* controls, const uint32_t* offsets,
                                  const float* coeffs, double* squares) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper || !e->dataSamples) throw std::runtime_error("engine without training data");
         for (int b = 0; b < e->B; b++)
             if (uint64_t(offsets[2 * b]) + e->L0 > e->dataSamples || uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
@@ -3489,7 +3523,9 @@ PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* 
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(8, "hyper-step",VK_NULL_HANDLE,e->lazyTiming && !e->splitStep());
+        if (!squares && (e->profile || e->splitStep())) throw std::runtime_error("async resident step requires an unprofiled whole batch");
+        e->run(8, "hyper-step",VK_NULL_HANDLE,e->lazyTiming && !e->splitStep(),!squares);
+        if (!squares) return 0;
         double sum = 0;
         for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
         *squares = sum;
@@ -3503,6 +3539,7 @@ PUBLIC int vk_a2_hyper_partials(Engine* e, const float* settings, const float* c
                                 const float* target, const uint32_t* offsets, const float* coeffs,
                                 float* partials) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
         std::memcpy(e->mapped + e->sHp, settings, HyperPart::kSettings * 4);
         std::memcpy(e->mapped + e->sCtl, controls, size_t(e->hyper->size[0]) * 4);
@@ -3538,6 +3575,7 @@ PUBLIC int vk_a2_hyper_waveform(Engine* e, const float* settings, const float* c
                                 const float* input, const float* target, const uint32_t* offsets,
                                 const float* coeffs, float* gradient, double* squares) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper || e->selectedUpload >= 0) throw std::runtime_error("invalid waveform-only hyper step");
         for (int b = 0; b < e->lossBatch(); b++) {
             if (coeffs[size_t(b) * Engine::kCoeffs + 3] != 0.f)
@@ -3560,7 +3598,9 @@ PUBLIC int vk_a2_hyper_waveform(Engine* e, const float* settings, const float* c
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(offsets ? e->waveformDataCommand : e->waveformCommand, "hyper waveform",VK_NULL_HANDLE,offsets && e->lazyTiming && !e->splitStep());
+        if (!squares && (e->profile || e->splitStep() || !offsets)) throw std::runtime_error("async waveform step requires an unprofiled resident whole batch");
+        e->run(offsets ? e->waveformDataCommand : e->waveformCommand, "hyper waveform",VK_NULL_HANDLE,offsets && e->lazyTiming && !e->splitStep(),!squares);
+        if (!squares) return 0;
         if (e->splitStep()) {
             std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
         } else {
@@ -3577,6 +3617,7 @@ PUBLIC double vk_a2_hyper_waveform_ms(Engine* e, int fromData) noexcept {
 }
 PUBLIC int vk_a2_hyper_finish(Engine* e, const float* whole, float* gradient) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
         std::memcpy(e->mapped + e->sAll, whole, size_t(e->lossTotal()) * e->partialFloats() * 4);
         e->run(10, "hyper finish");
@@ -3586,6 +3627,7 @@ PUBLIC int vk_a2_hyper_finish(Engine* e, const float* whole, float* gradient) no
 }
 PUBLIC int vk_a2_hyper_global(Engine* e, const float* gradient, double* squares) noexcept {
     try {
+        e->waitPending();
         if (!e->hyper || !e->splitStep()) throw std::runtime_error("split conditioner required");
         std::memcpy(e->mapped + e->sG, gradient, size_t(e->count) * 4);
         e->run(11, "hyper global");
@@ -3673,9 +3715,33 @@ PUBLIC Engine* vk_a2_create_joined_hyper(Engine* peer, int device, int channels,
         return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, &spec, samples, peer, 0, segments);
     } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
+// A mixed batch uses separate acoustic rectangles for groups of 1–4 windows.
+ // All replicas normalize over the original whole loss batch, not padded rows.
+PUBLIC Engine* vk_a2_create_grouped_hyper(Engine* peer, int device, int channels, int frames, int batch, int wholeRows,
+                                         float scale, int fastTanh, float floorDbfs, int weights, int layers,
+                                         const int* sizes, float slope, const uint32_t* fwdTable,
+                                         const uint32_t* bwdTable, const float* anchor, uint64_t samples) noexcept {
+    try {
+        lastError.clear();
+        if (!peer || !samples || peer->lossSegments!=1 || frames<=0 || frames%peer->N ||
+            wholeRows<=0 || uint32_t(wholeRows)!=peer->lossTotal())
+            throw std::runtime_error("invalid mixed resident owner");
+        int segments=frames/peer->N;
+        if (segments<1 || segments>4 || batch<1 || uint64_t(batch)*segments>=uint32_t(wholeRows))
+            throw std::runtime_error("invalid mixed resident shape");
+        const HyperSpec spec{weights, layers, sizes, slope, fwdTable, bwdTable, anchor};
+        return new Engine(channels,frames,batch,scale,device,fastTanh!=0,true,floorDbfs,
+                          (wholeRows+segments-1)/segments,&spec,samples,peer,0,segments,wholeRows);
+    } catch (const std::exception& ex) { lastError=ex.what(); return nullptr; }
+}
+PUBLIC int vk_a2_hyper_wait(Engine* e) noexcept {
+    try { e->waitPending(); return 0; }
+    catch (const std::exception& ex) { lastError=ex.what(); return -1; }
+}
 // Diagnostic only: read the actual reduced base and conditioner gradients.
 PUBLIC int vk_a2_hyper_read_gradient(Engine* e,float* out) noexcept {
     try {
+        e->waitPending();
         if(!e->hyper) throw std::runtime_error("conditioner required");
         auto& h=*e->hyper;
         e->begin(e->stateCopyCommand);
