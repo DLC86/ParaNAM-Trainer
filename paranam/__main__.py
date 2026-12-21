@@ -16,6 +16,9 @@ def main():
     if sys.platform == "win32":
         os.environ.setdefault("SD_ENABLE_ASIO", "1")
     args = sys.argv[1:]
+    if args and args[0] == "--checkpoint-esr":
+        from .checkpoint_esr import run
+        return run(args[1], args[2])
     if args and args[0] == "--hardware-benchmark":
         from .hardware_optimization import run
         return run(args[1])

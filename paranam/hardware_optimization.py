@@ -179,6 +179,7 @@ def _cpu(deadline):
         if time.monotonic() >= deadline:
             break
         workers = min(32,batch,available_cpu_workers())
+        default_workers = workers
         x = rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
         y = rng.normal(0,.1,(batch,frames)).astype(np.float32)
         weights = [_weights(c, Kernel(c,frames,.01).count, rng) for c in channels]
@@ -200,7 +201,7 @@ def _cpu(deadline):
         fft, ft = tune.choose("offline-cpu-fft",[frames,batch],"native-audiofft",
                               ["native-pffft","numpy"],fft_trial,cache=False,tolerance=2e-4)
         rows.append(dict(frames=frames,batch=batch,channels=channels,workers=workers,fft=fft,
-                         isa=isa, worker_seconds=timings, fft_seconds=ft))
+                         isa=isa, default_workers=default_workers, worker_seconds=timings, fft_seconds=ft))
         print(f"Fast CPU: {frames}/{batch}: {workers} workers, {fft}",flush=True)
     return rows
 
@@ -277,3 +278,23 @@ def run(backend):
         _publish(backend,rows,directory if backend=="vulkan" else None)
     print("Hardware optimization completed.",flush=True)
     return 0
+
+
+def benchmark_gains(backend, row):
+    """Throughput gain, not time saved; missing measurements are unavailable."""
+    import math
+    def gain(times, default, chosen):
+        try:
+            a = float(times.get(default, times.get(str(default))))
+            b = float(times.get(chosen, times.get(str(chosen))))
+            if min(a, b) > 0 and math.isfinite(a) and math.isfinite(b):
+                return (a / b - 1) * 100
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+        return None
+    if backend == "vulkan":
+        return {"Step": gain(row.get("seconds", {}), "default", row.get("winner"))}
+    timings = row.get("worker_seconds", {})
+    default = row.get("default_workers") or max((int(k) for k in timings), default=None)
+    return {"Workers": gain(timings, default, row.get("workers")),
+            "MRSTFT": gain(row.get("fft_seconds", {}), "native-audiofft", row.get("fft"))}

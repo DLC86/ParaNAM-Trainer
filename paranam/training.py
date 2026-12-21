@@ -993,7 +993,7 @@ def intermediate_export_extension(spec):
     return ".nam" if spec.get("static_captures") else ".pnam"
 
 
-def export_best_model(trainer, spec, member, target, selection=None, device=None):
+def export_best_model(trainer, spec, member, target, selection=None, device=None, *, measure_train_esr=True):
     """Build one independent Full/Lite snapshot at a safe training boundary."""
     import torch
     import tempfile
@@ -1141,6 +1141,22 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
         epochs = {
             size: int(checkpoints[size]["epoch"]) + 1 for size in ("full", "lite")
         }
+        train_scores = {
+            size: checkpoints[size].get(f"train_esr_{size}")
+            for size in ("full", "lite")
+        }
+        if not static and measure_train_esr:
+            from .evaluation import complete_train_esr
+            if film:
+                train_scores = complete_train_esr(
+                    spec, net, train_scores, target_scale=checkpoints["full"].get("output_scale") or 1.0)
+            else:
+                for size in ("full", "lite"):
+                    if train_scores[size] is None or not math.isfinite(train_scores[size]):
+                        measured = complete_train_esr(
+                            spec, models[size].net, train_scores,
+                            target_scale=checkpoints[size].get("output_scale") or 1.0)
+                        train_scores[size] = measured.get(size)
         annotate_validation_metadata(
             exported,
             dict(
@@ -1150,8 +1166,8 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
                 epoch=epochs["full"],
                 epoch_full=epochs["full"],
                 epoch_lite=epochs["lite"],
-                train_full=checkpoints["full"].get("train_esr_full"),
-                train_lite=checkpoints["lite"].get("train_esr_lite"),
+                train_full=train_scores["full"],
+                train_lite=train_scores["lite"],
             ),
             spec["model"]["optimizer"].get("class", "Adam" if static else "AdamW"),
             spec.get("preferences", {}).get("advanced_training", {}) if not static else None,
@@ -1168,7 +1184,7 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
     return str(target)
 
 
-def export_saved_best(job, target):
+def export_saved_best(job, target, *, measure_train_esr=True):
     """Export a paused/stopped job without fitting or altering its checkpoints."""
     import torch
 
@@ -1231,6 +1247,7 @@ def export_saved_best(job, target):
             return export_best_model(
                 None, spec, member, target,
                 selection=(dict.fromkeys(("full", "lite"), path), {}), device=progress.get("device"),
+                measure_train_esr=measure_train_esr,
             )
         if chosen and all(chosen.values()):
             paths = {size: chosen[size]["path"] for size in ("full", "lite")}
@@ -1241,7 +1258,7 @@ def export_saved_best(job, target):
     ):
         raise ValueError("A validated Full and Lite checkpoint is not available yet")
     scores = {size: float(value) for size, value in scores.items()}
-    return export_best_model(None, spec, member, target, selection=(paths, scores), device=progress.get("device"))
+    return export_best_model(None, spec, member, target, selection=(paths, scores), device=progress.get("device"), measure_train_esr=measure_train_esr)
 
 
 def build_progress_callback(job, spec, member, shared, evaluation_data=None):
@@ -1534,6 +1551,9 @@ def build_progress_callback(job, spec, member, shared, evaluation_data=None):
             atomic_write_json(job / "progress.json", shared)
 
         def action(self):
+            if spec.get("static_captures"):
+                from .member_control import action
+                return action(job, member)
             return read_json(job / "command.json", {}).get("action")
 
         def on_fit_start(self, trainer, module):

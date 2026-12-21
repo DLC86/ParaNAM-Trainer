@@ -1001,12 +1001,22 @@ class WizardWindow(
             process.kill()
 
     def show_hardware_benchmark_results(self):
-        from .hardware_optimization import load
+        from .hardware_optimization import load, benchmark_gains
         result = {key: (profile or {}).get("results", []) for key in ("cpu", "vulkan")
                   if (profile := load(key))}
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Hardware optimization results")
-        dialog.setText(self.hardware_optimization_status.text())
+        lines = []
+        for backend, rows in result.items():
+            for row in rows:
+                gains = benchmark_gains(backend, row)
+                row["gain_percent"] = gains
+                parts = ", ".join(f"{key}: {value:+.1f}%" if value is not None else f"{key}: N/A"
+                                  for key, value in gains.items())
+                lines.append(f"{'Vulkan' if backend == 'vulkan' else 'Fast CPU'} {row['channels']}ch, "
+                             f"NY {row['frames']}, batch {row['batch']}: {parts}")
+        dialog.setText(self.hardware_optimization_status.text() + "\n\nPerformance gain vs default:\n"
+                       + ("\n".join(lines) or "No benchmark results"))
         dialog.setDetailedText(json.dumps(result, indent=2))
         dialog.exec()
 
@@ -1462,6 +1472,29 @@ class WizardWindow(
         self.mark_capture_actions = (
             self.mark_mute_button, self.mark_avoid_button,
         )
+        filters = QHBoxLayout()
+        filters.addWidget(QLabel("Filter:"))
+        self.capture_filter_control = QComboBox()
+        self.capture_filter_control.addItem("All controls", None)
+        self.capture_filter_operator = QComboBox()
+        self.capture_filter_operator.addItems(["=", "<", ">"])
+        self.capture_filter_value = QLineEdit()
+        self.capture_filter_value.setPlaceholderText("Value")
+        self.capture_filter_value.setMaximumWidth(110)
+        self.capture_filter_status = QComboBox()
+        self.capture_filter_status.addItem("All statuses", None)
+        self.capture_filter_warning = QComboBox()
+        for title, value in (("All warnings", None), ("With warnings", True), ("Without warnings", False)):
+            self.capture_filter_warning.addItem(title, value)
+        self._capture_filters = (self.capture_filter_control, self.capture_filter_operator,
+                                 self.capture_filter_value, self.capture_filter_status,
+                                 self.capture_filter_warning)
+        for widget in self._capture_filters:
+            filters.addWidget(widget)
+            signal = widget.textChanged if isinstance(widget, QLineEdit) else widget.currentIndexChanged
+            signal.connect(lambda *_: self._apply_capture_filters())
+        filters.addStretch()
+        layout.addLayout(filters)
         self.capture_table = CaptureTable(0, 7)
         corner = self.capture_table.findChild(QAbstractButton)
         if corner:
@@ -4805,6 +4838,20 @@ class WizardWindow(
                 "Replicate ESR",
             ]
         self._capture_entries = entries
+        self._capture_filter_groups = groups if static else take_groups
+        self._capture_filter_rows = []
+        control = self.capture_filter_control.currentData()
+        with QSignalBlocker(self.capture_filter_control):
+            self.capture_filter_control.clear()
+            self.capture_filter_control.addItem("All controls", None)
+            if not static:
+                for spec in project.control_specs():
+                    self.capture_filter_control.addItem(spec.name, spec.name)
+            self.capture_filter_control.setCurrentIndex(max(0, self.capture_filter_control.findData(control)))
+        for widget in self._capture_filters[:3]:
+            widget.setEnabled(not static and self.worker is None)
+        for widget in self._capture_filters[3:]:
+            widget.setEnabled(self.worker is None)
         # Legacy captures can store params with Linear Volume (or a fixed
         # switch) appended last. Present the current rig-control order without
         # changing the stored settings, filenames or recorded WAV paths.
@@ -4958,7 +5005,18 @@ class WizardWindow(
                 status_col = 1 if static else 2
                 if col == status_col and running:
                     item.setText("Running")
+            status = self.capture_table.item(row, 1 if static else 2).text()
+            self._capture_filter_rows.append((status, has_warning or any(e.qa and e.qa.recheck_unavailable for e in pass_rows) or
+                (not static and project.classification_for_entry(entry) is not None)))
         self.capture_table.blockSignals(False)
+        selected_status = self.capture_filter_status.currentData()
+        with QSignalBlocker(self.capture_filter_status):
+            self.capture_filter_status.clear()
+            self.capture_filter_status.addItem("All statuses", None)
+            for status in sorted({"Captured", "Pending", "Running"} | {r[0] for r in self._capture_filter_rows}):
+                self.capture_filter_status.addItem(status, status)
+            self.capture_filter_status.setCurrentIndex(max(0, self.capture_filter_status.findData(selected_status)))
+        self._apply_capture_filters(reselect=False)
         counted = self.workspace.training_capture_entries()
         completed = sum(e.status == "captured" for e in counted)
         self.capture_summary.setText(
@@ -4970,19 +5028,20 @@ class WizardWindow(
             + ("Alternating high / low gain and volume." if self.capture_order.currentData() == "alternate"
              else self.capture_order.currentText() + ".")
         )
-        if entries:
+        visible = [i for i in range(len(entries)) if not self.capture_table.isRowHidden(i)]
+        if visible:
             row = next(
                 (
-                    i for i, e in enumerate(entries)
+                    i for i in visible for e in (entries[i],)
                     if e.status != "captured"
                     and (static or project.classification_for_entry(e) is None)
                 ),
-                len(entries) - 1,
+                visible[-1],
             )
             confirmed = self._confirmed_capture
             if confirmed is not None:
                 row = next(
-                    (i for i, entry in enumerate(entries)
+                    (i for i in visible for entry in (entries[i],)
                      if (entry.y_path, entry.params) == confirmed),
                     row,
                 )
@@ -4991,6 +5050,8 @@ class WizardWindow(
             self.capture_table.blockSignals(False)
             self.select_capture()
         else:
+            self.capture_table.clearSelection()
+            self.capture_table.setCurrentCell(-1, -1)
             self._static_edit_id = None
             self.static_name.clear()
             self.rig_ready.setChecked(False)
@@ -4998,6 +5059,38 @@ class WizardWindow(
             for action in self.mark_capture_actions:
                 action.setEnabled(False)
         self.update_enabled()
+
+    def _apply_capture_filters(self, *, reselect=True):
+        if not hasattr(self, "_capture_filter_rows") or self.worker is not None:
+            return
+        from .capture_filters import matches_control
+        control = self.capture_filter_control.currentData()
+        operator = self.capture_filter_operator.currentText()
+        value = self.capture_filter_value.text()
+        status = self.capture_filter_status.currentData()
+        warning = self.capture_filter_warning.currentData()
+        visible = []
+        for row, (row_status, row_warning) in enumerate(self._capture_filter_rows):
+            show = ((status is None or status == row_status)
+                    and (warning is None or warning == row_warning)
+                    and any(matches_control(entry.params, control, operator, value)
+                            for entry in self._capture_filter_groups[row]))
+            self.capture_table.setRowHidden(row, not show)
+            if show:
+                visible.append(row)
+        if reselect and self.capture_table.currentRow() not in visible:
+            with QSignalBlocker(self.capture_table):
+                self.capture_table.clearSelection()
+                if visible:
+                    self.capture_table.selectRow(visible[0])
+                else:
+                    self.capture_table.setCurrentCell(-1, -1)
+                    self.rig_ready.setChecked(False)
+                    self.scene.stop_blink()
+                    for action in self.mark_capture_actions:
+                        action.setEnabled(False)
+            self.select_capture()
+            self.update_enabled()
 
     def _update_capture_blink(self, *_):
         row = self.capture_table.currentRow()
@@ -5489,7 +5582,10 @@ class WizardWindow(
         if extension == ".pnam" and entry["state"] == "queued":
             progress = training.job_progress(self.job)
             member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-            if not (self.job / f"resume-{member}.ckpt").is_file():
+            from .fast_cpu_options import uses_native_training
+            checkpoint = (self.job / f"member-{member}" / "model_parametric.pnam"
+                          if uses_native_training(spec["preferences"]) else self.job / f"resume-{member}.ckpt")
+            if not checkpoint.is_file():
                 self.notify_error("No completed validation epoch is available to export yet.")
                 return
         title = "Export best PNAM" if extension == ".pnam" else "Export best NAM"

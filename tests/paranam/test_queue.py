@@ -1346,3 +1346,28 @@ def test_retrain_chunk_snapshot_preserves_relocated_input_references(workspace, 
     assert editable.preferences["chunk_applied_settings"] == input_signature(editable.directory, editable.preferences)
     assert all(e.status == "captured" for e in editable.project.entries)
     assert [e.params for e in editable.project.entries] == [e.params for e in frozen.project.entries]
+
+
+def test_individual_static_batch_holds(window, tmp_path, monkeypatch):
+    from paranam import member_control
+    controller = window.queue_controller
+    batch, = _queue_entries(window, tmp_path, ("queued",))
+    job = Path(batch["job"])
+    controller.store.update(batch["id"], kind="static")
+    spec = {"members": 3, "preferences": {"epochs": 4},
+            "static_captures": [{"name": str(i)} for i in range(3)]}
+    atomic_write_json(job / "spec.json", spec)
+    monkeypatch.setattr(controller, "tick", lambda: None)
+    controller.control_members(batch["id"], [1], "pause")
+    assert member_control.action(job, 0) is None
+    assert member_control.action(job, 1) == "pause"
+    assert controller.store.get(batch["id"])["state"] == "queued"
+    controller.control_members(batch["id"], [2], "stop")
+    assert member_control.action(job, 2) == "stop"
+    controller.control_members(batch["id"], [1], "resume")
+    assert member_control.action(job, 1) is None
+    assert member_control.action(job, 2) == "stop"
+    controller.control_members(batch["id"], None, "resume")
+    assert not member_control.holds(job)
+    controller.pause(batch["id"])
+    assert all(member_control.action(job, i) == "pause" for i in range(3))

@@ -139,8 +139,10 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
     from .training_log import member_marker
 
     print(member_marker(-1), end="", flush=True)
+    from . import member_control
     completed = list(shared.get("completed_members", []))
-    exports = list(shared.get("exports", []))
+    member_exports = dict(shared.get("member_exports", dict(zip(map(str, completed), shared.get("exports", [])))))
+    exports = list(member_exports.values())
     metadata = dict(workspace.project.user_metadata)
     for key in ("input_level_dbu", "output_level_dbu"):
         value = getattr(workspace.project, key)
@@ -148,6 +150,9 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             metadata[key] = value
     member = 0
     while member < len(spec["static_captures"]):
+        if str(member) in member_control.holds(job):
+            member += 1
+            continue
         target = requested_total_epochs(job, spec)
         saved = read_json(job / f"resume-{member}.json", {})
         if member in completed and int(saved.get("completed_epoch") or 0) >= target:
@@ -245,15 +250,13 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
         )
         target = export_root / f"{safe_name}.nam"
         if str(target) in exports and (
-            member >= len(exports) or exports[member] != str(target)
+            member_exports.get(str(member)) != str(target)
         ):
             target = export_root / capture["id"] / f"{safe_name}.nam"
         from .a2_flavors import flavor_for, select_export
         atomic_write_json(target, select_export(model, flavor_for(spec)))
-        if member < len(exports):
-            exports[member] = str(target)
-        else:
-            exports.append(str(target))
+        member_exports[str(member)] = str(target)
+        exports = [member_exports[k] for k in sorted(member_exports, key=int)]
         if member not in completed:
             completed.append(member)
         shared.setdefault("member_results", {})[str(member)] = dict(
@@ -262,7 +265,7 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             best_train_esr=callback.best_train, esr_history=list(callback.esr_history))
         shared.update(
             completed_members=list(completed),
-            exports=list(exports),
+            exports=list(exports), member_exports=member_exports,
             export=str(target),
             member=member + 1,
             elapsed=elapsed_base + time.monotonic() - clock_start,
@@ -273,17 +276,22 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             target_epochs = requested_total_epochs(job, spec)
             pending = [
                 index for index in range(spec["members"])
-                if int(read_json(job / f"resume-{index}.json", {}).get(
+                if str(index) not in member_control.holds(job) and int(read_json(job / f"resume-{index}.json", {}).get(
                     "completed_epoch"
                 ) or 0) < target_epochs
             ]
             if pending:
                 member = pending[0]
+    incomplete = member_control.pending(job, spec, shared)
+    state = member_control.terminal_status(job, incomplete)
+    selected_member = incomplete[0] if incomplete else max(0, spec["members"] - 1)
+    selected_epoch = int(read_json(job / f"resume-{selected_member}.json", {}).get("completed_epoch") or 0)
     shared.update(
-        status="completed",
-        completed_at=time.time(),
-        member=max(0, spec["members"] - 1),
-        epoch=requested_total_epochs(job, spec),
+        status=state,
+        completed_at=time.time() if state == "completed" else None,
+        member=selected_member,
+        epoch=requested_total_epochs(job, spec) if state == "completed" else selected_epoch,
+        completed_epoch=requested_total_epochs(job, spec) if state == "completed" else selected_epoch,
         eta=0,
         message=f"{len(exports)} static A2 models are ready",
         elapsed=elapsed_base + time.monotonic() - clock_start,

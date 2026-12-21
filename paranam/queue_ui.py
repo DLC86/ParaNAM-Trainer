@@ -78,6 +78,9 @@ class QueueActions:
         from .recovery import is_blocked
 
         state = entry["state"]
+        from .member_control import holds
+        if entry.get("device") not in REMOTE_DEVICES and state in ("running", "queued", "starting") and holds(entry["job"]):
+            return True
         if entry.get("device") in REMOTE_DEVICES and state == "completed":
             pending = self._cached_job_json(entry["job"], "spec.json")
             interactive = entry.get("device") == "kaggle" and self._cached_job_json(entry["job"], "remote.json").get("completed_checkpoint_downloaded") and self._cached_job_json(entry["job"], "remote.json").get("interactive")
@@ -204,7 +207,24 @@ class QueueActions:
             self.selected_job_id = self.queue_controller.active_id
         self.refresh_training()
 
+    def _child_action(self, action):
+        rows = self._selected_queue_rows()
+        if not rows or any(member is None for _, member in rows):
+            return False
+        groups = {}
+        for identifier, member in rows:
+            groups.setdefault(identifier, []).append(member)
+        try:
+            for identifier, members in groups.items():
+                self.queue_controller.control_members(identifier, members, action)
+        except Exception as error:
+            self.notify_error(error)
+        self.refresh_training()
+        return True
+
     def pause_training(self):
+        if self._child_action("pause"):
+            return
         errors = []
         for entry in self._queue_action_entries():
             if self._can_pause_queue_entry(entry):
@@ -217,6 +237,8 @@ class QueueActions:
             self.notify_error("\n".join(errors))
 
     def stop_training(self):
+        if self._child_action("stop"):
+            return
         if self.selected_job_id:
             entry = self.queue_controller.store.get(self.selected_job_id)
             if entry and entry.get("device") == "kaggle" and entry["state"] in ACTIVE:
@@ -237,6 +259,8 @@ class QueueActions:
             self.refresh_training()
 
     def resume_training(self):
+        if self._child_action("resume"):
+            return
         resumed = False
         errors = []
         entries = self._queue_action_entries()
@@ -245,8 +269,14 @@ class QueueActions:
             if not self._can_resume_queue_entry(entry, multiple=multiple):
                 continue
             try:
-                self.queue_controller.store.prepare_resume(entry["id"])
-                resumed = True
+                from .member_control import holds
+                if (entry.get("device") not in REMOTE_DEVICES
+                        and len(self._cached_job_json(entry["job"], "spec.json").get("static_captures") or []) > 1
+                        and holds(entry["job"])):
+                    self.queue_controller.control_members(entry["id"], None, "resume")
+                else:
+                    self.queue_controller.store.prepare_resume(entry["id"])
+                    resumed = True
             except Exception as error:
                 errors.append(f"{entry['name']}: {error}")
         if resumed:
@@ -328,7 +358,7 @@ class QueueActions:
         if self.busy() or self.queue_controller.preparing:
             return
         try:
-            workspace = self.queue_controller.store.retrain(self.selected_job_id)
+            workspace = self.queue_controller.store.retrain(self.selected_job_id, member=self._selected_static_member())
             self._attach(workspace, register_recent=False)
             self.navigate(3)
         except Exception as error:
@@ -370,6 +400,7 @@ class QueueActions:
         # Keep the action available for running and starting jobs too.
         provider = entry.get("device")
         spec = self._cached_job_json(entry["job"], "spec.json")
+        scatter = menu.addAction("Best checkpoint ESR by controls…") if len(selected_ids) == 1 and not spec.get("static_captures") and entry.get("kind") == "parametric" and spec.get("model") else None
         change.setEnabled(provider not in REMOTE_DEVICES or entry["state"] == "queued" or
                           (entry["state"] == "completed" and
                            (spec.get("transfer_local_state") or spec.get("restore_colab_checkpoint"))))
@@ -393,6 +424,10 @@ class QueueActions:
         selected = menu.exec(table.viewport().mapToGlobal(point))
         if rename is not None and selected == rename:
             self.rename_queue_job(entry_id)
+        elif scatter is not None and selected == scatter:
+            from .checkpoint_esr_dialog import CheckpointESRDialog
+            dialog = CheckpointESRDialog(entry["job"], entry["name"], self)
+            dialog.show()
         elif selected == change:
             self.change_queue_total_epochs(entry_id, selected_ids=selected_ids)
         elif switch is not None and selected == switch:
@@ -610,7 +645,20 @@ class QueueActions:
         saved = self._cached_job_json(entry["job"], f"resume-{index}.json")
         finished = index in completed
         active = not finished and index == int(progress.get("member") or 0)
-        state = "completed" if finished else entry["state"] if active else "queued"
+        from .member_control import holds
+        held = holds(entry["job"]).get(str(index))
+        parent_state = entry["state"]
+        if finished:
+            state = "completed"
+        elif parent_state in ("pausing", "stopping", "paused", "stopped"):
+            state = parent_state if active else ("paused" if parent_state in ("pausing", "paused") else "stopped")
+            if not read_json(Path(entry["job"]) / "command.json", {}).get("action"):
+                state = held or ("queued" if not active else state)
+        elif held:
+            state = (("pausing" if held == "paused" else "stopping")
+                     if active and self.queue_controller.is_local_active(entry["id"]) else held)
+        else:
+            state = parent_state if active else "queued"
         metrics = dict(saved)
         if finished:
             metrics.update(result)
@@ -924,6 +972,10 @@ class QueueActions:
         self._sync_capture_audio_hold()
         self._sync_settings_audio()
         active, present = self.busy(), self.workspace is not None
+        if hasattr(self, "_capture_filters"):
+            for i, widget in enumerate(self._capture_filters):
+                widget.setEnabled(present and not active and
+                                  (i >= 3 or self.workspace.project.capture_type != "static"))
         listening = getattr(self, "play_worker", None) is not None
         if hasattr(self, "play_transport_bar"):
             self.play_transport_bar.setVisible(
@@ -1062,7 +1114,7 @@ class QueueActions:
         cloud_active = bool(entry and entry.get("device") in ("kaggle", "colab_auto")
                             and self.queue_controller.is_active(entry["id"]))
         self.stop_button.setEnabled(
-            not multiple and (state == "queued" or running and state != "stopping"
+            not multiple and (state == "queued" or (state == "paused" and entry and len(self._cached_job_json(entry["job"], "spec.json").get("static_captures") or []) > 1) or running and state != "stopping"
                 or cloud_active and state not in ("pausing", "stopping"))
         )
         provider = entry.get("device") if entry else None
@@ -1081,6 +1133,20 @@ class QueueActions:
         self.retrain_button.setEnabled(
             not multiple and state in FINISHED | {"queued", "starting", "running"} and not active and not preparing
         )
+        child_rows = self._selected_queue_rows()
+        if entry and child_rows and all(member is not None for _, member in child_rows):
+            states = []
+            for identifier, index in child_rows:
+                selected_entry = self.queue_controller.store.get(identifier)
+                if selected_entry and selected_entry.get("device") not in REMOTE_DEVICES:
+                    selected_spec = self._cached_job_json(selected_entry["job"], "spec.json")
+                    selected_progress = training.job_progress(selected_entry["job"])
+                    metrics, _, _ = self._static_member_progress(selected_entry, selected_spec, selected_progress, index)
+                    states.append(metrics["status"])
+            self.pause_button.setEnabled(any(v in ("queued", "starting", "running") for v in states))
+            self.stop_button.setEnabled(any(v in ("queued", "starting", "running", "paused") for v in states))
+            self.resume_button.setEnabled(any(v in ("paused", "stopped", "failed", "interrupted") for v in states) and not exporting)
+            self.retrain_button.setEnabled(len(child_rows) == 1 and not preparing and not self.busy())
         fast = self.resume_device.currentData() in NATIVE_TRAINING_DEVICES
         self.resume_batch_size.setEnabled(not multiple and resumable and not fast)
         self.resume_device.setEnabled(not multiple and resumable and not fast)

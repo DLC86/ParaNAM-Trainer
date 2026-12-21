@@ -1628,6 +1628,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     template = read(job / "fast-cpu-template.json")
     progress = reporter.data
     progress_write = reporter.write
+    from . import member_control
+
+    def member_action():
+        if spec.get("static_captures"):
+            return member_control.action(job, member)
+        return read(job / "command.json", {}).get("action")
+
     def interrupted():
         request = read(job / "export-request.json", {})
         if request and request["id"] != read(job / "export-result.json", {}).get("id"):
@@ -1642,7 +1649,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 except (OSError, ValueError) as error:
                     result = dict(id=request["id"], ok=False, error=str(error))
                 save(job / "export-result.json", result)
-        action = read(job / "command.json", {}).get("action")
+        action = member_action()
         if action in ("stop", "pause"):
             progress_write(status="paused" if action == "pause" else "stopped", eta=None, batch_fraction=0)
             return True
@@ -1699,6 +1706,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     chunked = chunks_enabled(prefs)
     isa_calibrated = False
     for member, capture in enumerate(members):
+        if capture and str(member) in member_control.holds(job):
+            continue
         saved = read(job / f"resume-{member}.json", {})
         target_epochs = read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
         if member in completed and int(saved.get("completed_epoch") or 0) >= target_epochs:
@@ -2316,7 +2325,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     now = time.monotonic()
                     if done == 1 or now-last_check >= .25:
                         last_check = now
-                        action = read(job / "command.json", {}).get("action") if pending_epoch is not None else None
+                        action = member_action() if pending_epoch is not None else None
                         if action in ("stop", "pause", "switch_device"):
                             finish_pending()
                             if action == "switch_device":
@@ -2487,7 +2496,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     epoch += 1
                     commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps,
                                  metrics, timer, total, skipped, epoch_rate, cumulative_rate)
-                action = read(job / "command.json", {}).get("action")
+                action = member_action()
                 if action in ("stop", "pause", "switch_device") or epoch >= epoch_limit():
                     finish_pending()
                 if interrupted():
@@ -2646,7 +2655,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         root = Path(spec.get("models_directory") or project / "models" / job.name)
         target = root / (model_basename(name, "ParaNAM") + best_path.suffix)
         exports = progress.get("exports", [])
-        if str(target) in exports[:member] and capture:
+        member_exports = dict(progress.get("member_exports", dict(zip(map(str, completed), exports))))
+        if str(target) in member_exports.values() and member_exports.get(str(member)) != str(target) and capture:
             target = root / capture["id"] / target.name
         progress_write(message="Calculating export loudness and gain")
         print("Calculating export loudness and gain", flush=True)
@@ -2661,11 +2671,19 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         results[str(member)] = dict(completed_at=time.time(), completed_epoch=progress.get("completed_epoch"),
                                     best_esr=progress.get("best_esr"), best_train_esr=progress.get("best_train_esr"),
                                     esr_history=list(history))
-        progress_write(completed_members=completed, member_results=results, export=str(target), exports=exports[:member]+[str(target)]+exports[member+1:])
+        member_exports[str(member)] = str(target)
+        progress_write(completed_members=completed, member_results=results, export=str(target),
+                       member_exports=member_exports, exports=[member_exports[k] for k in sorted(member_exports, key=int)])
         if member + 1 < len(members) and read(job / "command.json", {}).get("action") == "switch_device":
             progress_write(status="paused", member=member + 1, eta=None,
                            message="Device switch: native batch member completed")
             return
-    progress_write(status="completed", completed_at=time.time(), eta=0, message="Fast CPU training completed")
+    incomplete = member_control.pending(job, spec, progress) if spec.get("static_captures") else []
+    state = member_control.terminal_status(job, incomplete)
+    if state != "completed" and incomplete:
+        next_member = incomplete[0]
+        epoch = int(read(job / f"resume-{next_member}.json", {}).get("completed_epoch") or 0)
+        progress_write(member=next_member, epoch=epoch, completed_epoch=epoch, batch_fraction=0)
+    progress_write(status=state, completed_at=time.time() if state == "completed" else None, eta=0, message="Fast CPU training " + state)
 
 

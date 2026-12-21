@@ -54,3 +54,14 @@ def test_retired_job_setting_never_enables_benchmarks(monkeypatch):
             assert not enabled()
             assert os.environ["PARANAM_VULKAN_AUTOTUNE"]=="0"
     assert enabled()
+
+
+def test_benchmark_gains_against_default():
+    assert opt.benchmark_gains("vulkan", {"seconds": {"default": .008, "calibrated": .004},
+                                           "winner": "calibrated"}) == {"Step": 100.0}
+    assert opt.benchmark_gains("vulkan", {"seconds": {"default": .008},
+                                           "winner": "default"}) == {"Step": 0.0}
+    assert opt.benchmark_gains("cpu", {"default_workers": 8, "workers": 4,
+        "worker_seconds": {"8": 2, "4": 1}, "fft": "native-pffft",
+        "fft_seconds": {"native-audiofft": 2, "native-pffft": 1}}) == {"Workers": 100., "MRSTFT": 100.}
+    assert opt.benchmark_gains("vulkan", {}) == {"Step": None}

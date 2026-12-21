@@ -95,6 +95,13 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
             net = cls.init_from_config(config).cpu().eval()
             net.import_weights(payload["weights"])
             net.set_size(net.sizes[-1])
+            if intermediate and training.get("validation_esr_full") is not None:
+                from .evaluation import complete_train_esr
+                scores = complete_train_esr(spec, net, {
+                    size: training.get(f"train_esr_{size}") for size in ("full", "lite")
+                })
+                for size, value in scores.items():
+                    training[f"train_esr_{size}"] = value
             for key in ("loudness", "gain"):
                 metadata.pop(key, None)
             metadata.update(net._get_non_user_metadata())

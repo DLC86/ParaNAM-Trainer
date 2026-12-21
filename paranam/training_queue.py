@@ -479,6 +479,9 @@ class TrainingQueue:
 
                 original_project = load_project(Path(previous_spec["project"]))
                 powers = {}
+                capture_id = workspace.preferences.get("_retrain_source_capture")
+                if capture_id:
+                    original_project.entries = [e for e in original_project.entries if e.capture_id == capture_id]
                 if len(original_project.entries) != len(frozen.project.entries):
                     raise ValueError("Retrain captures no longer match the original plan")
                 for old, new in zip(original_project.entries, frozen.project.entries):
@@ -521,7 +524,7 @@ class TrainingQueue:
         self._edit(lambda entries: entries.append(entry))
         return entry
 
-    def retrain(self, identifier):
+    def retrain(self, identifier, member=None):
         """Open an independent editable copy of this job's exact original plan.
 
         Never derive the retrain dataset from the currently open project or
@@ -529,9 +532,9 @@ class TrainingQueue:
         the old instance; a fresh editable copy keeps it immutable.
         """
         with self.lock:
-            return self._retrain(identifier)
+            return self._retrain(identifier, member=member)
 
-    def _retrain(self, identifier):
+    def _retrain(self, identifier, member=None):
         entry = self.get(identifier)
         if not entry or entry["state"] not in FINISHED | {"queued", "starting", "running"}:
             raise ValueError(
@@ -556,6 +559,18 @@ class TrainingQueue:
             capture for capture in snapshot.project.entries
             if capture.status == "captured"
         ]
+        if member is not None:
+            captures = spec.get("static_captures") or []
+            if not 0 <= member < len(captures):
+                raise ValueError("Unknown static batch member.")
+            capture = copy.deepcopy(captures[member])
+            snapshot.project.entries = [e for e in snapshot.project.entries if e.capture_id == capture["id"]]
+            for item in snapshot.project.entries:
+                if item.take_group:
+                    item.take_group = capture["id"]
+            snapshot.project.n_train_lhs = 1
+            snapshot.preferences["static_captures"] = [capture]
+            snapshot.preferences["_retrain_source_capture"] = capture["id"]
         workspace = snapshot_workspace(
             snapshot, self.snapshot_root(snapshot), editable=True
         )

@@ -533,6 +533,19 @@ class QueueController(QObject):
                     atomic_write_json(Path(entry["job"]) / "progress.json", progress)
                 except OSError:
                     pass
+            # A member-level pause releases the worker, not the whole batch.
+            from . import member_control
+            job = Path(entry["job"])
+            spec = read_json(job / "spec.json", {})
+            if (not code and state in ("paused", "stopped") and self.enabled
+                    and spec.get("static_captures") and (job / "member-control.json").exists()
+                    and not read_json(job / "command.json", {}).get("action")
+                    and not entry.get("switch_device")
+                    and any(str(i) not in member_control.holds(job)
+                            for i in member_control.pending(job, spec, progress))):
+                state = "queued"
+                progress.update(status=state, message="Continuing remaining static batch members")
+                atomic_write_json(job / "progress.json", progress)
             self.store.update(current, state=state, pid=None, pid_started=None)
         self.local_ids[slot] = None
         process = self.local_processes[slot]
@@ -598,6 +611,56 @@ class QueueController(QObject):
             self.store.update(identifier, switch_device=None, switch_colab_accelerator=None,
                               error=str(error))
             self.failed.emit(str(error))
+
+    def control_members(self, identifier, members, action):
+        """Control selected members without changing the others' requests."""
+        from . import member_control
+        entry = self.store.get(identifier)
+        if not entry or entry.get("device") in REMOTE_DEVICES:
+            raise ValueError("Individual training controls require a local static batch.")
+        job = Path(entry["job"])
+        spec = read_json(job / "spec.json", {})
+        captures = spec.get("static_captures") or []
+        if len(captures) < 2:
+            raise ValueError("Select a static batch member.")
+        progress = training.job_progress(job)
+        pending = set(member_control.pending(job, spec, progress))
+        selected = pending if members is None else pending.intersection(members)
+        if not selected:
+            return
+        values = member_control.holds(job)
+        global_action = read_json(job / "command.json", {}).get("action")
+        if action == "resume":
+            if entry["state"] in ("pausing", "stopping"):
+                raise ValueError("Wait until the batch reaches its checkpoint.")
+            if self.is_local_active(identifier):
+                if global_action:
+                    raise ValueError("Wait until the batch reaches its checkpoint.")
+                for i in selected:
+                    values.pop(str(i), None)
+                member_control.write_holds(job, values)
+                self.changed.emit()
+                return
+            # A globally paused batch must not restart its other members.
+            if entry["state"] in ("paused", "stopped") and global_action in ("pause", "stop"):
+                for i in pending:
+                    values[str(i)] = "paused" if global_action == "pause" else "stopped"
+            if entry["state"] != "queued":
+                self.store.prepare_resume(identifier)
+            for i in selected:
+                values.pop(str(i), None)
+            member_control.write_holds(job, values)
+            self.start(resume_paused=False)
+        else:
+            for i in selected:
+                values[str(i)] = "paused" if action == "pause" else "stopped"
+            member_control.write_holds(job, values)
+            if not self.is_active(identifier) and entry["state"] == "queued" and all(str(i) in values for i in pending):
+                state = member_control.terminal_status(job, pending)
+                progress.update(status=state)
+                atomic_write_json(job / "progress.json", progress)
+                self.store.update(identifier, state=state)
+        self.changed.emit()
 
     def pause(self, identifier):
         entry = self.store.get(identifier)

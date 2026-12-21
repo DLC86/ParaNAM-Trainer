@@ -41,7 +41,7 @@ class TrainEvaluator:
     """Evaluate frozen end-of-epoch weights; average ESR equally over captures."""
 
     def __init__(self, data, model_config, net, *, synthetic_indices=(), target_scale=1.0,
-                 chunked=False):
+                 chunked=False, split="train_evaluation"):
         from nam.data import ConcatDataset, Split, init_dataset
 
         config = deepcopy(data)
@@ -49,10 +49,11 @@ class TrainEvaluator:
         # recordings train the network but have no meaningful ESR denominator.
         excluded = set(synthetic_indices)
         config["validation"] = [
-            row for index, row in enumerate(config.pop("train_evaluation"))
+            row for index, row in enumerate(config.pop(split))
             if index not in excluded
         ]
-        if chunked:
+        self.rows = deepcopy(config["validation"])
+        if chunked and split == "train_evaluation":
             config["validation"] = [
                 chunk_esr_with_context({**config.get("common", {}), **row}, net.receptive_field, 48000)
                 for row in config["validation"]
@@ -72,7 +73,7 @@ class TrainEvaluator:
             else (self.dataset,)
         )
 
-    def compute(self, net, device, check_action=lambda: None):
+    def compute(self, net, device, check_action=lambda: None, *, details=None):
         import torch
         from nam.models.losses import esr
 
@@ -82,7 +83,7 @@ class TrainEvaluator:
         try:
             net.eval()
             with torch.random.fork_rng(devices=cuda_devices), torch.no_grad():
-                for capture in self.captures:
+                for index, capture in enumerate(self.captures):
                     check_action()
                     batch = tuple(t.unsqueeze(0).to(device) for t in capture[0])
                     target = batch[-1]
@@ -97,8 +98,13 @@ class TrainEvaluator:
                     if sizes is None:
                         names = getattr(net, "submodel_names", ("lite", "full"))
                         sizes = tuple("lite" if "3" in name or "lite" in name.lower() else "full" for name in names)
+                    scores = {}
                     for slot, size in enumerate(sizes):
-                        totals[size].append(esr(predictions[:, slot, :], target).item())
+                        value = esr(predictions[:, slot, :], target).item()
+                        totals[size].append(value)
+                        scores[size] = value
+                    if details is not None:
+                        details.append(dict(params=self.rows[index].get("params", {}), **scores))
         finally:
             for module, mode in modes:
                 module.training = mode
@@ -109,3 +115,51 @@ class TrainEvaluator:
 
     def close(self):
         self.dataset.teardown()
+
+
+def complete_train_esr(spec, net, scores, *, target_scale=1.0):
+    """Measure only missing metrics of the exact selected weights, without training.
+
+    Old snapshots without held-out training-audio rows cannot be measured
+    using this protocol; retain their missing values rather than inventing ESR.
+    """
+    import math
+    import torch
+
+    scores = dict(scores)
+    missing = [size for size in ("full", "lite")
+               if scores.get(size) is None or not math.isfinite(scores[size])]
+    if not missing or spec.get("static_captures") or not spec.get("data", {}).get("train_evaluation"):
+        return scores
+    from .chunk_signals import chunks_enabled
+
+    excluded = set(spec.get("learning", {}).get("synthetic_mute_train_indices", ()))
+    if all(i in excluded for i in range(len(spec["data"]["train_evaluation"]))):
+        return scores
+    evaluator = TrainEvaluator(
+        absolute_evaluation_data(spec), spec["model"], net,
+        synthetic_indices=spec.get("learning", {}).get("synthetic_mute_train_indices", ()),
+        target_scale=target_scale,
+        chunked=chunks_enabled(spec.get("preferences", {})),
+    )
+    try:
+        measured = evaluator.compute(net, torch.device("cpu"))
+        for size in missing:
+            value = measured.get(size)
+            if value is not None and math.isfinite(value):
+                scores[size] = value
+    finally:
+        evaluator.close()
+    return scores
+
+
+def absolute_evaluation_data(spec):
+    """Export workers needn't share the training process's working directory."""
+    from pathlib import Path
+    data = deepcopy(spec["data"])
+    root = Path(spec.get("project", "."))
+    for row in [data.get("common", {})] + [r for key in ("train", "validation", "train_evaluation") for r in data.get(key, [])]:
+        for key in ("x_path", "y_path"):
+            if row.get(key):
+                row[key] = str(root / row[key])
+    return data
