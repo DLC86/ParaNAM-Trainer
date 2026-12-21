@@ -178,3 +178,28 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
     assert row["candidates"]["fp32"]["status"]=="below_margin"
     assert (tmp_path/"test.tune").read_text()=="2"
     json.dumps(rows,allow_nan=False)
+
+
+def test_benchmark_ignores_kernel_overrides_and_restores_them(monkeypatch, tmp_path):
+    names = ("PARANAM_VULKAN_WGRAD_ADAPTIVE_C8", "PARANAM_VULKAN_FORWARD_WG", "PARANAM_VULKAN_MRSTFT_WG",
+             "PARANAM_VULKAN_PACKED")
+    for name in names:
+        monkeypatch.setenv(name, "64")
+    seen = {}
+    def benchmark(deadline, directory):
+        seen.update({name: os.environ.get(name) for name in names})
+        return [{}]
+    monkeypatch.setattr(opt, "_vulkan", benchmark)
+    monkeypatch.setattr(opt, "_publish", lambda *args: None)
+    assert opt.run("vulkan") == 0
+    assert seen == dict.fromkeys(names)
+    assert all(os.environ[name] == "64" for name in names)
+
+
+def test_benchmark_clears_every_override_of_the_native_search():
+    import re
+    from pathlib import Path
+    source = (Path(__file__).parents[2]/"native/vulkan_a2/engine.cpp").read_text(encoding="utf-8")
+    knobs = re.search(r"for \(const char\* knob : \{(.*?)\}\)", source, re.S)[1]
+    native = {"PARANAM_VULKAN_"+k for k in re.findall(r'"(\w+)"', knobs)}
+    assert native and native <= set(opt.VULKAN_KERNEL_KNOBS)

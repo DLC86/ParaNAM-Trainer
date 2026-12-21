@@ -43,6 +43,12 @@
 static constexpr double kArithmeticRelativeTolerance = 1e-3;
 static constexpr double kKernelRelativeTolerance = 1e-4;
 static constexpr double kReferenceRepeatTolerance = 1e-5;
+// The startup self-check uses random weights, where the FP16 gradient error is
+// far larger than on the complete step (RX 7600, packed: 9e-3 against 7e-4).
+// It only rejects broken arithmetic; the benchmark applies the 0.1% limit to
+// the complete step before a profile is published.
+static constexpr double kSelfCheckOutputTolerance = .02;
+static constexpr double kSelfCheckGradientTolerance = .05;
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) throw std::runtime_error(std::string(#x) + " = " + std::to_string(r_)); } while (0)
 
 // SPIR-V compiled from shaders/*.comp by CMake (glslc -mfmt=c)
@@ -1968,7 +1974,7 @@ struct Engine : Base {
         try {
             submit();
             yError=relative(output,mapped+sOut); gError=relative(gradient,mapped+sG);
-            pass=yError<=kArithmeticRelativeTolerance && gError<=kArithmeticRelativeTolerance;
+            pass=yError<=kSelfCheckOutputTolerance && gError<=kSelfCheckGradientTolerance;
         } catch(const std::runtime_error&) {
             vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0);
         }
