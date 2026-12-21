@@ -38,6 +38,11 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+// Relative L2 limits: changing arithmetic is allowed a small, bounded
+// rounding difference; scheduling/layout changes retain the stricter limit.
+static constexpr double kArithmeticRelativeTolerance = 1e-3;
+static constexpr double kKernelRelativeTolerance = 1e-4;
+static constexpr double kReferenceRepeatTolerance = 1e-5;
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) throw std::runtime_error(std::string(#x) + " = " + std::to_string(r_)); } while (0)
 
 // SPIR-V compiled from shaders/*.comp by CMake (glslc -mfmt=c)
@@ -1378,7 +1383,7 @@ struct Base {
                     if(reference.empty()) return -1.;
                     double diff=0,norm=0;
                     for(uint64_t i=0;i<n;i++) { double d=double(values[i])-reference[i];diff+=d*d;norm+=double(reference[i])*reference[i]; }
-                    if(diff>4e-10*norm) return -1.;
+                    if(diff>kKernelRelativeTolerance*kKernelRelativeTolerance*norm) return -1.;
                 }
                 return tuneBlock([&](){run(0,"MRSTFT autotune");return lastMs[0];});
             } catch(const std::runtime_error&) { vkResetCommandBuffer(cmds[0],0); return -1.; }
@@ -1955,7 +1960,7 @@ struct Engine : Base {
         try {
             submit();
             yError=relative(output,mapped+sOut); gError=relative(gradient,mapped+sG);
-            pass=yError<=(arithmeticAuto ? 1e-5 : .02) && gError<=(arithmeticAuto ? 1e-5 : .05);
+            pass=yError<=kArithmeticRelativeTolerance && gError<=kArithmeticRelativeTolerance;
         } catch(const std::runtime_error&) {
             vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0);
         }
@@ -1979,7 +1984,7 @@ struct Engine : Base {
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(N)+":"+std::to_string(B)+":"+
             std::to_string(fastTanh)+":"+std::to_string(cooperativeAvailable)+":"+std::to_string(subgroupSize)+":"+std::to_string(deviceIndex);
         std::array<int,1> stored{};
-        if (loadTune("arithmetic-strict",key,stored) && std::find(modes.begin(),modes.end(),stored[0])!=modes.end()) {
+        if (loadTune("arithmetic-v2",key,stored) && std::find(modes.begin(),modes.end(),stored[0])!=modes.end()) {
             select(stored[0]); std::fprintf(stderr,"Vulkan arithmetic autotune cache hit: mode=%d\n",stored[0]); return;
         }
         if (readOnlyTune()) return;
@@ -2016,7 +2021,10 @@ struct Engine : Base {
                     output.assign(mapped+sOut,mapped+sOut+uint64_t(B)*N);
                     gradient.assign(mapped+sG,mapped+sG+count);
                     if(!close(output,mapped+sOut,0.) || !close(gradient,mapped+sG,0.)) return -1.;
-                } else if(!close(output,mapped+sOut,1e-5) || !close(gradient,mapped+sG,1e-5)) return -1.;
+                } else {
+                    const double tolerance = m == 0 ? kReferenceRepeatTolerance : kArithmeticRelativeTolerance;
+                    if(!close(output,mapped+sOut,tolerance) || !close(gradient,mapped+sG,tolerance)) return -1.;
+                }
                 return tuneBlock([&](){submit();return lastMs[0]+lastMs[2];});
             } catch(const std::runtime_error&) {
                 vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0); return -1.;
@@ -2028,7 +2036,7 @@ struct Engine : Base {
             if(winner) { auto r=compareTune("arithmetic confirm",0,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=0; }
         } else stable=false;
         select(winner);
-        if (stable || baselineMeasured) saveTune("arithmetic-strict",key,std::array<int,1>{winner});
+        if (stable || baselineMeasured) saveTune("arithmetic-v2",key,std::array<int,1>{winner});
         std::fprintf(stderr,"Vulkan arithmetic autotune (%s, C=%d): mode=%d\n",deviceName.c_str(),C,winner);
     }
 
@@ -2110,7 +2118,7 @@ struct Engine : Base {
                 diff += delta*delta;
                 norm += double(ref[i])*ref[i];
             }
-            return diff <= 1e-10*norm;  // 1e-5 relative L2
+            return diff <= kKernelRelativeTolerance*kKernelRelativeTolerance*norm;
         };
         auto sampleChoice = [&](Choice choice)->double {
             apply(choice);

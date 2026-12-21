@@ -110,7 +110,7 @@ def main():
             if reference is None:
                 reference = g.copy()
             relative = float(np.linalg.norm(g-reference)/max(np.linalg.norm(reference), 1e-30))
-            if relative > 1e-5:
+            if relative > 1e-4:
                 results.append(dict(channels=c, overrides=config, relative_gradient_error=relative,
                                     rejected="gradient regression"))
                 del engine

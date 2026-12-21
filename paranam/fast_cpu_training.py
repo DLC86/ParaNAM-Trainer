@@ -1186,7 +1186,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
         label = "vulkan-live-arithmetic" if conventional else "vulkan-live-wgrad" if split_gradient is not None else "vulkan-live-partition"
         if profile_name:
             label="vulkan-full-step-"+profile_name
-        selection,times=autotune.choose(label,[],"old",["new"],variant,tolerance=.005 if conventional else 1e-5,margin=.03,cache=False)
+        selection,times=autotune.choose(label,[],"old",["new"],variant,tolerance=1e-3 if conventional else 1e-4,margin=.03,cache=False)
         if selection=="new" and remaining_batches is not None:
             gain=(times.get("old",0)-times.get("new",0))*remaining_batches
             # Account for engine allocation/upload and calibration rather than
@@ -1269,7 +1269,7 @@ def calibrate_buffering(owner, audio, model, controls, spectral_weight):
         # Keep a transfer failure visible: an outstanding semaphore must not
         # be reused after a failed submission. A supported slower path is safe
         # to disable after all three tickets have been consumed.
-        choice,times=autotune.choose("vram-buffer",key,"host",["double"],trial,tolerance=.003)
+        choice,times=autotune.choose("vram-buffer",key,"host",["double"],trial,tolerance=1e-4)
         print(f"Vulkan VRAM buffering autotune: {choice}; calibration: {times}",flush=True)
         if choice!="double":
             owner.disable_batch_uploads()

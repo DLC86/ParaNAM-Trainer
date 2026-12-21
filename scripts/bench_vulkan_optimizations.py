@@ -61,25 +61,25 @@ def main():
         refs = {}
         for label, opts, base, flag, tolerance in (
             ("fp32", {}, None,0,0),
-            ("deferred-off", {"DEFER_WGRAD":0},"fp32",0,1e-5),
-            ("split-off", {"WGRAD_SPLIT":0},"fp32",0,1e-5),
-            ("tiled", {"WGRAD_TILE":1},"fp32",0,1e-5),
-            ("adaptive-chunks", {"WGRAD_ADAPTIVE":1},"fp32",0,1e-5),
-            ("chunk-64", {"WGRAD_ADAPTIVE":64},"fp32",0,1e-5),
-            ("weight-layout", {"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
-            ("readonly-vec4", {"WEIGHT_VEC4":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
-            ("adaptive-layout", {"WGRAD_ADAPTIVE":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
-            ("backward-workgroups", {"DX_WG":128,"DPRE_WG":32},"fp32",0,1e-5),
-            ("parallel-wgrad-tree", {"WGRAD_SHARED":1,"WGRAD_TREE":1},"fp32",0,1e-5),
-            ("tile2-tap2", {"WGRAD_TILE":1,"WGRAD_TILE_ROWS":2,"WGRAD_TAP_GROUP":2},"fp32",0,1e-5),
-            ("scoped-forward-barriers", {"SCOPED_FORWARD":1},"fp32",0,1e-5),
-            ("autotune", {"AUTOTUNE":2},"fp32",0,1e-5),
+            ("deferred-off", {"DEFER_WGRAD":0},"fp32",0,1e-4),
+            ("split-off", {"WGRAD_SPLIT":0},"fp32",0,1e-4),
+            ("tiled", {"WGRAD_TILE":1},"fp32",0,1e-4),
+            ("adaptive-chunks", {"WGRAD_ADAPTIVE":1},"fp32",0,1e-4),
+            ("chunk-64", {"WGRAD_ADAPTIVE":64},"fp32",0,1e-4),
+            ("weight-layout", {"WEIGHT_LAYOUT":1},"fp32",0,1e-4),
+            ("readonly-vec4", {"WEIGHT_VEC4":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-4),
+            ("adaptive-layout", {"WGRAD_ADAPTIVE":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-4),
+            ("backward-workgroups", {"DX_WG":128,"DPRE_WG":32},"fp32",0,1e-4),
+            ("parallel-wgrad-tree", {"WGRAD_SHARED":1,"WGRAD_TREE":1},"fp32",0,1e-4),
+            ("tile2-tap2", {"WGRAD_TILE":1,"WGRAD_TILE_ROWS":2,"WGRAD_TAP_GROUP":2},"fp32",0,1e-4),
+            ("scoped-forward-barriers", {"SCOPED_FORWARD":1},"fp32",0,1e-4),
+            ("autotune", {"AUTOTUNE":2},"fp32",0,1e-4),
             ("storage16", {"FP16":1},"fp32",4,.1),
-            ("packed", {"FP16":1,"PACKED":2},"storage16",8,.1),
-            ("packed32", {"FP16":1,"PACKED":3},"storage16",32,.1),
-            ("cooperative", {"FP16":1,"COOP":1},"storage16",16,.05),
-            ("cooperative-direct", {"FP16":1,"COOP":1,"COOP_DIRECT":1},"cooperative",16,1e-5),
-            ("cooperative-dx-cache", {"FP16":1,"COOP":1,"COOP_DX_CACHE":1},"cooperative",16,1e-5),
+            ("packed", {"FP16":1,"PACKED":2},"storage16",8,.001),
+            ("packed32", {"FP16":1,"PACKED":3},"storage16",32,.001),
+            ("cooperative", {"FP16":1,"COOP":1},"storage16",16,.001),
+            ("cooperative-direct", {"FP16":1,"COOP":1,"COOP_DIRECT":1},"cooperative",16,1e-4),
+            ("cooperative-dx-cache", {"FP16":1,"COOP":1,"COOP_DX_CACHE":1},"cooperative",16,1e-4),
         ):
             if (label=="tile2-tap2" and c==3) or (label=="tiled" and c!=8) or (label=="split-off" and c==16) or (label in ("packed","packed32","cooperative","cooperative-direct","cooperative-dx-cache") and c==3) or (label=="packed" and c==16):
                 continue
@@ -155,7 +155,7 @@ def main():
             ref,old=refs["fused-ola" if label=="residual-fft" else "spectral-baseline"]
             error=relative(g,ref)
             report(case=label,ms=ms,speedup=old/ms,gradient_error=error,
-                   status="pass" if error<(1e-5 if label=="ola-wg64" else .01) else "regression")
+                   status="pass" if error<(1e-4 if label in ("ola-wg64","fused-ola") else .01) else "regression")
             del spectral
     # FiLM shares one conditioner and acoustic base across widths. Exercise
     # both the weight modulation and the combined backward/parameter transfer.

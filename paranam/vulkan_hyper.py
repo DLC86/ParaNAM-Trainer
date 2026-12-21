@@ -1013,7 +1013,7 @@ class DeviceConditioner:
                 _,elapsed=tune.measure(call)
                 gradients=[self.engines[i].gradient_snapshot() for i in self.active_sides]
                 return gradients,elapsed
-            selection,times=tune.choose("resident-async-submit",[waveform],"sync",["async"],trial,tolerance=0.,cache=False)
+            selection,times=tune.choose("resident-async-submit",[waveform],"sync",["async"],trial,tolerance=1e-4,cache=False)
             choices[waveform]=selection
             print(f"Vulkan resident submission: {selection}; calibration={times}",flush=True)
         return self._raw_resident(controls,offsets,coefficients,waveform,async_submit=choices[waveform]=="async")

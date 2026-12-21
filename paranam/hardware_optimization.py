@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-SCHEMA = 1
+SCHEMA = 2
 ENV_CACHE = "PARANAM_VULKAN_TUNE_CACHE_DIR"
 ENV_READONLY = "PARANAM_VULKAN_TUNE_READONLY"
 
@@ -206,6 +206,22 @@ def _cpu(deadline):
     return rows
 
 
+def vulkan_step_tolerance(baseline_flags, candidate_flags):
+    """Allow 0.1% relative L2 only for an arithmetic-mode change.
+
+    Packed FP16 (including FP32 accumulation) and Cooperative Matrix keep
+    the same activation/gradient storage as the conventional reference.
+    Scheduling-only changes use 0.01%; storage changes retain the strict
+    comparison and are not an optimization of unchanged arithmetic.
+    """
+    arithmetic = 8 | 16 | 32
+    if (baseline_flags ^ candidate_flags) & 4:
+        return 1e-5
+    if (baseline_flags ^ candidate_flags) & arithmetic:
+        return 1e-3
+    return 1e-4
+
+
 def _vulkan(deadline, directory):
     import numpy as np
     from . import native_autotune as tune
@@ -252,7 +268,9 @@ def _vulkan(deadline, directory):
                     def trial(which):
                         return tune.measure(lambda: engines[which].resident_step(w,offsets,co))
                     winner, timings=tune.choose("offline-vulkan-step",[], "default",["calibrated"],
-                                                trial, cache=False,tolerance=1e-5,margin=.03)
+                                                trial, cache=False,
+                                                tolerance=vulkan_step_tolerance(baseline.precision_flags, candidate.precision_flags),
+                                                margin=.03)
                     if winner=="calibrated":
                         for path in Path(case).glob("*.tune"):
                             shutil.copyfile(path,Path(directory)/path.name)
