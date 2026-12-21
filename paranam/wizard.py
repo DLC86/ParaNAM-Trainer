@@ -914,6 +914,109 @@ class WizardWindow(
         self.loop_enabled.toggled.connect(self.save_audio)
         self.buffer.currentIndexChanged.connect(self.save_audio)
         self._install_settings_alignment()
+        optimization, panel = card("Hardware optimization")
+        self.hardware_optimization_status = label("Hardware defaults", "muted")
+        panel.addWidget(self.hardware_optimization_status)
+        panel.addWidget(label(
+            "Run a dedicated benchmark while training is stopped. Local jobs reuse compatible settings; "
+            "Kaggle and Colab always use hardware defaults.", "muted"))
+        row = QHBoxLayout()
+        self.hardware_benchmark_buttons = [
+            button("Run Vulkan benchmark", lambda: self.run_hardware_benchmark("vulkan")),
+            button("Run Fast CPU benchmark", lambda: self.run_hardware_benchmark("cpu")),
+            button("View results", self.show_hardware_benchmark_results),
+            button("Reset optimization", self.reset_hardware_optimization),
+        ]
+        for item in self.hardware_benchmark_buttons:
+            row.addWidget(item)
+        panel.addLayout(row)
+        self.hardware_cancel_button = button("Cancel benchmark", self.cancel_hardware_benchmark)
+        self.hardware_cancel_button.hide()
+        panel.addWidget(self.hardware_cancel_button)
+        layout.addWidget(optimization)
+        QTimer.singleShot(0, self.refresh_hardware_optimization)
+
+    def refresh_hardware_optimization(self):
+        from .hardware_optimization import status
+        if not getattr(self, "_hardware_benchmark", None):
+            self.hardware_optimization_status.setText(status())
+
+    def run_hardware_benchmark(self, backend):
+        queue = self.queue_controller
+        if (getattr(self, "_hardware_benchmark", None) or self.busy()
+                or queue.preparing or any(queue.local_ids.values()) or any(queue.remote_ids.values())
+                or getattr(self, "export_worker", None)):
+            self.notify_error("Stop or pause training and other active work before running the benchmark.")
+            return
+        queue.hardware_benchmark_active = True
+        process = QProcess(self)
+        self._hardware_benchmark = process
+        self._hardware_benchmark_output = ""
+        self._hardware_benchmark_cancelled = False
+        for item in self.hardware_benchmark_buttons:
+            item.setEnabled(False)
+        self.hardware_cancel_button.show()
+        self.hardware_optimization_status.setText("Running hardware benchmark…")
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.readyReadStandardOutput.connect(self._hardware_benchmark_read)
+        process.finished.connect(self._hardware_benchmark_finished)
+        process.errorOccurred.connect(self._hardware_benchmark_error)
+        args = ["--hardware-benchmark", backend]
+        if not getattr(sys, "frozen", False):
+            args = ["-m", "paranam", *args]
+        process.start(sys.executable, args)
+
+    def _hardware_benchmark_read(self):
+        process = getattr(self, "_hardware_benchmark", None)
+        if process is not None:
+            data = bytes(process.readAllStandardOutput()).decode(errors="replace")
+            self._hardware_benchmark_output = (self._hardware_benchmark_output + data)[-24000:]
+            if lines := data.strip().splitlines():
+                self.hardware_optimization_status.setText(lines[-1][:350])
+
+    def _hardware_benchmark_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._hardware_benchmark_finished(1, QProcess.ExitStatus.CrashExit)
+
+    def _hardware_benchmark_finished(self, code, exit_status):
+        process = getattr(self, "_hardware_benchmark", None)
+        if process is None:
+            return
+        self._hardware_benchmark_read()
+        self._hardware_benchmark = None
+        self.queue_controller.hardware_benchmark_active = False
+        self.hardware_cancel_button.hide()
+        for item in self.hardware_benchmark_buttons:
+            item.setEnabled(True)
+        self.refresh_hardware_optimization()
+        if not self._hardware_benchmark_cancelled and (code or exit_status != QProcess.ExitStatus.NormalExit):
+            self.notify_error("Hardware benchmark failed. Previous optimization retained.\n" +
+                              self._hardware_benchmark_output[-1600:])
+        process.deleteLater()
+        self.queue_controller.tick()
+
+    def cancel_hardware_benchmark(self):
+        if process := getattr(self, "_hardware_benchmark", None):
+            self._hardware_benchmark_cancelled = True
+            process.kill()
+
+    def show_hardware_benchmark_results(self):
+        from .hardware_optimization import load
+        result = {key: (profile or {}).get("results", []) for key in ("cpu", "vulkan")
+                  if (profile := load(key))}
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Hardware optimization results")
+        dialog.setText(self.hardware_optimization_status.text())
+        dialog.setDetailedText(json.dumps(result, indent=2))
+        dialog.exec()
+
+    def reset_hardware_optimization(self):
+        from .hardware_optimization import reset
+        try:
+            reset()
+            self.refresh_hardware_optimization()
+        except OSError as error:
+            self.notify_error(error)
 
     def _controls(self, layout):
         layout.addWidget(label("DEFINE THE RANGE", "eyebrow"))
@@ -1685,7 +1788,7 @@ class WizardWindow(
         advanced_form.addRow("Checkpoint alpha", alpha)
         train_esr = QSpinBox()
         train_esr.setRange(1, 10)
-        train_esr.setValue(5)
+        train_esr.setValue(1)
         train_esr.setToolTip(
             "Compute Train ESR at the first epoch, every N epochs and at the last epoch (1 = every epoch). The selected model's Train ESR is measured at export if needed. "
             "Validation ESR is always every epoch. Fast CPU and Vulkan only; ignored when checkpoint selection "
@@ -1819,14 +1922,6 @@ class WizardWindow(
         self.advanced_fields["deterministic_training"] = deterministic
         advanced_form.addRow(deterministic)
         deterministic.toggled.connect(self._deterministic_changed)
-        fft = QComboBox()
-        for name, value in (("Automatic (benchmark)", "auto"), ("Native AudioFFT (FP64)", "native-audiofft"),
-                            ("Native PFFFT (FP32)", "native-pffft"), ("NumPy", "numpy")):
-            fft.addItem(name, value)
-        fft.setToolTip("FFT implementation for the Fast CPU MRSTFT loss. Automatic compares compatible backends; PFFFT uses float32 SIMD.")
-        self.advanced_fields["fast_cpu_mrstft"] = fft
-        advanced_form.addRow("MRSTFT backend", fft)
-        fft.currentIndexChanged.connect(self.save_preferences)
         cpu_residual = QCheckBox("MRSTFT residual FFT (experimental - significantly slows down training)")
         cpu_residual.setToolTip(
             "Fast CPU only. Uses native AudioFFT or PFFFT to transform the prediction error "
@@ -1855,15 +1950,6 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_profile"] = profile
         advanced_form.addRow(profile)
         profile.toggled.connect(self.save_preferences)
-        native_tune = QCheckBox("Enable autotuning")
-        native_tune.setToolTip(
-            "Fast CPU and Vulkan: measure numerically equivalent kernel and scheduling variants. "
-            "When disabled, use hardware-based defaults without startup or live performance benchmarks. "
-            "Safety fallbacks and the selected precision remain unchanged."
-        )
-        self.advanced_fields["fast_cpu_autotune"] = native_tune
-        advanced_form.addRow(native_tune)
-        native_tune.toggled.connect(self.save_preferences)
         half = QCheckBox("16-bit GPU training")
         half.setToolTip(
             "Vulkan only. Stores resident training audio and intermediate activations in FP16, and layer gradients in BF16. "
@@ -1893,7 +1979,7 @@ class WizardWindow(
             self.advanced_fields[key] = option
             advanced_form.addRow(option)
             option.toggled.connect(self.save_preferences)
-        for key in ("fast_cpu_mrstft", "fast_cpu_mrstft_residual", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_autotune", "fast_cpu_vulkan_16bit",
+        for key in ("fast_cpu_mrstft_residual", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_vulkan_16bit",
                     "fast_cpu_vulkan_mrstft_residual", "fast_cpu_vulkan_async_validation"):
             advanced_form.setRowVisible(self.advanced_fields[key], False)
         weight_mode = QComboBox()
@@ -2220,7 +2306,7 @@ class WizardWindow(
         )
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
-        for key in ("fast_cpu_mrstft", "fast_cpu_threads", "fast_cpu_profile", "fast_cpu_autotune"):
+        for key in ("fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], device == "fast_cpu")
         vulkan = (device in VULKAN_TRAINING_DEVICES
@@ -2230,7 +2316,6 @@ class WizardWindow(
                     "fast_cpu_vulkan_async_validation"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
-        self.advanced_fields["fast_cpu_autotune"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 
     def _cuda_training_available(self):
@@ -2281,7 +2366,7 @@ class WizardWindow(
         self.advanced_fields["mrstft_floor_dbfs"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["fast_cpu_vulkan_mrstft_residual"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["fast_cpu_mrstft_residual"].setEnabled(
-            options["fit_mrstft"] and options["fast_cpu_mrstft"] != "numpy")
+            options["fit_mrstft"])
         self.advanced_fields["gradient_clip_val"].setEnabled(
             options["gradient_clipping"]
         )
@@ -2359,7 +2444,7 @@ class WizardWindow(
         method = self.advanced_fields["checkpoint_method"].currentData()
         interval = self.advanced_fields["train_esr_every"]
         previous = interval.blockSignals(True)
-        interval.setValue(5 if method == "validation" else 1)
+        interval.setValue(1)
         interval.blockSignals(previous)
         self.save_preferences()
         self.refresh_checkpoint_controls()
@@ -4287,6 +4372,9 @@ class WizardWindow(
             )
             for key, field in self.advanced_fields.items()
         }
+        for key in ("fast_cpu_mrstft", "fast_cpu_autotune"):
+            if key in old_options:
+                prefs["advanced_" + previous_type][key] = old_options[key]
         from .cadences import preserve_unchanged_cadences
 
         prefs["advanced_" + previous_type] = preserve_unchanged_cadences(

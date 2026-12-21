@@ -38,7 +38,7 @@ def requested_settings():
         "mrstft_floor_dbfs": -300.0,
         "checkpoint_method": "validation",
         "checkpoint_alpha": 0.75,
-        "train_esr_every": 5,
+        "train_esr_every": 1,
         "rate_preset": "a2_dataset_sqrt",
         "hypernetwork_rate_preset": "a2_dataset_sqrt",
         "hypernetwork_learning_rate": 0.001,

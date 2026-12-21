@@ -498,7 +498,7 @@ def make_job(workspace, resume=False, job_directory=None):
             "validation", "tolerance", "combined"
         ):
             raise ValueError("Choose a listed checkpoint selection method")
-        every = options.get("train_esr_every", 5)
+        every = options.get("train_esr_every", 1)
         if type(every) is not int or not 1 <= every <= 10:
             raise ValueError("Train ESR interval must be a whole number of epochs from 1 to 10")
         alpha = options.get("checkpoint_alpha", 0.75)

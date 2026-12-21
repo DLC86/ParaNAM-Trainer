@@ -28,6 +28,12 @@ These options preserve the previous behavior by default.
 - Other GPU vendors retain the existing packed arithmetic behavior. Developers can explicitly force the packed path for benchmarking with `PARANAM_VULKAN_PACKED=2`.
 - Updated Vulkan regression coverage and precision documentation. FP32 remains the default training precision.
 
+## Hardware optimization
+
+- The Settings page provides separate on-demand Vulkan and Fast CPU benchmarks, with saved local hardware profiles, result details and reset. The Vulkan benchmark compares numerically validated native kernel choices with the default path on synthetic resident acoustic training steps. Fast CPU measures native ISA, worker count and MRSTFT backend.
+- Training uses a compatible saved profile when available, otherwise hardware defaults. Performance calibration is no longer run at training startup or during epochs; numerical safety checks and resource fallbacks remain in place. Kaggle and Colab always use hardware defaults. Old per-job autotuning and MRSTFT backend controls are no longer exposed.
+- Train ESR defaults to every epoch for new parametric jobs and factory presets, including Lowest Validation ESR checkpoint selection. Existing explicit intervals remain unchanged. Static training does not measure Train ESR.
+
 ## Release packaging
 
 - Rebuilt all supported installers from the selected 0.10.1 source branch, with exact-source CI checks, build attestations and dependency inventories.

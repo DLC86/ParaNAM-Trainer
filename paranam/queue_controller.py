@@ -222,6 +222,8 @@ class QueueController(QObject):
             self._ticking = False
 
     def _tick(self):
+        if getattr(self, "hardware_benchmark_active", False):
+            return  # no training may overlap the explicit hardware benchmark
         # Recover an interrupted controller after a durable switch pause.
         for entry in self.store.entries():
             if entry.get("switch_device") and entry["state"] in FINISHED and not self.is_active(entry["id"]):

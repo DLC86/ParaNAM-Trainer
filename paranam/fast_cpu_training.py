@@ -1503,11 +1503,13 @@ def _native_autotune_policy(options, deterministic=False):
     keys=("PARANAM_NATIVE_AUTOTUNE","PARANAM_VULKAN_AUTOTUNE","PARANAM_VULKAN_BALANCE",
           "PARANAM_VULKAN_HEURISTIC")
     previous={k:os.environ.get(k) for k in keys}
-    if options.get("fast_cpu_autotune", True) is False or deterministic:
-        for key in keys[:3]:
-            os.environ[key]="0"
-        if not deterministic:
-            os.environ[keys[3]]="1"
+    # Performance calibration is now exclusively an explicit application task.
+    for key in keys[:3]:
+        os.environ[key]="0"
+    if not deterministic:
+        os.environ[keys[3]]="1"
+    else:
+        os.environ.pop(keys[3],None)
     try:
         yield
     finally:
@@ -1522,10 +1524,12 @@ def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
     project = Path(spec["project"])
     device = spec["preferences"].get("device")
+    from .hardware_optimization import training_profile
     with (_native_cpu_isa_scope(),
           _native_autotune_policy(spec["preferences"].get("advanced_training", {}),
               spec.get("learning", {}).get("trainer", {}).get("deterministic", False)),
-          autotune.native_cache_scope(), _requested_mac_driver(device),
+          training_profile(spec["preferences"], spec.get("learning", {}).get("trainer", {}).get("deterministic", False)),
+          _requested_mac_driver(device),
           _deterministic_vulkan(spec),
           _requested_residual_mrstft(spec["preferences"].get("advanced_training", {})),
           FileLock(str(project / "training" / "worker.lock"), timeout=0)):
@@ -1644,7 +1648,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             return True
         return False
     prefs = spec["preferences"]
-    options = prefs["advanced_training"]
+    # Old jobs keep their original fingerprint, but these retired controls no
+    # longer influence runtime selection.
+    options = dict(prefs["advanced_training"], fast_cpu_mrstft="native-audiofft")
     frames = options["ny"]
     batch = prefs["batch_size"]
     modern = template.get("native_recipe_version", 0) >= 2
@@ -1668,7 +1674,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     members = spec.get("static_captures") or [None]
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
-    train_esr_every = options.get("train_esr_every", 5)
+    train_esr_every = options.get("train_esr_every", 1)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     from .fast_cpu_options import uses_cloud_vulkan
     cloud_vulkan = uses_cloud_vulkan(prefs)
@@ -1680,7 +1686,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     gpu_mrstft = gpu_mrstft == "gpu"
     print(f"Fast CPU options: MRSTFT {backend} | Workers {workers} | Profiling {'on' if profile else 'off'}"
           f" | Vulkan GPU {'requested' if engine == 'vulkan' else 'off'}"
-          f" | Autotuning {'on' if autotune.enabled() else 'off (hardware defaults)'}", flush=True)
+          f" | Hardware optimization: {'saved Vulkan profile (exact matches)' if os.environ.get('PARANAM_VULKAN_TUNE_READONLY') else 'hardware defaults or saved CPU profile'}", flush=True)
     if engine == "vulkan" and spectral_weight and frames > 1024 and gpu_mrstft:
         print(f"Vulkan MRSTFT residual FFT: {'requested' if os.environ.get('PARANAM_VULKAN_MRSTFT_RESIDUAL') == '1' else 'off'}",
               flush=True)
@@ -1732,6 +1738,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 progress_write(device="cpu", device_name="Fast CPU (Vulkan GPU fallback)")
         if audio.gpu is None and not isa_calibrated:
             from .fast_cpu_model import calibrate_native_isa
+            from .hardware_optimization import apply_cpu_isa
+            apply_cpu_isa(prefs, deterministic)
             isa, times = calibrate_native_isa([model.channels[i] for i in audio.active_sides], frames,
                                               [model.scales[i] for i in audio.active_sides],
                                               model.activation, deterministic)
@@ -1739,7 +1747,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   f"AMX {'enabled' if os.environ.get('PARANAM_FAST_CPU_AMX') == '1' else 'off'}", flush=True)
             isa_calibrated = True
         if audio.gpu is None:
-            workers,audio.mrstft_backend=calibrate_cpu_batch(audio,batch,workers,backend,options,spectral_weight)
+            from .hardware_optimization import cpu_choices
+            workers,selected_backend=cpu_choices(prefs,frames,batch,workers,backend,options,deterministic,
+                channels=[model.channels[i] for i in audio.active_sides])
+            audio.mrstft_backend=selected_backend
+            print(f"Fast CPU hardware settings: {workers} workers | MRSTFT {selected_backend}",flush=True)
         elif backend=="auto":
             audio.mrstft_backend="native-audiofft"
         params = model.payload["config"].get("params", [])

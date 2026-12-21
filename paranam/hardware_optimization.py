@@ -1,0 +1,279 @@
+"""Explicit, app-wide hardware calibration. Training only reads profiles.
+
+The native cache contains validated exact-shape choices, never model data.
+A profile is published atomically only after the standalone worker succeeds.
+Unmeasured geometries, changed libraries/drivers and cloud jobs use defaults.
+"""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+import uuid
+
+SCHEMA = 1
+ENV_CACHE = "PARANAM_VULKAN_TUNE_CACHE_DIR"
+ENV_READONLY = "PARANAM_VULKAN_TUNE_READONLY"
+
+
+def root():
+    # Identical path in the GUI, frozen worker and ordinary Python worker.
+    return Path(os.environ.get("PARANAM_HARDWARE_PROFILE_DIR",
+                               str(Path.home() / ".paranam" / "hardware-optimization")))
+
+
+def identity(backend):
+    from . import native_autotune as tune
+    if backend == "vulkan":
+        from .vulkan_model import library_path
+        binaries = [library_path()]
+    else:
+        from .fast_cpu_model import _baseline_path, _isa_path
+        binaries = [_baseline_path(), *filter(None, (_isa_path(a) for a in ("avx512", "sve", "sve2")))]
+    # Include the benchmark/training implementation, not just the native DLL.
+    code = [Path(__file__), Path(__file__).with_name("fast_cpu_training.py"),
+            Path(__file__).with_name("native_autotune.py")]
+    return [SCHEMA, tune.hardware_identity(),
+            [[p.name, tune.binary_identity(p)] for p in binaries + code]]
+
+
+def load(backend):
+    try:
+        data = json.loads((root() / (backend + ".json")).read_text(encoding="utf-8"))
+        if data.get("identity") != identity(backend):
+            return None
+        generation = data.get("generation", "")
+        if backend == "vulkan" and (not isinstance(generation, str)
+                or len(generation) != 32 or any(c not in "0123456789abcdef" for c in generation)
+                or not (root() / generation).is_dir()):
+            return None
+        return data
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def reset():
+    for backend in ("cpu", "vulkan"):
+        (root() / (backend + ".json")).unlink(missing_ok=True)
+    # Readers from another process may still own a generation; do not delete
+    # their files. They are small, and orphan generations can be cleaned later.
+
+
+def status():
+    return "\n".join(f"{name}: " + (f"{len(p.get('results', []))} measured cases"
+        if (p := load(key)) else "Hardware defaults (no compatible benchmark)")
+        for key, name in (("cpu", "Fast CPU"), ("vulkan", "Vulkan")))
+
+
+@contextmanager
+def env(values):
+    previous = {k: os.environ.get(k) for k in values}
+    try:
+        for k, v in values.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = str(v)
+        yield
+    finally:
+        for k, v in previous.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@contextmanager
+def training_profile(preferences, deterministic=False):
+    """No measurement and no profile on cloud or deterministic training."""
+    local = preferences.get("device") not in ("kaggle", "colab", "colab_auto")
+    from .fast_cpu_options import VULKAN_TRAINING_DEVICES
+    native_gpu = preferences.get("device") in VULKAN_TRAINING_DEVICES or bool(
+        preferences.get("advanced_training", {}).get("fast_cpu_vulkan"))
+    profile = load("vulkan") if local and native_gpu and not deterministic else None
+    path = str(root() / profile["generation"]) if profile else None
+    with env({ENV_CACHE: path, ENV_READONLY: "1" if profile else None}):
+        yield
+
+
+def apply_cpu_isa(preferences, deterministic=False):
+    if (deterministic or preferences.get("device") in ("kaggle","colab","colab_auto")
+            or os.environ.get("PARANAM_FAST_CPU_ISA")):
+        return
+    if profile := load("cpu"):
+        from .fast_cpu_model import _isa_path
+        isa = next((r.get("isa") for r in profile.get("results", [])), None)
+        if isa in ("baseline","avx512","sve","sve2") and _isa_path(isa) is not None:
+            os.environ["PARANAM_FAST_CPU_ISA"] = isa
+
+
+def cpu_choices(preferences, frames, batch, workers, backend, options, deterministic=False, *, channels=None):
+    if deterministic or preferences.get("device") in ("kaggle", "colab", "colab_auto"):
+        return workers, backend
+    if not (profile := load("cpu")):
+        return workers, backend
+    # Exact shape: no extrapolation across different transform sizes.
+    rows = [r for r in profile.get("results", []) if r.get("frames") == frames
+            and r.get("batch") == batch]
+    row = next((r for r in rows if channels is None or r.get("channels") == list(channels)), {})
+    if not options.get("fast_cpu_threads") and not os.environ.get("PARANAM_FAST_CPU_THREADS"):
+        n = row.get("workers")
+        if type(n) is int and 1 <= n <= min(batch, 32):
+            workers = n
+    fft = (row or next(iter(rows), {})).get("fft")
+    if (not os.environ.get("PARANAM_FAST_CPU_MRSTFT")
+            and fft in ("native-audiofft", "native-pffft", "numpy")
+            and not (fft == "numpy" and options.get("fast_cpu_mrstft_residual"))):
+        backend = fft
+    return workers, backend
+
+
+def _publish(backend, results, directory=None):
+    if not results:
+        raise RuntimeError("No compatible benchmark cases completed")
+    base = root()
+    base.mkdir(parents=True, exist_ok=True)
+    generation = uuid.uuid4().hex
+    if directory is not None:
+        shutil.copytree(directory, base / generation)
+    data = dict(identity=identity(backend), generation=generation,
+                results=results, completed=time.time())
+    fd, filename = tempfile.mkstemp(suffix=".json", dir=base)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, indent=2, allow_nan=False)
+        os.replace(filename, base / (backend + ".json"))
+    finally:
+        Path(filename).unlink(missing_ok=True)
+
+
+def _weights(c, count, rng):
+    import numpy as np
+    parts = [np.full(c, 1.)]
+    for k in [6]*14 + [15, 15] + [6]*7:
+        parts += [np.full(c*c*k, 1/np.sqrt(c*k)), np.full(c, .1),
+                  np.full(c, .5), np.full(c*c, 1/np.sqrt(c)), np.full(c, .1)]
+    parts += [np.full(c*16, 1/np.sqrt(c*16)), np.full(1, .1)]
+    scale = np.concatenate(parts)
+    if len(scale) != count:
+        raise RuntimeError("Unsupported acoustic layout")
+    return (rng.standard_normal(count)*scale).astype(np.float32)
+
+
+def _cpu(deadline):
+    import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
+    from . import native_autotune as tune
+    from .fast_cpu_model import Kernel, Spectral, SpectralCache, calibrate_native_isa
+    from .fast_cpu_loss import spectral_gradient
+    from .fast_cpu_training import available_cpu_workers
+    rng = np.random.default_rng(952401)
+    rows = []
+    # ISA selection is guarded against the baseline. Worker/FFT choices are
+    # measured in the selected native implementation.
+    isa, times = calibrate_native_isa([3,8], 2048, [.01,.01], "LeakyReLU")
+    for frames, batch, channels in ((8192,16,(8,)),(8192,16,(3,8)),(2048,4,(3,)),
+                                   (4096,8,(8,)),(8192,8,(8,)),(16384,16,(8,)),(2048,8,(16,))):
+        if time.monotonic() >= deadline:
+            break
+        workers = min(32,batch,available_cpu_workers())
+        x = rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
+        y = rng.normal(0,.1,(batch,frames)).astype(np.float32)
+        weights = [_weights(c, Kernel(c,frames,.01).count, rng) for c in channels]
+        def trial(n):
+            kernels=[[Kernel(c,frames,.01) for c in channels] for _ in range(batch)]
+            def one(i):
+                return np.concatenate([k.mse(w,x[i],y[i]) for k,w in zip(kernels[i],weights)])
+            with ThreadPoolExecutor(n) as pool:
+                return tune.measure(lambda: np.stack(list(pool.map(one,range(batch)))), repeats=3)
+        workers, timings = tune.choose("offline-cpu-workers", [frames,batch,channels], workers,
+            sorted({1,max(1,workers//2)}-{workers}), trial, cache=False, tolerance=2e-4)
+        prediction = y*.8
+        near = y + rng.normal(0,.0001,y.shape).astype(np.float32)
+        def fft_trial(choice):
+            states = None if choice=="numpy" else [Spectral(frames,choice=="native-pffft",
+                     cache=SpectralCache(32<<20)) for _ in range(batch)]
+            with ThreadPoolExecutor(workers) as pool:
+                return tune.measure(lambda: [spectral_gradient(p,y,pool.map,states) for p in (prediction,near)], repeats=7)
+        fft, ft = tune.choose("offline-cpu-fft",[frames,batch],"native-audiofft",
+                              ["native-pffft","numpy"],fft_trial,cache=False,tolerance=2e-4)
+        rows.append(dict(frames=frames,batch=batch,channels=channels,workers=workers,fft=fft,
+                         isa=isa, worker_seconds=timings, fft_seconds=ft))
+        print(f"Fast CPU: {frames}/{batch}: {workers} workers, {fft}",flush=True)
+    return rows
+
+
+def _vulkan(deadline, directory):
+    import numpy as np
+    from . import native_autotune as tune
+    from .vulkan_model import VulkanA2, physical_engine
+    rng = np.random.default_rng(952402)
+    rows = []
+    devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",") if x.strip()] or [None]
+    # Prioritize the most common full-width geometry, then other precisions,
+    # Lite and 16-channel models. Each cache key includes the actual driver.
+    cases = [(8,8192,16,1),(8,8192,16,0),(3,8192,16,1),
+             (8,4096,8,1),(3,2048,4,0),(16,4096,8,1),(8,16384,16,1),(8,48000,4,1)]
+    for c, frames, batch, half in cases:
+        for device in devices:
+            if time.monotonic() >= deadline:
+                return rows
+            with tempfile.TemporaryDirectory(prefix="paranam-hardware-case-") as case:
+                x=rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
+                y=rng.normal(0,.1,(batch,frames)).astype(np.float32)
+                data=np.concatenate((x.ravel(),y.ravel())).astype(np.float16 if half else np.float32)
+                offsets=np.array([(i*x.shape[1],x.size+i*frames) for i in range(batch)],np.uint32)
+                co=np.zeros((batch,8),np.float32)
+                co[:,0]=2./(batch*frames)
+                co[:,3]=.0005
+                co[:,6]=1.
+                try:
+                    with env({"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1,
+                              ENV_CACHE:None,"PARANAM_VULKAN_AUTOTUNE":0}):
+                        baseline=VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
+                        if not physical_engine(baseline):
+                            raise RuntimeError("No physical Vulkan GPU")
+                        w=np.stack([_weights(c,baseline.count,rng) for _ in range(batch)])
+                        # Warm this actual workload before native kernel search.
+                        start=time.monotonic()
+                        while time.monotonic()-start<3:
+                            baseline.resident_step(w,offsets,co)
+                    with env({"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1,
+                              ENV_CACHE:case,"PARANAM_VULKAN_AUTOTUNE":1}):
+                        calibrated=VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
+                        del calibrated
+                    with env({"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1,
+                              ENV_CACHE:case,ENV_READONLY:"1","PARANAM_VULKAN_AUTOTUNE":0}):
+                        candidate=VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
+                    engines={"default":baseline,"calibrated":candidate}
+                    def trial(which):
+                        return tune.measure(lambda: engines[which].resident_step(w,offsets,co))
+                    winner, timings=tune.choose("offline-vulkan-step",[], "default",["calibrated"],
+                                                trial, cache=False,tolerance=1e-5,margin=.03)
+                    if winner=="calibrated":
+                        for path in Path(case).glob("*.tune"):
+                            shutil.copyfile(path,Path(directory)/path.name)
+                    rows.append(dict(channels=c,frames=frames,batch=batch,storage16=bool(half),
+                                     device=baseline.device,driver=baseline.driver,winner=winner,
+                                     seconds=timings,kernels=engines[winner].kernel_config()))
+                    print(f"Vulkan {c}ch {frames}/{batch}: {winner} {timings}",flush=True)
+                    del engines, candidate, baseline
+                except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+                    print(f"Skipped Vulkan {c}ch {frames}/{batch}: {exc}",flush=True)
+    return rows
+
+
+def run(backend):
+    if backend not in ("cpu", "vulkan"):
+        raise ValueError("Invalid benchmark backend")
+    from . import native_autotune as tune
+    deadline=time.monotonic()+180
+    with tempfile.TemporaryDirectory(prefix="paranam-hardware-") as directory, tune.native_cache_scope(), env({
+        "PARANAM_NATIVE_AUTOTUNE":1, "PARANAM_VULKAN_AUTOTUNE":1,
+        "PARANAM_VULKAN_HEURISTIC":1, ENV_READONLY:None}):
+        rows = _cpu(deadline) if backend=="cpu" else _vulkan(deadline,directory)
+        _publish(backend,rows,directory if backend=="vulkan" else None)
+    print("Hardware optimization completed.",flush=True)
+    return 0

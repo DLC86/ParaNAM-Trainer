@@ -649,7 +649,6 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     assert not form.isRowVisible(fields["fast_cpu_vulkan_mrstft_residual"])
     assert "fast_cpu_vulkan_on_device" not in fields
     assert "fast_cpu_vulkan_double_buffer" not in fields
-    fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     residual = fields["fast_cpu_mrstft_residual"]
     assert residual.text() == "MRSTFT residual FFT (experimental - significantly slows down training)"
     assert not residual.isChecked()
@@ -659,22 +658,19 @@ def test_fast_cpu_advanced_options_visibility_persistence_and_reset(window, work
     fields["fit_mrstft"].setChecked(False)
     assert not residual.isEnabled() and residual.isChecked()
     fields["fit_mrstft"].setChecked(True)
-    fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("numpy"))
-    assert not residual.isEnabled() and residual.isChecked()
-    fields["fast_cpu_mrstft"].setCurrentIndex(fields["fast_cpu_mrstft"].findData("native-pffft"))
     assert residual.isEnabled() and residual.isChecked()
     fields["fast_cpu_threads"].setValue(12)
     fields["fast_cpu_profile"].setChecked(True)
-    fields["fast_cpu_autotune"].setChecked(False)
+    assert "fast_cpu_autotune" not in fields
+    assert "fast_cpu_mrstft" not in fields
     fields["deterministic_training"].setChecked(True)
     assert not fields["fast_cpu_threads"].isEnabled()
     fields["deterministic_training"].setChecked(False)
     assert fields["fast_cpu_threads"].isEnabled()
     reopened = Workspace(workspace.directory)
     opts = reopened.training_options()
-    assert (opts["fast_cpu_mrstft"], opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == ("native-pffft", 12, True)
+    assert (opts["fast_cpu_threads"], opts["fast_cpu_profile"]) == (12, True)
     assert opts["fast_cpu_mrstft_residual"] is True
-    assert opts["fast_cpu_autotune"] is False
     for other in ("cpu", "gpu", "vulkan", "auto", "kaggle", "colab_auto", "colab"):
         engine.setCurrentIndex(engine.findData(other))
         assert not form.isRowVisible(residual)

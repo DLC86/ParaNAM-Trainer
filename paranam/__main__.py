@@ -16,6 +16,9 @@ def main():
     if sys.platform == "win32":
         os.environ.setdefault("SD_ENABLE_ASIO", "1")
     args = sys.argv[1:]
+    if args and args[0] == "--hardware-benchmark":
+        from .hardware_optimization import run
+        return run(args[1])
     if args and args[0] == "--apply-update":
         from .update_install import apply_update
 
