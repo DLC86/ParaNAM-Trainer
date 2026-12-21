@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-layout(local_size_x = 256) in;
+layout(local_size_x = 256, local_size_x_id = 2) in;
 layout(std430, set = 0, binding = 0) buffer Arena { float m[]; };
 layout(constant_id = 0) const int NF = 1024;
 layout(constant_id = 1) const bool FUSED = false;

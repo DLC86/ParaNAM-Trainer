@@ -130,6 +130,12 @@ def _library():
             lib.vk_a2_residual_enabled.restype = lib.vk_mrstft_residual_enabled.restype = ctypes.c_int
             lib.vk_a2_prepare_resident_spectra.argtypes = [handle, array]
             lib.vk_a2_prepare_resident_spectra.restype = ctypes.c_int
+            if hasattr(lib, "vk_a2_prepare_resident_spectra_cached"):
+                uints = np.ctypeslib.ndpointer(np.uint32, flags="C_CONTIGUOUS")
+                lib.vk_a2_prepare_resident_spectra_cached.argtypes = [handle, uints, ctypes.c_uint32]
+                lib.vk_a2_prepare_resident_spectra_cached.restype = ctypes.c_int
+                lib.vk_a2_prepare_resident_spectra_indexed.argtypes = [handle, array, uints, ctypes.c_uint32]
+                lib.vk_a2_prepare_resident_spectra_indexed.restype = ctypes.c_int
         if hasattr(lib, "vk_mrstft_cache_counters"):
             lib.vk_mrstft_cache_counters.argtypes = [handle, np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS")]
             lib.vk_mrstft_cache_counters.restype = None
@@ -166,6 +172,13 @@ def _library():
                 fn = getattr(lib, name)
                 fn.argtypes = [handle]
                 fn.restype = ctypes.c_uint32
+        for name in ("dx_wg","dpre_wg","wgrad_tree","tile_rows","tap_group","scoped_forward",
+                     "coop_direct","fused_gather","lazy_timing","target_index","mrstft_wg_2048",
+                     "mrstft_wg_512","ola_wg","fused_ola"):
+            fn = getattr(lib,"vk_a2_"+name,None)
+            if fn is not None:
+                fn.argtypes = [handle]
+                fn.restype = ctypes.c_int
         if hasattr(lib, "vk_a2_precision_flags"):
             lib.vk_a2_precision_flags.argtypes = [handle]
             lib.vk_a2_precision_flags.restype = ctypes.c_uint32
@@ -266,9 +279,25 @@ def prepare_resident_spectra(engine, offsets):
     starts = offsets[:, 1].astype(np.int64)
     if np.any(starts + engine.frames > engine.spectral_data.size):
         raise ValueError("Vulkan target window outside resident audio")
+    # Joined acoustic geometry still has independent original loss rows.
+    # An offset is stable within an immutable resident allocation; native
+    # upload revision invalidates it for all peers on a new upload.
+    indexed = hasattr(engine.lib, "vk_a2_prepare_resident_spectra_cached")
+    if indexed:
+        segments = getattr(engine, "loss_segments", 1)
+        loss_frames = engine.frames // segments
+        ids = np.ascontiguousarray((starts[:,None] +
+                np.arange(segments, dtype=np.int64)[None,:]*loss_frames).ravel(), dtype=np.uint32)
+        status = engine.lib.vk_a2_prepare_resident_spectra_cached(engine.handle, ids, ids.size)
+        if status == 1:
+            return
+        if status < 0:
+            raise RuntimeError(f"Vulkan target spectra failed: {engine.lib.vk_a2_error().decode(errors='replace')}")
     targets = np.ascontiguousarray(
         np.stack([engine.spectral_data[i:i+engine.frames] for i in starts]), dtype=np.float32)
-    if engine.lib.vk_a2_prepare_resident_spectra(engine.handle, targets):
+    status = (engine.lib.vk_a2_prepare_resident_spectra_indexed(engine.handle, targets, ids, ids.size)
+              if indexed else engine.lib.vk_a2_prepare_resident_spectra(engine.handle, targets))
+    if status:
         raise RuntimeError(f"Vulkan target spectra failed: {engine.lib.vk_a2_error().decode(errors='replace')}")
 
 
@@ -527,7 +556,7 @@ def native_kernel_config(self):
     self.lib.vk_a2_kernel_config(self.handle, out)
     result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
                   layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
-    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size"):
+    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size", "dx_wg", "dpre_wg", "wgrad_tree", "tile_rows", "tap_group", "scoped_forward", "coop_direct", "fused_gather", "lazy_timing", "target_index", "mrstft_wg_2048", "mrstft_wg_512", "ola_wg", "fused_ola"):
         fn = getattr(self.lib, "vk_a2_"+field, None)
         if fn is not None:
             result[field] = int(fn(self.handle))
@@ -818,12 +847,12 @@ class VulkanPair:
             return candidate
         return None
 
-    def clone_partition(self,sizes, *, conventional=False):
+    def clone_partition(self,sizes, *, conventional=False, split_gradient=None):
         """Allocate replacement engines before releasing the old ones.
         A live full-step comparison may trial FP32 arithmetic with the same
         16-bit storage; explicit user/diagnostic arithmetic overrides remain."""
         flags=[e.precision_flags for side in self.active_sides for e in self._side_engines(side)]
-        previous={k:os.environ.get(k) for k in ("PARANAM_VULKAN_FP16","PARANAM_VULKAN_PACKED","PARANAM_VULKAN_COOP")}
+        previous={k:os.environ.get(k) for k in ("PARANAM_VULKAN_FP16","PARANAM_VULKAN_PACKED","PARANAM_VULKAN_COOP","PARANAM_VULKAN_WGRAD_SPLIT")}
         try:
             os.environ["PARANAM_VULKAN_FP16"]="1" if all(f&4 for f in flags) else "0"
             if conventional:
@@ -831,6 +860,16 @@ class VulkanPair:
                     raise RuntimeError("explicit arithmetic override")
                 os.environ["PARANAM_VULKAN_PACKED"]="0"
                 os.environ["PARANAM_VULKAN_COOP"]="0"
+            elif not any(f & (8|16|32) for f in flags):
+                # Do not reroll experimental arithmetic on a conventional
+                # live partition; it is a separate numerical decision.
+                os.environ["PARANAM_VULKAN_PACKED"]="0"
+                os.environ["PARANAM_VULKAN_COOP"]="0"
+            if split_gradient is not None:
+                if any(os.environ.get(k) is not None for k in ("PARANAM_VULKAN_WGRAD_SPLIT",
+                        "PARANAM_VULKAN_WGRAD_SPLIT_C3","PARANAM_VULKAN_WGRAD_SPLIT_C8","PARANAM_VULKAN_WGRAD_SPLIT_C16")):
+                    raise RuntimeError("explicit weight-gradient override")
+                os.environ["PARANAM_VULKAN_WGRAD_SPLIT"]=str(int(split_gradient))
             # Ordinary repartition must retain arithmetic. The explicit FP32
             # trial is compared on the real loss and gradients by the caller.
             candidate=VulkanPair(self.frames,self.batch,self.scales,self.active_sides,self.devices or ([self.device_index] if self.device_index is not None else None),

@@ -51,7 +51,7 @@ def main():
         print(json.dumps(row), flush=True)
     def env(**options):
         for key in ("FP16","PACKED","COOP","AUTOTUNE","DEFER_WGRAD","WGRAD_TILE",
-                    "WGRAD_SPLIT","WGRAD_ADAPTIVE","WEIGHT_LAYOUT","WEIGHT_VEC4","WGRAD_S","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA"):
+                    "WGRAD_SPLIT","WGRAD_ADAPTIVE","WEIGHT_LAYOUT","WEIGHT_VEC4","WGRAD_S","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA","DX_WG","DPRE_WG","WGRAD_TREE","WGRAD_SHARED","WGRAD_TILE_ROWS","WGRAD_TAP_GROUP","SCOPED_FORWARD","COOP_DIRECT","OLA_WG"):
             os.environ.pop(prefix+key,None)
         os.environ.update({prefix+k:str(v) for k,v in options.items()})
     x = rng.normal(0,.1,(args.batch,args.frames+RECEPTIVE_FIELD)).astype(np.float32)
@@ -69,13 +69,18 @@ def main():
             ("weight-layout", {"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
             ("readonly-vec4", {"WEIGHT_VEC4":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
             ("adaptive-layout", {"WGRAD_ADAPTIVE":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
+            ("backward-workgroups", {"DX_WG":128,"DPRE_WG":32},"fp32",0,1e-5),
+            ("parallel-wgrad-tree", {"WGRAD_SHARED":1,"WGRAD_TREE":1},"fp32",0,1e-5),
+            ("tile2-tap2", {"WGRAD_TILE":1,"WGRAD_TILE_ROWS":2,"WGRAD_TAP_GROUP":2},"fp32",0,1e-5),
+            ("scoped-forward-barriers", {"SCOPED_FORWARD":1},"fp32",0,1e-5),
             ("autotune", {"AUTOTUNE":2},"fp32",0,1e-5),
             ("storage16", {"FP16":1},"fp32",4,.1),
             ("packed", {"FP16":1,"PACKED":2},"storage16",8,.1),
             ("packed32", {"FP16":1,"PACKED":3},"storage16",32,.1),
             ("cooperative", {"FP16":1,"COOP":1},"storage16",16,.05),
+            ("cooperative-direct", {"FP16":1,"COOP":1,"COOP_DIRECT":1},"cooperative",16,1e-5),
         ):
-            if (label=="tiled" and c!=8) or (label=="split-off" and c==16) or (label in ("packed","packed32","cooperative") and c==3) or (label=="packed" and c==16):
+            if (label=="tile2-tap2" and c==3) or (label=="tiled" and c!=8) or (label=="split-off" and c==16) or (label in ("packed","packed32","cooperative","cooperative-direct") and c==3) or (label=="packed" and c==16):
                 continue
             env(**dict({"FP16":0,"PACKED":0,"COOP":0,"AUTOTUNE":0},**opts))
             if base and base not in refs:
@@ -141,15 +146,15 @@ def main():
             gc.collect()
     if args.frames>1024:
         refs={}
-        for label,residual,fused in (("spectral-baseline",0,0),("fused-ola",0,1),("residual-fft",1,1)):
-            env(MRSTFT_RESIDUAL=residual,FUSED_OLA=fused)
+        for label,residual,fused,wg in (("spectral-baseline",0,0,256),("fused-ola",0,1,256),("ola-wg64",0,1,64),("residual-fft",1,1,256)):
+            env(MRSTFT_RESIDUAL=residual,FUSED_OLA=fused,OLA_WG=wg)
             spectral=VulkanSpectral(args.frames,args.batch,device=args.device)
             g,ms=measure(lambda:spectral.gradient(y,err),args.repeats)
             refs[label]=(g,ms)
             ref,old=refs["fused-ola" if label=="residual-fft" else "spectral-baseline"]
             error=relative(g,ref)
             report(case=label,ms=ms,speedup=old/ms,gradient_error=error,
-                   status="pass" if error<.01 else "regression")
+                   status="pass" if error<(1e-5 if label=="ola-wg64" else .01) else "regression")
             del spectral
     # FiLM shares one conditioner and acoustic base across widths. Exercise
     # both the weight modulation and the combined backward/parameter transfer.

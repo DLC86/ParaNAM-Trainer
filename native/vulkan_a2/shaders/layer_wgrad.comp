@@ -56,7 +56,10 @@ layout(push_constant) uniform P {
 const int CB = C * C * K, CC = CB + C, W1 = CB + 2 * C, B1 = W1 + C * C, NW = B1 + C;
 layout(constant_id = 5) const int TILE = 0; // 4 output channels per workgroup for wider layers
 layout(constant_id = 6) const int BIAS_ONLY = 0;
-const int TC = 4;
+layout(constant_id = 7) const bool TREE = false;
+layout(constant_id = 8) const int TC = 4;
+layout(constant_id = 9) const int TG = 1; // jointly accumulate neighboring taps
+const uint TAP_PARTS = uint((K + TG - 1) / TG);
 const uint PAD = TILE == 1 ? uint(TC * C + 3 * TC + 1) : 89u;  // row stride of the transpose: >= C*C + 3C sums, odd so writes and reads avoid bank conflicts
 const uint RED = 64 * PAD;  // SHARED = 1: the weight sums follow the transpose area
 // SHARED = 0: 2*NW floats, one row per subgroup (wave32: two); sized per variant to keep occupancy on AMD.
@@ -66,7 +69,20 @@ void put(int o, float v) {  // SHARED = 0
     v = subgroupAdd(v);
     if (subgroupElect()) sh[gl_SubgroupID * NW + o] = v;
 }
-float lanes(uint o) {  // SHARED = 1: sum o over the 64 lanes, in lane order
+// Reduce the transpose across rows cooperatively. All 64 invocations
+// participate; the fixed FP32 tree avoids atomics and serial 64-term sums.
+void reduceRows(uint sums) {
+    if (!TREE) return;
+    for (uint stride = 32; stride != 0; stride >>= 1) {
+        for (uint j = gl_LocalInvocationID.x; j < stride * sums; j += 64) {
+            uint row = j / sums, col = j % sums;
+            sh[row * PAD + col] += sh[(row + stride) * PAD + col];
+        }
+        barrier();
+    }
+}
+float lanes(uint o) {  // SHARED = 1: serial reference or fixed parallel tree
+    if (TREE) return sh[o];
     float v = 0.0;
     for (uint l = 0; l < 64; l++) v += sh[l * PAD + o];
     return v;
@@ -75,28 +91,34 @@ float lanes(uint o) {  // SHARED = 1: sum o over the 64 lanes, in lane order
 // keep the transpose under 24 KiB and avoid 256 live accumulators at C=16.
 void tiled() {
     uint lane = gl_LocalInvocationID.x;
-    uint tile = gl_WorkGroupID.x / (p.NCH * uint(BIAS_ONLY == 1 ? 1 : K + 1));
-    uint part = BIAS_ONLY == 1 ? uint(K) : (gl_WorkGroupID.x / p.NCH) % uint(K + 1);
+    uint parts = BIAS_ONLY == 1 ? 1u : TAP_PARTS + 1u;
+    uint tile = gl_WorkGroupID.x / (p.NCH * parts);
+    uint part = BIAS_ONLY == 1 ? TAP_PARTS : (gl_WorkGroupID.x / p.NCH) % parts;
+    bool bias = part == TAP_PARTS;
     uint chunk = gl_WorkGroupID.x % p.NCH, b = gl_WorkGroupID.y;
     uint dpb = p.dpB + b * p.dpS, xb = p.xB + b * p.xS, dob = p.dOB + b * p.dOS;
     uint ab = p.actB + b * p.actS, ib = p.inB + b * p.inS + p.L0 - p.n;
     int first = int(tile) * TC;
-    float acc[TC * C], sb[TC], sc[TC], sb1[TC];
-    [[unroll]] for (int i = 0; i < TC * C; ++i) acc[i] = 0.0;
+    float acc[TG * TC * C], sb[TC], sc[TC], sb1[TC];
+    [[unroll]] for (int i = 0; i < TG * TC * C; ++i) acc[i] = 0.0;
     [[unroll]] for (int c = 0; c < TC; ++c) { sb[c] = 0.0; sc[c] = 0.0; sb1[c] = 0.0; }
     for (int i = 0; i < S; ++i) {
         uint t = chunk * T + uint(i) * 64 + lane;
         if (t >= p.n) continue;
-        float xv[C];
-        if (part < uint(K)) {
-            [[unroll]] for (int j = 0; j < C; ++j) xv[j] = ldA(xb, j * p.Lin + t + p.D * part);
+        float xv[TG * C];
+        if (!bias) {
+            [[unroll]] for (int g = 0; g < TG; ++g) {
+                uint tap = part * uint(TG) + uint(g);
+                [[unroll]] for (int j = 0; j < C; ++j)
+                    xv[g * C + j] = tap < uint(K) ? ldA(xb, j * p.Lin + t + p.D * tap) : 0.0;
+            }
         } else if (p.last == 0) {
             [[unroll]] for (int j = 0; j < C; ++j) xv[j] = ldA(ab, j * p.n + t);
         }
         [[unroll]] for (int c = 0; c < TC; ++c) {
             int row = first + c;
             float d = ldG(dpb, row * p.n + t);
-            if (part == uint(K)) {
+            if (bias) {
                 sb[c] += d;
                 sc[c] += d * m[ib + t];
                 if (p.last == 0) {
@@ -104,28 +126,40 @@ void tiled() {
                     sb1[c] += d;
                 } else continue;
             }
-            [[unroll]] for (int j = 0; j < C; ++j) acc[c * C + j] += d * xv[j];
+            [[unroll]] for (int g = 0; g < TG; ++g) {
+                if (bias && g != 0) continue;
+                [[unroll]] for (int j = 0; j < C; ++j)
+                    acc[(g * TC + c) * C + j] += d * xv[g * C + j];
+            }
         }
     }
-    [[unroll]] for (int i = 0; i < TC * C; ++i) sh[lane * PAD + i] = acc[i];
-    [[unroll]] for (int c = 0; c < TC; ++c) {
-        sh[lane * PAD + TC * C + c] = sb[c];
-        sh[lane * PAD + TC * C + TC + c] = sc[c];
-        sh[lane * PAD + TC * C + 2 * TC + c] = sb1[c];
-    }
-    barrier();
     uint base = p.pB + (b * p.strideChunks + chunk) * p.count + p.wOff;
-    uint sums = uint(TC * C + (part == uint(K) ? 3 * TC : 0));
-    for (uint o = lane; o < sums; o += 64) {
-        uint dst;
-        if (o < uint(TC * C)) {
-            uint w = uint(first * C) + o;
-            dst = part < uint(K) ? w * uint(K) + part : uint(W1) + w;
-        } else {
-            uint a = o - uint(TC * C);
-            dst = uint(first) + a % uint(TC) + (a < uint(TC) ? uint(CB) : a < uint(2 * TC) ? uint(CC) : uint(B1));
+    for (int g = 0; g < TG; ++g) {
+        uint tap = part * uint(TG) + uint(g);
+        if (bias ? g != 0 : tap >= uint(K)) break;
+        [[unroll]] for (int i = 0; i < TC * C; ++i) sh[lane * PAD + i] = acc[g * TC * C + i];
+        if (bias) {
+            [[unroll]] for (int c = 0; c < TC; ++c) {
+                sh[lane * PAD + TC * C + c] = sb[c];
+                sh[lane * PAD + TC * C + TC + c] = sc[c];
+                sh[lane * PAD + TC * C + 2 * TC + c] = sb1[c];
+            }
         }
-        m[base + dst] = lanes(o);
+        barrier();
+        uint sums = uint(TC * C + (bias ? 3 * TC : 0));
+        reduceRows(sums);
+        for (uint o = lane; o < sums; o += 64) {
+            uint dst;
+            if (o < uint(TC * C)) {
+                uint w = uint(first * C) + o;
+                dst = bias ? uint(W1) + w : w * uint(K) + tap;
+            } else {
+                uint a = o - uint(TC * C);
+                dst = uint(first) + a % uint(TC) + (a < uint(TC) ? uint(CB) : a < uint(2 * TC) ? uint(CC) : uint(B1));
+            }
+            m[base + dst] = lanes(o);
+        }
+        barrier();
     }
 }
 void main() {
@@ -165,6 +199,7 @@ void main() {
                 sh[lane * PAD + C * C + 2 * C + c] = sb1[c];
             }
             barrier();
+            reduceRows(uint(C * C + 3 * C));
             for (uint o = lane; o < uint(C * C + 3 * C); o += 64) {
                 int i = int(o);
                 int dst = i < C * C ? W1 + i : i < C * C + C ? CB + (i - C * C)
@@ -195,6 +230,7 @@ void main() {
         } else {
             [[unroll]] for (int i = 0; i < C * C; i++) sh[lane * PAD + i] = acc[i];
             barrier();
+            reduceRows(uint(C * C));
             if (lane < uint(C * C)) sh[RED + lane * K + k] = lanes(lane);  // sum c*C+j -> weight (c*C+j)*K + k
             barrier();
         }

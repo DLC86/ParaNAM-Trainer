@@ -337,7 +337,7 @@ class VulkanHyperEngine:
         net = branch.net
         sizes = np.array([net.params[0].shape[1]] + [p.shape[0] for p in net.params[::2]], np.int32)
         fwd, bwd = tables(branch)
-        self.loss_segments = 2 if joined_peer is not None else 1
+        self.loss_segments = frames // joined_peer.frames if joined_peer is not None else 1
         self.resident_count = joined_peer.resident_count if joined_peer is not None else resident_sample_count(lib, data)
         tail = (scale, fast_tanh, floor_dbfs, branch.base.size, len(sizes) - 1, sizes, float(net.slope),
                 fwd, bwd, np.ascontiguousarray(net.anchor, np.float32), self.resident_count)
@@ -538,27 +538,25 @@ def rounded_audio(value, dtype=np.float32):
     return np.asarray(value, dtype).astype(np.float32, copy=False)
 
 
-def joined_group_offsets(offsets, frames):
-    """Match complete adjacent window pairs; input AND target must be consecutive.
-    Keep each original loss row, including its own normalization coefficients.
-    Duplicate/odd/unpaired batches are deliberately left on the ordinary path."""
-    if offsets is None or len(offsets) % 2:
+def joined_group_offsets(offsets, frames, segments=2):
+    """Match complete consecutive input AND target runs, preserving original loss rows."""
+    if segments not in (2,3,4) or offsets is None or len(offsets) % segments:
         return None
     keys = [tuple(map(int, row)) for row in offsets]
     indices = {key: i for i, key in enumerate(keys)}
     if len(indices) != len(keys):
         return None
-    pairs, used = [], set()
+    groups, used = [], set()
     for i in sorted(range(len(keys)), key=keys.__getitem__):
         if i in used:
             continue
         x,y = keys[i]
-        j = indices.get((x+frames,y+frames))
-        if j is None or j in used:
+        group = [indices.get((x+k*frames,y+k*frames)) for k in range(segments)]
+        if any(j is None or j in used for j in group):
             return None
-        pairs.append((i,j))
-        used.update((i,j))
-    return np.asarray(pairs, dtype=np.intp).reshape(-1,2)
+        groups.append(group)
+        used.update(group)
+    return np.asarray(groups, dtype=np.intp).reshape(-1,segments)
 
 
 class DeviceConditioner:
@@ -573,7 +571,8 @@ class DeviceConditioner:
         self.pair, self.model, self.moments = pair, model, moments
         self.floor_dbfs = floor_dbfs
         self.joined_replicas = None
-        self.joined_unavailable = data is None
+        self.joined_unavailable = {2,3,4} if data is None else set()
+        self.joined_segments = 0
         self.active_joined = False
         self.optimizer, self.clip = optimizer, clip
         self.resident = False
@@ -626,17 +625,21 @@ class DeviceConditioner:
 
         self.base_replicas = self.replicas
 
-    def _build_joined(self):
-        if self.joined_replicas is not None:
+    def _build_joined(self, segments=2):
+        if self.joined_replicas is not None and self.joined_segments == segments:
             return True
-        if self.joined_unavailable:
+        if segments in self.joined_unavailable:
             return False
+        # At most one extra activation arena; flush its state back before replacing.
+        self._switch_joined(False)
+        self.joined_replicas = None
+        self.joined_segments = 0
         sources = [e for side in self.active_sides for e in self.base_replicas[side]]
         # Packed gradients have a per-acoustic-window dynamic scale. Keep that
         # experimental arithmetic on its original path until independently validated.
-        if (self.pair.frames <= 1024 or any(e.batch % 2 or e.precision_flags & (8|16|32)
+        if (self.pair.frames <= 1024 or any(e.batch % segments or e.total % segments or e.precision_flags & (8|16|32)
                      or not hasattr(e.lib,"vk_a2_create_joined_hyper") for e in sources)):
-            self.joined_unavailable = True
+            self.joined_unavailable.add(segments)
             return False
         replicas = [[],[]]
         try:
@@ -653,9 +656,9 @@ class DeviceConditioner:
                     previous = {k: os.environ.get(k) for k in settings}
                     try:
                         os.environ.update(settings)
-                        args = (self.pair.channels[side],source.frames*2,source.batch//2,self.pair.scales[side],
+                        args = (self.pair.channels[side],source.frames*segments,source.batch//segments,self.pair.scales[side],
                                 -1 if device is None else device,self.pair.activation=="Fasttanh",self.floor_dbfs,
-                                source.total//2)
+                                source.total//segments)
                         engine = VulkanHyperEngine(args,self.model.branches[side],joined_peer=source)
                         if engine.precision_flags != source.precision_flags:
                             raise RuntimeError("joined engine precision mismatch")
@@ -667,10 +670,11 @@ class DeviceConditioner:
                             else:
                                 os.environ[k]=v
         except (RuntimeError,MemoryError) as error:
-            self.joined_unavailable = True
+            self.joined_unavailable.add(segments)
             print(f"Vulkan resident activation reuse unavailable ({error}); using original windows",flush=True)
             return False
         self.joined_replicas = replicas
+        self.joined_segments = segments
         return True
 
     def _switch_joined(self, use_joined):
@@ -694,12 +698,23 @@ class DeviceConditioner:
         if os.environ.get("PARANAM_VULKAN_DETERMINISTIC")=="1" or (mode=="auto" and
                 not all(physical_engine(e) for side in self.active_sides for e in self.base_replicas[side])):
             mode="0"
-        groups = joined_group_offsets(offsets,self.pair.frames) if mode!="0" and (mode=="1" or tune.enabled()) else None
+        # Compare longer runs on their first eligible real batch. Explicit
+        # diagnostic mode keeps the original pair-only behavior.
+        groups = None
+        if mode!="0" and (mode=="1" or tune.enabled()):
+            for segments in ((2,) if mode=="1" else (4,3,2)):
+                if segments in self.joined_unavailable or any(
+                    e.batch % segments for side in self.active_sides for e in self.base_replicas[side]):
+                    continue
+                groups = joined_group_offsets(offsets,self.pair.frames,segments)
+                if groups is not None:
+                    break
+        segments = groups.shape[1] if groups is not None else 0
         use_joined = groups is not None
         if use_joined and mode=="auto":
             key=[tune.binary_identity(library_path()),self.pair.device,self.pair.driver,
                  self.pair.devices,self.pair.frames,self.pair.batch,self.active_sides,self.pair.channels,
-                 self.floor_dbfs,waveform,os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL"),
+                 self.floor_dbfs,waveform,segments,os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL"),
                  [e.precision_flags for side in self.active_sides for e in self.base_replicas[side]]]
             decisions=getattr(self,"joined_choices",{})
             self.joined_choices=decisions
@@ -707,7 +722,7 @@ class DeviceConditioner:
             selected=decisions.get(token) or tune.cached("resident-joined",key,["normal","joined"])
             if selected=="normal":
                 use_joined=False
-            elif not self._build_joined():
+            elif not self._build_joined(segments):
                 use_joined=False
             elif selected is None:
                 # The first baseline execution consumes any previous pending
@@ -730,7 +745,7 @@ class DeviceConditioner:
                     # Read only one per active width, outside the measured interval.
                     gradients=[self.base_replicas[side][0].gradient_snapshot() for side in self.active_sides]
                     return [norm,*gradients],elapsed
-                selected,times=tune.choose("resident-joined",key,"normal",["joined"],trial,tolerance=.005)
+                selected,times=tune.choose("resident-joined",key,"normal",["joined"],trial,tolerance=1e-5)
                 print(f"Vulkan resident activation reuse: {selected}; calibration: {times}",flush=True)
                 use_joined=selected=="joined"
             else:
@@ -738,11 +753,11 @@ class DeviceConditioner:
             if selected is not None:
                 decisions[token]=selected
         elif use_joined:
-            use_joined=self._build_joined()
+            use_joined=self._build_joined(segments)
         self._switch_joined(use_joined)
         if use_joined:
             if not getattr(self,"joined_reported",False):
-                print("Vulkan: resident activation reuse enabled (independent loss windows, GPU Adam)",flush=True)
+                print(f"Vulkan: resident activation reuse enabled ({segments} independent loss windows, GPU Adam)",flush=True)
                 self.joined_reported=True
             return np.ascontiguousarray(offsets[groups[:,0]]),np.ascontiguousarray(coefficients[groups.ravel()])
         return offsets,coefficients
@@ -798,7 +813,7 @@ class DeviceConditioner:
             def partial(i):
                 a,b = self.pair.bounds[i]
                 cut = slice(a,b)
-                acoustic_cut = slice(a//2,b//2) if self.active_joined else cut
+                acoustic_cut = slice(a//self.joined_segments,b//self.joined_segments) if self.active_joined else cut
                 def share(value, *, coeff=False):
                     return None if value is None else np.ascontiguousarray(value[cut if coeff else acoustic_cut])
                 method = replicas[i].waveform if waveform else replicas[i].partials

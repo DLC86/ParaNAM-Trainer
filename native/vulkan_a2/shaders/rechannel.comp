@@ -1,9 +1,19 @@
 #version 450
 #include "common.glsl"
-layout(push_constant) uniform P { uint inB, inS, xB, xS, wB, wS, L0; } p;
+layout(constant_id = 3) const bool RESIDENT = false;
+layout(constant_id = 4) const bool AUDIO_FP32 = false;
+layout(std430, set=0, binding=0) readonly buffer ArenaOffsets { uint offsets[]; };
+layout(std430, set=0, binding=1) readonly buffer Audio { uint samples[]; };
+layout(push_constant) uniform P { uint inB, inS, xB, xS, wB, wS, L0, offsB, dataB; } p;
 void main() {
     uint t = gl_GlobalInvocationID.x, b = gl_WorkGroupID.y;
     if (t >= p.L0) return;
-    float v = m[p.inB + b * p.inS + t];
+    float v;
+    if (RESIDENT) {
+        uint at = offsets[p.offsB+2*b]+t;
+        v = AUDIO_FP32 ? uintBitsToFloat(samples[p.dataB+at]) : unpackHalf2x16(samples[p.dataB+(at>>1)])[at&1u];
+        // The original input remains available for conditioning and backward.
+        m[p.inB+b*p.inS+t]=v;
+    } else v = m[p.inB + b * p.inS + t];
     for (int c = 0; c < C; c++) stA(p.xB + b * p.xS, c * p.L0 + t, m[p.wB + b * p.wS + c] * v);
 }

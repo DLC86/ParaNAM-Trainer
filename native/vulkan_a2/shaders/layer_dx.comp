@@ -5,6 +5,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#define FORWARD_WG
 #include "common.glsl"
 #ifdef COOP
 #include "coop_backward.glsl"
@@ -64,7 +65,7 @@ uint weightDst(uint i) { return WEIGHT_LAYOUT ? ((i%K)*C+i/(C*K))*C+(i/K)%C : i;
 void main() {
     uint b = gl_WorkGroupID.y;
 #ifdef PACKED
-    for (uint i = gl_LocalInvocationID.x; i < C * PAIRS * K; i += 64) {
+    for (uint i = gl_LocalInvocationID.x; i < C * PAIRS * K; i += gl_WorkGroupSize.x) {
         uint c = i / (PAIRS * K), j = 2 * (i % (PAIRS * K) / K), at = p.wB + b * p.wS + (c * C) * K + i % K;
         float second = j + 1 < C ? m[at + (j + 1) * K] : 0.0;
         wp[i] = f16vec2(float16_t(m[at + j * K]), float16_t(second));

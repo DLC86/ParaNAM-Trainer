@@ -1469,3 +1469,87 @@ def test_live_recheck_native_special_paths(tmp_path, monkeypatch, kind):
         np.testing.assert_array_equal(a,b)
     if film is not None:
         assert not film.resident and not np.any(film.pending)
+
+
+@pytest.mark.parametrize("channels,half", [(3,False),(8,False),(16,False),(8,True)])
+def test_backward_workgroups_tree_and_tap_groups(monkeypatch, channels, half):
+    for name,value in dict(AUTOTUNE=0,FP16=int(half),PACKED=0,COOP=0,WGRAD_SHARED=1,
+                           WGRAD_SPLIT=1,WGRAD_TILE=int(channels==16),WGRAD_TREE=0,
+                           DX_WG=64,DPRE_WG=64,SCOPED_FORWARD=0).items():
+        monkeypatch.setenv("PARANAM_VULKAN_"+name,str(value))
+    rng=np.random.default_rng(954)
+    frames,batch=337,2
+    try:
+        baseline=vulkan_model.VulkanA2(channels,frames,batch,.01,_default_device_index(),activation="Fasttanh")
+    except RuntimeError as err:
+        if half and "16-bit storage" in str(err): pytest.skip(str(err))
+        raise
+    w=np.stack([_weights(baseline.count,channels,rng) for _ in range(batch)])
+    x=rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
+    e=rng.normal(0,.01,(batch,frames)).astype(np.float32)
+    y=baseline.forward(w,x)
+    g=baseline.backward_sum(e)
+    for name,value in dict(DX_WG=128,DPRE_WG=32,WGRAD_TREE=1,SCOPED_FORWARD=1,
+                           WGRAD_TILE=int(channels>=8),WGRAD_TILE_ROWS=2,WGRAD_TAP_GROUP=2).items():
+        monkeypatch.setenv("PARANAM_VULKAN_"+name,str(value))
+    trial=vulkan_model.VulkanA2(channels,frames,batch,.01,_default_device_index(),activation="Fasttanh")
+    cfg=trial.kernel_config()
+    assert cfg["dx_wg"]==128 and cfg["dpre_wg"]==32 and cfg["wgrad_tree"]==1 and cfg["scoped_forward"]==1
+    if channels>=8:
+        assert cfg["tile_rows"]==2 and cfg["tap_group"]==2
+    np.testing.assert_array_equal(trial.forward(w,x),y)
+    actual=trial.backward_sum(e)
+    assert np.linalg.norm(actual-g)<=1e-5*max(np.linalg.norm(g),1e-12)
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_overlap_add_independent_workgroup(monkeypatch, residual):
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","0")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL",str(int(residual)))
+    monkeypatch.setenv("PARANAM_VULKAN_OLA_WG","256")
+    rng=np.random.default_rng(409)
+    pred,target=rng.normal(0,.1,(2,2,2077)).astype(np.float32)
+    baseline=vulkan_model.VulkanSpectral(2077,2,device=_default_device_index()).gradient(pred,target)
+    monkeypatch.setenv("PARANAM_VULKAN_OLA_WG","64")
+    trial=vulkan_model.VulkanSpectral(2077,2,device=_default_device_index()).gradient(pred,target)
+    np.testing.assert_array_equal(trial,baseline)
+
+
+@pytest.mark.parametrize("dtype", [np.float16,np.float32])
+def test_resident_gather_and_indexed_spectra(monkeypatch, dtype):
+    for name,value in dict(AUTOTUNE=0,FP16=0,PACKED=0,COOP=0,MRSTFT_RESIDUAL=1,
+                           MRSTFT_CACHE_MB=8,GATHER_FUSED=0,TARGET_INDEX=0).items():
+        monkeypatch.setenv("PARANAM_VULKAN_"+name,str(value))
+    rng=np.random.default_rng(73)
+    batch,frames=2,1153
+    x=rng.normal(0,.1,(batch,frames+6346)).astype(dtype)
+    y=rng.normal(0,.1,(batch,frames)).astype(dtype)
+    data=np.concatenate((x.ravel(),y.ravel()))
+    offsets=np.array([(i*x.shape[1],x.size+i*frames) for i in range(batch)],dtype=np.uint32)
+    index=_default_device_index()
+    ref=vulkan_model.VulkanA2(3,frames,batch,.01,index,single_submit=True,data=data)
+    w=np.repeat(_weights(ref.count,3,rng)[None],batch,axis=0)
+    co=np.zeros((batch,8),np.float32)
+    co[:,3]=.0005
+    co[:,6]=1.
+    monkeypatch.setenv("PARANAM_VULKAN_GATHER_FUSED","1")
+    monkeypatch.setenv("PARANAM_VULKAN_TARGET_INDEX","1")
+    trial=vulkan_model.VulkanA2(3,frames,batch,.01,index,single_submit=True,data=data)
+    assert trial.kernel_config()["fused_gather"]==1
+    for order in ([0,1],[0,1],[1,0],[1,0]):
+        ids=np.ascontiguousarray(offsets[order])
+        expected=ref.resident_step(w,ids,co)
+        actual=trial.resident_step(w,ids,co)
+        np.testing.assert_array_equal(actual,expected)
+
+
+def test_joined_resident_groups_keep_input_target_pairs():
+    from paranam.vulkan_hyper import joined_group_offsets
+    for segments in (2,3,4):
+        rows=np.array([(100+i*1153,8000+i*1153) for i in range(segments*2)],np.uint32)
+        indices=np.arange(len(rows))[::-1]
+        grouped=joined_group_offsets(rows[indices],1153,segments)
+        np.testing.assert_array_equal(rows[indices][grouped].reshape(-1,2),rows)
+        broken=rows.copy()
+        broken[1,1]+=1
+        assert joined_group_offsets(broken,1153,segments) is None

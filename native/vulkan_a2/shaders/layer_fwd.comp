@@ -19,6 +19,7 @@ shared float w[NW];
 #ifdef COOP
 // Matrix rows are 16 consecutive output samples, columns are channels.
 // The flattened input-channel/tap dimension is padded to 16. Accumulate FP32.
+layout(constant_id = 5) const bool COOP_DIRECT = false;
 shared float16_t cmA[256], cmB[256];
 shared float cmOutput[256];
 #endif
@@ -49,6 +50,9 @@ void main() {
 #endif
     {
     for (uint i = gl_LocalInvocationID.x; i < NW; i += gl_WorkGroupSize.x) {
+#ifdef COOP
+        if (COOP_DIRECT && i < CB) continue;
+#endif
         uint dst = i;
 #ifndef PACKED
         // Coalesced loads from the serialized weights; transpose only the
@@ -79,7 +83,7 @@ void main() {
             cmA[i] = q < uint(C*K) && t0 < p.n ?
                 float16_t(ldA(inputBase, (q / uint(K)) * p.Lin + t0 + p.D * (q % uint(K)))) : float16_t(0.0);
             uint c = i % 16, k = base + i / 16;
-            cmB[i] = c < uint(C) && k < uint(C*K) ? float16_t(w[c * uint(C*K) + k]) : float16_t(0.0);
+            cmB[i] = c < uint(C) && k < uint(C*K) ? float16_t(COOP_DIRECT ? m[p.wB + b*p.wS + c*uint(C*K)+k] : w[c * uint(C*K) + k]) : float16_t(0.0);
         }
         barrier();
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;

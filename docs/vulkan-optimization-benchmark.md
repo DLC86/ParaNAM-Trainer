@@ -189,6 +189,36 @@ After five valid epoch rates, and on sustained 8% drift thereafter (20-epoch
 cooldown), eligible Vulkan jobs compare a fresh engine at an epoch boundary
 against the old one using the same real batch and checkpoint state. The old
 engine is retained if memory, precision, coverage, numerical checks or speed
-fail. FiLM and trainable IR retain their live native engine configuration;
+fail. FiLM and trainable IR can also compare their complete native loss and gradients;
 regular multi-device balancing remains available. Fast CPU rechecks FFT and
 activation reuse while retaining the current ISA and thread pool.
+
+### Additional precision-preserving candidates
+
+The native acoustic search now measures independent input-gradient and
+preactivation-gradient workgroups, a fixed FP32 shared-memory reduction tree,
+2/4/8 output-channel tiles with 1/2 convolution taps per workgroup, scoped
+forward barriers, and direct cooperative-matrix weight loading where supported.
+A candidate is rejected unless both its prediction and summed gradient are
+within 1e-5 relative L2 of the same-storage reference. Automatic packed and
+cooperative arithmetic selection uses the same strict threshold; explicit
+diagnostic arithmetic overrides retain their former experimental checks.
+The MRSTFT search independently selects workgroups for the three resolutions,
+overlap-add workgroups and fused/separate overlap-add using the same loss.
+Resident audio can fuse input gathering with rechanneling (bitwise checked
+output and gradient); residual spectra can use an upload-revision-scoped
+offset index rather than reconstruct/hash identical target samples. Deferred
+timestamp readback is measured separately and remains disabled when profiling.
+Resident HyperA2 can compare uniform consecutive groups of 2–4 windows against
+the original individual windows with independent loss normalization and the
+same GPU Adam state. Packed/cooperative and incomplete groups retain individual
+windows. These changes do not eliminate the fence or shared gradient-norm
+readback, and do not implement GPU-to-GPU communication.
+
+Live calibration audits the real complete step after epochs 1 and 5, then at
+20-epoch intervals (and on sustained drift). In addition to fresh engines, a
+single-device candidate explicitly compares the other weight-gradient split
+policy. The old engine is retained on an invalid/numerically different or
+slower trial. After a successful switch, precision and the actual resident
+kernel configuration are logged. Physical results, especially cooperative
+matrix measurements and absolute throughput, require compatible real GPUs.

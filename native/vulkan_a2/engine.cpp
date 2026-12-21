@@ -257,11 +257,11 @@ template<class Submit> void warmTune(bool physical, int device, Submit submit) {
 }
 template<class Submit> double tuneBlock(Submit timed) {
     for(int attempt=0;attempt<2;++attempt) {
-        std::array<double,4> times{};
+        std::array<double,7> times{};
         for(auto& ms:times) ms=timed();
         if(!std::all_of(times.begin(),times.end(),[](double t){return t>0 && std::isfinite(t);})) continue;
         std::sort(times.begin(),times.end());
-        if(times.back()<=1.20*times.front()) return (times[1]+times[2])*.5;
+        if(times.back()<=1.20*times.front()) return times[3];
     }
     return -1.;
 }
@@ -275,7 +275,7 @@ struct DeviceContext {
     ~DeviceContext() { if (dev) vkDestroyDevice(dev, nullptr); if (inst) vkDestroyInstance(inst, nullptr); }
 };
 struct AudioStorage {
-    VkDevice dev{}; VkBuffer buffer{}; VkDeviceMemory memory{}; uint64_t samples = 0; bool fp32 = false;
+    VkDevice dev{}; VkBuffer buffer{}; VkDeviceMemory memory{}; uint64_t samples = 0, uploaded = 0, revision = 0; bool fp32 = false;
     ~AudioStorage() { if (buffer) vkDestroyBuffer(dev, buffer, nullptr); if (memory) vkFreeMemory(dev, memory, nullptr); }
 };
 // Shared host cache, independent of GPU, width and model. Exact sample comparison
@@ -380,6 +380,7 @@ struct Base {
     static constexpr uint32_t kQueries = 256;  // per command buffer
     std::vector<std::vector<std::string>> qnames;
     std::vector<double> lastMs;
+    std::vector<uint8_t> timingPending;
     bool profile = false;
     // PARANAM_VULKAN_PROFILE=layers: a barrier after every dispatch and one timestamp per kernel and layer, so each
     // dispatch is timed alone (overlapping dispatches such as layer_dx and layer_wgrad then run in turn).
@@ -763,7 +764,7 @@ struct Base {
         VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; cpi.queueFamilyIndex = family;
         cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         CHECK(vkCreateCommandPool(dev, &cpi, nullptr, &cpool));
-        cmds.resize(commandBuffers); qnames.resize(commandBuffers); lastMs.assign(commandBuffers, 0);
+        cmds.resize(commandBuffers); qnames.resize(commandBuffers); lastMs.assign(commandBuffers, 0); timingPending.assign(commandBuffers,0);
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cai.commandPool = cpool; cai.commandBufferCount = commandBuffers;
         CHECK(vkAllocateCommandBuffers(dev, &cai, cmds.data()));
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; CHECK(vkCreateFence(dev, &fi, nullptr, &fence));
@@ -916,13 +917,24 @@ struct Base {
     struct Res { int fft, hop, length, log; uint32_t count, bins, win, tw, spec, part, frames, norm, all, compact, floorBits; } res[3];
     bool compactPartials = false;
     int mrWG = 256;
+    std::array<int,3> mrResolutionWG{256,256,256};
+    int olaWG=256, fusedOLA=1;
+    int resolutionWG(const Res& r) const { return mrResolutionWG[size_t(&r-res)]; }
     uint32_t partialSize(const Res& r) const { return compactPartials ? 2 : 2 * r.count; }
     std::vector<float> constants;
     uint32_t constBase = 0;
     // Experimental double-precision target spectra, cached in a bounded device-local LRU.
     // The host retains only the original window for exact cache-key comparison.
-    struct CachedTarget { std::vector<float> samples; uint64_t age = 0, hash = 0; };
+    struct CachedTarget {
+        std::vector<float> samples; uint64_t age = 0, hash = 0;
+        uint32_t residentOffset = UINT32_MAX;
+    };
     std::vector<CachedTarget> targetCache;
+    std::unordered_map<uint32_t,size_t> residentSlots;
+    uint64_t residentRevision = 0;
+    int targetIndexPolicy = 0; // 0 content reference, -1 compare, 1 resident lookup
+    unsigned lookupTrials=0;
+    double indexedLookupNs=0., referenceLookupNs=0.;
     uint64_t cacheClock = 0, cacheStride = 0, sCacheIndex = 0, sCacheData = 0;
     uint32_t cacheBase = 0, cacheIndex = 0, cacheSamples = 0;
     int cacheCommand = -1;
@@ -966,6 +978,11 @@ struct Base {
             return;
         }
         targetCache.resize(size_t(slots));
+        const char* tuneMode=std::getenv("PARANAM_VULKAN_AUTOTUNE");
+        if (const char* v=std::getenv("PARANAM_VULKAN_TARGET_INDEX")) targetIndexPolicy=std::atoi(v)!=0 ? 1 : 0;
+        else if (extendedAutotune(tuneMode) && (!tuneMode || std::atoi(tuneMode)!=0) &&
+                 (physicalGPU || (tuneMode && std::atoi(tuneMode)==2))) targetIndexPolicy=-1;
+        if (const char* d=std::getenv("PARANAM_VULKAN_DETERMINISTIC")) if(std::atoi(d)) targetIndexPolicy=0;
         cacheIndex = allocOnce(B);
         cacheBase = allocOnce(slots * cacheStride);
         sCacheIndex = stagingFloats; stagingFloats += B;
@@ -973,7 +990,7 @@ struct Base {
         cacheCommand = commands++;
     }
     void disableTargetCache(uint64_t oldArena, uint64_t oldStaging) {
-        targetCache.clear(); cacheCommand = -1;
+        targetCache.clear(); residentSlots.clear(); cacheCommand = -1;
         arenaFloats = oldArena; stagingFloats = oldStaging;
     }
     // FP64 windowing and real FFT, with reusable plans per worker.
@@ -997,8 +1014,56 @@ struct Base {
             }
         }
     }
-    void prepareSpectra(const float* targets) {
+    void refreshResidentIndex() {
+        if (!audioStorage || residentRevision==audioStorage->revision) return;
+        residentRevision=audioStorage->revision;
+        residentSlots.clear();
+        for(auto& slot:targetCache) slot.residentOffset=UINT32_MAX;
+    }
+    void forgetResidentSlot(size_t slot) {
+        auto& item=targetCache[slot];
+        if(item.residentOffset!=UINT32_MAX) {
+            residentSlots.erase(item.residentOffset);
+            item.residentOffset=UINT32_MAX;
+        }
+    }
+    size_t residentLookup(uint32_t offset) const {
+        auto it=residentSlots.find(offset);
+        return it==residentSlots.end() ? targetCache.size() : it->second;
+    }
+    size_t contentLookup(const float* t,uint64_t hash,size_t& oldest,uint64_t epoch) const {
+        oldest=targetCache.size();
+        for(size_t i=0;i<targetCache.size();i++) {
+            const auto& item=targetCache[i];
+            if(item.hash==hash && !item.samples.empty() && !std::memcmp(item.samples.data(),t,size_t(cacheSamples)*4)) return i;
+            if(item.age!=epoch && (oldest==targetCache.size() || item.age<targetCache[oldest].age)) oldest=i;
+        }
+        return targetCache.size();
+    }
+    // Fast resident hit path: no target stacking, hashing, FFT or upload.
+    // Upload revision invalidates IDs shared by peer engines. A miss falls
+    // through to the exact content cache and the existing FP64 transforms.
+    bool prepareCachedResident(const uint32_t* starts) {
+        if(!residualEnabled() || targetIndexPolicy!=1 || !audioStorage) return false;
+        refreshResidentIndex();
+        std::vector<size_t> slots(B);
+        for(int b=0;b<B;b++) {
+            slots[b]=residentLookup(starts[b]);
+            if(slots[b]==targetCache.size()) return false;
+        }
+        if(cacheUploadPending) run(cacheCommand,"target spectra cache");
+        const auto epoch=++cacheClock;
+        for(int b=0;b<B;b++) {
+            auto slot=slots[b]; targetCache[slot].age=epoch;
+            uint32_t index=uint32_t(slot);
+            std::memcpy(mapped+sCacheIndex+b,&index,4);
+        }
+        targetGpuHits+=B;
+        return true;
+    }
+    void prepareSpectra(const float* targets,const uint32_t* starts=nullptr) {
         if (!residualEnabled()) return;
+        if(starts) refreshResidentIndex();
         // A caller may prepare twice before a step; flush the first upload before
         // overwriting its staging region. Normal training submits upload + step together.
         if (cacheUploadPending) run(cacheCommand, "target spectra cache");
@@ -1009,23 +1074,52 @@ struct Base {
         std::vector<size_t> misses;
         for (int b = 0; b < B; ++b) {
             const float* t = targets + size_t(b)*cacheSamples;
-            const auto hash = HostTargetCache::hash(t, cacheSamples);
-            size_t slot = targetCache.size(), oldest = slot;
-            for (size_t i = 0; i < targetCache.size(); ++i) {
-                auto& item = targetCache[i];
-                if (item.hash == hash && !item.samples.empty() &&
-                    !std::memcmp(item.samples.data(), t, size_t(cacheSamples)*4)) {
-                    slot = i; break;
-                }
-                if (item.age != epoch && (oldest == targetCache.size() || item.age < targetCache[oldest].age))
-                    oldest = i;
+            uint64_t hash=0;
+            size_t slot=targetCache.size(), oldest=targetCache.size();
+            bool contentChecked=false;
+            if(starts && targetIndexPolicy!=0) {
+                if(targetIndexPolicy<0) {
+                    // Paired measurements on actual hits. Verify every probed
+                    // offset against exact samples before selecting.
+                    double indexNs=0., refNs=0.;
+                    auto direct=[&](){auto at=std::chrono::steady_clock::now();size_t i=residentLookup(starts[b]);
+                        indexNs=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-at).count();return i;};
+                    auto reference=[&](){auto at=std::chrono::steady_clock::now();hash=HostTargetCache::hash(t,cacheSamples);
+                        size_t i=contentLookup(t,hash,oldest,epoch);contentChecked=true;
+                        refNs=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-at).count();return i;};
+                    size_t indexed, ref;
+                    if(lookupTrials%2) {indexed=direct();ref=reference();}
+                    else {ref=reference();indexed=direct();}
+                    slot=ref;
+                    if(indexed!=targetCache.size()) {
+                        if(indexed!=ref) { targetIndexPolicy=0;residentSlots.clear(); }
+                        else {
+                            indexedLookupNs+=indexNs; referenceLookupNs+=refNs;
+                            if(++lookupTrials>=16) {
+                                targetIndexPolicy=indexedLookupNs<referenceLookupNs*.95 ? 1 : 0;
+                                std::fprintf(stderr,"Vulkan resident spectrum index autotune: %s\n",targetIndexPolicy ? "offset" : "content");
+                            }
+                        }
+                    }
+                } else slot=residentLookup(starts[b]);
             }
-            if (slot == targetCache.size()) {
-                slot = oldest;
-                auto& item = targetCache[slot];
-                item.samples.assign(t, t+cacheSamples);
-                item.hash = hash;
+            if(slot==targetCache.size() && !contentChecked) {
+                hash=HostTargetCache::hash(t,cacheSamples);
+                slot=contentLookup(t,hash,oldest,epoch);
+            }
+            if(slot==targetCache.size()) {
+                if(oldest==targetCache.size()) throw std::runtime_error("MRSTFT target cache has no free slot");
+                slot=oldest;
+                forgetResidentSlot(slot);
+                auto& item=targetCache[slot];
+                item.samples.assign(t,t+cacheSamples);
+                item.hash=hash;
                 misses.push_back(slot);
+            }
+            if(starts && targetIndexPolicy!=0) {
+                forgetResidentSlot(slot);
+                targetCache[slot].residentOffset=starts[b];
+                residentSlots[starts[b]]=slot;
             }
             targetCache[slot].age = epoch;
             put(b, uint32_t(slot));
@@ -1080,6 +1174,13 @@ struct Base {
         }
         if (const char* d = std::getenv("PARANAM_VULKAN_DETERMINISTIC"))
             if (std::atoi(d)) mrWG = 256;
+        mrResolutionWG.fill(mrWG);
+        if (const char* v=std::getenv("PARANAM_VULKAN_FUSED_OLA")) fusedOLA=std::atoi(v)!=0;
+        if (const char* v=std::getenv("PARANAM_VULKAN_OLA_WG")) {
+            int value=std::atoi(v);
+            if ((value==64 || value==128 || value==256) && uint32_t(value)<=limits.maxComputeWorkGroupInvocations &&
+                uint32_t(value)<=limits.maxComputeWorkGroupSize[0]) olaWG=value;
+        }
         const char* compact = std::getenv("PARANAM_VULKAN_COMPACT_PARTIALS");
         compactPartials = total != uint32_t(B) && (!compact || std::atoi(compact) != 0);
         for (int i = 0; i < 3; i++) {
@@ -1124,7 +1225,7 @@ struct Base {
         for (auto& r : res) {
             uint32_t pc[] = {pred.base, tgt.base, N, uint32_t(r.hop), r.count, r.win, r.tw, r.spec, r.part,
                              residualEnabled() ? cacheIndex : UINT32_MAX, cacheBase, uint32_t(cacheStride), shift};
-            dispatch("mr_fwd", {r.fft, r.log, mrWG}, pc, r.count, B, false);
+            dispatch("mr_fwd", {r.fft, r.log, resolutionWG(r)}, pc, r.count, B, false);
             shift += r.count * r.bins * 2;
         }
         barrier(); stamp("spectra");
@@ -1136,7 +1237,7 @@ struct Base {
         if (compactPartials) {
             for (auto& r : res) {
                 uint32_t pc[] = {r.part, r.count, r.compact, 1u};
-                dispatch("mr_norm", {r.fft, r.log, mrWG}, pc, B, 1, false);
+                dispatch("mr_norm", {r.fft, r.log, resolutionWG(r)}, pc, B, 1, false);
             }
             barrier(); stamp("compact partials");
         }
@@ -1157,27 +1258,26 @@ struct Base {
     void spectralBackward(Region grad, uint32_t N, uint32_t total) {
         for (auto& r : res) {
             uint32_t pc[] = {r.all, total * (compactPartials ? 1u : r.count), r.norm, 0u};
-            dispatch("mr_norm", {r.fft, r.log, mrWG}, pc, 1, 1, false);
+            dispatch("mr_norm", {r.fft, r.log, resolutionWG(r)}, pc, 1, 1, false);
         }
         barrier(); stamp("norms");
         for (auto& r : res) {
             uint32_t pc[] = {r.count, r.tw, r.win, r.spec, r.norm, r.frames, total, r.floorBits, residualEnabled() ? cacheIndex : UINT32_MAX};
-            dispatch("mr_bwd", {r.fft, r.log, mrWG}, pc, (r.count + 1) / 2, B, false);
+            dispatch("mr_bwd", {r.fft, r.log, resolutionWG(r)}, pc, (r.count + 1) / 2, B, false);
         }
         barrier(); stamp("frame gradients");
-        const char* fused = std::getenv("PARANAM_VULKAN_FUSED_OLA");
-        if (!fused || std::atoi(fused) != 0) {
+        if (fusedOLA) {
             const auto& a = res[0]; const auto& b = res[1]; const auto& c = res[2];
             uint32_t pc[] = {N, uint32_t(a.hop), a.count, a.frames, grad.base, 1u, 1u,
                              uint32_t(b.hop), b.count, b.frames, uint32_t(b.fft),
                              uint32_t(c.hop), c.count, c.frames, uint32_t(c.fft)};
-            dispatch("mr_ola", {a.fft, 1}, pc, groups(N, 256), B);
+            dispatch("mr_ola", {a.fft, 1, olaWG}, pc, groups(N,uint32_t(olaWG)), B);
         } else {
             for (int i = 0; i < 3; i++) {
                 auto& r = res[i];
                 uint32_t pc[] = {N, uint32_t(r.hop), r.count, r.frames, grad.base, i == 0 ? 1u : 0u, i == 2 ? 1u : 0u,
                                  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-                dispatch("mr_ola", {r.fft, 0}, pc, groups(N, 256), B);
+                dispatch("mr_ola", {r.fft, 0, olaWG}, pc, groups(N,uint32_t(olaWG)), B);
             }
         }
         if (profileGroups) stamp("overlap add");
@@ -1195,7 +1295,7 @@ struct Base {
                         uint64_t hostPred, uint64_t hostTgt, uint64_t hostGrad) {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         const char* deterministic = std::getenv("PARANAM_VULKAN_DETERMINISTIC");
-        if (!extendedAutotune(mode) || std::getenv("PARANAM_VULKAN_MRSTFT_WG") || (deterministic && std::atoi(deterministic)) ||
+        if (!extendedAutotune(mode) || std::getenv("PARANAM_VULKAN_MRSTFT_WG") || std::getenv("PARANAM_VULKAN_FUSED_OLA") || std::getenv("PARANAM_VULKAN_OLA_WG") || (deterministic && std::atoi(deterministic)) ||
             (mode && std::atoi(mode)==0) || (!physicalGPU && (!mode || std::atoi(mode)!=2)) ||
             (!mode && uint64_t(B)*pred.stride<8192)) return;
         static std::mutex mutex;
@@ -1203,11 +1303,20 @@ struct Base {
             std::to_string(hardwareDriver)+":"+std::to_string(B)+":"+std::to_string(pred.stride)+":"+
             std::to_string(res[0].floorBits)+":"+std::to_string(residualEnabled())+":"+std::to_string(deviceIndex);
         std::lock_guard<std::mutex> lock(mutex);
-        std::array<int,1> stored{};
-        if (loadTune("mrstft",key,stored) && (stored[0]==64 || stored[0]==128 || stored[0]==256) &&
-            uint32_t(stored[0])<=limits.maxComputeWorkGroupInvocations && uint32_t(stored[0])<=limits.maxComputeWorkGroupSize[0]) {
-            mrWG=stored[0];
-            std::fprintf(stderr,"Vulkan MRSTFT autotune cache hit: workgroup=%d\n",mrWG); return;
+        using Choice=std::array<int,5>; // each FFT resolution, fused OLA, OLA workgroup
+        auto validWG=[&](int wg) { return (wg==64 || wg==128 || wg==256) &&
+            uint32_t(wg)<=limits.maxComputeWorkGroupInvocations && uint32_t(wg)<=limits.maxComputeWorkGroupSize[0]; };
+        const Choice initial{mrWG,mrWG,mrWG,fusedOLA,olaWG};
+        auto apply=[&](Choice c) {
+            for(int i=0;i<3;i++) mrResolutionWG[i]=c[i];
+            mrWG=c[0]; fusedOLA=c[3]; olaWG=c[4];
+        };
+        Choice stored{};
+        if (loadTune("mrstft-v2",key,stored) && validWG(stored[0]) && validWG(stored[1]) &&
+            validWG(stored[2]) && (stored[3]==0 || stored[3]==1) && validWG(stored[4])) {
+            apply(stored);
+            std::fprintf(stderr,"Vulkan MRSTFT autotune cache hit: workgroups=%d/%d/%d ola=%d/%d\n",
+                         stored[0],stored[1],stored[2],fusedOLA,olaWG); return;
         }
         const uint64_t n=uint64_t(B)*pred.stride;
         uint32_t seed=0x9e3779b9u;
@@ -1234,10 +1343,10 @@ struct Base {
             std::memcpy(mapped+sCacheIndex+i,&invalid,4);
         }
         std::vector<float> reference;
-        int winner=256;
+        Choice winner=initial;
         bool stable=true;
-        auto sampleChoice=[&](int wg)->double {
-            mrWG=wg;
+        auto sampleChoice=[&](Choice choice)->double {
+            apply(choice);
             try {
                 begin(0);
                 copy(hostPred,pred.base,n,true); copy(hostTgt,tgt.base,n,true);
@@ -1249,7 +1358,7 @@ struct Base {
                 else run(0,"MRSTFT autotune warmup");
                 const float* values=mapped+hostGrad;
                 if(!std::all_of(values,values+n,[](float x){ return std::isfinite(x); })) return -1.;
-                if(wg==256) reference.assign(values,values+n);
+                if(reference.empty() && choice==initial) reference.assign(values,values+n);
                 else {
                     if(reference.empty()) return -1.;
                     double diff=0,norm=0;
@@ -1260,17 +1369,25 @@ struct Base {
             } catch(const std::runtime_error&) { vkResetCommandBuffer(cmds[0],0); return -1.; }
         };
         if(sampleChoice(winner)>0) {
-            for(int wg:{128,64}) {
-                if(uint32_t(wg)>limits.maxComputeWorkGroupInvocations || uint32_t(wg)>limits.maxComputeWorkGroupSize[0]) continue;
-                auto r=compareTune("MRSTFT",winner,wg,sampleChoice);
+            auto trial=[&](Choice candidate) {
+                if(candidate==winner) return;
+                auto r=compareTune("MRSTFT",winner,candidate,sampleChoice);
                 stable &= r.stable;
-                if(r.faster) winner=wg;
+                if(r.faster) winner=candidate;
+            };
+            for(int i=0;i<5;i++) {
+                Choice base=winner;
+                if(i==3) { base[i]=1-base[i]; trial(base); }
+                else for(int wg:{64,128,256}) if(validWG(wg)) {
+                    Choice alt=base;alt[i]=wg;trial(alt);
+                }
             }
-            if(winner!=256) { auto r=compareTune("MRSTFT confirm",256,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=256; }
+            if(winner!=initial) { auto r=compareTune("MRSTFT confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
         } else stable=false;
-        mrWG=winner;
-        if (stable) { saveTune("mrstft",key,std::array<int,1>{winner}); }
-        std::fprintf(stderr,"Vulkan MRSTFT autotune (%s, batch=%d, NY=%u): workgroup=%d\n",deviceName.c_str(),B,pred.stride,mrWG);
+        apply(winner);
+        if (stable) saveTune("mrstft-v2",key,winner);
+        std::fprintf(stderr,"Vulkan MRSTFT autotune (%s, batch=%d, NY=%u): workgroups=%d/%d/%d ola=%d/%d\n",
+                     deviceName.c_str(),B,pred.stride,mrResolutionWG[0],mrResolutionWG[1],mrResolutionWG[2],fusedOLA,olaWG);
     }
 
     // Recording helpers
@@ -1320,7 +1437,7 @@ struct Base {
         vkCmdCopyBuffer(cur, toArena ? staging : arena, toArena ? arena : staging, 1, &r);
     }
     void begin(int idx) {
-        cur = cmds[idx]; curIdx = idx; qnames[idx].clear();
+        cur = cmds[idx]; curIdx = idx; qnames[idx].clear(); timingPending[idx]=0;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         CHECK(vkBeginCommandBuffer(cur, &bi));
         vkCmdBindDescriptorSets(cur, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
@@ -1336,7 +1453,7 @@ struct Base {
         qnames[curIdx].push_back("end");
         CHECK(vkEndCommandBuffer(cur));
     }
-    void run(int idx, const char* label, VkSemaphore uploadReady = VK_NULL_HANDLE) {
+    void run(int idx, const char* label, VkSemaphore uploadReady = VK_NULL_HANDLE, bool deferTiming=false) {
         VkCommandBuffer submission[2] = {cmds[idx], VK_NULL_HANDLE};
         uint32_t count = 1;
         if (cacheUploadPending && idx != cacheCommand) {
@@ -1352,6 +1469,8 @@ struct Base {
         }
         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         cacheUploadPending = false;
+        if(deferTiming && !profile) { timingPending[idx]=1; return; }
+        timingPending[idx]=0;
         auto& names = qnames[idx];
         std::vector<uint64_t> ts(names.size());
         CHECK(vkGetQueryPoolResults(dev, qpool, idx * kQueries, uint32_t(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
@@ -1371,6 +1490,22 @@ struct Base {
             std::fprintf(stderr, "\n");
         }
     }
+    // The compute fence has already completed. Do not fetch query results
+    // on every batch unless profiling/balancing actually requests them.
+    double timing(int idx) noexcept {
+        if(idx<0 || size_t(idx)>=lastMs.size()) return 0.;
+        if(timingPending[idx]) {
+            const auto& names=qnames[idx];
+            uint64_t ts[2]{};
+            if(names.size()==2 && vkGetQueryPoolResults(dev,qpool,idx*kQueries,2,sizeof(ts),ts,8,
+                    VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
+                lastMs[idx]=(ts[1]-ts[0])*tsPeriod*1e-6;
+                timingPending[idx]=0;
+            } else return 0.;
+        }
+        return lastMs[idx];
+    }
+
 };
 
 const int kK[23] = {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6};
@@ -1530,6 +1665,17 @@ struct Engine : Base {
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
     int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64, weightVec4 = 0;
+    int dxWG = 64, dpreWG = 64, wgradTree = 0, tileRows = 4, tapGroup = 1, scopedForward = 0, coopDirect = 0;
+    int fusedGather = 0, lazyTiming = 0;
+    bool validWG(int v) const {
+        return (v == 32 || v == 64 || v == 128 || v == 256) &&
+            uint32_t(v) <= limits.maxComputeWorkGroupSize[0] && uint32_t(v) <= limits.maxComputeWorkGroupInvocations;
+    }
+    bool validTile(int v) const {
+        return (v == 2 || v == 4 || v == 8) && C >= 8 && C % v == 0 &&
+            uint64_t(64) * uint64_t(v*C+3*v+1) * 4 <= limits.maxComputeSharedMemorySize;
+    }
+    uint32_t tiledParts(int k) const { return (k+tapGroup-1)/tapGroup+1; }
     bool deterministicKernels = false;
     int precisionCheck = 0; // 0 unavailable/not requested, 1 passed, 2 conventional fallback
     int layerSamples[23]{};
@@ -1545,8 +1691,8 @@ struct Engine : Base {
             if (adaptiveChunks && S == 16 && !(h16 && cooperative && C >= 8)) {
                 samples = adaptiveChunks == 1 ? 64 : adaptiveChunks;
                 if (adaptiveChunks == 1) {
-                    const uint64_t rows = wgTile ? 4 : C;
-                    const uint64_t parts = wgTile ? uint64_t(kK[i]+1)*(C/4) : wgSplit ? kK[i]+1 : 1;
+                    const uint64_t rows = wgTile ? tileRows : C;
+                    const uint64_t parts = wgTile ? uint64_t(tiledParts(kK[i]))*(C/tileRows) : wgSplit ? kK[i]+1 : 1;
                     while (samples > 16) {
                         uint64_t work = (uint64_t(n[i])+64*samples-1)/(64*samples);
                         if (work * uint64_t(B) * parts * rows * C >= 4096) break;
@@ -1570,9 +1716,33 @@ struct Engine : Base {
     // The 16-bit build of a kernel that touches activations or layer gradients, when asked for.
     const char* kernel(const char* plain, const char* half) const { return h16 ? half : plain; }
 
-    void forwardPasses() {
-        { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0};
-          dispatch(kernel("rechannel", "rechannel_h16"), spec(6), pc, groups(L0), B); }
+    // A forward layer only writes its activation, the next input, head
+    // accumulator and (Fasttanh only) derivative. Restrict its availability
+    // and visibility dependencies to these disjoint FP32-sized arena regions.
+    // The global upload and final head barriers remain unchanged.
+    void forwardRegionBarrier(int i) {
+        VkBufferMemoryBarrier bs[4]{};
+        uint32_t count = 0;
+        auto add = [&](Region r) {
+            auto& b = bs[count++];
+            b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.buffer = arena;
+            b.offset = uint64_t(r.base)*4;
+            b.size = uint64_t(r.stride)*B*4;
+        };
+        add(act[i]); add(head);
+        if (i < 22) add(x[i+1]);
+        if (fastTanh) add(derivative[i]);
+        vkCmdPipelineBarrier(cur,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,0,nullptr,count,bs,0,nullptr);
+    }
+    void forwardPasses(bool resident = false) {
+        { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0,offs.base,data.base};
+          dispatch(kernel("rechannel", "rechannel_h16"), {C,6,S,resident ? 1 : 0,
+                   resident && audioStorage->fp32 ? 1 : 0}, pc, groups(L0), B); }
         for (int i = 0; i < 23; i++) {
             bool last = i == 22;
             uint32_t pc[] = {x[i].base, x[i].stride, L[i], act[i].base, act[i].stride, n[i],
@@ -1587,8 +1757,10 @@ struct Engine : Base {
                 specialization.push_back(forwardWG);
                 if (!packed) specialization.push_back(weightVec4);
             }
+            if (cm) { specialization.push_back(0); specialization.push_back(coopDirect); }
             dispatch(cm ? "layer_fwd_coop" : packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"),
-                     specialization, pc, cm ? groups(n[i], 16) : groups(n[i], uint32_t(forwardWG)), B);
+                     specialization, pc, cm ? groups(n[i], 16) : groups(n[i], uint32_t(forwardWG)), B, !scopedForward);
+            if (scopedForward) forwardRegionBarrier(i);
         }
         layerTag = -1;
         uint32_t sc; std::memcpy(&sc, &scale, 4);
@@ -1597,12 +1769,17 @@ struct Engine : Base {
         if (profileGroups) stamp("forward");
     }
 
-    void recordForward() {
+    void recordForward(bool resident = false) {
         begin(0);
         copy(sW, W.base, uint64_t(B) * count, true);
-        copy(sIn, in.base, uint64_t(B) * L0, true);
+        if (resident) copy(sOffs,offs.base,uint64_t(B)*2,true);
+        else copy(sIn, in.base, uint64_t(B) * L0, true);
         barrier(); stamp("upload");
-        forwardPasses();
+        if(resident && !fusedGather) {
+            uint32_t pc[] = {offs.base,0,data.base,in.base,L0,L0};
+            dispatch("gather",{audioStorage->fp32 ? 1 : 0},pc,groups(L0,256),B);
+        }
+        forwardPasses(resident && fusedGather);
         copy(out.base, sOut, uint64_t(B) * N, false);
         end();
     }
@@ -1622,7 +1799,7 @@ struct Engine : Base {
             { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
                                W.base + wOff[i], W.stride, last ? 1u : 0u, pre.base, pre.stride,
                                derivative[i].base, derivative[i].stride};
-              dispatch(kernel("layer_dpre", "layer_dpre_h16"), {C, kK[i], S, fastTanh ? 1 : 0}, pc, groups(n[i]), B); }
+              dispatch(kernel("layer_dpre", "layer_dpre_h16"), {C, kK[i], S, fastTanh ? 1 : 0, 0, dpreWG}, pc, groups(n[i],uint32_t(dpreWG)), B); }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
               auto specialization = spec(kK[i]);
@@ -1630,17 +1807,18 @@ struct Engine : Base {
                   dispatch("layer_dx_coop", specialization, pc, groups(L[i], 16), B, deferWgrad);
               } else {
               specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
-              if(!packed) specialization.push_back(weightVec4);
-              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i]), B, deferWgrad); } }
+              specialization.push_back(packed ? 0 : weightVec4);
+               specialization.push_back(dxWG);
+              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i],uint32_t(dxWG)), B, deferWgrad); } }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, layerChunks[i], NCH};
               if (h16 && cooperative && C >= 8) {
                   dispatch("layer_wgrad_coop", spec(kK[i]), pc, NCH * kK[i], B, false);
-                  dispatch("layer_wgrad_h16", {C, kK[i], S, wgShared, 1, wgTile, 1}, pc,
-                           wgTile ? NCH * (C / 4) : NCH, B, !deferWgrad);
-              } else dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], layerSamples[i], wgShared, wgSplit, wgTile}, pc,
-                       wgTile ? layerChunks[i] * (kK[i] + 1) * (C / 4) : wgSplit ? layerChunks[i] * (kK[i] + 1) : layerChunks[i], B, !deferWgrad); }
+                  dispatch("layer_wgrad_h16", {C, kK[i], S, wgShared, 1, wgTile, 1, wgradTree, tileRows, 1}, pc,
+                           wgTile ? NCH * (C / tileRows) : NCH, B, !deferWgrad);
+              } else dispatch(kernel("layer_wgrad", "layer_wgrad_h16"), {C, kK[i], layerSamples[i], wgShared, wgSplit, wgTile, 0, wgradTree, tileRows, tapGroup}, pc,
+                       wgTile ? layerChunks[i] * tiledParts(kK[i]) * (C / tileRows) : wgSplit ? layerChunks[i] * (kK[i] + 1) : layerChunks[i], B, !deferWgrad); }
             cur_dx = 1 - cur_dx;
         }
         layerTag = -1;
@@ -1697,7 +1875,7 @@ struct Engine : Base {
         const auto key = deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(B)+":"+
             std::to_string(N)+":"+std::to_string(requestedPacked)+":"+std::to_string(packedAcc32)+":"+
-            std::to_string(requestedCoop)+":"+std::to_string(fastTanh)+":"+std::to_string(wgShared)+":"+
+            std::to_string(requestedCoop)+":"+std::to_string(arithmeticAuto)+":"+std::to_string(fastTanh)+":"+std::to_string(wgShared)+":"+
             std::to_string(wgSplit)+":"+std::to_string(wgTile)+":"+std::to_string(S)+":"+std::to_string(dxTarget)+":"+
             std::to_string(adaptiveChunks)+":"+std::to_string(weightLayout)+":"+
             std::to_string(hierarchicalReduce)+":"+std::to_string(forwardWG)+":"+std::to_string(deviceIndex)+":"+(std::getenv("PARANAM_VULKAN_TUNE_CACHE_DIR")?std::getenv("PARANAM_VULKAN_TUNE_CACHE_DIR"):"standalone");
@@ -1747,7 +1925,7 @@ struct Engine : Base {
         try {
             submit();
             yError=relative(output,mapped+sOut); gError=relative(gradient,mapped+sG);
-            pass=yError<=.02 && gError<=.05;
+            pass=yError<=(arithmeticAuto ? 1e-5 : .02) && gError<=(arithmeticAuto ? 1e-5 : .05);
         } catch(const std::runtime_error&) {
             vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0);
         }
@@ -1771,7 +1949,7 @@ struct Engine : Base {
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(N)+":"+std::to_string(B)+":"+
             std::to_string(fastTanh)+":"+std::to_string(cooperativeAvailable)+":"+std::to_string(subgroupSize)+":"+std::to_string(deviceIndex);
         std::array<int,1> stored{};
-        if (loadTune("arithmetic",key,stored) && std::find(modes.begin(),modes.end(),stored[0])!=modes.end()) {
+        if (loadTune("arithmetic-strict",key,stored) && std::find(modes.begin(),modes.end(),stored[0])!=modes.end()) {
             select(stored[0]); std::fprintf(stderr,"Vulkan arithmetic autotune cache hit: mode=%d\n",stored[0]); return;
         }
         // Same nonzero stimulus as the experimental arithmetic self-check.
@@ -1803,11 +1981,11 @@ struct Engine : Base {
             try {
                 recordForward(); recordBackward(true); submit();
                 if(output.empty()) warmTune(physicalGPU,deviceIndex,submit); else submit();
-                if(m==0) {
+                if(m==0 && output.empty()) {
                     output.assign(mapped+sOut,mapped+sOut+uint64_t(B)*N);
                     gradient.assign(mapped+sG,mapped+sG+count);
                     if(!close(output,mapped+sOut,0.) || !close(gradient,mapped+sG,0.)) return -1.;
-                } else if(!close(output,mapped+sOut,.02) || !close(gradient,mapped+sG,.05)) return -1.;
+                } else if(!close(output,mapped+sOut,1e-5) || !close(gradient,mapped+sG,1e-5)) return -1.;
                 return tuneBlock([&](){submit();return lastMs[0]+lastMs[2];});
             } catch(const std::runtime_error&) {
                 vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0); return -1.;
@@ -1818,7 +1996,7 @@ struct Engine : Base {
             if(winner) { auto r=compareTune("arithmetic confirm",0,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=0; }
         } else stable=false;
         select(winner);
-        if(stable) saveTune("arithmetic",key,std::array<int,1>{winner});
+        if(stable) saveTune("arithmetic-strict",key,std::array<int,1>{winner});
         std::fprintf(stderr,"Vulkan arithmetic autotune (%s, C=%d): mode=%d\n",deviceName.c_str(),C,winner);
     }
 
@@ -1826,12 +2004,12 @@ struct Engine : Base {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         if ((mode && std::atoi(mode) == 0) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
             deterministicKernels || (!mode && uint64_t(B)*N < 8192)) return;
-        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4"}) {
+        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG", "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT"}) {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
         const bool extended = extendedAutotune(mode);
-        using Choice = std::array<int, 8>; // split, tiled, adaptive chunks, weight layout, shared reduction, hierarchical final reduction, forward workgroup
+        using Choice = std::array<int, 15>; // old knobs, dx/dpre workgroups, tree, tile rows, tap group, scoped barriers
         static std::mutex mutex;
         const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
             std::to_string(hardwareID) + ":" + std::to_string(hardwareDriver) + ":" +
@@ -1842,17 +2020,21 @@ struct Engine : Base {
         std::lock_guard<std::mutex> lock(mutex);
         auto apply = [&](const Choice& c) {
             wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4]; hierarchicalReduce = c[5]; forwardWG = c[6]; weightVec4=c[7];
+            dxWG=c[8]; dpreWG=c[9]; wgradTree=c[10]; tileRows=c[11]; tapGroup=c[12]; scopedForward=c[13]; coopDirect=c[14];
             configureChunks();
         };
         Choice stored{};
-        if (loadTune("acoustic",key,stored) && (stored[0]==0 || stored[0]==1) &&
+        if (loadTune("acoustic-v4",key,stored) && (stored[0]==0 || stored[0]==1) &&
             (stored[1]==0 || stored[1]==1) && (C!=16 || stored[1]==1) && (C!=3 || !stored[1]) &&
             (stored[2]==0 || stored[2]==1 || stored[2]==32 || stored[2]==64) &&
             (stored[3]==0 || stored[3]==1) && (stored[4]==0 || stored[4]==1) &&
             (subgroupSize>=32 || stored[4]==1) && (stored[5]==0 || stored[5]==1) &&
             (stored[6]==32 || stored[6]==64 || stored[6]==128 || stored[6]==256) &&
             uint32_t(stored[6])<=limits.maxComputeWorkGroupSize[0] &&
-            uint32_t(stored[6])<=limits.maxComputeWorkGroupInvocations && (stored[7]==0 || stored[7]==1)) {
+            uint32_t(stored[6])<=limits.maxComputeWorkGroupInvocations && (stored[7]==0 || stored[7]==1) &&
+            validWG(stored[8]) && validWG(stored[9]) && (stored[10]==0 || stored[10]==1) &&
+            (stored[1] ? validTile(stored[11]) : stored[11]==4) &&
+            (stored[12]==1 || (stored[12]==2 && stored[1])) && (stored[13]==0 || stored[13]==1) && (stored[14]==0 || stored[14]==1)) {
             apply(stored);
             std::fprintf(stderr,"Vulkan acoustic autotune current job cache hit C=%d: split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d\n",C,stored[0],stored[1],stored[2],stored[3],stored[4],stored[5],stored[6],stored[7]); return;
         }
@@ -1867,12 +2049,14 @@ struct Engine : Base {
             }
         } restore{*this, profile, profileLayers, profileGroups, profileDispatches};
         profile = profileLayers = profileGroups = profileDispatches = false;
-        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4}, winner = initial;
+        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect}, winner = initial;
         // Compare warmed candidates against the current winner in alternating order.
         std::vector<Choice> candidates{initial};
         if (C != 16 && !(h16 && cooperative && C >= 8)) {
-            candidates.push_back({1 - wgSplit, 0, 0, 0, wgShared, hierarchicalReduce, forwardWG, weightVec4});
-            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0, wgShared, hierarchicalReduce, forwardWG, weightVec4});
+            Choice split=initial;
+            split[0]=1-wgSplit; split[1]=0; split[2]=split[3]=0; split[11]=4; split[12]=1;
+            candidates.push_back(split);
+            if (C == 8 && wgShared) { split[0]=split[1]=1; candidates.push_back(split); }
         }
         uint32_t rng = 0x7f4a7c15u;
         auto sample = [&]() {
@@ -1969,10 +2153,35 @@ struct Engine : Base {
                     trial(alternative);
                 }
             }
+            if (extended) {
+                for (int knob : {8,9}) {
+                    if (knob==8 && h16 && cooperative && C>=8) continue;
+                    Choice base=winner;
+                    for (int wg : {32,64,128,256}) if (validWG(wg)) {
+                        Choice alt=base; alt[knob]=wg; trial(alt);
+                    }
+                }
+                if (winner[4] || winner[1]) { Choice alt=winner; alt[10]=1; trial(alt); }
+                if (C>=8 && validTile(4)) {
+                    // Evaluate a tiled branch even if untiled won earlier.
+                    // Grouped taps reuse dPre loads; each weight keeps its own
+                    // FP32 accumulator and the original serialized index.
+                    Choice base=winner; base[0]=base[1]=1;
+                    for (int rows : {2,4,8}) if(validTile(rows)) {
+                        for (int taps : {1,2}) {
+                            if (taps==2 && h16 && cooperative && C>=8) continue;
+                            Choice alt=base;alt[11]=rows;alt[12]=taps;trial(alt);
+                        }
+                    }
+                    if (winner[1] && !winner[10]) { Choice alt=winner;alt[10]=1;trial(alt); }
+                }
+                Choice alt=winner;alt[13]=1;trial(alt);
+                if (h16 && cooperative && C>=8) { alt=winner; alt[14]=1;trial(alt); }
+            }
             if(winner!=initial) { auto r=compareTune("acoustic confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
         } else stable=false;
         apply(winner);
-        if(stable) { saveTune("acoustic",key,winner); }
+        if(stable) { saveTune("acoustic-v4",key,winner); }
         std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d (%s candidates)\n",
                      deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,
                      extended ? "extended" : "stable");
@@ -2140,12 +2349,12 @@ struct Engine : Base {
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
         barrier(); stamp("upload");
         if (fromData) {
-            { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
+            if (!fusedGather) { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
               dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(L0, 256), B, false); }
             { uint32_t pc[] = {offs.base, 1, data.base, tgt.base, N, N};
               dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(N, 256), B); }
         }
-        forwardPasses();
+        forwardPasses(fromData && fusedGather);
         spectralForward(out, tgt);
         if (splitStep()) {
             downloadPartials(sPart);
@@ -2192,7 +2401,7 @@ struct Engine : Base {
         copy(sHp, h.hp.base, HyperPart::kSettings, true);
         barrier(); stamp("upload");
         if (fromData) {
-            { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
+            if (!fusedGather) { uint32_t pc[] = {offs.base, 0, data.base, in.base, L0, L0};
               dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(L0, 256), B, false); }
             uint32_t pc[] = {offs.base, 1, data.base, tgt.base, N, N};
             dispatch("gather", {audioStorage->fp32 ? 1 : 0}, pc, groups(N, 256), B);
@@ -2200,7 +2409,7 @@ struct Engine : Base {
         h.adam(*this, G.base);
         h.forward(*this, W.base);
         if (profileGroups) stamp("adam and conditioner");
-        forwardPasses();
+        forwardPasses(fromData && fusedGather);
         if (splitStep() && !waveformOnly) {
             { LossBatchScope scope(*this);
               spectralForward(lossRegion(out), lossRegion(tgt));
@@ -2314,6 +2523,73 @@ struct Engine : Base {
         uploads[slot].pending = false;
     }
 
+    void retuneGather() {
+        const char* mode=std::getenv("PARANAM_VULKAN_AUTOTUNE");
+        if (!dataSamples || !audioStorage || audioStorage->uploaded<L0 || deterministicKernels ||
+            std::getenv("PARANAM_VULKAN_GATHER_FUSED") || !extendedAutotune(mode) ||
+            (mode && std::atoi(mode)==0) || (!physicalGPU && (!mode || std::atoi(mode)!=2))) return;
+        const bool realProfile=profile, realLayers=profileLayers, realGroups=profileGroups, realDispatches=profileDispatches;
+        profile=profileLayers=profileGroups=profileDispatches=false;
+        // Reuse a real uploaded excerpt, with the same numerical storage.
+        // No actual training state or optimizer submission is involved.
+        uint32_t rng=0x9e3779b9u;
+        auto sample=[&](){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return float(rng&65535u)/32768.f-1.f;};
+        for(uint64_t j=0;j<uint64_t(B)*count;j++) mapped[sW+j]=.07f*sample();
+        for(uint64_t j=0;j<uint64_t(B)*N;j++) mapped[sE+j]=.01f*sample();
+        for(int b=0;b<B;b++) {
+            mapped[sSc+b]=4.f;
+            uint32_t offset=uint32_t((uint64_t(b)*N)%(audioStorage->uploaded-L0+1));
+            std::memcpy(mapped+sOffs+2*b,&offset,4);
+            std::memcpy(mapped+sOffs+2*b+1,&offset,4);
+        }
+        std::vector<float> pred,grad;
+        auto sampleChoice=[&](int fused)->double {
+            fusedGather=fused;
+            try {
+                recordForward(true);
+                run(0,"resident gather autotune");
+                run(2,"resident gather backward");
+                const float* y=mapped+sOut; const float* g=mapped+sG;
+                if(!std::all_of(y,y+uint64_t(B)*N,[](float x){return std::isfinite(x);}) ||
+                   !std::all_of(g,g+count,[](float x){return std::isfinite(x);})) return -1.;
+                if(pred.empty()) { pred.assign(y,y+uint64_t(B)*N);grad.assign(g,g+count); }
+                else if(std::memcmp(pred.data(),y,pred.size()*4) || std::memcmp(grad.data(),g,grad.size()*4)) return -1.;
+                return tuneBlock([&](){run(0,"resident gather autotune");return lastMs[0];});
+            } catch(const std::runtime_error&) { vkResetCommandBuffer(cmds[0],0);return -1.; }
+        };
+        int winner=0;
+        if(sampleChoice(0)>0) {
+            auto r=compareTune("resident gather",0,1,sampleChoice);
+            if(r.faster) {
+                r=compareTune("resident gather confirm",0,1,sampleChoice);
+                if(r.faster) winner=1;
+            }
+        }
+        fusedGather=winner;
+        if (!realProfile && hyper && total==uint32_t(B) && !std::getenv("PARANAM_VULKAN_LAZY_TIMING")) {
+            lazyTiming=0;
+            recordForward(true);
+            auto timed=[&](int lazy)->double {
+                run(0,"timestamp warmup",VK_NULL_HANDLE,lazy!=0);
+                return tuneBlock([&](){
+                    auto t=std::chrono::steady_clock::now();
+                    run(0,"timestamp autotune",VK_NULL_HANDLE,lazy!=0);
+                    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
+                });
+            };
+            auto r=compareTune("timestamp retrieval",0,1,timed);
+            if(r.faster) { r=compareTune("timestamp confirm",0,1,timed);if(r.faster) lazyTiming=1; }
+        }
+        // Restore ordinary forward and update only the resident recordings.
+        profile=realProfile;profileLayers=realLayers;profileGroups=realGroups;profileDispatches=realDispatches;
+        recordForward();
+        if(hyper) {
+            recordHyperStep(true);
+            recordHyperStep(true,-1,true);
+        } else recordStep(true);
+        std::fprintf(stderr,"Vulkan resident gather autotune: %s\n",fusedGather ? "fused rechannel" : "separate");
+    }
+
     // Upload FP16 or FP32 samples in bounded, word-aligned staging chunks.
     void setData(const void* values, uint64_t samples, bool fp32 = false) {
         if (!dataSamples || samples > dataSamples || fp32 != audioStorage->fp32)
@@ -2332,6 +2608,8 @@ struct Engine : Base {
             end();
             run(9, "data");
         }
+        audioStorage->uploaded=samples; ++audioStorage->revision;
+        retuneGather();
     }
 
     Engine(int channels, int frames, int batch, float headScale, int device = -1, bool smooth = false,
@@ -2346,8 +2624,8 @@ struct Engine : Base {
         if (total < uint32_t(batch) || total > 4096) throw std::runtime_error("invalid whole batch size");
         if (taps < 0 || taps > frames || (taps && (step || spec))) throw std::runtime_error("invalid MSE IR length");
         lossSegments = segments;
-        if (segments != 1 && (segments != 2 || !spec || !peer || !samples ||
-                              frames % 2 || frames/2 <= 1024 || total*2 > 4096))
+        if (segments != 1 && (segments < 2 || segments > 4 || !spec || !peer || !samples ||
+                              frames % segments || frames/segments <= 1024 || total*segments > 4096))
             throw std::runtime_error("invalid joined resident windows");
         irTaps = taps;
         B = batch; deviceIndex = device;
@@ -2411,7 +2689,17 @@ struct Engine : Base {
             if ((value == 32 || value == 64 || value == 128 || value == 256) &&
                 uint32_t(value) <= limits.maxComputeWorkGroupSize[0] && uint32_t(value) <= limits.maxComputeWorkGroupInvocations) forwardWG = value;
         }
-        if (deterministicKernels) { adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; weightVec4=0; }
+        if (const char* v=tune("PARANAM_VULKAN_DX_WG")) if(validWG(std::atoi(v))) dxWG=std::atoi(v);
+        if (const char* v=tune("PARANAM_VULKAN_DPRE_WG")) if(validWG(std::atoi(v))) dpreWG=std::atoi(v);
+        if (const char* v=tune("PARANAM_VULKAN_WGRAD_TREE")) wgradTree=std::atoi(v)!=0;
+        if (const char* v=tune("PARANAM_VULKAN_WGRAD_TILE_ROWS")) if(wgTile && validTile(std::atoi(v))) tileRows=std::atoi(v);
+        if (const char* v=tune("PARANAM_VULKAN_WGRAD_TAP_GROUP")) if(wgTile && std::atoi(v)==2) tapGroup=2;
+        if (const char* v=tune("PARANAM_VULKAN_SCOPED_FORWARD")) scopedForward=std::atoi(v)!=0;
+        if (const char* v=tune("PARANAM_VULKAN_COOP_DIRECT")) coopDirect=std::atoi(v)!=0;
+        if (const char* v=std::getenv("PARANAM_VULKAN_GATHER_FUSED")) fusedGather=std::atoi(v)!=0;
+        if (const char* v=std::getenv("PARANAM_VULKAN_LAZY_TIMING")) lazyTiming=std::atoi(v)!=0;
+        if (deterministicKernels) { fusedGather=lazyTiming=0; adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; weightVec4=0;
+            dxWG=dpreWG=64; wgradTree=0; tileRows=4; tapGroup=1; scopedForward=0; coopDirect=0; }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         configureChunks();
         alloc(L0, in);
@@ -2515,6 +2803,7 @@ struct Engine : Base {
         recordForward(); recordBackward(); recordBackward(true);
         if (mseCommand >= 0) { autoTuneIR(); recordMse(); }
         if (acousticWaveformCommand >= 0) recordMse(true);
+        if (peer && dataSamples) retuneGather();
     }
 };
 
@@ -2708,8 +2997,22 @@ PUBLIC int vk_a2_precision_check(Engine* e) { return e->precisionCheck; }
 PUBLIC int vk_a2_wgrad_shared(Engine* e) { return e->wgShared; }
 PUBLIC int vk_a2_adaptive_chunks(Engine* e) { return e->adaptiveChunks; }
 PUBLIC int vk_a2_forward_wg(Engine* e) { return e->forwardWG; }
+PUBLIC int vk_a2_dx_wg(Engine* e) { return e->h16 && e->cooperative && e->C>=8 ? 32 : e->dxWG; }
+PUBLIC int vk_a2_dpre_wg(Engine* e) { return e->dpreWG; }
+PUBLIC int vk_a2_wgrad_tree(Engine* e) { return (e->wgShared || e->wgTile) ? e->wgradTree : 0; }
+PUBLIC int vk_a2_tile_rows(Engine* e) { return e->wgTile ? e->tileRows : 0; }
+PUBLIC int vk_a2_tap_group(Engine* e) { return e->wgTile && !(e->h16 && e->cooperative && e->C>=8) ? e->tapGroup : 1; }
+PUBLIC int vk_a2_coop_direct(Engine* e) { return e->cooperative && e->h16 && e->C>=8 ? e->coopDirect : 0; }
+PUBLIC int vk_a2_scoped_forward(Engine* e) { return e->scopedForward; }
+PUBLIC int vk_a2_fused_gather(Engine* e) { return e->dataSamples ? e->fusedGather : 0; }
+PUBLIC int vk_a2_lazy_timing(Engine* e) { return e->dataSamples && e->hyper && !e->profile && !e->splitStep() ? e->lazyTiming : 0; }
+PUBLIC int vk_a2_target_index(Engine* e) { return e->residualEnabled() && e->dataSamples ? e->targetIndexPolicy : 0; }
 PUBLIC int vk_a2_weight_vec4(Engine* e) { return !e->packed && !(e->h16 && e->cooperative && e->C>=8) ? e->weightVec4 : 0; }
 PUBLIC int vk_a2_mrstft_wg(Engine* e) { return e->mrWG; }
+PUBLIC int vk_a2_mrstft_wg_2048(Engine* e) { return e->mrResolutionWG[1]; }
+PUBLIC int vk_a2_mrstft_wg_512(Engine* e) { return e->mrResolutionWG[2]; }
+PUBLIC int vk_a2_ola_wg(Engine* e) { return e->olaWG; }
+PUBLIC int vk_a2_fused_ola(Engine* e) { return e->fusedOLA; }
 PUBLIC int vk_mrstft_wg(Mrstft* e) { return e->mrWG; }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }
 PUBLIC size_t vk_a2_count(Engine* e) { return e->count; }
@@ -3131,6 +3434,29 @@ PUBLIC int vk_a2_prepare_resident_spectra(Engine* e, const float* target) noexce
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
+// starts contains one target offset per original loss row (also for joined windows).
+PUBLIC int vk_a2_prepare_resident_spectra_cached(Engine* e,const uint32_t* starts,uint32_t count) noexcept {
+    try {
+        if(!e->audioStorage || count!=e->lossBatch()) throw std::runtime_error("invalid target offsets");
+        for(uint32_t i=0;i<count;i++) if(uint64_t(starts[i])+e->lossFrames()>e->audioStorage->uploaded)
+            throw std::runtime_error("target offset outside uploaded audio");
+        Engine::LossBatchScope scope(*e);
+        e->residentSpectraPrepared=e->prepareCachedResident(starts);
+        return e->residentSpectraPrepared ? 1 : 0;
+    } catch(const std::exception& ex) { lastError=ex.what();return -1; }
+}
+PUBLIC int vk_a2_prepare_resident_spectra_indexed(Engine* e,const float* target,const uint32_t* starts,uint32_t count) noexcept {
+    try {
+        if(!e->audioStorage || count!=e->lossBatch()) throw std::runtime_error("invalid target offsets");
+        for(uint32_t i=0;i<count;i++) if(uint64_t(starts[i])+e->lossFrames()>e->audioStorage->uploaded)
+            throw std::runtime_error("target offset outside uploaded audio");
+        Engine::LossBatchScope scope(*e);
+        e->residentSpectraPrepared=false;
+        e->prepareSpectra(target,starts);
+        e->residentSpectraPrepared=true;
+        return 0;
+    } catch(const std::exception& ex) { lastError=ex.what();return -1; }
+}
 PUBLIC int vk_a2_set_data(Engine* e, const uint16_t* values, uint64_t samples) noexcept {
     try { e->setData(values, samples); return 0; }
     catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -3163,7 +3489,7 @@ PUBLIC int vk_a2_hyper_step_data(Engine* e, const float* settings, const float* 
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(8, "hyper-step");
+        e->run(8, "hyper-step",VK_NULL_HANDLE,e->lazyTiming && !e->splitStep());
         double sum = 0;
         for (uint32_t i = 0; i < e->hyper->normFloats(); i++) sum += e->mapped[e->sSums + i];
         *squares = sum;
@@ -3234,7 +3560,7 @@ PUBLIC int vk_a2_hyper_waveform(Engine* e, const float* settings, const float* c
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->lossBatch()) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->lossBatch(); b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(offsets ? e->waveformDataCommand : e->waveformCommand, "hyper waveform");
+        e->run(offsets ? e->waveformDataCommand : e->waveformCommand, "hyper waveform",VK_NULL_HANDLE,offsets && e->lazyTiming && !e->splitStep());
         if (e->splitStep()) {
             std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
         } else {
@@ -3246,7 +3572,7 @@ PUBLIC int vk_a2_hyper_waveform(Engine* e, const float* settings, const float* c
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
 PUBLIC double vk_a2_hyper_waveform_ms(Engine* e, int fromData) noexcept {
-    return e->lastMs[fromData ? e->waveformDataCommand : e->waveformCommand] +
+    return e->timing(fromData ? e->waveformDataCommand : e->waveformCommand) +
            (e->splitStep() ? e->lastMs[11] : 0.);
 }
 PUBLIC int vk_a2_hyper_finish(Engine* e, const float* whole, float* gradient) noexcept {
@@ -3307,7 +3633,7 @@ PUBLIC int vk_a2_resident_step(Engine* e, const float* weights, const uint32_t* 
 
 PUBLIC double vk_a2_hyper_training_ms(Engine* e, int fromData) noexcept {
     if (!e->hyper) return 0.;
-    return e->lastMs[fromData ? 8 : 6] +
+    return e->timing(fromData ? 8 : 6) +
            (e->splitStep() ? e->lastMs[10] + e->lastMs[11] : 0.);
 }
 
@@ -3339,7 +3665,12 @@ PUBLIC Engine* vk_a2_create_joined_hyper(Engine* peer, int device, int channels,
         lastError.clear();
         if (!peer || !samples) throw std::runtime_error("shared resident audio owner required");
         const HyperSpec spec{weights, layers, sizes, slope, fwdTable, bwdTable, anchor};
-        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, &spec, samples, peer, 0, 2);
+        if (peer->lossSegments != 1 || frames <= 0 || frames % peer->N)
+            throw std::runtime_error("invalid joined arena shape");
+        const int segments=frames/peer->N;
+        if (segments<2 || segments>4 || batch*segments != peer->B || total*segments != peer->total)
+            throw std::runtime_error("invalid joined batch shape");
+        return new Engine(channels, frames, batch, scale, device, fastTanh != 0, true, floorDbfs, total, &spec, samples, peer, 0, segments);
     } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 // Diagnostic only: read the actual reduced base and conditioner gradients.

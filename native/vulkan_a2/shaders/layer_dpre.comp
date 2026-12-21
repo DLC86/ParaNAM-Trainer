@@ -1,4 +1,5 @@
 #version 450
+#define FORWARD_WG
 #include "common.glsl"
 layout(constant_id = 3) const bool FASTTANH = false;
 // Gradient at the pre-activation: 1x1 transposed of dOut, plus the head gradient on the tail, through LeakyReLU.
@@ -7,7 +8,7 @@ const int W1 = C * C * K + 2 * C;
 shared float w[C * C];
 void main() {
     uint b = gl_WorkGroupID.y;
-    for (uint i = gl_LocalInvocationID.x; i < C * C; i += 64) w[i] = m[p.wB + b * p.wS + W1 + i];
+    for (uint i = gl_LocalInvocationID.x; i < C * C; i += gl_WorkGroupSize.x) w[i] = m[p.wB + b * p.wS + W1 + i];
     barrier();
     uint t = gl_GlobalInvocationID.x;
     if (t >= p.n) return;

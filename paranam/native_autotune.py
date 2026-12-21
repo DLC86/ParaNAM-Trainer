@@ -82,7 +82,7 @@ def equivalent(a, b, tolerance=2e-4):
     return (a.shape==b.shape and np.isfinite(a).all() and np.isfinite(b).all()
             and np.linalg.norm(a-b)<=tolerance*max(np.linalg.norm(b),1e-12))
 
-def measure(call, repeats=4):
+def measure(call, repeats=7):
     global _warm_pending
     # Keep setup outside the measurement and ramp clocks with real work.
     start = time.perf_counter()
