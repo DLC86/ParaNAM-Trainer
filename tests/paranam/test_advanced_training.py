@@ -582,12 +582,12 @@ def test_removed_gpu_residency_option_preserves_legacy_fingerprint(window, works
         "advanced_training": {"fast_cpu_vulkan_on_device": True}}}
     assert _matches_legacy_fingerprint(workspace, spec)
 
-def test_validation_checkpoint_defaults_to_train_esr_every_five(window, workspace):
+def test_validation_checkpoint_defaults_to_train_esr_every_epoch(window, workspace):
     from paranam.recipes import training_preset
 
-    assert workspace.training_options("parametric")["train_esr_every"] == 5
-    assert workspace.training_options("static")["train_esr_every"] == 5
-    assert training_preset("HyperA2")["train_esr_every"] == 5
+    assert workspace.training_options("parametric")["train_esr_every"] == 1
+    assert workspace.training_options("static")["train_esr_every"] == 1
+    assert training_preset("HyperA2")["train_esr_every"] == 1
     window._attach(workspace)
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
     method = window.advanced_fields["checkpoint_method"]
@@ -596,6 +596,6 @@ def test_validation_checkpoint_defaults_to_train_esr_every_five(window, workspac
     assert interval.value() == 1
     assert not interval.isEnabled()
     method.setCurrentIndex(method.findData("validation"))
-    assert interval.value() == 5 and interval.isEnabled()
+    assert interval.value() == 1 and interval.isEnabled()
     interval.setValue(3)
     assert window.workspace.training_options("parametric")["train_esr_every"] == 3
