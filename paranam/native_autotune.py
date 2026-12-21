@@ -210,7 +210,7 @@ class ThroughputWatch:
         self.reference=None
         self.last=0
 
-    def observe(self, rate):
+    def observe(self, rate, *, periodic=False):
         if rate is None or not np.isfinite(rate) or rate<=0:
             return False
         self.rates.append(rate)
@@ -218,8 +218,45 @@ class ThroughputWatch:
         if n<5 or (self.last and n-self.last<20):
             return False
         recent=median(self.rates[-3:])
-        if self.reference is None or all(t>self.reference*1.08 for t in self.rates[-3:]) or all(t<self.reference*.92 for t in self.rates[-3:]):
+        if periodic or self.reference is None or all(t>self.reference*1.08 for t in self.rates[-3:]) or all(t<self.reference*.92 for t in self.rates[-3:]):
             self.reference=recent
             self.last=n
             return True
         return False
+
+
+class MixedReuseBudget:
+    """One reusable mixed arena per worker/model, never one per shuffled shape."""
+    def __init__(self):
+        self.seen = {}
+        self.claimed = None
+
+    def claim(self, key, saved_windows, batch):
+        if self.claimed is not None or saved_windows < max(2, batch//4):
+            return False
+        # A rare shape cannot amortize engine construction. Bound bookkeeping.
+        if key not in self.seen and len(self.seen) >= 64:
+            return False
+        self.seen[key] = self.seen.get(key, 0) + 1
+        if self.seen[key] < 3:
+            return False
+        self.claimed = key
+        self.seen.clear()
+        return True
+
+
+@contextmanager
+def vulkan_probe_scope():
+    """A full-step probe owns the timing; do not recursively tune its engines."""
+    keys = ("PARANAM_VULKAN_AUTOTUNE", "PARANAM_VULKAN_HEURISTIC")
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        os.environ[keys[0]] = "0"
+        os.environ[keys[1]] = "1"
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value

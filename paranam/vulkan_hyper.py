@@ -618,6 +618,8 @@ class DeviceConditioner:
         self.active_joined = False
         self.allow_async = False
         self.allow_mixed = True
+        from .native_autotune import MixedReuseBudget
+        self.mixed_budget = MixedReuseBudget()
         self.last_mixed = False
         self.optimizer, self.clip = optimizer, clip
         self.resident = False
@@ -835,6 +837,10 @@ class DeviceConditioner:
         self.mixed_choices=decisions
         if decisions.get(key)=="normal":
             return None
+        if key not in decisions:
+            saved=sum((n-1)*len(g) for _,n,g in plan)
+            if not self.mixed_budget.claim(key,saved,self.pair.batch):
+                return None
         self._switch_joined(False)
         if getattr(self,"mixed_shape",None)!=shape:
             self.mixed_engines=None
@@ -856,7 +862,8 @@ class DeviceConditioner:
                             args=(self.pair.channels[side],self.pair.frames*n,len(g),self.pair.scales[side],
                                   -1 if device is None else device,self.pair.activation=="Fasttanh",
                                   self.floor_dbfs,self.pair.batch)
-                            engine=VulkanHyperEngine(args,self.model.branches[side],joined_peer=src,grouped=True)
+                            with tune.vulkan_probe_scope():
+                                engine=VulkanHyperEngine(args,self.model.branches[side],joined_peer=src,grouped=True)
                             if engine.precision_flags!=flags:
                                 raise RuntimeError("mixed precision differs")
                             candidate[side].append(engine)
@@ -917,6 +924,9 @@ class DeviceConditioner:
                 return [norm,*gradients],elapsed
             selection,times=tune.choose("resident-mixed",list(key),"normal",["mixed"],trial,tolerance=1e-5,cache=False)
             decisions[key]=selection
+            if selection=="normal":
+                self.mixed_engines=None
+                self.mixed_shape=None
             print(f"Vulkan mixed activation reuse: {selection}; shape={shape}; calibration={times}",flush=True)
         return mixed() if decisions[key]=="mixed" else None
 

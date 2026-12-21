@@ -1050,10 +1050,16 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 reduction=reduction,device_waveform=bool(net and net.waveform_supported))
             idx,controls,x,y,offsets,co,hyper=prepared
             if hyper:
-                if net.waveform_supported and not np.any(co[:,3]):
-                    return lambda:net.waveform_step(controls,x,y,offsets,co)
                 if offsets is not None:
-                    return lambda:net.step_data(controls,offsets,co)
+                    # Compare the base resident engines, not nested mixed/joined
+                    # or asynchronous trials on a single calibration batch.
+                    def resident_probe():
+                        net._switch_joined(False)
+                        return net._raw_resident(controls,offsets,co,
+                            waveform=bool(net.waveform_supported and not np.any(co[:,3])))
+                    return resident_probe
+                if net.waveform_supported and not np.any(co[:,3]):
+                    return lambda:net.waveform_step(controls,x,y,None,co)
                 return lambda:net.step(controls,x,y,co)
             if special:
                 # The probe has independent loss/auxiliary caches. Never swap
@@ -2398,14 +2404,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     progress_write(status="paused", eta=None, batch_fraction=1,
                                    message="Device switch: complete native epoch checkpoint saved")
                     return
-                recheck = tune_watch.observe(epoch_rate)
-                # Always audit real complete steps once the GPU is warm,
-                # even if this job started slowly and its rate never drifts.
-                if audio.gpu is not None and (epoch in (1,5) or epoch%20==0):
-                    recheck=True
+                recheck = tune_watch.observe(epoch_rate, periodic=bool(audio.gpu is not None and audio.gpu.devices))
+                # ThroughputWatch counts epochs in this worker, including a
+                # resumed job. Never bypass its cooldown using absolute epochs.
                 active_job = epoch<epoch_limit() and action not in ("stop","pause","switch_device")
                 if (audio.gpu is not None and not deterministic and autotune.enabled() and active_job
-                        and (recheck or (audio.gpu.devices and epoch%5==0))):
+                        and recheck):
                     from .vulkan_model import physical_engine
                     # Explicit overrides and software Vulkan retain their choices.
                     real_gpu=all(physical_engine(e) for side in audio.gpu.active_sides for e in audio.gpu._side_engines(side))
@@ -2416,45 +2420,31 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             finish_pending()
                             print(f"Vulkan live autotune: epoch {epoch}, {epoch_rate:.2f} it/s; fresh comparison at epoch boundary",flush=True)
                         probe_windows=next((w for w in batches if len(w)==batch and w[0][0] not in synthetic_indices),None)
-                        # Candidate engines recalibrate in a new temporary scope. No
-                        # optimizer update is scheduled until the trial is complete.
-                        with (autotune.native_cache_scope() if recheck else nullcontext()):
-                            result=None
-                            arithmetic_candidates=[(v,None) for v in (live_arithmetic_candidates(audio.gpu) if recheck else (False,))]
-                            if recheck and not audio.gpu.devices:
-                                # Explicitly compare split vs unsplit. A fresh
-                                # synthetic calibration alone can pick the
-                                # same slow candidate again.
+                        # At most one replacement engine per audit. Keep the
+                        # job cache and use a cheap heuristic candidate, then
+                        # validate it on the actual loss and full gradient.
+                        conventional=False
+                        split_gradient=None
+                        if recheck:
+                            conventional=live_arithmetic_candidates(audio.gpu)[0]
+                            if not conventional and not audio.gpu.devices:
                                 report=(device_net.kernel_report() if device_net is not None else audio.gpu.kernel_report())
                                 configs=[r["config"] for r in report]
                                 if configs and all(c is not None and "split" in c for c in configs):
-                                    alternate=not bool(configs[0]["split"])
-                                    arithmetic_candidates.insert(1 if arithmetic_candidates[0][0] else 0,(False,alternate))
-                            # Also challenge the new extended search with the
-                            # previous stable-only candidate set on the complete step.
-                            ext_key="PARANAM_VULKAN_EXTENDED_AUTOTUNE"
-                            trials=[(a,b,False) for a,b in arithmetic_candidates]
-                            if recheck and os.environ.get(ext_key) is None:
-                                trials.append((False,None,True))
-                            for conventional,split_gradient,stable_only in trials:
-                                if stable_only:
-                                    os.environ[ext_key]="0"
-                                    print("Vulkan live autotune: comparing stable-only kernel search",flush=True)
-                                try:
-                                    result=rebalance_training(audio,model,moments,optimizer,clip,train,probe_windows,
-                                        device_net,device_data,resident_data,spectral_weight,learning,energies,scales,
-                                        spectral_scales,reduction,synthetic_indices,use_recipe,modern,waveform,recheck=recheck,
-                                        film_net=film_net,pool=pool,conventional=conventional,split_gradient=split_gradient)
-                                finally:
-                                    if stable_only:
-                                        os.environ.pop(ext_key,None)
-                                if result is not None:
-                                    break
+                                    split_gradient=not bool(configs[0]["split"])
+                        with autotune.vulkan_probe_scope():
+                            result=rebalance_training(audio,model,moments,optimizer,clip,train,probe_windows,
+                                device_net,device_data,resident_data,spectral_weight,learning,energies,scales,
+                                spectral_scales,reduction,synthetic_indices,use_recipe,modern,waveform,recheck=recheck,
+                                film_net=film_net,pool=pool,conventional=conventional,split_gradient=split_gradient)
                     else:
                         result=None
                     if result is not None:
+                        mixed_budget=getattr(device_net,"mixed_budget",None)
                         audio.gpu,device_net,device_data,resident_data=result
                         if device_net is not None:
+                            if mixed_budget is not None:
+                                device_net.mixed_budget=mixed_budget
                             device_net.allow_async = not profile and clip is None and not model_config.get("check_nonfinite_gradients")
                             device_net.allow_mixed = not profile
                         audio.gpu_spectral=audio.gpu.spectral if any(s is not None for s in audio.gpu.spectral) else None

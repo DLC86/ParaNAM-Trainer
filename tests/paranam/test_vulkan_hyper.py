@@ -642,6 +642,11 @@ def test_mixed_and_async_resident_preserve_optimizer(tmp_path,monkeypatch,wavefo
             devices=[_default_device_index()],channels=model.channels)
         trainer=DeviceConditioner(pair,model,moments,{"class":"AdamW","weight_decay":.00004},None,-60.,data)
         controls=np.array([.25],np.float32)
+        if mode=="mixed":
+            # A rare shuffled geometry must not allocate or tune anything.
+            for _ in range(2):
+                assert trainer._mixed_resident(controls,offsets,co,waveform) is None
+                assert not hasattr(trainer,"mixed_engines")
         for step in (1,2):
             if mode=="mixed":
                 squares=trainer._mixed_resident(controls,offsets,co,waveform)

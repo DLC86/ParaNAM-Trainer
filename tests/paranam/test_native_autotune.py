@@ -196,3 +196,33 @@ def test_disabled_native_policy_no_timed_trials(monkeypatch):
         assert tune.choose("vulkan-test",[],"safe",["fast"],trial)==("safe",{})
     assert tune.enabled() and os.environ["PARANAM_VULKAN_AUTOTUNE"]=="2"
     assert "PARANAM_VULKAN_HEURISTIC" not in os.environ
+
+def test_mixed_reuse_budget_bounds_shuffled_geometry_and_rejections():
+    budget=tune.MixedReuseBudget()
+    for i in range(100):
+        assert not budget.claim((i,False),1,16)  # too little reuse
+    shape=((0,1,8),(0,2,4))
+    key=(shape,False)
+    assert not budget.claim(key,4,16)
+    assert not budget.claim(key,4,16)
+    assert budget.claim(key,4,16)
+    for i in range(100):
+        assert not budget.claim((i,True),8,16)
+    assert not budget.claim(key,4,16)
+
+
+def test_periodic_multi_gpu_audit_uses_worker_cooldown():
+    watch=tune.ThroughputWatch()
+    checks=[n for n in range(1,86) if watch.observe(143.,periodic=True)]
+    assert checks==[5,25,45,65,85]
+
+
+def test_vulkan_probe_scope_skips_recursive_native_tuning(monkeypatch):
+    import os
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","2")
+    monkeypatch.delenv("PARANAM_VULKAN_HEURISTIC",raising=False)
+    with tune.vulkan_probe_scope():
+        assert os.environ["PARANAM_VULKAN_AUTOTUNE"]=="0"
+        assert os.environ["PARANAM_VULKAN_HEURISTIC"]=="1"
+    assert os.environ["PARANAM_VULKAN_AUTOTUNE"]=="2"
+    assert "PARANAM_VULKAN_HEURISTIC" not in os.environ

@@ -1368,7 +1368,8 @@ struct Base {
                 return tuneBlock([&](){run(0,"MRSTFT autotune");return lastMs[0];});
             } catch(const std::runtime_error&) { vkResetCommandBuffer(cmds[0],0); return -1.; }
         };
-        if(sampleChoice(winner)>0) {
+        const bool baselineMeasured = sampleChoice(winner)>0;
+        if (baselineMeasured) {
             auto trial=[&](Choice candidate) {
                 if(candidate==winner) return;
                 auto r=compareTune("MRSTFT",winner,candidate,sampleChoice);
@@ -1385,7 +1386,7 @@ struct Base {
             if(winner!=initial) { auto r=compareTune("MRSTFT confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
         } else stable=false;
         apply(winner);
-        if (stable) saveTune("mrstft-v2",key,winner);
+        if (stable || baselineMeasured) saveTune("mrstft-v2",key,winner);
         std::fprintf(stderr,"Vulkan MRSTFT autotune (%s, batch=%d, NY=%u): workgroups=%d/%d/%d ola=%d/%d\n",
                      deviceName.c_str(),B,pred.stride,mrResolutionWG[0],mrResolutionWG[1],mrResolutionWG[2],fusedOLA,olaWG);
     }
@@ -2005,12 +2006,13 @@ struct Engine : Base {
                 vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0); return -1.;
             }
         };
-        if(sampleChoice(0)>0) {
+        const bool baselineMeasured = sampleChoice(0)>0;
+        if (baselineMeasured) {
             for(int m:modes) if(m!=0) { auto r=compareTune("arithmetic",winner,m,sampleChoice);stable &= r.stable;if(r.faster) winner=m; }
             if(winner) { auto r=compareTune("arithmetic confirm",0,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=0; }
         } else stable=false;
         select(winner);
-        if(stable) saveTune("arithmetic-strict",key,std::array<int,1>{winner});
+        if (stable || baselineMeasured) saveTune("arithmetic-strict",key,std::array<int,1>{winner});
         std::fprintf(stderr,"Vulkan arithmetic autotune (%s, C=%d): mode=%d\n",deviceName.c_str(),C,winner);
     }
 
@@ -2125,7 +2127,8 @@ struct Engine : Base {
             stable &= r.stable;
             if(r.faster) winner=choice;
         };
-        if (sampleChoice(initial)>0) {
+        const bool baselineMeasured = sampleChoice(initial)>0;
+        if (baselineMeasured) {
             for (size_t i = 1; i < candidates.size(); ++i) trial(candidates[i]);
             if (!(h16 && cooperative && C >= 8)) {
                 // The occupancy heuristic is not necessarily optimal for
@@ -2195,7 +2198,7 @@ struct Engine : Base {
             if(winner!=initial) { auto r=compareTune("acoustic confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
         } else stable=false;
         apply(winner);
-        if(stable) { saveTune("acoustic-v5",key,winner); }
+        if (stable || baselineMeasured) { saveTune("acoustic-v5",key,winner); }
         std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d (%s candidates)\n",
                      deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,
                      extended ? "extended" : "stable");
@@ -2706,6 +2709,12 @@ struct Engine : Base {
             int value = std::atoi(v);
             if (value == 1 || value == 32 || value == 64) adaptiveChunks = value;
         }
+        // Long, resident-width RTX 40 batches benefit from the contiguous
+        // weight layout with conventional FP32 arithmetic (same storage).
+        if (heur && std::atoi(heur) && physicalGPU && vendorID==0x10DE && C==8 &&
+                h16 && !packed && !cooperative && N>=4096 && B>=8 &&
+                deviceName.find("RTX 40")!=std::string::npos)
+            weightLayout=1;
         if (const char* v = tune("PARANAM_VULKAN_WEIGHT_LAYOUT")) weightLayout = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_WEIGHT_VEC4")) weightVec4 = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_HIERARCHICAL_REDUCE")) hierarchicalReduce = std::atoi(v) != 0;
