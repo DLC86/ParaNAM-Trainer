@@ -187,8 +187,14 @@ def test_training_field_width_custom_order_and_capture_heading(window, workspace
     window.navigate(2)
     qapp.processEvents()
     assert window.capture_progress.y() < window.capture_order.y() < window.capture_table.y()
-    assert window.capture_order.x() > window.capture_status.x()
-    assert abs(window.capture_order.geometry().center().y() - window.capture_status.geometry().center().y()) <= 2
+    # Capture status now sits alongside the progress bar; the toolbar is
+    # reserved for filters, passes and order.
+    assert window.capture_status.text() == ""
+    toolbar = (*window._capture_filters, window.capture_passes, window.capture_order)
+    assert len({field.height() for field in toolbar}) == 1
+    assert len({field.geometry().center().y() for field in toolbar}) == 1
+    assert all(left.geometry().right() < right.geometry().left()
+               for left, right in zip(toolbar, toolbar[1:]))
 
 
 def test_output_level_maximum_tracks_compensated_sends_without_warnings(window, monkeypatch, qapp):
