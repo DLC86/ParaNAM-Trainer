@@ -1255,22 +1255,18 @@ def test_auto_isa_selection_uses_measured_speed_and_gradient_gate(monkeypatch):
     monkeypatch.delenv("PARANAM_FAST_CPU_LIBRARY",raising=False)
     monkeypatch.delenv("PARANAM_FAST_CPU_AMX",raising=False)
     monkeypatch.setenv("PARANAM_FAST_CPU_ISA","auto")
-    monkeypatch.setattr(module,"_isa_path",lambda isa: Path(__file__) if isa in ("baseline","avx512") else None)
+    from paranam import native_autotune as tune
+    baseline=Path(__file__)
+    avx=baseline.parent / "native_avx512_test"
+    monkeypatch.setattr(module,"_isa_path",lambda isa: {"baseline":baseline,"avx512":avx}.get(isa))
     class Fake:
         count=4
-        def __init__(self,*args,**kwargs): pass
+        def __init__(self,*args,**kwargs):
+            fixture[0]=kwargs.get("library")==avx
         def forward(self,w,x): return w.copy()
         def backward(self,g): return np.ones(4,np.float32)
+    fixture=[False]
     monkeypatch.setattr(module,"Kernel",Fake)
-    import time
-    durations=iter([10,10,10,2,2,2])
-    ticks=[0.]
-    def clock():
-        if len(ticks)%2:
-            ticks.append(ticks[-1])
-        else:
-            ticks.append(ticks[-1]+next(durations))
-        return ticks[-1]
-    monkeypatch.setattr(time,"perf_counter",clock)
+    monkeypatch.setattr(tune,"measure",lambda call:(call(),.2 if fixture[0] else 1.))
     choice,timings=module.calibrate_native_isa([8],257,[.01],"LeakyReLU")
     assert choice=="avx512" and timings["avx512"]<timings["baseline"]

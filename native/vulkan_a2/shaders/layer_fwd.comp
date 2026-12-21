@@ -29,8 +29,25 @@ shared float cmOutput[256];
 const int PAIRS = (C + 1) / 2;
 shared f16vec2 wp[PAIRS * C * K];  // [pair][input channel][tap]
 #endif
+#if !defined(PACKED) && !defined(COOP)
+layout(constant_id = 6) const bool WEIGHT_VEC4 = false;
+layout(std430, set=0, binding=0) readonly buffer WeightVectors { vec4 weight4[]; };
+uint weightDst(uint i) { return WEIGHT_LAYOUT && i < CB ? (i % (C*K))*C + i/(C*K) : i; }
+#endif
 void main() {
     uint b = gl_WorkGroupID.y;
+#if !defined(PACKED) && !defined(COOP)
+    uint base = p.wB + b*p.wS;
+    if (WEIGHT_VEC4 && (base & 3u)==0u) {
+        for (uint j=gl_LocalInvocationID.x; j<uint(NW)/4u; j+=gl_WorkGroupSize.x) {
+            vec4 value=weight4[(base>>2)+j];
+            for(uint k=0;k<4;k++) w[weightDst(4*j+k)]=value[k];
+        }
+        for(uint i=(uint(NW)&~3u)+gl_LocalInvocationID.x;i<uint(NW);i+=gl_WorkGroupSize.x)
+            w[weightDst(i)]=m[base+i];
+    } else
+#endif
+    {
     for (uint i = gl_LocalInvocationID.x; i < NW; i += gl_WorkGroupSize.x) {
         uint dst = i;
 #ifndef PACKED
@@ -40,6 +57,7 @@ void main() {
             dst = (i % (C*K))*C + i/(C*K);
 #endif
         w[dst] = m[p.wB + b * p.wS + i];
+    }
     }
 #if defined(PACKED) && !defined(COOP)
     for (uint i = gl_LocalInvocationID.x; i < PAIRS * C * K; i += gl_WorkGroupSize.x) {

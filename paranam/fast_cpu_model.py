@@ -59,8 +59,6 @@ def calibrate_native_isa(channels, frames, scales, activation, deterministic=Fal
     Only called by a CPU training worker before allocating its training kernels.
     The representative batch is synthetic and cannot modify model/Adam state.
     """
-    import time
-    from statistics import median
     choice = os.environ.get("PARANAM_FAST_CPU_ISA", "auto").lower()
     if os.environ.get("PARANAM_FAST_CPU_LIBRARY") or deterministic:
         if deterministic and not os.environ.get("PARANAM_FAST_CPU_LIBRARY"):
@@ -77,15 +75,6 @@ def calibrate_native_isa(channels, frames, scales, activation, deterministic=Fal
     from . import native_autotune as tune
     key=[channels,frames,scales,activation,choice,amx,tune.binary_identity(baseline),
          [(isa,tune.binary_identity(path)) for isa,path in candidates]]
-    allowed=["baseline",*[isa for isa,_ in candidates]]
-    variants=[isa+":"+str(int(use_amx)) for isa in allowed for use_amx in ([False,True] if amx else [False])]
-    cached=tune.cached("cpu-isa",key,variants) if tune.enabled() else None
-    if cached is not None:
-        isa,use_amx=cached.split(":")
-        os.environ["PARANAM_FAST_CPU_ISA"]=isa
-        if amx:
-            os.environ["PARANAM_FAST_CPU_AMX"]=use_amx
-        return isa,{}
     rng = np.random.default_rng(952701)
     frames = min(frames, 8192)
     fixtures = []
@@ -110,23 +99,18 @@ def calibrate_native_isa(channels, frames, scales, activation, deterministic=Fal
                        np.linalg.norm(a-b) > 2e-4*max(np.linalg.norm(b), 1e-12)
                        for a,b in ((output,y),(gradient,g))):
                     raise RuntimeError("native forward/backward differs from FP32 reference")
-            times = []
-            for _ in range(3):
-                start = time.perf_counter()
+            def call():
                 for k, (_, _, w, x, e, _, _) in zip(kernels, fixtures):
                     k.forward(w,x)
                     k.backward(e)
-                times.append(time.perf_counter()-start)
-            return median(times)
-        times = {"baseline": trial(baseline)}
-        selected = "baseline"
-        for isa, path in candidates:
-            try:
-                times[isa] = trial(path)
-                if times[isa] < times[selected]*.95:
-                    selected = isa
-            except (OSError, RuntimeError, MemoryError) as error:
-                print(f"Fast CPU ISA {isa} rejected: {error}", flush=True)
+                # Forward and backward were already checked against FP32 above.
+                return np.array([1.],np.float32)
+            return tune.measure(call)
+        paths=dict(candidates)
+        paths["baseline"]=baseline
+        selected,times=tune.choose("cpu-isa-base",key,"baseline",[isa for isa,_ in candidates],
+            lambda isa:trial(paths[isa]),cache=tune.enabled())
+        stable_amx=False
         if amx:
             try:
                 os.environ["PARANAM_FAST_CPU_AMX"] = "1"
@@ -142,14 +126,14 @@ def calibrate_native_isa(channels, frames, scales, activation, deterministic=Fal
                 if not outer(rows.ctypes.data,cols.ctypes.data,result.ctypes.data,257,8,8):
                     raise RuntimeError("CPU or OS does not enable AMX")
                 np.testing.assert_allclose(result, cols.T@rows, rtol=2e-5, atol=2e-5)
-                times["amx"] = trial(_isa_path(selected), True)
-                amx = times["amx"] < times[selected]*.95
+                selected_amx,amx_times=tune.choose("cpu-amx",key+[selected],False,[True],
+                    lambda use:trial(paths[selected],use),cache=tune.enabled())
+                times.update({"amx" if k else selected:v for k,v in amx_times.items()})
+                stable_amx=selected_amx
             except (OSError, RuntimeError, MemoryError, AssertionError) as error:
                 print(f"Fast CPU AMX rejected: {error}", flush=True)
-                amx = False
+        amx=stable_amx
         os.environ["PARANAM_FAST_CPU_ISA"] = selected
-        if tune.enabled():
-            tune.remember("cpu-isa",key,selected+":"+str(int(amx)))
         return selected, {k: round(v*1000,3) for k,v in times.items()}
     finally:
         if previous_amx is None:

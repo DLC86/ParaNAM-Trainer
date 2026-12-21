@@ -89,8 +89,10 @@ class _FFTIR:
 import threading
 _ir_lock=threading.Lock()
 _ir_choices={}
+_ir_scope=None
 
 def ir_method(frames,taps):
+    global _ir_scope
     from . import native_autotune as tune
     import scipy
     import os
@@ -101,6 +103,10 @@ def ir_method(frames,taps):
         return "legacy"
     key=(frames,taps,scipy.__version__)
     with _ir_lock:
+        token=tune.scope_token()
+        if token is not _ir_scope:
+            _ir_choices.clear()
+            _ir_scope=token
         if key in _ir_choices:
             return _ir_choices[key]
         cached=tune.cached("cpu-ir",key,["direct","fft"])

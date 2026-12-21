@@ -171,8 +171,6 @@ class VulkanFilm:
 
     def calibrate(self, controls, *, force=False, check_only=False):
         """Check CPU/GPU equivalence and avoid an overhead regression on small MLPs."""
-        import time
-        from statistics import median
         rng = np.random.default_rng(726)
         ref = self.branch.forward(controls)
         grads = [rng.normal(0,.01,w.shape).astype(np.float32) for w in ref]
@@ -185,19 +183,16 @@ class VulkanFilm:
                 return False
         if check_only:
             return True
-        def timing(forward,backward):
-            values=[]
-            for _ in range(3):
-                start=time.perf_counter()
-                forward(controls); backward(*grads)
-                values.append(time.perf_counter()-start)
-            return median(values)
-        cpu=timing(self.branch.forward,self.branch.backward)
-        gpu=timing(self.forward,self.backward)
-        chosen=force or gpu<cpu*.95
-        print(f"Vulkan FiLM calibration: CPU {cpu*1000:.3f} ms; GPU {gpu*1000:.3f} ms; "
-              f"{'GPU' if chosen else 'CPU'} selected",flush=True)
-        return chosen
+        from . import native_autotune as tune
+        def variant(choice):
+            forward,backward=(self.forward,self.backward) if choice=="gpu" else (self.branch.forward,self.branch.backward)
+            def call():
+                y=forward(controls)
+                return [*y,*backward(*grads)]
+            return tune.measure(call)
+        chosen,times=tune.choose("vulkan-film",[],"cpu",["gpu"],variant,tolerance=2e-4,cache=False)
+        print(f"Vulkan FiLM calibration: {chosen}; {times}",flush=True)
+        return force or chosen=="gpu"
 
     def configure_optimizer(self, params, moments, optimizer, clip):
         if not self.optimizer_supported:
@@ -252,46 +247,43 @@ class VulkanFilm:
     def calibrate_optimizer(self, controls, optimizer, clip, *, force=False):
         """Compare complete conditioner + Adam steps on isolated synthetic state."""
         import copy
-        import time
-        from statistics import median
         from .fast_cpu_training import optimize
         if not self.optimizer_supported or not self.calibrate(controls,check_only=True):
             return False
-        ref = copy.deepcopy(self.branch)
-        rp = [ref.base,*ref.net.params]
-        rm = [(np.zeros_like(p),np.zeros_like(p)) for p in rp]
-        gp = [p.copy() for p in rp]
-        gm = [(m.copy(),v.copy()) for m,v in rm]
+        from . import native_autotune as tune
         rng = np.random.default_rng(746)
-        grads = [rng.normal(0,.01,w.shape).astype(np.float32) for w in ref.forward(controls)]
-        self.configure_optimizer(gp,gm,optimizer,clip)
-        cpu_times,gpu_times = [],[]
-        try:
-            for step in range(1,4):
-                t=time.perf_counter()
-                ref.forward(controls)
-                cg=ref.backward(*grads)
-                optimize(rp,cg,rm,step,[1e-4]+[2e-4]*(len(rp)-1),optimizer,clip)
-                cpu_times.append(time.perf_counter()-t)
-                t=time.perf_counter()
-                self.forward(controls)
-                squares=self.backward(*grads)
-                self.update(squares,step,1e-4,2e-4)
-                gpu_times.append(time.perf_counter()-t)
-            self.release()
-            for a,b in zip([*gp,*[x for mv in gm for x in mv]],[*rp,*[x for mv in rm for x in mv]]):
-                if not np.isfinite(a).all() or np.linalg.norm(a-b)>3e-4*max(np.linalg.norm(b),1e-10):
-                    print("Vulkan FiLM Adam calibration: state mismatch; using CPU",flush=True)
-                    return False
-            cpu,gpu=median(cpu_times[1:]),median(gpu_times[1:])
-            selected=force or gpu<cpu*.95
-            print(f"Vulkan FiLM + Adam calibration: CPU {cpu*1000:.3f} ms; GPU {gpu*1000:.3f} ms; "
-                  f"{'GPU' if selected else 'CPU'} selected",flush=True)
-            return selected
-        finally:
-            self.optimizer_enabled=False
-            self.resident=False
-            self.pending[:] = 0
+        grads = [rng.normal(0,.01,w.shape).astype(np.float32) for w in self.branch.forward(controls)]
+        def variant(choice):
+            def call():
+                # Fresh isolated weights and moments for each timed sequence.
+                ref=copy.deepcopy(self.branch)
+                params=[ref.base,*ref.net.params]
+                moments=[(np.zeros_like(p),np.zeros_like(p)) for p in params]
+                if choice=="gpu":
+                    self.configure_optimizer(params,moments,optimizer,clip)
+                try:
+                    for step in range(1,4):
+                        if choice=="gpu":
+                            self.forward(controls)
+                            self.update(self.backward(*grads),step,1e-4,2e-4)
+                        else:
+                            ref.forward(controls)
+                            cg=ref.backward(*grads)
+                            optimize(params,cg,moments,step,[1e-4]+[2e-4]*(len(params)-1),optimizer,clip)
+                    if choice=="gpu": self.release()
+                    return [*params,*[x for mv in moments for x in mv]]
+                finally:
+                    self.optimizer_enabled=False
+                    self.resident=False
+                    self.pending[:]=0
+            return tune.measure(call)
+        selected,times=tune.choose("vulkan-film-adam",[],"cpu",["gpu"],variant,tolerance=3e-4,cache=False)
+        print(f"Vulkan FiLM + Adam calibration: {selected}; {times}",flush=True)
+        # Explicit force may bypass speed but never the numerical check.
+        if force and selected!="gpu":
+            a,_=variant("cpu");b,_=variant("gpu")
+            return tune.equivalent(a,b,3e-4)
+        return selected=="gpu"
 
 
 def _declare(lib):

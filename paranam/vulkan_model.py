@@ -160,7 +160,7 @@ def _library():
         if hasattr(lib, "vk_a2_kernel_config"):
             lib.vk_a2_kernel_config.argtypes = [handle, np.ctypeslib.ndpointer(np.int32)]
             lib.vk_a2_kernel_config.restype = None
-        for name in ("vk_a2_forward_wg", "vk_a2_hierarchical_reduce", "vk_a2_ir_fft_size",
+        for name in ("vk_a2_forward_wg", "vk_a2_weight_vec4", "vk_a2_hierarchical_reduce", "vk_a2_ir_fft_size",
                      "vk_a2_mrstft_wg", "vk_mrstft_wg", "vk_a2_wgrad_shared", "vk_a2_adaptive_chunks", "vk_a2_precision_check", "vk_a2_device_group_size"):
             if hasattr(lib, name):
                 fn = getattr(lib, name)
@@ -524,7 +524,7 @@ def native_kernel_config(self):
     self.lib.vk_a2_kernel_config(self.handle, out)
     result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
                   layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
-    for field in ("forward_wg", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size"):
+    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size"):
         fn = getattr(self.lib, "vk_a2_"+field, None)
         if fn is not None:
             result[field] = int(fn(self.handle))
@@ -636,23 +636,33 @@ def calibrate_shares(parts, batch, frames):
     """Measure actual forward/backward throughput with the selected precision and NY.
     No optimizer state is touched; the partition stays fixed for the job/checkpoints.
     """
-    rates = []
+    from time import perf_counter
+    fixtures=[]
+    rng=np.random.default_rng(695)
     for engine in parts:
-        n = engine.batch
-        weights = np.zeros((n, engine.count), np.float32)
-        samples = np.zeros((n, frames+RECEPTIVE_FIELD), np.float32)
-        error = np.full((n, frames), .001, np.float32)
-        times = []
-        for attempt in range(3):
-            engine.forward(weights, samples)
-            engine.backward_sum(error)
-            if attempt:
-                times.append(sum(engine.gpu_ms()))
-        elapsed = float(np.median(times))
-        if not np.isfinite(elapsed) or elapsed <= 0:
-            raise RuntimeError("Invalid Vulkan calibration timestamp")
-        rates.append(n / elapsed)
-    return shares(batch, len(parts), rates), rates
+        n=engine.batch
+        weights=rng.normal(0,.025,(n,engine.count)).astype(np.float32)
+        samples=rng.normal(0,.1,(n,frames+RECEPTIVE_FIELD)).astype(np.float32)
+        error=rng.normal(0,.001,(n,frames)).astype(np.float32)
+        fixtures.append((engine,weights,samples,error))
+    def run(i):
+        engine,w,x,e=fixtures[i]
+        engine.forward(w,x);engine.backward_sum(e)
+        return sum(engine.gpu_ms())
+    # Warm each physical GPU concurrently rather than favoring the last device.
+    def warm(i):
+        started=perf_counter()
+        run(i);run(i)
+        if physical_engine(parts[i]):
+            while perf_counter()-started<2.: run(i)
+    with ThreadPoolExecutor(len(parts)) as pool:
+        list(pool.map(warm,range(len(parts))))
+        for attempt in range(2):
+            times=np.asarray([list(pool.map(run,range(len(parts)))) for _ in range(8)])
+            if np.isfinite(times).all() and np.min(times)>0 and np.all(np.max(times,axis=0)<=1.2*np.min(times,axis=0)):
+                rates=[e.batch/ms for e,ms in zip(parts,np.median(times,axis=0))]
+                return shares(batch,len(parts),rates),rates
+    raise RuntimeError("unstable Vulkan device calibration; equal shares retained")
 
 
 class SplitSpectral:
@@ -813,7 +823,7 @@ class VulkanPair:
             os.environ["PARANAM_VULKAN_FP16"]="1" if all(f&4 for f in flags) else "0"
             # Keep explicit diagnostic modes; normal automatic mode can tune
             # the new geometry, but below we reject a change of precision.
-            candidate=VulkanPair(self.frames,self.batch,self.scales,self.active_sides,self.devices,
+            candidate=VulkanPair(self.frames,self.batch,self.scales,self.active_sides,self.devices or ([self.device_index] if self.device_index is not None else None),
                 self.activation,self.ir_taps,self.channels,fixed_sizes=sizes)
             if any(s is not None for s in self.spectral):
                 candidate.attach_spectral(self.floor_dbfs)

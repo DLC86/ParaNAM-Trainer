@@ -163,12 +163,32 @@ match gradients and improve by 5%. The old engine remains intact on rejection.
 The worker does not change window order, Adam clocks or checkpoint layout.
 Device-to-device exchanges still use the host fallback.
 
-Native choice caches are per hardware, driver, numerical mode, operation
-geometry and build; CPU results also include native library hashes. The
-default cache is in the platform user cache directory. Set
-`PARANAM_AUTOTUNE_CACHE=0` to skip persistent caching or supply a directory
-to isolate measurements. `PARANAM_NATIVE_AUTOTUNE=0` disables the new Python
-calibrations; `PARANAM_VULKAN_AUTOTUNE=0` disables native Vulkan tuning.
-Explicit diagnostic overrides remain available; deterministic training
-retains fixed choices. Software Vulkan does not automatically benchmark
-activation reuse. Physical hardware measurements remain necessary.
+Native choice caches are scoped to one worker invocation (including all
+members and shapes of that job), keyed by hardware, driver, numerical mode
+and geometry. CPU choices live in memory; native Vulkan choices use a unique
+worker temporary directory removed when the invocation exits. Pause, stop,
+resume and another job never reuse old results. Previously saved app caches
+are ignored. `PARANAM_AUTOTUNE_CACHE=0` disables even this job-local cache.
+`PARANAM_NATIVE_AUTOTUNE=0` disables Python calibrations;
+`PARANAM_VULKAN_AUTOTUNE=0` disables native Vulkan tuning. Explicit diagnostic
+overrides remain available; deterministic training retains fixed choices.
+
+Calibration uses real work to warm each physical GPU for at least two seconds,
+then two warmup submissions and two four-sample measurement blocks per
+candidate in reference/candidate/candidate/reference order. A candidate must
+win both comparisons by 5%; repeated measurements with high variation are
+retried and unstable results are not persisted. A second comparison against
+the original reference confirms the winning optimization. CPU calibration uses
+the same order-balanced method. Read-only aligned vec4 weight loads in the
+conventional A2 forward/input-gradient shaders are an additional guarded
+candidate (inspired by cpugrad's December 20 vector loads). Unaligned rows
+and tails retain scalar loads; no weight or gradient order changes.
+Physical hardware measurements remain necessary.
+
+After five valid epoch rates, and on sustained 8% drift thereafter (20-epoch
+cooldown), eligible Vulkan jobs compare a fresh engine at an epoch boundary
+against the old one using the same real batch and checkpoint state. The old
+engine is retained if memory, precision, coverage, numerical checks or speed
+fail. FiLM and trainable IR retain their live native engine configuration;
+regular multi-device balancing remains available. Fast CPU rechecks FFT and
+activation reuse while retaining the current ISA and thread pool.

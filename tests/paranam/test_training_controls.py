@@ -770,7 +770,7 @@ def test_decay_factor_selectors_fit_longest_current_value(window):
 
 @pytest.mark.parametrize("key", ["fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                                    "fast_cpu_vulkan_async_validation"])
-def test_vulkan_experimental_option_is_opt_in_and_visible_for_automatic(window, workspace, monkeypatch, key):
+def test_vulkan_option_default_and_visible_for_automatic(window, workspace, monkeypatch, key):
     from paranam import fast_cpu_model, vulkan_model, cloud_vulkan
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
@@ -782,7 +782,12 @@ def test_vulkan_experimental_option_is_opt_in_and_visible_for_automatic(window, 
     window.advanced_toggle.setChecked(True)
     field = window.advanced_fields[key]
     form = window.advanced_panel.layout()
-    assert form.isRowVisible(field) and not field.isChecked()
+    default = key == "fast_cpu_vulkan_16bit"
+    assert form.isRowVisible(field) and field.isChecked() == default
+    if default:
+        assert field.text() == "16-bit GPU training"
+        field.setChecked(False)
+        assert Workspace(workspace.directory).training_options()[key] is False
     field.setChecked(True)
     assert Workspace(workspace.directory).training_options()[key] is True
     for device, visible in (("vulkan", True), ("gpu", False), ("fast_cpu", False),
@@ -805,5 +810,5 @@ def test_vulkan_experimental_option_is_opt_in_and_visible_for_automatic(window, 
         fit.setChecked(True)
         assert field.isEnabled()
     window.reset_advanced_options()
-    assert not field.isChecked()
-    assert not Workspace(workspace.directory).training_options()[key]
+    assert field.isChecked() == default
+    assert Workspace(workspace.directory).training_options()[key] == default

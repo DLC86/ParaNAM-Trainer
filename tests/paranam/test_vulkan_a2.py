@@ -387,7 +387,7 @@ def test_16_bit_memory_is_an_option_that_is_off_by_default():
     from paranam.fast_cpu_options import FAST_CPU_DEFAULTS
     from paranam.fast_cpu_training import _engine_storage
 
-    assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is False
+    assert FAST_CPU_DEFAULTS["fast_cpu_vulkan_16bit"] is True
     names = ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED")
     with pytest.MonkeyPatch.context() as patch:
         for name in names:
@@ -1360,3 +1360,30 @@ def test_joined_vulkan_spectral_keeps_loss_boundaries(monkeypatch):
         reference=parametric_gradients(pool,ref,weights,samples[:2],targets[:2],settings,(.01,.02),False,.7,.0005,.5)[0]
     assert np.linalg.norm(actual-expected)<=5e-4*max(np.linalg.norm(expected),1e-12)
     np.testing.assert_allclose(partial,reference,atol=2e-6,rtol=2e-4)
+
+
+@pytest.mark.parametrize("channels,half", [(3,False),(8,False),(16,False),(8,True)])
+def test_readonly_vector_weights(monkeypatch, channels, half):
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", str(int(half)))
+    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_COOP", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_LAYOUT", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_VEC4", "0")
+    rng=np.random.default_rng(550)
+    frames,batch=337,3
+    index=_default_device_index()
+    try:
+        baseline=vulkan_model.VulkanA2(channels,frames,batch,.01,index)
+    except RuntimeError as err:
+        if half and "16-bit storage" in str(err): pytest.skip(str(err))
+        raise
+    w=np.stack([_weights(baseline.count,channels,rng) for _ in range(batch)])
+    x=rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
+    e=rng.normal(0,.01,(batch,frames)).astype(np.float32)
+    y=baseline.forward(w,x);g=baseline.backward_sum(e)
+    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_VEC4", "1")
+    trial=vulkan_model.VulkanA2(channels,frames,batch,.01,index)
+    assert trial.kernel_config()["weight_vec4"]==1
+    np.testing.assert_array_equal(trial.forward(w,x),y)
+    np.testing.assert_array_equal(trial.backward_sum(e),g)

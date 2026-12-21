@@ -176,12 +176,12 @@ bool extendedAutotune(const char* mode) {
 }
 
 // Cache only kernel choices, never weights or optimizer state. Per-key
-// atomic files avoid a shared mutable database across concurrent workers.
+// atomic files live in the worker's unique temporary directory; no app-wide reuse.
 std::filesystem::path tunePath(const std::string& kind, const std::string& key) {
     const char* dir = std::getenv("PARANAM_VULKAN_TUNE_CACHE_DIR");
     if (!dir || !*dir) return {};
     uint64_t hash = 14695981039346656037ull;
-    for (unsigned char c : kind + "|" + __DATE__ + "|" + __TIME__ + "|" + key) {
+    for (unsigned char c : kind + "|stable-v2|" + __DATE__ + "|" + __TIME__ + "|" + key) {
         hash ^= c; hash *= 1099511628211ull;
     }
     return std::filesystem::u8path(dir) / (kind + "-" + std::to_string(hash) + ".tune");
@@ -212,6 +212,58 @@ template<size_t N> void saveTune(const std::string& kind,const std::string& key,
         if (out) std::filesystem::rename(temp,path,ec);
         std::filesystem::remove(temp,ec);
     } catch (const std::exception&) {}
+}
+
+// Compare two validated variants in ABBA order. Each block contains two
+// untimed submissions and four timed submissions; re-recording and pipeline
+// creation are outside the GPU timing. Opposite ordering cancels drift.
+struct TuneComparison { bool stable=false, faster=false; double reference=0., candidate=0.; };
+template<class Choice, class Sample>
+TuneComparison compareTune(const char* label, Choice reference, Choice candidate, Sample sample) {
+    TuneComparison result;
+    for (int attempt=0; attempt<2; ++attempt) {
+        double a=sample(reference), b=sample(candidate);
+        double c=sample(candidate), d=sample(reference);
+        if (!(a>0 && b>0 && c>0 && d>0) || !std::isfinite(a+b+c+d)) {
+            std::fprintf(stderr,"Vulkan %s comparison: invalid or noisy sample; not cached\n",label);
+            continue;
+        }
+        result.reference=(a+d)*.5; result.candidate=(b+c)*.5;
+        // Both repeated blocks must agree; don't persist unstable results.
+        result.stable=std::max(a,d)<=1.10*std::min(a,d) &&
+                      std::max(b,c)<=1.10*std::min(b,c);
+        result.faster=result.stable && b<a*.95 && c<d*.95;
+        std::fprintf(stderr,"Vulkan %s comparison: reference %.3f/%.3f ms, candidate %.3f/%.3f ms (%s)\n",
+            label,a,d,b,c,result.stable?(result.faster?"faster":"retained"):"unstable");
+        if(result.stable) return result;
+    }
+    return result;
+}
+bool firstWarmup(int device) {
+    static std::mutex mutex;
+    static std::map<int,std::string> scope;
+    const char* dir=std::getenv("PARANAM_VULKAN_TUNE_CACHE_DIR");
+    // Standalone diagnostics also get a warm-up, without persisting results.
+    std::string key=dir?dir:"standalone";
+    std::lock_guard<std::mutex> lock(mutex);
+    if(scope[device]==key) return false;
+    scope[device]=key;return true;
+}
+template<class Submit> void warmTune(bool physical, int device, Submit submit) {
+    // Real work, not a sleep: allow idle clocks to reach operating frequency.
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    submit();
+    if(physical && firstWarmup(device)) while(std::chrono::steady_clock::now()<until) submit();
+}
+template<class Submit> double tuneBlock(Submit timed) {
+    for(int attempt=0;attempt<2;++attempt) {
+        std::array<double,4> times{};
+        for(auto& ms:times) ms=timed();
+        if(!std::all_of(times.begin(),times.end(),[](double t){return t>0 && std::isfinite(t);})) continue;
+        std::sort(times.begin(),times.end());
+        if(times.back()<=1.20*times.front()) return (times[1]+times[2])*.5;
+    }
+    return -1.;
 }
 
 // One device, one storage buffer ("arena") holding every array, a host-visible staging buffer, and command
@@ -1147,17 +1199,15 @@ struct Base {
             (mode && std::atoi(mode)==0) || (!physicalGPU && (!mode || std::atoi(mode)!=2)) ||
             (!mode && uint64_t(B)*pred.stride<8192)) return;
         static std::mutex mutex;
-        static std::map<std::string,int> cache;
         const std::string key=deviceName+"|"+driver+"|"+std::to_string(vendorID)+":"+std::to_string(hardwareID)+":"+
             std::to_string(hardwareDriver)+":"+std::to_string(B)+":"+std::to_string(pred.stride)+":"+
-            std::to_string(res[0].floorBits)+":"+std::to_string(residualEnabled());
+            std::to_string(res[0].floorBits)+":"+std::to_string(residualEnabled())+":"+std::to_string(deviceIndex);
         std::lock_guard<std::mutex> lock(mutex);
-        auto hit=cache.find(key);
-        if (hit!=cache.end()) { mrWG=hit->second; return; }
         std::array<int,1> stored{};
         if (loadTune("mrstft",key,stored) && (stored[0]==64 || stored[0]==128 || stored[0]==256) &&
             uint32_t(stored[0])<=limits.maxComputeWorkGroupInvocations && uint32_t(stored[0])<=limits.maxComputeWorkGroupSize[0]) {
-            mrWG=cache[key]=stored[0]; return;
+            mrWG=stored[0];
+            std::fprintf(stderr,"Vulkan MRSTFT autotune cache hit: workgroup=%d\n",mrWG); return;
         }
         const uint64_t n=uint64_t(B)*pred.stride;
         uint32_t seed=0x9e3779b9u;
@@ -1185,8 +1235,8 @@ struct Base {
         }
         std::vector<float> reference;
         int winner=256;
-        double best=std::numeric_limits<double>::infinity();
-        for(int wg:{256,128,64}) {
+        bool stable=true;
+        auto sampleChoice=[&](int wg)->double {
             mrWG=wg;
             try {
                 begin(0);
@@ -1195,23 +1245,31 @@ struct Base {
                 spectralPasses(pred,tgt,grad);
                 copy(grad.base,hostGrad,n,false);
                 end(); run(0,"MRSTFT autotune warmup");
+                if(reference.empty()) warmTune(physicalGPU,deviceIndex,[&](){run(0,"MRSTFT thermal warmup");});
+                else run(0,"MRSTFT autotune warmup");
                 const float* values=mapped+hostGrad;
-                if(!std::all_of(values,values+n,[](float x){ return std::isfinite(x); })) continue;
+                if(!std::all_of(values,values+n,[](float x){ return std::isfinite(x); })) return -1.;
                 if(wg==256) reference.assign(values,values+n);
                 else {
-                    if(reference.empty()) break;
+                    if(reference.empty()) return -1.;
                     double diff=0,norm=0;
                     for(uint64_t i=0;i<n;i++) { double d=double(values[i])-reference[i];diff+=d*d;norm+=double(reference[i])*reference[i]; }
-                    if(diff>4e-10*norm) continue;
+                    if(diff>4e-10*norm) return -1.;
                 }
-                std::array<double,3> times{};
-                for(auto& ms:times) { run(0,"MRSTFT autotune");ms=lastMs[0]; }
-                std::sort(times.begin(),times.end());
-                if(times[1]>0 && times[1]<best*.95) { best=times[1];winner=wg; }
-            } catch(const std::runtime_error&) { vkResetCommandBuffer(cmds[0],0); if(wg==256) break; }
-        }
-        mrWG=winner; cache[key]=winner;
-        if (std::isfinite(best)) saveTune("mrstft",key,std::array<int,1>{winner});
+                return tuneBlock([&](){run(0,"MRSTFT autotune");return lastMs[0];});
+            } catch(const std::runtime_error&) { vkResetCommandBuffer(cmds[0],0); return -1.; }
+        };
+        if(sampleChoice(winner)>0) {
+            for(int wg:{128,64}) {
+                if(uint32_t(wg)>limits.maxComputeWorkGroupInvocations || uint32_t(wg)>limits.maxComputeWorkGroupSize[0]) continue;
+                auto r=compareTune("MRSTFT",winner,wg,sampleChoice);
+                stable &= r.stable;
+                if(r.faster) winner=wg;
+            }
+            if(winner!=256) { auto r=compareTune("MRSTFT confirm",256,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=256; }
+        } else stable=false;
+        mrWG=winner;
+        if (stable) { saveTune("mrstft",key,std::array<int,1>{winner}); }
         std::fprintf(stderr,"Vulkan MRSTFT autotune (%s, batch=%d, NY=%u): workgroup=%d\n",deviceName.c_str(),B,pred.stride,mrWG);
     }
 
@@ -1471,7 +1529,7 @@ struct Engine : Base {
     }
     int C, S = 16, wgShared = 0, wgSplit = 1, wgTile = 0, h16 = 0, packed = 0; uint32_t N, L0, Hn, count, NCH; float scale;
     uint32_t L[24], n[23], wOff[23], headOff;
-    int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64;
+    int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64, weightVec4 = 0;
     bool deterministicKernels = false;
     int precisionCheck = 0; // 0 unavailable/not requested, 1 passed, 2 conventional fallback
     int layerSamples[23]{};
@@ -1527,6 +1585,7 @@ struct Engine : Base {
             if (!cm) {
                 specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
                 specialization.push_back(forwardWG);
+                if (!packed) specialization.push_back(weightVec4);
             }
             dispatch(cm ? "layer_fwd_coop" : packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"),
                      specialization, pc, cm ? groups(n[i], 16) : groups(n[i], uint32_t(forwardWG)), B);
@@ -1571,6 +1630,7 @@ struct Engine : Base {
                   dispatch("layer_dx_coop", specialization, pc, groups(L[i], 16), B, deferWgrad);
               } else {
               specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
+              if(!packed) specialization.push_back(weightVec4);
               dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i]), B, deferWgrad); } }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
@@ -1640,7 +1700,7 @@ struct Engine : Base {
             std::to_string(requestedCoop)+":"+std::to_string(fastTanh)+":"+std::to_string(wgShared)+":"+
             std::to_string(wgSplit)+":"+std::to_string(wgTile)+":"+std::to_string(S)+":"+std::to_string(dxTarget)+":"+
             std::to_string(adaptiveChunks)+":"+std::to_string(weightLayout)+":"+
-            std::to_string(hierarchicalReduce)+":"+std::to_string(forwardWG);
+            std::to_string(hierarchicalReduce)+":"+std::to_string(forwardWG)+":"+std::to_string(deviceIndex)+":"+(std::getenv("PARANAM_VULKAN_TUNE_CACHE_DIR")?std::getenv("PARANAM_VULKAN_TUNE_CACHE_DIR"):"standalone");
         std::lock_guard<std::mutex> lock(mutex);
         auto select = [&](bool passed) {
             packed = passed ? requestedPacked : 0;
@@ -1709,10 +1769,10 @@ struct Engine : Base {
         auto select=[&](int m) { packed=m==1 || m==2; packedAcc32=m==2; cooperative=m==3; configureChunks(); };
         std::string key=deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(N)+":"+std::to_string(B)+":"+
-            std::to_string(fastTanh)+":"+std::to_string(cooperativeAvailable)+":"+std::to_string(subgroupSize);
+            std::to_string(fastTanh)+":"+std::to_string(cooperativeAvailable)+":"+std::to_string(subgroupSize)+":"+std::to_string(deviceIndex);
         std::array<int,1> stored{};
         if (loadTune("arithmetic",key,stored) && std::find(modes.begin(),modes.end(),stored[0])!=modes.end()) {
-            select(stored[0]); return;
+            select(stored[0]); std::fprintf(stderr,"Vulkan arithmetic autotune cache hit: mode=%d\n",stored[0]); return;
         }
         // Same nonzero stimulus as the experimental arithmetic self-check.
         uint32_t rng=0x9e3779b9u;
@@ -1737,27 +1797,28 @@ struct Engine : Base {
             return diff<=tol*tol*std::max(norm,1e-30);
         };
         std::vector<float> output,gradient;
-        int winner=0; double best=std::numeric_limits<double>::infinity();
-        for(int m:modes) {
+        int winner=0; bool stable=true;
+        auto sampleChoice=[&](int m)->double {
             select(m);
             try {
                 recordForward(); recordBackward(true); submit();
+                if(output.empty()) warmTune(physicalGPU,deviceIndex,submit); else submit();
                 if(m==0) {
                     output.assign(mapped+sOut,mapped+sOut+uint64_t(B)*N);
                     gradient.assign(mapped+sG,mapped+sG+count);
-                    if(!close(output,mapped+sOut,0.) || !close(gradient,mapped+sG,0.)) break;
-                } else if(!close(output,mapped+sOut,.02) || !close(gradient,mapped+sG,.05)) continue;
-                std::array<double,3> times{};
-                for(auto& ms:times) { submit(); ms=lastMs[0]+lastMs[2]; }
-                std::sort(times.begin(),times.end());
-                if(times[1]>0 && times[1]<best*.95) { winner=m;best=times[1]; }
+                    if(!close(output,mapped+sOut,0.) || !close(gradient,mapped+sG,0.)) return -1.;
+                } else if(!close(output,mapped+sOut,.02) || !close(gradient,mapped+sG,.05)) return -1.;
+                return tuneBlock([&](){submit();return lastMs[0]+lastMs[2];});
             } catch(const std::runtime_error&) {
-                vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0);
-                if(m==0) break;
+                vkResetCommandBuffer(cmds[0],0); vkResetCommandBuffer(cmds[2],0); return -1.;
             }
-        }
+        };
+        if(sampleChoice(0)>0) {
+            for(int m:modes) if(m!=0) { auto r=compareTune("arithmetic",winner,m,sampleChoice);stable &= r.stable;if(r.faster) winner=m; }
+            if(winner) { auto r=compareTune("arithmetic confirm",0,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=0; }
+        } else stable=false;
         select(winner);
-        if(std::isfinite(best)) saveTune("arithmetic",key,std::array<int,1>{winner});
+        if(stable) saveTune("arithmetic",key,std::array<int,1>{winner});
         std::fprintf(stderr,"Vulkan arithmetic autotune (%s, C=%d): mode=%d\n",deviceName.c_str(),C,winner);
     }
 
@@ -1765,27 +1826,24 @@ struct Engine : Base {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         if ((mode && std::atoi(mode) == 0) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
             deterministicKernels || (!mode && uint64_t(B)*N < 8192)) return;
-        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG"}) {
+        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4"}) {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
         const bool extended = extendedAutotune(mode);
-        using Choice = std::array<int, 7>; // split, tiled, adaptive chunks, weight layout, shared reduction, hierarchical final reduction, forward workgroup
+        using Choice = std::array<int, 8>; // split, tiled, adaptive chunks, weight layout, shared reduction, hierarchical final reduction, forward workgroup
         static std::mutex mutex;
-        static std::map<std::string, Choice> cache;
         const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
             std::to_string(hardwareID) + ":" + std::to_string(hardwareDriver) + ":" +
             std::to_string(C) + ":" + std::to_string(N) + ":" + std::to_string(B) + ":" +
             std::to_string(h16) + ":" + std::to_string(packed) + ":" + std::to_string(packedAcc32) + ":" + std::to_string(fastTanh) + ":" +
             std::to_string(wgShared) + ":" + std::to_string(subgroupSize) + ":" + std::to_string(cooperative) +
-            ":" + std::to_string(extended);
+            ":" + std::to_string(extended)+":"+std::to_string(deviceIndex);
         std::lock_guard<std::mutex> lock(mutex);
-        auto found = cache.find(key);
         auto apply = [&](const Choice& c) {
-            wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4]; hierarchicalReduce = c[5]; forwardWG = c[6];
+            wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4]; hierarchicalReduce = c[5]; forwardWG = c[6]; weightVec4=c[7];
             configureChunks();
         };
-        if (found != cache.end()) { apply(found->second); return; }
         Choice stored{};
         if (loadTune("acoustic",key,stored) && (stored[0]==0 || stored[0]==1) &&
             (stored[1]==0 || stored[1]==1) && (C!=16 || stored[1]==1) && (C!=3 || !stored[1]) &&
@@ -1794,8 +1852,9 @@ struct Engine : Base {
             (subgroupSize>=32 || stored[4]==1) && (stored[5]==0 || stored[5]==1) &&
             (stored[6]==32 || stored[6]==64 || stored[6]==128 || stored[6]==256) &&
             uint32_t(stored[6])<=limits.maxComputeWorkGroupSize[0] &&
-            uint32_t(stored[6])<=limits.maxComputeWorkGroupInvocations) {
-            apply(stored); cache[key]=stored; return;
+            uint32_t(stored[6])<=limits.maxComputeWorkGroupInvocations && (stored[7]==0 || stored[7]==1)) {
+            apply(stored);
+            std::fprintf(stderr,"Vulkan acoustic autotune current job cache hit C=%d: split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d\n",C,stored[0],stored[1],stored[2],stored[3],stored[4],stored[5],stored[6],stored[7]); return;
         }
         // Do not benchmark serialized diagnostic dispatches. Restore the
         // profile mode before recording the actual training commands.
@@ -1808,13 +1867,12 @@ struct Engine : Base {
             }
         } restore{*this, profile, profileLayers, profileGroups, profileDispatches};
         profile = profileLayers = profileGroups = profileDispatches = false;
-        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG}, winner = initial;
-        // Limit startup cost: one warm-up and three timed submissions per
-        // alternative. A 5% margin keeps the default on marginal results.
+        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4}, winner = initial;
+        // Compare warmed candidates against the current winner in alternating order.
         std::vector<Choice> candidates{initial};
         if (C != 16 && !(h16 && cooperative && C >= 8)) {
-            candidates.push_back({1 - wgSplit, 0, 0, 0, wgShared, hierarchicalReduce, forwardWG});
-            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0, wgShared, hierarchicalReduce, forwardWG});
+            candidates.push_back({1 - wgSplit, 0, 0, 0, wgShared, hierarchicalReduce, forwardWG, weightVec4});
+            if (C == 8 && wgShared) candidates.push_back({1, 1, 0, 0, wgShared, hierarchicalReduce, forwardWG, weightVec4});
         }
         uint32_t rng = 0x7f4a7c15u;
         auto sample = [&]() {
@@ -1826,7 +1884,7 @@ struct Engine : Base {
         for (size_t i = 0; i < size_t(B)*N; ++i) mapped[sE+i] = .01f*sample();
         for (int i = 0; i < B; ++i) mapped[sSc+i] = 4.f;
         std::vector<float> reference, referenceOutput;
-        double best = std::numeric_limits<double>::infinity();
+        bool stable = true;
         auto close = [](const std::vector<float>& ref, const float* values) {
             double diff = 0., norm = 0.;
             for (size_t i = 0; i < ref.size(); ++i) {
@@ -1837,39 +1895,39 @@ struct Engine : Base {
             }
             return diff <= 1e-10*norm;  // 1e-5 relative L2
         };
-        auto trial = [&](Choice choice) {
+        auto sampleChoice = [&](Choice choice)->double {
             apply(choice);
             try {
                 recordForward();
                 recordBackward(true);
                 run(0, "autotune forward");
                 run(2, "autotune warmup");
+                auto submit=[&](){run(0,"autotune forward");run(2,"autotune backward");};
+                if(reference.empty()) warmTune(physicalGPU,deviceIndex,submit); else submit();
                 const float* g = mapped + sG;
                 const float* y = mapped + sOut;
                 if (!std::all_of(g, g+count, [](float v){return std::isfinite(v);}) ||
-                    !std::all_of(y, y+size_t(B)*N, [](float v){return std::isfinite(v);})) return false;
+                    !std::all_of(y, y+size_t(B)*N, [](float v){return std::isfinite(v);})) return -1.;
                 if (reference.empty()) {
-                    if (choice != initial || !std::any_of(g, g+count, [](float v){return v != 0.f;})) return false;
+                    if (choice != initial || !std::any_of(g, g+count, [](float v){return v != 0.f;})) return -1.;
                     reference.assign(g, g+count);
                     referenceOutput.assign(y, y+size_t(B)*N);
-                } else if (!close(reference, g) || !close(referenceOutput, y)) return false;
-                std::array<double,3> times{};
-                for (auto& ms : times) {
-                    run(0, "autotune forward");
-                    run(2, "autotune backward");
-                    ms = lastMs[0]+lastMs[2];
-                }
-                std::sort(times.begin(), times.end());
-                if (times[1] > 0. && times[1] < best*.95) { best = times[1]; winner = choice; }
-                return true;
+                } else if (!close(reference, g) || !close(referenceOutput, y)) return -1.;
+                return tuneBlock([&](){submit();return lastMs[0]+lastMs[2];});
             } catch (const std::runtime_error&) {
                 // Optional shader failure: discard its recorded commands.
                 vkResetCommandBuffer(cmds[0], 0);
                 vkResetCommandBuffer(cmds[2], 0);
-                return false;
+                return -1.;
             }
         };
-        if (trial(initial)) {
+        auto trial=[&](Choice choice) {
+            if(choice==winner) return;
+            auto r=compareTune("acoustic",winner,choice,sampleChoice);
+            stable &= r.stable;
+            if(r.faster) winner=choice;
+        };
+        if (sampleChoice(initial)>0) {
             for (size_t i = 1; i < candidates.size(); ++i) trial(candidates[i]);
             if (!(h16 && cooperative && C >= 8)) {
                 // The occupancy heuristic is not necessarily optimal for
@@ -1895,6 +1953,7 @@ struct Engine : Base {
                 Choice layoutChoice = winner;
                 layoutChoice[3] = 1;
                 trial(layoutChoice);
+                if(extended && C>=8) { Choice vectorChoice=winner;vectorChoice[7]=1;trial(vectorChoice); }
             }
             if (extended && uint64_t(B)*NCH >= 8) {
                 Choice hierarchy = winner;
@@ -1910,12 +1969,12 @@ struct Engine : Base {
                     trial(alternative);
                 }
             }
-        }
+            if(winner!=initial) { auto r=compareTune("acoustic confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
+        } else stable=false;
         apply(winner);
-        cache[key] = winner;
-        if (std::isfinite(best)) saveTune("acoustic",key,winner);
-        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d (%s candidates)\n",
-                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG,
+        if(stable) { saveTune("acoustic",key,winner); }
+        std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d (%s candidates)\n",
+                     deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,
                      extended ? "extended" : "stable");
         if (adaptiveChunks) {
             std::fprintf(stderr, "Vulkan weight gradient samples per thread (C=%d):", C);
@@ -1981,10 +2040,10 @@ struct Engine : Base {
         const uint32_t fft=irFFTSize;
         std::string key=deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(N)+":"+std::to_string(B)+":"+
-            std::to_string(irTaps)+":"+std::to_string(h16)+":"+std::to_string(packed)+":"+std::to_string(cooperative);
+            std::to_string(irTaps)+":"+std::to_string(h16)+":"+std::to_string(packed)+":"+std::to_string(cooperative)+":"+std::to_string(deviceIndex);
         std::array<int,1> stored{};
         if(loadTune("ir",key,stored) && (stored[0]==0 || stored[0]==1)) {
-            irFFTSize=stored[0]?fft:0; return;
+            irFFTSize=stored[0]?fft:0; std::fprintf(stderr,"Vulkan IR autotune cache hit: %s\n",stored[0]?"FFT":"direct"); return;
         }
         uint32_t rng=7241;
         auto sample=[&](){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return float(rng&65535u)/32768.f-1.f;};
@@ -1997,12 +2056,14 @@ struct Engine : Base {
         std::fill(mapped+sCo,mapped+sCo+uint64_t(B)*kCoeffs,0.f);
         for(int b=0;b<B;++b) { mapped[sCo+b*kCoeffs]=2.f/(B*mseFrames()); mapped[sCo+b*kCoeffs+6]=1.f; }
         std::vector<float> ref,irref;
-        double best=std::numeric_limits<double>::infinity();
+        bool stable=true;
         int winner=0;
-        for(int use:{0,1}) {
+        auto sampleChoice=[&](int use)->double {
             irFFTSize=use?fft:0;
             try {
                 recordMse(); run(mseCommand,"IR warmup");
+                if(ref.empty()) warmTune(physicalGPU,deviceIndex,[&](){run(mseCommand,"IR thermal warmup");});
+                else run(mseCommand,"IR warmup");
                 if(!use) {
                     ref.assign(mapped+sG,mapped+sG+count);
                     irref.assign(mapped+sIRGrad,mapped+sIRGrad+irTaps-1);
@@ -2015,18 +2076,18 @@ struct Engine : Base {
                     }
                     return diff<=4e-6*std::max(norm,1e-30);
                 };
-                if(!close(ref,mapped+sG) || !close(irref,mapped+sIRGrad)) { if(!use) break; continue; }
-                std::array<double,3> times{};
-                for(auto& ms:times) {run(mseCommand,"IR autotune");ms=lastMs[mseCommand];}
-                std::sort(times.begin(),times.end());
-                if(times[1]>0 && times[1]<best*.95) {best=times[1];winner=use;}
+                if(!close(ref,mapped+sG) || !close(irref,mapped+sIRGrad)) return -1.;
+                return tuneBlock([&](){run(mseCommand,"IR autotune");return lastMs[mseCommand];});
             } catch(const std::runtime_error&) {
-                vkResetCommandBuffer(cmds[mseCommand],0);
-                if(!use) break;
+                vkResetCommandBuffer(cmds[mseCommand],0); return -1.;
             }
-        }
+        };
+        if(sampleChoice(0)>0) {
+            auto r=compareTune("IR",0,1,sampleChoice);stable &= r.stable;
+            if(r.faster) { r=compareTune("IR confirm",0,1,sampleChoice);stable &= r.stable;if(r.faster) winner=1; }
+        } else stable=false;
         irFFTSize=winner?fft:0;
-        if(std::isfinite(best)) saveTune("ir",key,std::array<int,1>{winner});
+        if(stable) saveTune("ir",key,std::array<int,1>{winner});
         std::fprintf(stderr,"Vulkan IR autotune (%u taps): %s\n",irTaps,winner?"FFT":"direct");
     }
 
@@ -2343,13 +2404,14 @@ struct Engine : Base {
             if (value == 1 || value == 32 || value == 64) adaptiveChunks = value;
         }
         if (const char* v = tune("PARANAM_VULKAN_WEIGHT_LAYOUT")) weightLayout = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_WEIGHT_VEC4")) weightVec4 = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_HIERARCHICAL_REDUCE")) hierarchicalReduce = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_FORWARD_WG")) {
             int value = std::atoi(v);
             if ((value == 32 || value == 64 || value == 128 || value == 256) &&
                 uint32_t(value) <= limits.maxComputeWorkGroupSize[0] && uint32_t(value) <= limits.maxComputeWorkGroupInvocations) forwardWG = value;
         }
-        if (deterministicKernels) { adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; }
+        if (deterministicKernels) { adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; weightVec4=0; }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         configureChunks();
         alloc(L0, in);
@@ -2646,6 +2708,7 @@ PUBLIC int vk_a2_precision_check(Engine* e) { return e->precisionCheck; }
 PUBLIC int vk_a2_wgrad_shared(Engine* e) { return e->wgShared; }
 PUBLIC int vk_a2_adaptive_chunks(Engine* e) { return e->adaptiveChunks; }
 PUBLIC int vk_a2_forward_wg(Engine* e) { return e->forwardWG; }
+PUBLIC int vk_a2_weight_vec4(Engine* e) { return !e->packed && !(e->h16 && e->cooperative && e->C>=8) ? e->weightVec4 : 0; }
 PUBLIC int vk_a2_mrstft_wg(Engine* e) { return e->mrWG; }
 PUBLIC int vk_mrstft_wg(Mrstft* e) { return e->mrWG; }
 PUBLIC void vk_a2_destroy(Engine* e) { delete e; }

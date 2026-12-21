@@ -1346,7 +1346,7 @@ class Workspace:
         if type(options["fast_cpu_vulkan"]) is not bool:
             options["fast_cpu_vulkan"] = False
         if type(options["fast_cpu_vulkan_16bit"]) is not bool:
-            options["fast_cpu_vulkan_16bit"] = False
+            options["fast_cpu_vulkan_16bit"] = True
         if type(options["fast_cpu_vulkan_mrstft_residual"]) is not bool:
             options["fast_cpu_vulkan_mrstft_residual"] = False
         if type(options["fast_cpu_vulkan_async_validation"]) is not bool:

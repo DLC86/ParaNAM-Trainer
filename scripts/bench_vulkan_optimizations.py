@@ -51,7 +51,7 @@ def main():
         print(json.dumps(row), flush=True)
     def env(**options):
         for key in ("FP16","PACKED","COOP","AUTOTUNE","DEFER_WGRAD","WGRAD_TILE",
-                    "WGRAD_SPLIT","WGRAD_ADAPTIVE","WEIGHT_LAYOUT","WGRAD_S","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA"):
+                    "WGRAD_SPLIT","WGRAD_ADAPTIVE","WEIGHT_LAYOUT","WEIGHT_VEC4","WGRAD_S","PROFILE","MRSTFT_RESIDUAL","FUSED_OLA"):
             os.environ.pop(prefix+key,None)
         os.environ.update({prefix+k:str(v) for k,v in options.items()})
     x = rng.normal(0,.1,(args.batch,args.frames+RECEPTIVE_FIELD)).astype(np.float32)
@@ -67,6 +67,7 @@ def main():
             ("adaptive-chunks", {"WGRAD_ADAPTIVE":1},"fp32",0,1e-5),
             ("chunk-64", {"WGRAD_ADAPTIVE":64},"fp32",0,1e-5),
             ("weight-layout", {"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
+            ("readonly-vec4", {"WEIGHT_VEC4":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
             ("adaptive-layout", {"WGRAD_ADAPTIVE":1,"WEIGHT_LAYOUT":1},"fp32",0,1e-5),
             ("autotune", {"AUTOTUNE":2},"fp32",0,1e-5),
             ("storage16", {"FP16":1},"fp32",4,.1),

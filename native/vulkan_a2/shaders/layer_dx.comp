@@ -56,7 +56,10 @@ shared f16vec2 wp[C * PAIRS * K];  // [dPre channel][output pair][tap]
 #else
 layout(push_constant) uniform P { uint dpB, dpS, n, dOB, dOS, dxB, dxS, Lin, D, wB, wS, last; } p;
 layout(constant_id = 3) const bool WEIGHT_LAYOUT = false;
+layout(constant_id = 4) const bool WEIGHT_VEC4 = false;
+layout(std430, set=0, binding=0) readonly buffer WeightVectors { vec4 weight4[]; };
 shared float w[C * C * K];
+uint weightDst(uint i) { return WEIGHT_LAYOUT ? ((i%K)*C+i/(C*K))*C+(i/K)%C : i; }
 #endif
 void main() {
     uint b = gl_WorkGroupID.y;
@@ -67,10 +70,18 @@ void main() {
         wp[i] = f16vec2(float16_t(m[at + j * K]), float16_t(second));
     }
 #else
-    for (uint i = gl_LocalInvocationID.x; i < C * C * K; i += 64) {
-        // [tap, output, input] makes the innermost input-gradient loop contiguous.
-        uint dst = WEIGHT_LAYOUT ? ((i%K)*C+i/(C*K))*C+(i/K)%C : i;
-        w[dst] = m[p.wB + b * p.wS + i];
+    uint base=p.wB+b*p.wS;
+    const uint count=uint(C*C*K);
+    if(WEIGHT_VEC4 && (base&3u)==0u) {
+        for(uint j=gl_LocalInvocationID.x;j<count/4u;j+=gl_WorkGroupSize.x) {
+            vec4 value=weight4[(base>>2)+j];
+            for(uint k=0;k<4;k++) w[weightDst(4*j+k)]=value[k];
+        }
+        for(uint i=(count&~3u)+gl_LocalInvocationID.x;i<count;i+=gl_WorkGroupSize.x)
+            w[weightDst(i)]=m[base+i];
+    } else {
+        for(uint i=gl_LocalInvocationID.x;i<count;i+=gl_WorkGroupSize.x)
+            w[weightDst(i)]=m[base+i];
     }
 #endif
     barrier();
