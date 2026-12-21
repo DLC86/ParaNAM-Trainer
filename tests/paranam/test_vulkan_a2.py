@@ -1591,7 +1591,9 @@ def test_offline_arithmetic_probe_seeds_exact_mode_without_timing_preselection(m
     monkeypatch.setenv("PARANAM_VULKAN_WGRAD_SPLIT", "0")
     monkeypatch.setenv("PARANAM_VULKAN_TUNE_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("PARANAM_VULKAN_BENCHMARK_ARITHMETIC", "2")
-    engine = vulkan_model.VulkanA2(8,257,1,.01,_default_device_index())
+    # Use the default device directly: _default_device_index() constructs
+    # additional Lite engines, which would populate this isolated tune cache.
+    engine = vulkan_model.VulkanA2(8,257,1,.01)
     flags=engine.precision_flags
     if not flags & 2:
         assert not flags & 8
@@ -1610,6 +1612,8 @@ def test_offline_arithmetic_probe_seeds_exact_mode_without_timing_preselection(m
     monkeypatch.setenv("PARANAM_VULKAN_TUNE_READONLY","1")
     # Mode 2 permits the CI software GPU; read-only still forbids calibration.
     monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE","2")
-    reloaded=vulkan_model.VulkanA2(8,257,1,.01,_default_device_index())
+    reloaded=vulkan_model.VulkanA2(8,257,1,.01)
     assert reloaded.precision_flags==flags
     assert reloaded.precision_errors()==errors
+    assert list(tmp_path.glob("arithmetic-v3-*.tune")) == files
+    assert files[0].read_text().split()[-1] == "2"
