@@ -9,6 +9,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules, coll
 root = Path(SPECPATH).parent
 VERSION = runpy.run_path(str(root / "paranam" / "__init__.py"))["__version__"]
 data = [(str(root / "LICENSE"), "licenses"),
+        (str(root / "LICENSE-MIT"), "licenses"),
         (str(root / "CREDITS.md"), "licenses"),
         (str(root / "nam/_dependencies/auraloss/LICENSE"), "licenses/auraloss"),
         (str(root / "THIRD_PARTY_NOTICES.md"), "licenses")]
@@ -71,6 +72,13 @@ if sys.platform == "darwin" and (root / "paranam" / "libparanam_vulkan_a2.dylib"
         raise RuntimeError("VULKAN_SDK is required to package the macOS Vulkan engine and drivers")
     sdk = Path(os.environ["VULKAN_SDK"])
     binaries.append((str(sdk / "lib" / "libvulkan.1.dylib"), "."))
+    # Retain original vendor license/notice files from the installed SDK
+    # rather than substituting a generic license for all bundled drivers.
+    for notice in sdk.rglob("*"):
+        if (notice.is_file() and notice.name.lower().startswith(("license","copying","copyright","notice"))
+                and any(part in str(notice.relative_to(sdk)).lower()
+                        for part in ("vulkan","molten","kosmic","mesa","spirv","llvm"))):
+            data.append((str(notice), str(Path("licenses/vulkan-sdk") / notice.relative_to(sdk).parent)))
     expected = {"moltenvk", "kosmickrisp"} if platform.machine() == "arm64" else {"moltenvk"}
     drivers = set()
     for manifest in (sdk / "share/vulkan/icd.d").glob("*.json"):

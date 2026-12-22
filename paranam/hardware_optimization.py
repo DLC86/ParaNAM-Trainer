@@ -2,7 +2,8 @@
 
 The native cache contains validated exact-shape choices, never model data.
 A profile is published atomically only after the standalone worker succeeds.
-Unmeasured geometries, changed libraries/drivers and cloud jobs use defaults.
+New libraries retain compatible choices; unknown geometries, changed GPU drivers
+and cloud jobs use defaults.
 """
 from contextlib import contextmanager
 import json
@@ -39,10 +40,21 @@ def identity(backend):
             [[p.name, tune.binary_identity(p)] for p in binaries + code]]
 
 
+def compatible_identity(saved, current):
+    """The profile schema and physical host matter, not app/NumPy updates.
+    Vulkan's native keys additionally match the exact GPU and driver."""
+    if not isinstance(saved,list) or not isinstance(current,list) or len(saved)<2 or len(current)<2 or saved[0]!=current[0]:
+        return False
+    old,new=saved[1],current[1]
+    if isinstance(old,list) and isinstance(new,list) and len(old)==len(new)==6:
+        return all(old[i]==new[i] for i in (0,2,3,4))
+    return old==new
+
+
 def load(backend):
     try:
         data = json.loads((root() / (backend + ".json")).read_text(encoding="utf-8"))
-        if data.get("identity") != identity(backend):
+        if not compatible_identity(data.get("identity"), identity(backend)):
             return None
         generation = data.get("generation", "")
         if backend == "vulkan" and (not isinstance(generation, str)
@@ -62,7 +74,7 @@ def reset():
 
 
 def status():
-    return "\n".join(f"{name}: " + (f"{len(p.get('results', []))} measured cases"
+    return "\n".join(f"{name}: " + (f"{len(p.get('results', []))} measured cases"+(" · manually edited" if p.get("manual") else "")
         if (p := load(key)) else "Hardware defaults (no compatible benchmark)")
         for key, name in (("cpu", "Fast CPU"), ("vulkan", "Vulkan")))
 
@@ -94,7 +106,9 @@ def training_profile(preferences, deterministic=False):
         preferences.get("advanced_training", {}).get("fast_cpu_vulkan"))
     profile = load("vulkan") if local and native_gpu and not deterministic else None
     path = str(root() / profile["generation"]) if profile else None
-    with env({ENV_CACHE: path, ENV_READONLY: "1" if profile else None}):
+    validate = bool(profile and (profile.get("manual") or profile.get("identity") != identity("vulkan")))
+    with env({ENV_CACHE: path, ENV_READONLY: "1" if profile else None,
+              "PARANAM_VULKAN_VALIDATE_PROFILE": "1" if validate else None}):
         yield
 
 
@@ -140,6 +154,12 @@ def _publish(backend, results, directory=None):
         shutil.copytree(directory, base / generation)
     data = dict(identity=identity(backend), generation=generation,
                 results=results, completed=time.time())
+    write_profile(backend,data)
+
+
+def write_profile(backend,data):
+    base=root()
+    base.mkdir(parents=True,exist_ok=True)
     fd, filename = tempfile.mkstemp(suffix=".json", dir=base)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
@@ -338,9 +358,10 @@ def _dense_vulkan(directory, deadline):
                 # and the full conditioner gradient, not only the dense shader.
                 faster,stable,times,reason=tune.compare(trial,"default","shared",ref,KERNEL_STEP_TOLERANCE,.01)
                 row.update(seconds=times,status=reason)
+                selected=alt if faster and stable else base
+                with env({ENV_CACHE:directory,ENV_READONLY:None}):
+                    selected.lib.vk_hyper_save_dense(selected.handle)
                 if faster and stable:
-                    with env({ENV_CACHE:directory,ENV_READONLY:None}):
-                        alt.lib.vk_hyper_save_dense(alt.handle)
                     row["winner"]="shared"
             except (RuntimeError, ValueError, OSError, AttributeError) as exc:
                 row.update(status="unavailable",reason=str(exc))
@@ -373,14 +394,17 @@ def _vulkan(deadline, directory):
                 co[:,3]=.0005
                 co[:,6]=1.
                 common={"PARANAM_VULKAN_FP16":half,"PARANAM_VULKAN_HEURISTIC":1}
-                def engine(cache, autotune, arithmetic=None):
-                    with env({**common, ENV_CACHE:cache, ENV_READONLY:None if autotune or cache is None else "1",
+                def engine(cache, autotune, arithmetic=None, record_defaults=False):
+                    with env({**common, ENV_CACHE:cache, ENV_READONLY:None if autotune or cache is None or record_defaults else "1",
+                              "PARANAM_VULKAN_RECORD_DEFAULTS":1 if record_defaults else None,
                               "PARANAM_VULKAN_AUTOTUNE":int(autotune),
                               "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":arithmetic}):
                         return VulkanA2(c,frames,batch,.01,device,single_submit=True,data=data)
                 baseline=None
                 try:
-                    baseline=engine(None,False)
+                    default_folder=Path(case)/"defaults"
+                    default_folder.mkdir()
+                    baseline=engine(str(default_folder),False,record_defaults=True)
                     if not physical_engine(baseline):
                         raise RuntimeError("No physical Vulkan GPU")
                     if baseline.precision_flags is None or baseline.precision_flags & ARITHMETIC_MASK:
@@ -500,6 +524,9 @@ def _vulkan(deadline, directory):
                         finally:
                             del candidate,calibrated
                             print(f"Vulkan {c}ch {frames}/{batch} {name}: {report['status']}",flush=True)
+                    # Even a case where defaults win is editable later.
+                    for path in default_folder.glob("*.tune"):
+                        shutil.copyfile(path,Path(directory)/path.name)
                     # Compare all candidates before ranking; confirm the best again.
                     for _,name in sorted(eligible):
                         report=reports[name]
@@ -571,7 +598,7 @@ def run(backend):
     with tempfile.TemporaryDirectory(prefix="paranam-hardware-") as directory, tune.native_cache_scope(), env({
         **without_kernel_overrides(), "PARANAM_NATIVE_AUTOTUNE":1, "PARANAM_VULKAN_AUTOTUNE":1,
         "PARANAM_VULKAN_HEURISTIC":1, ENV_READONLY:None,
-        "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":None, "PARANAM_VULKAN_PACKED":None,
+        "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":None, "PARANAM_VULKAN_RECORD_DEFAULTS":None, "PARANAM_VULKAN_VALIDATE_PROFILE":None, "PARANAM_VULKAN_PACKED":None,
         "PARANAM_VULKAN_COOP":None, "PARANAM_VULKAN_DETERMINISTIC":None,
         "PARANAM_VULKAN_PRECISION_CHECK":1}):
         if backend=="cpu":

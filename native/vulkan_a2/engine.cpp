@@ -186,13 +186,16 @@ bool extendedAutotune(const char* mode) {
     return true;  // normal production calibration includes all validated candidates
 }
 
-// Cache only kernel choices, never weights or optimizer state. Per-key
-// atomic files live in the worker's unique temporary directory; no app-wide reuse.
+// Cache only kernel choices, never weights or optimizer state. The kind
+// contains the layout version; exact keys include device, driver and shape.
+// Stable filenames allow the app-wide profile to survive a new binary.
+bool readOnlyTune() { return std::getenv("PARANAM_VULKAN_TUNE_READONLY") != nullptr; }
+bool recordTuneDefaults() { return !readOnlyTune() && std::getenv("PARANAM_VULKAN_RECORD_DEFAULTS"); }
 std::filesystem::path tunePath(const std::string& kind, const std::string& key) {
     const char* dir = std::getenv("PARANAM_VULKAN_TUNE_CACHE_DIR");
     if (!dir || !*dir) return {};
     uint64_t hash = 14695981039346656037ull;
-    for (unsigned char c : kind + "|stable-v2|" + __DATE__ + "|" + __TIME__ + "|" + key) {
+    for (unsigned char c : kind + "|stable-v3|" + key) {
         hash ^= c; hash *= 1099511628211ull;
     }
     return std::filesystem::u8path(dir) / (kind + "-" + std::to_string(hash) + ".tune");
@@ -201,14 +204,36 @@ template<size_t N> bool loadTune(const std::string& kind,const std::string& key,
     try {
         auto path = tunePath(kind,key);
         if (path.empty()) return false;
-        std::ifstream in(path);
-        std::string saved;
-        if (!(in >> std::quoted(saved)) || saved != key) return false;
-        for (auto& i : v) if (!(in >> i)) return false;
-        return true;
+        auto read = [&](const std::filesystem::path& file, size_t count) {
+            std::ifstream in(file);
+            std::string saved;
+            std::array<int,N> choice{};
+            if (!(in >> std::quoted(saved)) || saved != key) return false;
+            for (size_t i=0;i<count;++i) if (!(in >> choice[i])) return false;
+            in >> std::ws;
+            if (!in.eof()) return false;
+            v=choice;
+            return true;
+        };
+        if (read(path,N)) return true;
+        if (!readOnlyTune()) return false;
+        // Pre-0.10.3 filenames included the compiler timestamp. Read the
+        // exact quoted key, not the old hash. Only migrate known layouts:
+        // v5 -> v6 adds three optional, disabled-by-default choices.
+        for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
+            if (!entry.is_regular_file() || entry.path().extension()!=".tune") continue;
+            const auto name=entry.path().filename().string();
+            if (name.rfind(kind+"-",0)==0 && read(entry.path(),N)) return true;
+        }
+        if (kind=="acoustic-v6" && N==19) {
+            for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
+                if (!entry.is_regular_file() || entry.path().extension()!=".tune") continue;
+                if (entry.path().filename().string().rfind("acoustic-v5-",0)==0 && read(entry.path(),16)) return true;
+            }
+        }
+        return false;
     } catch (const std::exception&) { return false; }
 }
-bool readOnlyTune() { return std::getenv("PARANAM_VULKAN_TUNE_READONLY") != nullptr; }
 
 // Only the explicit offline benchmark may use a looser synthetic kernel
 // precheck. Its published profile must pass the complete resident step at
@@ -1346,7 +1371,7 @@ struct Base {
         const char* deterministic = std::getenv("PARANAM_VULKAN_DETERMINISTIC");
         if (!extendedAutotune(mode) || std::getenv("PARANAM_VULKAN_MRSTFT_WG") || std::getenv("PARANAM_VULKAN_MRSTFT_WG_2048") ||
             std::getenv("PARANAM_VULKAN_MRSTFT_WG_512") || std::getenv("PARANAM_VULKAN_FUSED_OLA") || std::getenv("PARANAM_VULKAN_OLA_WG") || (deterministic && std::atoi(deterministic)) ||
-            (mode && std::atoi(mode)==0 && !readOnlyTune()) || (!physicalGPU && (!mode || std::atoi(mode)!=2)) ||
+            (mode && std::atoi(mode)==0 && !readOnlyTune() && !recordTuneDefaults()) || (!physicalGPU && (!mode || std::atoi(mode)!=2)) ||
             (!mode && uint64_t(B)*pred.stride<8192)) return;
         static std::mutex mutex;
         const std::string key=deviceName+"|"+driver+"|"+std::to_string(vendorID)+":"+std::to_string(hardwareID)+":"+
@@ -1361,6 +1386,7 @@ struct Base {
             for(int i=0;i<3;i++) mrResolutionWG[i]=c[i];
             mrWG=c[0]; fusedOLA=c[3]; olaWG=c[4];
         };
+        if (recordTuneDefaults()) { saveTune("mrstft-v2",key,initial); return; }
         Choice stored{};
         if (loadTune("mrstft-v2",key,stored) && validWG(stored[0]) && validWG(stored[1]) &&
             validWG(stored[2]) && (stored[3]==0 || stored[3]==1) && validWG(stored[4])) {
@@ -2057,7 +2083,7 @@ struct Engine : Base {
 
     void autoTuneArithmetic() {
         const char* mode=std::getenv("PARANAM_VULKAN_AUTOTUNE");
-        if (!arithmeticAuto || deterministicKernels || (mode && std::atoi(mode)==0 && !readOnlyTune()) ||
+        if (!arithmeticAuto || deterministicKernels || (mode && std::atoi(mode)==0 && !readOnlyTune() && !recordTuneDefaults()) ||
             (!physicalGPU && (!mode || std::atoi(mode)!=2)) || (!mode && uint64_t(B)*N<8192)) return;
         // mode 0 conventional storage16, 1 packed, 2 packed/FP32 sums,
         // 3 cooperative matrices. Verify against the same storage precision.
@@ -2069,6 +2095,7 @@ struct Engine : Base {
         std::string key=deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(C)+":"+std::to_string(N)+":"+std::to_string(B)+":"+
             std::to_string(fastTanh)+":"+std::to_string(cooperativeAvailable)+":"+std::to_string(subgroupSize)+":"+std::to_string(deviceIndex);
+        if (recordTuneDefaults()) { select(0); saveTune("arithmetic-v3",key,std::array<int,1>{0}); return; }
         // The standalone benchmark evaluates each mode on the complete resident
         // step. Do not preselect by isolated forward/backward timing. This
         // temporary cache is published only after the Python benchmark verifies
@@ -2145,7 +2172,7 @@ struct Engine : Base {
 
     void autoTune() {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
-        if ((mode && std::atoi(mode) == 0 && !readOnlyTune()) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
+        if ((mode && std::atoi(mode) == 0 && !readOnlyTune() && !recordTuneDefaults()) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
             deterministicKernels || (!mode && uint64_t(B)*N < 8192)) return;
         for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG", "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT", "COOP_DX_CACHE", "UNIFORM_WEIGHTS", "ACTIVATION_VEC", "GRADIENT_VEC"}) {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
@@ -2166,6 +2193,11 @@ struct Engine : Base {
             dxWG=c[8]; dpreWG=c[9]; wgradTree=c[10]; tileRows=c[11]; tapGroup=c[12]; scopedForward=c[13]; coopDirect=c[14]; coopDXCache=c[15]; uniformWeights=c[16]; activationVec=c[17]; gradientVec=c[18];
             configureChunks();
         };
+        if (recordTuneDefaults()) {
+            saveTune("acoustic-v6",key,Choice{wgSplit,wgTile,adaptiveChunks,weightLayout,wgShared,hierarchicalReduce,forwardWG,weightVec4,
+                dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect,coopDXCache,uniformWeights,activationVec,gradientVec});
+            return;
+        }
         Choice stored{};
         if (loadTune("acoustic-v6",key,stored) && (stored[0]==0 || stored[0]==1) &&
             (stored[1]==0 || stored[1]==1) && (C!=16 || stored[1]==1) && (C!=3 || !stored[1]) &&
@@ -2179,6 +2211,41 @@ struct Engine : Base {
             (stored[1] ? validTile(stored[11]) : stored[11]==4) &&
             (stored[12]==1 || (stored[12]==2 && stored[1])) && (stored[13]==0 || stored[13]==1) && (stored[14]==0 || stored[14]==1) && (stored[15]==0 || stored[15]==1) &&
             (stored[16]==0 || stored[16]==1) && (stored[17]==0 || stored[17]==1) && (stored[18]==0 || stored[18]==1)) {
+            // User-edited or older-build profiles are not timed again. A
+            // quick same-arithmetic numerical probe protects the actual
+            // forward/backward path before accepting the stored choices.
+            if (readOnlyTune() && std::getenv("PARANAM_VULKAN_VALIDATE_PROFILE")) {
+                Choice defaults{wgSplit,wgTile,adaptiveChunks,weightLayout,wgShared,hierarchicalReduce,forwardWG,weightVec4,
+                    dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect,coopDXCache,uniformWeights,activationVec,gradientVec};
+                if (stored!=defaults) {
+                    const bool oldProfile=profile, oldLayers=profileLayers, oldGroups=profileGroups, oldDispatches=profileDispatches;
+                    profile=profileLayers=profileGroups=profileDispatches=false;
+                    bool accepted=false;
+                    try {
+                        uint32_t rng=0x7f4a7c15u;
+                        auto sample=[&](){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return float(rng&65535u)/32768.f-1.f;};
+                        for(size_t i=0;i<size_t(B)*count;++i) mapped[sW+i]=.06f*sample();
+                        for(size_t i=0;i<size_t(B)*L0;++i) mapped[sIn+i]=.1f*sample();
+                        for(size_t i=0;i<size_t(B)*N;++i) mapped[sE+i]=.01f*sample();
+                        for(int i=0;i<B;++i) mapped[sSc+i]=4.f;
+                        auto probe=[&](){recordForward();recordBackward(true);run(0,"profile validation forward");run(2,"profile validation backward");};
+                        probe();
+                        std::vector<float> g(mapped+sG,mapped+sG+count);
+                        std::vector<float> y(mapped+sOut,mapped+sOut+size_t(B)*N);
+                        apply(stored); probe();
+                        accepted=kernelProbeClose(g,mapped+sG,kKernelRelativeTolerance) &&
+                                 kernelProbeClose(y,mapped+sOut,kKernelRelativeTolerance);
+                    } catch (const std::runtime_error&) {
+                        vkResetCommandBuffer(cmds[0],0);vkResetCommandBuffer(cmds[2],0);
+                    }
+                    profile=oldProfile;profileLayers=oldLayers;profileGroups=oldGroups;profileDispatches=oldDispatches;
+                    if(!accepted) {
+                        apply(defaults);
+                        std::fprintf(stderr,"Vulkan saved acoustic configuration failed numerical validation; using defaults\n");
+                        return;
+                    }
+                }
+            }
             apply(stored);
             std::fprintf(stderr,"Vulkan acoustic autotune current job cache hit C=%d: split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d\n",C,stored[0],stored[1],stored[2],stored[3],stored[4],stored[5],stored[6],stored[7]); return;
         }
@@ -2674,7 +2741,7 @@ struct Engine : Base {
         const char* mode=std::getenv("PARANAM_VULKAN_AUTOTUNE");
         if (!dataSamples || !audioStorage || audioStorage->uploaded<L0 || deterministicKernels ||
             std::getenv("PARANAM_VULKAN_GATHER_FUSED") || !extendedAutotune(mode) ||
-            (mode && std::atoi(mode)==0 && !readOnlyTune()) || (!physicalGPU && (!mode || std::atoi(mode)!=2))) return;
+            (mode && std::atoi(mode)==0 && !readOnlyTune() && !recordTuneDefaults()) || (!physicalGPU && (!mode || std::atoi(mode)!=2))) return;
         const std::string key=deviceName+"|"+driver+"|"+std::to_string(hardwareDriver)+":"+
             std::to_string(hardwareID)+":"+std::to_string(deviceIndex)+":"+std::to_string(C)+":"+
             std::to_string(N)+":"+std::to_string(B)+":"+std::to_string(total)+":"+
@@ -2686,6 +2753,7 @@ struct Engine : Base {
             if(hyper) { recordHyperStep(true); recordHyperStep(true,-1,true); }
             else recordStep(true);
         };
+        if (recordTuneDefaults()) { saveTune("resident-gather",key,std::array<int,2>{int(fusedGather),int(lazyTiming)}); return; }
         std::array<int,2> stored{};
         if (loadTune("resident-gather",key,stored) && (stored[0]==0 || stored[0]==1) &&
             (stored[1]==0 || stored[1]==1)) {
@@ -3539,8 +3607,8 @@ PUBLIC int vk_film_flush(Hyper* h,const float* settings,float* state) noexcept {
 PUBLIC int vk_hyper_dense_physical(Hyper* h) { return h->physicalGPU; }
 PUBLIC int vk_hyper_dense_mode(Hyper* h) { return h->h.denseMode.size()==1 ? h->h.denseMode[0] : -1; }
 PUBLIC void vk_hyper_save_dense(Hyper* h) {
-    if (h->physicalGPU && h->h.denseMode.size()==1 && h->h.denseMode[0]==1)
-        saveTune("dense-v1",h->h.denseKey(*h,0),std::array<int,1>{1});
+    if (h->physicalGPU && h->h.denseMode.size()==1)
+        saveTune("dense-v1",h->h.denseKey(*h,0),std::array<int,1>{h->h.denseMode[0]});
 }
 PUBLIC void vk_hyper_destroy(Hyper* h) { delete h; }
 PUBLIC int vk_hyper_set(Hyper* h, const float* params, const float* base) noexcept {

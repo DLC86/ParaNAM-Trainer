@@ -265,6 +265,12 @@ def _default_device_index():
 
 def test_split_batch_matches_one_device(monkeypatch):
     """The legacy reduction retains bit-for-bit batch-split equivalence."""
+    # Different batch shares can select different, numerically equivalent
+    # kernels. This test checks the legacy reduction, not autotuning.
+    monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
+    monkeypatch.setenv("PARANAM_NATIVE_AUTOTUNE", "0")
+    monkeypatch.delenv("PARANAM_VULKAN_TUNE_READONLY", raising=False)
+    monkeypatch.delenv("PARANAM_VULKAN_TUNE_CACHE_DIR", raising=False)
     monkeypatch.setenv("PARANAM_VULKAN_COMPACT_PARTIALS", "0")
     monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "0")
     batch, frames = 5, 4096  # uneven shares (3 + 2)

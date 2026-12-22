@@ -15,9 +15,9 @@ the original 38-second training audio. Exact hashes are in `paranam/assets/manif
 | --- | --- |
 | **[Phillip Self](https://github.com/phillipmself)** — [neural-amp-modeler-parametric](https://github.com/phillipmself/neural-amp-modeler-parametric) | Original parametric trainer, hypernetwork/conditioning implementation, parametric model families, capture/planning and active-learning foundations. ParaNAM was created from DLC86's `Knobs+Switch` derivative of this project. |
 | **Phillip Self** — [NamParametricPlugin](https://github.com/phillipmself/NamParametricPlugin) and [NeuralAmpModelerCoreParametric](https://github.com/phillipmself/NeuralAmpModelerCoreParametric) | Original plugin and parametric inference implementation underlying the native playback runtime. |
-| **[Steven Atkinson](https://github.com/sdatkinson)** and NAM contributors — [Neural Amp Modeler](https://github.com/sdatkinson/neural-amp-modeler), [NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), [AudioDSPTools](https://github.com/sdatkinson/AudioDSPTools) | Original NAM training/model infrastructure, static NAM/A2 implementation, inference core and resampling infrastructure. Original copyright/license notices remain in [LICENSE](LICENSE) and the pinned dependencies. |
+| **[Steven Atkinson](https://github.com/sdatkinson)** and NAM contributors — [Neural Amp Modeler](https://github.com/sdatkinson/neural-amp-modeler), [NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), [AudioDSPTools](https://github.com/sdatkinson/AudioDSPTools) | Original NAM training/model infrastructure, static NAM/A2 implementation, inference core and resampling infrastructure. Original copyright/license notices remain in [LICENSE-MIT](LICENSE-MIT) and the pinned dependencies. |
 | **[TONE3000](https://github.com/tone-3000)** and NAM/A2 contributors | Published A2 training references and bundled standard capture sweep; web-player IRs and DI preview recordings, as itemized below. |
-| **[DLC86](https://github.com/DLC86)** | ParaNAM desktop wizard, packaging, HyperA2 extensions, knobs/switches workflow, calibration, training queue and Compare integration. The native runtime is built from the [DLC86 plugin fork](https://github.com/DLC86/NamParametricPlugin). |
+| **[DLC86](https://github.com/DLC86)** | ParaNAM desktop wizard, packaging, HyperA2 extensions, knobs/switches workflow, calibration, training queue and Compare integration. The native runtime is built from the [DLC86 plugin fork](https://github.com/DLC86/PNAM-Player). |
 
 The exact playback-runtime revision is pinned by the Git submodule
 `external/playback-runtime`. Its licenses and third-party notices are bundled
@@ -76,8 +76,9 @@ Thanks to the authors and maintainers of these projects and their dependencies:
 | PyInstaller, Inno Setup, CMake and platform packaging-tool contributors | Application and installer build tools — [PyInstaller](https://pyinstaller.org/), [Inno Setup](https://jrsoftware.org/isinfo.php), [CMake](https://cmake.org/) |
 | NVIDIA and PyTorch contributors | Optional GPU runtime, redistributed through the official wheels with their own notices and terms. |
 
-Each component retains its own license; ParaNAM's MIT license does not relicense
-its dependencies, fonts, graphics or recordings.
+Each component retains its own license. The combined application is distributed
+under GPL-3.0-only; original MIT-covered upstream code retains its MIT notice
+in LICENSE-MIT. Dependencies, fonts, graphics and recordings retain their own terms.
 
 ## Recordings, fonts and branding
 

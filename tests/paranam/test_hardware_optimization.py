@@ -229,3 +229,54 @@ def test_kernel_guard_is_strict_within_any_arithmetic(output_error, gradient_err
                                           reference*(1+gradient_error), reference, reference)
     assert passed == valid
     json.dumps(errors,allow_nan=False)
+
+
+def test_profile_survives_software_upgrade_but_not_hardware_change(profile_root, monkeypatch):
+    hardware=["Windows","old","AMD64","CPU",16,"old-numpy"]
+    monkeypatch.setattr(opt,"identity",lambda _: [3,hardware,[["engine","old"]]])
+    opt._publish("cpu",[dict(frames=8192,batch=16,channels=[8],workers=6,fft="native-audiofft",isa="baseline")])
+    upgraded=["Windows","new","AMD64","CPU",16,"new-numpy"]
+    monkeypatch.setattr(opt,"identity",lambda _: [3,upgraded,[["engine","new"]]])
+    assert opt.load("cpu") is not None
+    upgraded[3]="Different CPU"
+    assert opt.load("cpu") is None
+
+
+def test_manual_cpu_profile_preserves_original_benchmark(profile_root):
+    from paranam import hardware_profile_editor as editor
+    opt._publish("cpu",[dict(frames=8192,batch=16,channels=[8],workers=6,fft="native-audiofft",isa="baseline")])
+    p=opt.load("cpu")
+    assert editor.save("cpu",p,{("cpu-case","0"):[3,"native-pffft"]})
+    changed=opt.load("cpu")
+    assert changed["manual"]
+    assert changed["benchmark_results"][0]["workers"]==6
+    args=(8192,16,8,"native-audiofft",{})
+    assert opt.cpu_choices({"device":"fast_cpu"},*args,channels=[8])==(3,"native-pffft")
+    assert opt.cpu_choices({"device":"kaggle"},*args,channels=[8])==(8,"native-audiofft")
+    with pytest.raises(ValueError):
+        editor.save("cpu",changed,{("cpu-case","0"):[99,"native-pffft"]})
+
+
+def test_manual_vulkan_migrates_legacy_cache_and_keeps_old_generation(profile_root,tmp_path):
+    from paranam import hardware_profile_editor as editor
+    folder=tmp_path/"candidate"
+    folder.mkdir()
+    key="GPU|Driver|4098:123:456:8:8192:16:1:0:0:0:0:64:0:1:-1"
+    vals=[1,0,0,0,0,0,64,0,64,64,0,4,1,0,0,0]
+    old=folder/"acoustic-v5-123.tune"
+    old.write_text('"'+key+'" '+' '.join(map(str,vals)),encoding="utf-8")
+    opt._publish("vulkan",[dict(winner="default")],folder)
+    p=opt.load("vulkan")
+    r=editor.records("vulkan",p)[0]
+    assert r["kind"]=="acoustic-v6" and r["values"]==vals+[0,0,0]
+    edited=r["values"].copy()
+    edited[16]=1
+    assert editor.save("vulkan",p,{(r["kind"],r["key"]):edited})
+    new=opt.load("vulkan")
+    assert new["generation"]!=p["generation"]
+    assert editor.records("vulkan",new)[0]["values"]==edited
+    assert (opt.root()/p["generation"]/old.name).read_text()==old.read_text()
+    with opt.training_profile({"device":"colab"}):
+        assert opt.ENV_CACHE not in os.environ
+    with opt.training_profile({"device":"vulkan"}):
+        assert os.environ[opt.ENV_CACHE]==str(opt.root()/new["generation"])

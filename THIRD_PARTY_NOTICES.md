@@ -10,7 +10,10 @@ on which this application and its playback integration build. **Steven Atkinson*
 and the NAM contributors created the underlying Neural Amp Modeler, NAM Core and
 AudioDSPTools. DLC86 maintains this derivative application.
 
-The original MIT license in [LICENSE](LICENSE) is preserved verbatim. Phillip
+The combined ParaNAM Trainer distribution includes GPL-3.0-only native training
+components and is distributed under [GPL version 3](LICENSE). The original
+MIT license is preserved verbatim in [LICENSE-MIT](LICENSE-MIT); the MIT-covered
+upstream code remains available under its original terms. Phillip
 Self's original plugin MIT license is preserved in
 `external/playback-runtime/LICENSE` and shipped under `licenses/playback-plugin`.
 See [CREDITS.md](CREDITS.md) for component-specific contributions and sources.
@@ -19,13 +22,19 @@ See [CREDITS.md](CREDITS.md) for component-specific contributions and sources.
 
 ParaNAM Trainer includes the MIT-licensed Neural Amp Modeler code by Steven
 Atkinson and the parametric capture/model code by Phillip Self and contributors.
-The original MIT license remains in LICENSE. The source baseline is DLC86's
+The original MIT notice remains in LICENSE-MIT. The source baseline is DLC86's
 neural-amp-modeler-parametric branch Knobs+Switch, commit cb442001e78655b1cd3470031b66a8d7bf212424.
 
 The installer includes Python (PSF license), PySide6/Qt (LGPLv3/GPLv3 or commercial
 terms), PyTorch (BSD-style license), PyTorch Lightning (Apache 2.0), NumPy and SciPy
 (BSD), PortAudio (MIT-style), sounddevice (MIT), and their dependencies. Their
 license notices and shared libraries are distributed with the application bundle.
+Additional direct dependencies include librosa (ISC), Matplotlib (PSF-based),
+Pydantic (MIT), cryptography (Apache-2.0 or BSD), safetensors (Apache-2.0),
+filelock (Unlicense), psutil (BSD-3-Clause), tqdm (MPL-2.0/MIT) and wavio (MIT),
+with their upstream distribution metadata and transitive dependencies. The
+release SBOM provides the resolved package versions; individual license files
+remain authoritative.
 The one-folder distribution leaves Qt shared libraries replaceable.
 
 Capture assets are the unmodified TONE3000 sweep T3K-sweep-v3.wav and the
@@ -51,13 +60,71 @@ The TTS logo is included from NAM On Steroids and belongs to The Tone Scientist.
 TTS input v11.wav is bundled at the repository owner's request. Its exact original
 bytes and SHA-256 are recorded in paranam/assets/manifest.json.
 
-The bundled native playback library uses the NAM Parametric Plugin DSP engine
-at commit 510d5989b07bae4ca9f68c972557786c51ff990a, its shared parametric NAM Core
-(7c7ad6e59e2bd6a94ecbc15486e0d6d14a87a873),
-AudioDSPTools and Eigen dependencies. Their license files are included in the
+The bundled native playback library uses the [PNAM Player](https://github.com/DLC86/PNAM-Player)
+DSP engine pinned by the `external/playback-runtime` Git submodule, its
+recursively pinned parametric NAM Core, AudioDSPTools and Eigen dependencies.
+The release checkout and SBOM identify the actual revisions rather than a
+historical fixed hash in this notice. Their license files are included in the
 application's licenses/playback-* folders. The library does not link JUCE; the
 desktop interface and audio streaming use Qt and PortAudio as before.
 
+
+## Fast CPU and Vulkan native training
+
+The native engines are distributed under **GPL-3.0-only**. The build obtains
+the actual source revisions, not the latest upstream release:
+
+- [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer/tree/562e61e1bd4997d5114464164975747a5a2e4d4d),
+  copyright Mike Oliphant and contributors, GPL-3.0-only. The A2 model header
+  is compiled into ParaNAM's Fast CPU library; ParaNAM adapts its conditioning
+  and training integration for static and parametric Full/Lite models.
+- [cpugrad](https://github.com/mikeoliphant/cpugrad/tree/c9d6e64e7a19797f07d7937599bf32dae1344a32),
+  copyright (c) 2026 Mike Oliphant, MIT. The optimized pinned math headers
+  provide CPU activation, dense, convolution and weight-gradient kernels.
+  The original trainer's recursively pinned cpugrad tree supplies its FFT
+  dependencies. The build script preserves both cpugrad license copies.
+- [NeuralAudio](https://github.com/mikeoliphant/NeuralAudio) and its pinned
+  Eigen dependency: native channel buffers and numerical templates;
+  NeuralAudio's upstream license and Eigen's MPL-2.0 and other applicable
+  notices are retained from the exact recursive checkout.
+- [AudioFFT](https://github.com/HiFi-LoFi/AudioFFT) (MIT), including Takuya
+  Ooura's FFT implementation, and [PFFFT](https://bitbucket.org/jpommier/pffft/)
+  (BSD-style notices, Julien Pommier and upstream contributors): the native
+  double-precision and SIMD single-precision MRSTFT backends. Original notices
+  are retained from the source files and dependency directories.
+- ParaNAM's Vulkan engine in `native/vulkan_a2` implements its own shader
+  and training integration, based on the A2 math and inspired by the
+  [gpugrad Vulkan backend](https://github.com/mikeoliphant/cpugrad).
+  Credits include MRSTFT target caching and residual FFT, deferred barriers,
+  adaptive weight-gradient kernels, uniform-buffer weight reads, read-only
+  and vectorized accesses, RADV tuning, and Dense alternatives. ParaNAM also
+  adds its own parametric conditioning, multi-GPU scheduling and hardware
+  benchmark integration. The native engine and associated shaders are
+  distributed under GPL-3.0-only.
+
+Build instructions and pinned source retrieval are in
+`packaging/build_fast_cpu.py`, `packaging/build_vulkan_a2.py`,
+`native/fast_cpu/CMakeLists.txt` and `native/vulkan_a2/CMakeLists.txt`.
+The corresponding source of each released build is identified by its GitHub
+release/build commit and the pinned dependency revisions. Source, patches,
+build scripts and dependency retrieval information are available from
+[the ParaNAM Trainer repository](https://github.com/DLC86/ParaNAM-Trainer).
+See the bundled SBOM and original notices for the exact release dependency set.
+
+## Vulkan runtime on desktop and cloud
+
+Vulkan API headers and the loader from the Khronos Group and contributors
+([Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers),
+[Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader)) are Apache-2.0.
+The LunarG SDK and shader compiler are build tools, not wholesale bundled SDKs.
+Windows/Linux generally use the installed GPU driver/loader. The macOS
+distribution bundles the SDK's loader and [MoltenVK](https://github.com/KhronosGroup/MoltenVK)
+(Apache-2.0); Apple Silicon additionally ships [KosmicKrisp](https://docs.mesa3d.org/drivers/kosmickrisp.html),
+the MIT-licensed Mesa Vulkan-on-Metal driver developed by LunarG and contributors.
+Mesa and shader translation/compiler dependencies retain their individual licenses
+and notices. Intel macOS uses MoltenVK only. The build records license files
+available in the installed SDK; platform driver redistribution remains governed
+by the respective upstream terms.
 
 ## auraloss
 

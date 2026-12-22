@@ -418,8 +418,11 @@ training kernels from [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-
 
 ParaNAM is based on DLC86's `Knobs+Switch` trainer branch. The original
 documentation is retained in [README_UPSTREAM.md](README_UPSTREAM.md).
-See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for
-credits and bundled components. The interface uses the TTS logo and title font
+The combined application is distributed under [GPL-3.0-only](LICENSE),
+including the native Fast CPU and Vulkan engines. Original MIT-covered upstream
+code retains its [MIT license](LICENSE-MIT). See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [CREDITS.md](CREDITS.md) for
+component-specific licenses, source revisions and credits. The interface uses the TTS logo and title font
 from NAM On Steroids; the logo links to [The Tone Scientist](https://shop.thetonescientist.com).
 
 Advanced settings also offer cuDNN benchmark and strict deterministic training for reproducible comparisons. See [reproducible comparisons](docs/training-controls.md#reproducible-comparisons) for scope and limitations.

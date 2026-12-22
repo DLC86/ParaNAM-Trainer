@@ -925,6 +925,7 @@ class WizardWindow(
             button("Run Vulkan benchmark", lambda: self.run_hardware_benchmark("vulkan")),
             button("Run Fast CPU benchmark", lambda: self.run_hardware_benchmark("cpu")),
             button("View results", self.show_hardware_benchmark_results),
+            button("Edit configuration…", self.edit_hardware_optimization),
             button("Reset optimization", self.reset_hardware_optimization),
         ]
         for item in self.hardware_benchmark_buttons:
@@ -1002,7 +1003,7 @@ class WizardWindow(
 
     def show_hardware_benchmark_results(self):
         from .hardware_optimization import load, benchmark_gains
-        result = {key: (profile or {}).get("results", []) for key in ("cpu", "vulkan")
+        result = {key: (profile or {}).get("benchmark_results", (profile or {}).get("results", [])) for key in ("cpu", "vulkan")
                   if (profile := load(key))}
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Hardware optimization results")
@@ -1015,10 +1016,17 @@ class WizardWindow(
                                   for key, value in gains.items())
                 lines.append(f"{'Vulkan' if backend == 'vulkan' else 'Fast CPU'} {row['channels']}ch, "
                              f"NY {row['frames']}, batch {row['batch']}: {parts}")
-        dialog.setText(self.hardware_optimization_status.text() + "\n\nPerformance gain vs default:\n"
+        dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured benchmark gain vs default (before manual edits):\n"
                        + ("\n".join(lines) or "No benchmark results"))
         dialog.setDetailedText(json.dumps(result, indent=2))
         dialog.exec()
+
+    def edit_hardware_optimization(self):
+        from .hardware_profile_editor import dialog
+        if getattr(self,"_hardware_benchmark",None):
+            return
+        if dialog(self):
+            self.refresh_hardware_optimization()
 
     def reset_hardware_optimization(self):
         from .hardware_optimization import reset

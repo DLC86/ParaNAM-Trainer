@@ -7,3 +7,11 @@
 - The hardware optimization benchmark measures the new alternatives without changing the configured arithmetic precision. Existing numerical acceptance limits remain unchanged.
 
 Thanks to Mike Oliphant and the nam-cpu-trainer/cpugrad project for the upstream optimization ideas.
+
+
+## Hardware profiles and maintenance
+
+- Added an editor for manually selecting saved hardware-benchmark choices using descriptive labels.
+- Compatible CPU and Vulkan profiles now survive application updates; GPU driver and exact workload checks remain in place.
+- Stabilized the bit-exact split-batch regression test by disabling autotuning only in that test.
+- Updated the combined application's GPL-3.0 license, preserved the original MIT notice and expanded third-party attribution and packaged license notices.

@@ -158,6 +158,24 @@ def build():
     shutil.copyfile(source / "LICENSE", output / "LICENSE-nam-cpu-trainer.txt")
     shutil.copyfile(source / "deps/cpugrad/LICENSE", output / "LICENSE-cpugrad.txt")
     shutil.copyfile(grad / "LICENSE", output / "LICENSE-cpugrad-optimized.txt")
+    # The FFT code and NeuralAudio/Eigen headers are compiled into the DSO.
+    # Preserve the actual pinned notices (including source-embedded notices).
+    dependencies = {
+        "AudioFFT": source / "deps/cpugrad/deps/AudioFFT",
+        "PFFFT": source / "deps/cpugrad/deps/pffft",
+        "NeuralAudio": grad / "deps/NeuralAudio",
+        "Eigen": grad / "deps/NeuralAudio/deps/eigen",
+    }
+    for name, folder in dependencies.items():
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and path.name.lower().startswith(("license","copying","copyright","notice")):
+                shutil.copyfile(path, output / f"LICENSE-{name}-{path.name}.txt")
+    for name, path in (("AudioFFT", dependencies["AudioFFT"] / "AudioFFT.cpp"),
+                       ("PFFFT", dependencies["PFFFT"] / "pffft.c")):
+        # Some pinned FFT versions have copyright terms only in source.
+        # Keep the complete source file with its original notice intact.
+        shutil.copyfile(path, output / f"LICENSE-{name}-source-notice.txt")
+
 
 
 if __name__ == "__main__":
