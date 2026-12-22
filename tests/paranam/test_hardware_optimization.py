@@ -121,7 +121,8 @@ def test_complete_step_reports_rejected_modes(duration, error, status):
     json.dumps(report, allow_nan=False)
 
 
-def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypatch, tmp_path):
+@pytest.mark.parametrize("kernel_error", [0., .0005])
+def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypatch, tmp_path, kernel_error):
     import numpy as np
     from paranam import vulkan_model, native_autotune as tune
     tested = []
@@ -140,23 +141,27 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
                 mode = int(os.environ["PARANAM_VULKAN_BENCHMARK_ARITHMETIC"])
                 tested.append(mode)
                 from pathlib import Path
-                (Path(path)/"test.tune").write_text(str(mode))
+                (Path(path)/"arithmetic-v3-test.tune").write_text(str(mode))
+                (Path(path)/"acoustic-test.tune").write_text("tuned")
             elif path:
                 from pathlib import Path
-                mode = int((Path(path)/"test.tune").read_text())
+                mode = int((Path(path)/"arithmetic-v3-test.tune").read_text())
             else:
                 mode = 0
             self.mode=mode
             self.is_default=path is None
+            from pathlib import Path
+            self.tuned=bool(path and (Path(path)/"acoustic-test.tune").exists())
             self.precision_flags=[7,15,47,23][mode]
         def kernel_config(self):
-            return {"precision_check": int(self.mode!=0)}
+            return {"precision_check": int(self.mode!=0), "tuned": self.tuned}
         def precision_errors(self):
             return {"output":0., "gradient":0.}
         def forward(self,w,x):
             return np.ones((1,2))
         def resident_step(self,*args):
-            return np.ones(2)*(1.002 if self.mode==3 else 1.)
+            return np.ones(2)*(1.002 if self.mode==3 else
+                               1.+kernel_error if self.mode==2 and self.tuned else 1.)
     monkeypatch.setattr(vulkan_model,"VulkanA2",Fake)
     # Timing is determined by the engine being measured, not by launch order.
     def measure(call):
@@ -176,7 +181,15 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
     assert row["candidates"]["packed_fp16"]["status"]=="not_selected"
     assert row["candidates"]["cooperative_matrix"]["status"]=="numerical_mismatch"
     assert row["candidates"]["fp32"]["status"]=="below_margin"
-    assert (tmp_path/"test.tune").read_text()=="2"
+    assert (tmp_path/"arithmetic-v3-test.tune").read_text()=="2"
+    packed=row["candidates"]["packed_fp32_accumulation"]
+    assert bool(packed.get("kernel_fallback")) == bool(kernel_error)
+    assert (tmp_path/"acoustic-test.tune").exists() == (not kernel_error)
+    assert packed["kernel_errors"]["gradient"] == pytest.approx(kernel_error)
+    if kernel_error:
+        assert packed["fallback_kernel_errors"]["gradient"] == 0.
+        assert packed["rejected_kernel_config"]["tuned"]
+    assert packed["kernel_confirmation_errors"]["gradient"] == 0.
     json.dumps(rows,allow_nan=False)
 
 
@@ -203,3 +216,16 @@ def test_benchmark_clears_every_override_of_the_native_search():
     knobs = re.search(r"for \(const char\* knob : \{(.*?)\}\)", source, re.S)[1]
     native = {"PARANAM_VULKAN_"+k for k in re.findall(r'"(\w+)"', knobs)}
     assert native and native <= set(opt.VULKAN_KERNEL_KNOBS)
+
+
+@pytest.mark.parametrize("output_error,gradient_error,valid", [
+    (.00009,.00009,True), (.00011,0.,False), (0.,.00011,False),
+    (0.,float("nan"),False),
+])
+def test_kernel_guard_is_strict_within_any_arithmetic(output_error, gradient_error, valid):
+    import numpy as np
+    reference=np.ones(8)
+    passed, errors=opt.kernel_step_errors(reference*(1+output_error),
+                                          reference*(1+gradient_error), reference, reference)
+    assert passed == valid
+    json.dumps(errors,allow_nan=False)

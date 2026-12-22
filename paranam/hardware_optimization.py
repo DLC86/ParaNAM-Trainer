@@ -229,6 +229,7 @@ VULKAN_ARITHMETICS = (
 )
 ARITHMETIC_MASK = 8 | 16 | 32
 STEP_MARGIN = .01
+KERNEL_STEP_TOLERANCE = 1e-4
 
 
 def relative_error(value, reference):
@@ -280,6 +281,15 @@ def compare_vulkan_step(baseline, candidate, measure, reference, tolerance):
     return dict(status=status, reason=reason, seconds=times,
                 observed_seconds=observed, gradient_error=(max(errors)
                 if errors and all(e is not None for e in errors) else None))
+
+
+def kernel_step_errors(output, gradient, reference_output, reference_gradient):
+    """Check scheduling changes separately from arithmetic precision."""
+    errors = dict(output=relative_error(output, reference_output),
+                  gradient=relative_error(gradient, reference_gradient))
+    valid = all(error is not None and error <= KERNEL_STEP_TOLERANCE
+                for error in errors.values())
+    return valid, errors
 
 
 def _vulkan(deadline, directory):
@@ -334,6 +344,8 @@ def _vulkan(deadline, directory):
                     seconds={"default":initial} if math.isfinite(initial) and initial>0 else {}
                     reports={}
                     eligible=[]
+                    mode_references={}
+                    profile_folders={}
                     winner="default"
                     selected_flags=baseline.precision_flags
                     selected_kernels=baseline.kernel_config()
@@ -359,11 +371,61 @@ def _vulkan(deadline, directory):
                                 continue
                             del calibrated
                             calibrated=None
+                            # Isolate organizational changes from arithmetic.
+                            # Read only the arithmetic selection, leaving every
+                            # kernel at its normal default for this same mode.
+                            mode_output, mode_gradient = reference_output, reference
+                            if requested:
+                                reference_folder=Path(case)/(name+"-arithmetic-only")
+                                reference_folder.mkdir()
+                                arithmetic_files=list(folder.glob("arithmetic-v3-*.tune"))
+                                if not arithmetic_files:
+                                    report.update(status="profile_mismatch",reason="missing arithmetic selection")
+                                    continue
+                                for path in arithmetic_files:
+                                    shutil.copyfile(path,reference_folder/path.name)
+                                calibrated=engine(str(reference_folder),False)
+                                if calibrated.precision_flags!=flags:
+                                    report.update(status="native_precision_rejected",
+                                                  reason="same-arithmetic reference unavailable")
+                                    continue
+                                mode_gradient=step(calibrated)
+                                mode_output=calibrated.forward(w,x)
+                                del calibrated
+                                calibrated=None
                             # Test exactly the read-only profile that training will load.
                             candidate=engine(str(folder),False)
                             if candidate.precision_flags!=flags or candidate.kernel_config()!=report["kernels"]:
                                 report.update(status="profile_mismatch",reason="cached configuration differs from calibration")
                                 continue
+                            valid, errors=kernel_step_errors(candidate.forward(w,x),step(candidate),
+                                                            mode_output,mode_gradient)
+                            report.update(kernel_tolerance=KERNEL_STEP_TOLERANCE,
+                                          kernel_errors=errors)
+                            if not valid:
+                                report["rejected_kernel_config"]=report["kernels"]
+                                if not requested:
+                                    report.update(status="numerical_mismatch",
+                                                  reason="full-step kernel error exceeds tolerance")
+                                    continue
+                                # The arithmetic may still be useful even if the
+                                # fast kernel combination failed the strict gate.
+                                del candidate
+                                candidate=None
+                                folder=reference_folder
+                                candidate=engine(str(folder),False)
+                                if candidate.precision_flags!=flags:
+                                    report.update(status="profile_mismatch",reason="arithmetic fallback differs")
+                                    continue
+                                valid, fallback_errors=kernel_step_errors(candidate.forward(w,x), step(candidate),
+                                                                         mode_output,mode_gradient)
+                                report.update(kernel_fallback=True, fallback_kernel_errors=fallback_errors,
+                                              kernels=candidate.kernel_config(),
+                                              native_errors=candidate.precision_errors())
+                                if not valid:
+                                    report.update(status="numerical_mismatch",
+                                                  reason="arithmetic-only fallback failed kernel guard")
+                                    continue
                             tolerance=vulkan_step_tolerance(baseline.precision_flags,flags)
                             output_error=relative_error(candidate.forward(w,x),reference_output)
                             report.update(tolerance=tolerance,output_error=output_error)
@@ -374,6 +436,8 @@ def _vulkan(deadline, directory):
                                 t=report["seconds"]
                                 seconds[name]=t["candidate"]
                                 eligible.append((t["candidate"]/t["default"],name))
+                                mode_references[name]=(mode_output,mode_gradient)
+                                profile_folders[name]=folder
                         except (RuntimeError, ValueError, MemoryError, OSError) as exc:
                             report.update(status="unavailable",reason=str(exc))
                         finally:
@@ -384,9 +448,15 @@ def _vulkan(deadline, directory):
                         report=reports[name]
                         candidate=None
                         try:
-                            candidate=engine(str(Path(case)/name),False)
+                            candidate=engine(str(profile_folders[name]),False)
                             if candidate.precision_flags!=report["precision_flags"] or candidate.kernel_config()!=report["kernels"]:
                                 report.update(status="profile_mismatch",reason="confirmation profile differs")
+                                continue
+                            valid, errors=kernel_step_errors(candidate.forward(w,x),step(candidate),
+                                                            *mode_references[name])
+                            report["kernel_confirmation_errors"]=errors
+                            if not valid:
+                                report.update(status="confirmation_rejected",reason="full-step kernel error exceeds tolerance")
                                 continue
                             confirm=compare_vulkan_step(baseline,candidate,measure,reference,report["tolerance"])
                             report["confirmation"]=confirm
@@ -395,7 +465,7 @@ def _vulkan(deadline, directory):
                                 continue
                             seconds.update(default=confirm["seconds"]["default"])
                             seconds[name]=confirm["seconds"]["candidate"]
-                            for path in (Path(case)/name).glob("*.tune"):
+                            for path in profile_folders[name].glob("*.tune"):
                                 shutil.copyfile(path,Path(directory)/path.name)
                             winner=name
                             report["status"]="selected"
@@ -429,7 +499,7 @@ VULKAN_KERNEL_KNOBS = tuple("PARANAM_VULKAN_"+k for k in (
     "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG",
     "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT",
     "COOP_DX_CACHE", "MRSTFT_WG", "MRSTFT_WG_2048", "MRSTFT_WG_512", "FUSED_OLA", "OLA_WG",
-    "GATHER_FUSED", "LAZY_TIMING"))
+    "GATHER_FUSED", "LAZY_TIMING", "TARGET_INDEX", "IR_FFT", "DX_SCALE", "EXTENDED_AUTOTUNE"))
 
 
 def without_kernel_overrides():
