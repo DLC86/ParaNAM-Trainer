@@ -1372,3 +1372,118 @@ def test_individual_static_batch_holds(window, tmp_path, monkeypatch):
     assert not member_control.holds(job)
     controller.pause(batch["id"])
     assert all(member_control.action(job, i) == "pause" for i in range(3))
+
+
+def test_partial_capture_testing_freezes_only_completed_rows(workspace, tmp_path):
+    small_ready(workspace)
+    enable_snr(workspace)
+    pending = next(e for e in workspace.project.entries if e.split == "train")
+    pending.status = "pending"
+    # Even though the old WAV happens to exist, it has no captured provenance.
+    stale_path = workspace.directory / pending.y_path
+    assert stale_path.is_file()
+    workspace.save()
+    source_project = (workspace.directory / "capture_project.json").read_bytes()
+    source_preferences = (workspace.directory / "paranam.json").read_bytes()
+    original_count = len(workspace.project.entries)
+    queue = TrainingQueue(tmp_path / "queue")
+    assert not workspace.training_ready()
+    with pytest.raises(ValueError, match="Complete every planned capture"):
+        queue.add(workspace)
+
+    subset = workspace._partial_training_workspace()
+    assert subset.training_ready()
+    assert not subset.plan_changed()
+    assert len(subset.project.entries) == original_count - 1
+    assert all(e.status == "captured" for e in subset.project.entries)
+    assert all(e.y_path != pending.y_path for e in subset.project.entries)
+    assert subset.preferences["_partial_capture_test"]["skipped"] == 1
+    entry = queue.add(subset)
+    spec = read_json(Path(entry["job"]) / "spec.json")
+    frozen = Workspace(Path(spec["project"]))
+    assert frozen.training_ready()
+    assert frozen.fingerprint() == spec["fingerprint"]
+    assert len(spec["data"]["train"]) == sum(e.split == "train" for e in subset.project.entries)
+    assert len(spec["data"]["validation"]) == sum(e.split == "validation" for e in subset.project.entries)
+    assert len(spec["learning"]["snr_noise_powers"]) == len(spec["data"]["train"])
+    assert all(value is not None and value >= 0 for value in spec["learning"]["snr_noise_powers"].values())
+    assert len(workspace.project.entries) == original_count and pending.status == "pending"
+    assert (workspace.directory / "capture_project.json").read_bytes() == source_project
+    assert (workspace.directory / "paranam.json").read_bytes() == source_preferences
+    assert stale_path.is_file()
+
+
+def test_partial_capture_testing_preserves_safety_checks(workspace):
+    from nam.capture.project import QAModel
+
+    small_ready(workspace)
+    train = [e for e in workspace.project.entries if e.split == "train"]
+    validation = [e for e in workspace.project.entries if e.split == "validation"]
+    train[0].status = "pending"
+    train[1].qa = QAModel(clipping=True)
+    with pytest.raises(ValueError, match="clipped"):
+        workspace._partial_training_workspace()
+    train[1].qa = None
+    for e in validation:
+        e.status = "pending"
+    with pytest.raises(ValueError, match="one training and one validation"):
+        workspace._partial_training_workspace()
+
+
+def test_partial_capture_testing_rejects_static(workspace):
+    small_ready(workspace, "static")
+    workspace.project.entries[0].status = "pending"
+    with pytest.raises(ValueError, match="parametric"):
+        workspace._partial_training_workspace()
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_hidden_partial_capture_click(window, workspace, monkeypatch, qapp, forwarded):
+    from PySide6.QtCore import QObject, Signal, Qt
+    from PySide6.QtTest import QTest
+    from types import SimpleNamespace
+
+    small_ready(workspace)
+    pending = next(e for e in workspace.project.entries if e.split == "train")
+    pending.status = "pending"
+    workspace.save()
+    window._attach(workspace)
+    window.navigate(3)
+    window.show()
+    qapp.processEvents()
+    assert window.train_button.isVisible() and not window.train_button.isEnabled()
+
+    class Preparation(QObject):
+        ready = Signal(dict)
+
+    preparation = Preparation()
+    queued = []
+    errors = []
+
+    def enqueue(current):
+        queued.append(current)
+        window.queue_controller.preparing = SimpleNamespace(ready=preparation.ready, workspace=current)
+
+    monkeypatch.setattr(window.queue_controller, "enqueue", enqueue)
+    monkeypatch.setattr(window, "notify_error", lambda error: errors.append(str(error)))
+    button = window.train_button
+    for modifiers in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ControlModifier,
+                      Qt.KeyboardModifier.ShiftModifier):
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton, modifiers)
+        assert not queued and not errors
+    assert not button.isEnabled()
+
+    try:
+        # Simulate Qt forwarding a disabled widget's click to its footer parent.
+        receiver = button.parentWidget() if forwarded else button
+        point = button.mapTo(receiver, button.rect().center()) if forwarded else button.rect().center()
+        QTest.mouseClick(receiver, Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+                         pos=point)
+        assert not errors
+        assert len(queued) == 1 and queued[0] is not workspace
+        assert queued[0].training_ready() and not workspace.training_ready()
+        assert queued[0].preferences["_partial_capture_test"]["skipped"] == 1
+        assert not button.isEnabled()
+    finally:
+        window.queue_controller.preparing = None

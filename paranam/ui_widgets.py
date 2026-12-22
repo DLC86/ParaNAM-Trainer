@@ -2,7 +2,7 @@
 
 import math
 
-from PySide6.QtCore import Qt, QSize, QRectF, QPointF
+from PySide6.QtCore import Qt, QSize, QRectF, QPointF, QObject, QEvent
 from PySide6.QtGui import (
     QColor,
     QBrush,
@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QRegion,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QTableWidget,
     QStyledItemDelegate,
     QStyle,
@@ -25,6 +26,48 @@ from PySide6.QtWidgets import (
     QComboBox,
     QListWidget,
 )
+
+
+class _DisabledButtonTestClick(QObject):
+    """Private Ctrl+Shift+left click on a genuinely disabled button.
+
+    Disabled Qt widgets may route the mouse event to their parent, so watch
+    application events and check both the receiver and the button's hit area.
+    Normal mouse/keyboard activation and the disabled appearance stay intact.
+    """
+
+    def __init__(self, button, callback):
+        super().__init__(button)
+        self.button = button
+        self.callback = callback
+        self._pressed = False
+        QApplication.instance().installEventFilter(self)
+
+    def eventFilter(self, receiver, event):
+        kind = event.type()
+        if kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+            return False
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        button = self.button
+        inside = (
+            isinstance(receiver, QWidget)
+            and (receiver is button or receiver.isAncestorOf(button))
+            and button.isVisible() and not button.isEnabled()
+            and QApplication.activeModalWidget() is None
+            and QApplication.activePopupWidget() is None
+            and button.rect().contains(button.mapFromGlobal(event.globalPosition().toPoint()))
+            and event.modifiers() == (Qt.KeyboardModifier.ControlModifier |
+                                      Qt.KeyboardModifier.ShiftModifier)
+        )
+        if kind == QEvent.Type.MouseButtonPress:
+            self._pressed = inside
+            return inside
+        pressed, self._pressed = self._pressed, False
+        if pressed and inside:
+            self.callback()
+            return True
+        return False
 
 
 class SwitchInputOverlay(QWidget):

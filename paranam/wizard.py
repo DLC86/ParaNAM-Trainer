@@ -112,7 +112,7 @@ from .queue_controller import QueueController
 from .ui_preferences import UIPreferences
 from .ui_widgets import (
     CaptureTable, PreserveSelectionTextDelegate, RecentProjectDelegate, navigation_icon,
-    SwitchInputOverlay, SwitchPositionDelegate, SwitchPositionsList,
+    SwitchInputOverlay, SwitchPositionDelegate, SwitchPositionsList, _DisabledButtonTestClick,
 )
 
 RECENT_PROJECT_LIMIT = 100
@@ -2207,7 +2207,10 @@ class WizardWindow(
             self.gpu_setup_button = button("Add NVIDIA GPU support", self.configure_gpu)
             box.addWidget(self.gpu_setup_button)
             self.refresh_gpu_button()
-        self.train_button = button("Add to queue", self.start_training, True)
+        self.train_button = button("Add to queue", lambda: self.start_training(), True)
+        self._partial_capture_click = _DisabledButtonTestClick(
+            self.train_button, lambda: self.start_training(allow_partial=True)
+        )
         self.train_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.train_button.hide()
         self.epochs.valueChanged.connect(self.save_training_numeric_preferences)

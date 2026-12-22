@@ -117,17 +117,32 @@ class QueueActions:
             completed = max(completed, int(progress.get("epoch") or 0))
         return completed
 
-    def start_training(self):
+    def start_training(self, *, allow_partial=False):
         if not self.workspace or self.busy():
             return
+        if allow_partial:
+            from .recovery import is_blocked
+
+            # Never bypass a blocked queue, busy preparation or static training.
+            if (self.pages.currentIndex() != 3 or self.train_button.isEnabled()
+                    or self.queue_controller.preparing
+                    or self.workspace.project.capture_type != "parametric"
+                    or is_blocked(self.queue_controller.store.path)):
+                return
         try:
             self.save_preferences()
             if self.workspace.plan_changed():
                 raise ValueError(
                     "Apply the modified controls/plan before adding training."
                 )
-            if not self.workspace.training_ready():
-                raise ValueError("Complete every planned capture first.")
+            partial = not self.workspace.training_ready()
+            if partial:
+                if not allow_partial:
+                    raise ValueError("Complete every planned capture first.")
+                # Validate before showing cloud account/compute consent dialogs.
+                self.workspace._partial_training_workspace()
+            elif allow_partial:
+                return
             if self.workspace.preferences["device"] == "kaggle":
                 username = self.kaggle_account()
                 if not username:
@@ -151,7 +166,11 @@ class QueueActions:
                     return
                 self.workspace.preferences["colab_accelerator"] = accelerator
             self.metadata_editor.emit_metadata()
-            self.queue_controller.enqueue(self.workspace)
+            # Freeze only the completed subset, after current metadata and
+            # cloud preferences have been saved. The live project stays intact.
+            queued_workspace = (self.workspace._partial_training_workspace()
+                                if partial else self.workspace)
+            self.queue_controller.enqueue(queued_workspace)
             author = self.workspace.project.user_metadata.get("modeled_by")
             if author:
                 self.settings.setValue("last_model_author", author)

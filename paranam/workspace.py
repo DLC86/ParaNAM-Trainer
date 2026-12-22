@@ -1274,6 +1274,51 @@ class Workspace:
             for e in required
         )
 
+    def _partial_training_workspace(self):
+        """Transient testing-only view; never save it over the source project.
+
+        The ordinary queue snapshot, fingerprint and dataset builders can then
+        operate on a complete subset without weakening their readiness checks.
+        """
+        if self.project.capture_type != "parametric" or self.preferences["mode"] != "normal":
+            raise ValueError("Partial capture testing requires a normal parametric project.")
+        if self.plan_changed():
+            raise ValueError("Apply the modified controls/plan before adding training.")
+        required = self.training_capture_entries()
+        if not any(e.status == "pending" for e in required):
+            raise ValueError(self.capture_setup_problem() or "No pending captures to skip.")
+        subset = copy.copy(self)
+        subset.project = self.project.model_copy(deep=True)
+        subset.preferences = copy.deepcopy(self.preferences)
+        subset.draft_controls = copy.deepcopy(self.draft_controls)
+        # Exclude pending entries even when a stale WAV happens to exist. Keep
+        # recorded calibration/reference entries for the normal integrity checks.
+        subset.project.entries = [e for e in subset.project.entries if e.status == "captured"]
+        used = subset.training_capture_entries()
+        if not all(any(e.split == split for e in used) for split in ("train", "validation")):
+            raise ValueError("Record at least one training and one validation capture first.")
+        if not subset.training_ready():
+            raise ValueError(subset.capture_setup_problem() or
+                             "Complete capture calibration and resolve invalid or missing recordings first.")
+        # Describe the frozen subset consistently, not the original pending plan.
+        # Only the queue copy gets these counts / marker; nothing on disk is
+        # changed until the normal queue creates its independent snapshot.
+        subset.project.n_train_lhs = max(1, sum(e.split == "train" and not e.is_corner for e in used))
+        subset.preferences["n_train"] = subset.project.n_train_lhs
+        subset.preferences["n_validation"] = sum(
+            subset.project.classification_for_entry(e) != "avoid"
+            for e in subset.project.entries_for_split("validation")
+        )
+        subset.preferences["repeat_capture_reference"] = any(
+            e.user_metadata.get("drift_reference") for e in subset.project.entries
+        )
+        subset.preferences["_partial_capture_test"] = {
+            "training": sum(e.split == "train" for e in used),
+            "validation": sum(e.split == "validation" for e in used),
+            "skipped": sum(e.status == "pending" for e in required),
+        }
+        return subset
+
     def training_batch_size(self):
         key = (
             "static_batch_size"
