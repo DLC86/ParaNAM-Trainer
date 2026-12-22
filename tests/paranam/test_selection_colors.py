@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QStyleOptionViewItem, QTableWidget, QTableWidgetItem
+from PySide6.QtWidgets import QAbstractItemView, QStyleOptionViewItem, QTableWidget, QTableWidgetItem
 
 from paranam.ui_widgets import PreserveSelectionTextDelegate
 
@@ -43,6 +43,7 @@ def test_selected_cell_default_foreground_remains_unchanged(qapp):
 def test_selected_running_capture_row_renders_green_in_every_column(qapp):
     """The selected row must not turn white while only Status stays green."""
     table = QTableWidget(1, 3)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.setStyleSheet(
         "QTableWidget { background: #171717; color: #f0f0f0; } "
         "QTableWidget::item:selected { background: #3f3f3f; }"
@@ -58,11 +59,17 @@ def test_selected_running_capture_row_renders_green_in_every_column(qapp):
         item.setForeground(QColor("#00ff00"))
         table.setItem(0, column, item)
     table.setRowHeight(0, 45)
-    table.selectRow(0)
     table.show()
     qapp.processEvents()
+    table.selectRow(0)
+    qapp.processEvents()
+    assert len(table.selectedItems()) == 3
 
+    # visualItemRect uses logical pixels; grab() may use a higher device
+    # pixel ratio on a scaled display, including offscreen Qt.
     image = table.viewport().grab().toImage()
+    if image.size() != table.viewport().size():
+        image = image.scaled(table.viewport().size())
     for column in range(3):
         rect = table.visualItemRect(table.item(0, column))
         green_pixels = 0

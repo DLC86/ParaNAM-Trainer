@@ -31,8 +31,8 @@ from PySide6.QtWidgets import (
 class _DisabledButtonTestClick(QObject):
     """Private Ctrl+Shift+left click on a genuinely disabled button.
 
-    Disabled Qt widgets may route the mouse event to their parent, so watch
-    application events and check both the receiver and the button's hit area.
+    Disabled Qt widgets may route mouse events to their parent. Filter only
+    the button and its direct container, not every event in the application.
     Normal mouse/keyboard activation and the disabled appearance stay intact.
     """
 
@@ -41,10 +41,27 @@ class _DisabledButtonTestClick(QObject):
         self.button = button
         self.callback = callback
         self._pressed = False
-        QApplication.instance().installEventFilter(self)
+        button.installEventFilter(self)
+        parent = button.parentWidget()
+        if parent is not None:
+            parent.installEventFilter(self)
 
     def eventFilter(self, receiver, event):
         kind = event.type()
+        # The footer layout adopts the button after construction. Follow that
+        # parent without retaining an application-wide filter for closed windows.
+        if receiver is self.button:
+            if kind == QEvent.Type.ParentAboutToChange:
+                parent = self.button.parentWidget()
+                if parent is not None:
+                    parent.removeEventFilter(self)
+                self._pressed = False
+            elif kind == QEvent.Type.ParentChange:
+                parent = self.button.parentWidget()
+                if parent is not None:
+                    parent.installEventFilter(self)
+            elif kind == QEvent.Type.Hide:
+                self._pressed = False
         if kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
             return False
         if event.button() != Qt.MouseButton.LeftButton:

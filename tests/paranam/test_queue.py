@@ -1437,6 +1437,36 @@ def test_partial_capture_testing_rejects_static(workspace):
         workspace._partial_training_workspace()
 
 
+def test_partial_capture_click_filter_is_local_and_follows_parent(qapp):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+    from paranam.ui_widgets import _DisabledButtonTestClick
+
+    class Probe(_DisabledButtonTestClick):
+        def eventFilter(self, receiver, event):
+            if event.type() == QEvent.Type.User:
+                seen.append(receiver)
+            return super().eventFilter(receiver, event)
+
+    seen = []
+    first, second, unrelated = QWidget(), QWidget(), QWidget()
+    button = QPushButton("Add to queue", first)
+    guard = Probe(button, lambda: None)
+    try:
+        for widget in (button, first, unrelated):
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.User))
+        assert seen == [button, first]
+        seen.clear()
+        button.setParent(second)
+        for widget in (button, first, second, unrelated):
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.User))
+        assert seen == [button, second]
+    finally:
+        button.removeEventFilter(guard)
+        second.removeEventFilter(guard)
+        first.removeEventFilter(guard)
+
+
 @pytest.mark.parametrize("forwarded", [False, True])
 def test_hidden_partial_capture_click(window, workspace, monkeypatch, qapp, forwarded):
     from PySide6.QtCore import QObject, Signal, Qt
