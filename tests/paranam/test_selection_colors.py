@@ -1,10 +1,19 @@
 """Table selection must not replace per-row status foreground colors."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QAbstractItemView, QStyleOptionViewItem, QTableWidget, QTableWidgetItem
 
 from paranam.ui_widgets import PreserveSelectionTextDelegate
+
+
+def _select_first_row(table):
+    # QTableView.selectRow may consult current keyboard modifiers. Using the
+    # selection model directly makes this rendering test independent of other
+    # GUI tests that simulate Ctrl/Shift or change activation/focus.
+    flags = QItemSelectionModel.SelectionFlag
+    table.selectionModel().select(table.model().index(0, 0), flags.ClearAndSelect | flags.Rows)
+    assert len(table.selectedItems()) == table.columnCount()
 
 
 def test_selected_table_cell_uses_its_original_status_foreground(qapp):
@@ -14,7 +23,7 @@ def test_selected_table_cell_uses_its_original_status_foreground(qapp):
     item = QTableWidgetItem("Completed")
     item.setForeground(QColor("#00ffff"))
     table.setItem(0, 0, item)
-    table.selectRow(0)
+    _select_first_row(table)
 
     option = QStyleOptionViewItem()
     delegate.initStyleOption(option, table.model().index(0, 0))
@@ -61,9 +70,8 @@ def test_selected_running_capture_row_renders_green_in_every_column(qapp):
     table.setRowHeight(0, 45)
     table.show()
     qapp.processEvents()
-    table.selectRow(0)
+    _select_first_row(table)
     qapp.processEvents()
-    assert len(table.selectedItems()) == 3
 
     # visualItemRect uses logical pixels; grab() may use a higher device
     # pixel ratio on a scaled display, including offscreen Qt.
@@ -105,7 +113,7 @@ def test_selected_capture_row_preserves_warning_and_completed_text(qapp):
         item = QTableWidgetItem(value)
         item.setForeground(QColor(color))
         table.setItem(0, column, item)
-    table.selectRow(0)
+    _select_first_row(table)
     table.show()
     qapp.processEvents()
     image = table.viewport().grab().toImage()

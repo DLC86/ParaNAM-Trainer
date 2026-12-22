@@ -41,25 +41,29 @@ class _DisabledButtonTestClick(QObject):
         self.button = button
         self.callback = callback
         self._pressed = False
+        self._container = None
         button.installEventFilter(self)
-        parent = button.parentWidget()
+        self._sync_container()
+
+    def _sync_container(self):
+        # Qt can omit ParentAboutToChange (e.g. for an unshown widget).
+        # Track the actual filter target and remove it on ParentChange.
+        parent = self.button.parentWidget()
+        if parent is self._container:
+            return
+        if self._container is not None:
+            self._container.removeEventFilter(self)
+        self._container = parent
+        self._pressed = False
         if parent is not None:
             parent.installEventFilter(self)
 
     def eventFilter(self, receiver, event):
         kind = event.type()
-        # The footer layout adopts the button after construction. Follow that
-        # parent without retaining an application-wide filter for closed windows.
+        # The footer layout adopts the button after construction.
         if receiver is self.button:
-            if kind == QEvent.Type.ParentAboutToChange:
-                parent = self.button.parentWidget()
-                if parent is not None:
-                    parent.removeEventFilter(self)
-                self._pressed = False
-            elif kind == QEvent.Type.ParentChange:
-                parent = self.button.parentWidget()
-                if parent is not None:
-                    parent.installEventFilter(self)
+            if kind == QEvent.Type.ParentChange:
+                self._sync_container()
             elif kind == QEvent.Type.Hide:
                 self._pressed = False
         if kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
