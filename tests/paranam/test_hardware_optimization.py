@@ -291,6 +291,8 @@ def test_manual_vulkan_migrates_legacy_cache_and_keeps_old_generation(profile_ro
 
 def test_cpu_profile_portable_roundtrip_and_rejects_bad_values(profile_root, tmp_path, monkeypatch):
     from paranam import hardware_profile_io as portable
+    hardware = ["Windows", "old-os-version", "AMD64", "CPU", 16, "old-numpy"]
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, hardware, [["engine", "old"]]])
     opt._publish("cpu", [dict(frames=8192,batch=16,channels=[8],workers=6,
                              fft="native-audiofft",isa="baseline")])
     path = tmp_path / "export.json"
@@ -310,9 +312,24 @@ def test_cpu_profile_portable_roundtrip_and_rejects_bad_values(profile_root, tmp
     assert opt.load("cpu") == restored
     content["profile"]["results"][0]["workers"] = 6
     path.write_text(json.dumps(content))
-    monkeypatch.setattr(opt, "identity", lambda backend: [1, backend, "different"])
-    with pytest.raises(ValueError):
-        portable.import_profile(path)
+    # An app, OS patch or NumPy update must not invalidate the profile.
+    upgraded = ["Windows", "new-os-version", "AMD64", "CPU", 16, "new-numpy"]
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, upgraded, [["engine", "new"]]])
+    assert portable.import_profile(path) == "cpu"
+    restored = opt.load("cpu")
+    assert restored["results"] == original["results"]
+    assert restored["identity"][1] == upgraded
+    assert restored["source_identity"] == original["identity"]
+    profile_file = profile_root / "cpu.json"
+    unchanged = profile_file.read_bytes()
+    # OS family, architecture, processor or CPU affinity changes are incompatible.
+    for index, value in ((0, "Linux"), (2, "ARM64"), (3, "Different CPU"), (4, 8)):
+        changed = upgraded.copy()
+        changed[index] = value
+        monkeypatch.setattr(opt, "identity", lambda _, host=changed: [opt.SCHEMA, host, [["engine", "new"]]])
+        with pytest.raises(ValueError, match="does not match"):
+            portable.import_profile(path)
+        assert profile_file.read_bytes() == unchanged
 
 
 def test_vulkan_portable_keeps_exact_keys_and_rejects_path_injection(profile_root, tmp_path, monkeypatch):
