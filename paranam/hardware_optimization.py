@@ -292,6 +292,63 @@ def kernel_step_errors(output, gradient, reference_output, reference_gradient):
     return valid, errors
 
 
+def _dense_vulkan(directory, deadline):
+    """Measure isolated dense layers before acoustic tuning; exact geometry
+    profiles may be reused by resident HyperA2 and standalone FiLMA2."""
+    import ctypes
+    import numpy as np
+    from . import native_autotune as tune
+    from .fast_cpu_model import Conditioner, HyperBranch
+    from .vulkan_hyper import VulkanHyper
+    rng = np.random.default_rng(202603)
+    results = []
+    devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",") if x.strip()] or [None]
+    for device in devices:
+        for inputs, outputs in ((2,16),(4,16),(8,16),(16,16),(16,256),(16,1024),(16,4096),(32,1024),(64,4096)):
+            if time.monotonic() >= deadline:
+                return results
+            row = dict(inputs=inputs, outputs=outputs, device=device, winner="default", seconds={})
+            results.append(row)
+            base=alt=None
+            try:
+                shapes=[(outputs,inputs),(outputs,)]
+                state=rng.normal(0,.1,outputs*(inputs+2)).astype(np.float32)
+                branch=HyperBranch(np.zeros(outputs,np.float32),Conditioner(state,shapes,.01),
+                    [dict(mode="full", export_offset=0,numel=outputs,out_features=outputs,rank=0,rest_features=1)])
+                x=rng.normal(0,.1,inputs).astype(np.float32)
+                g=rng.normal(0,.1,outputs).astype(np.float32)
+                with env({"PARANAM_VULKAN_DENSE_SHARED":0}):
+                    base=VulkanHyper(branch,device)
+                with env({"PARANAM_VULKAN_DENSE_SHARED":1}):
+                    alt=VulkanHyper(branch,device)
+                for name in ("vk_hyper_dense_physical","vk_hyper_dense_mode","vk_hyper_save_dense"):
+                    fn=getattr(base.lib,name)
+                    fn.argtypes=[ctypes.c_void_p]
+                    fn.restype=None if name.endswith("save_dense") else ctypes.c_int
+                if not base.lib.vk_hyper_dense_physical(base.handle):
+                    row.update(status="not_supported",reason="No physical GPU")
+                    break
+                def call(engine):
+                    return engine.forward(x), engine.backward(g)
+                ref=call(base)
+                def trial(choice):
+                    engine=alt if choice=="shared" else base
+                    return tune.measure(lambda:call(engine))
+                # Same 0.01% gate as organizational changes; measure forward
+                # and the full conditioner gradient, not only the dense shader.
+                faster,stable,times,reason=tune.compare(trial,"default","shared",ref,KERNEL_STEP_TOLERANCE,.01)
+                row.update(seconds=times,status=reason)
+                if faster and stable:
+                    with env({ENV_CACHE:directory,ENV_READONLY:None}):
+                        alt.lib.vk_hyper_save_dense(alt.handle)
+                    row["winner"]="shared"
+            except (RuntimeError, ValueError, OSError, AttributeError) as exc:
+                row.update(status="unavailable",reason=str(exc))
+            finally:
+                del alt,base
+    return results
+
+
 def _vulkan(deadline, directory):
     import numpy as np
     from . import native_autotune as tune
@@ -498,8 +555,8 @@ VULKAN_KERNEL_KNOBS = tuple("PARANAM_VULKAN_"+k for k in (
     "WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE",
     "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG",
     "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT",
-    "COOP_DX_CACHE", "MRSTFT_WG", "MRSTFT_WG_2048", "MRSTFT_WG_512", "FUSED_OLA", "OLA_WG",
-    "GATHER_FUSED", "LAZY_TIMING", "TARGET_INDEX", "IR_FFT", "DX_SCALE", "EXTENDED_AUTOTUNE"))
+    "COOP_DX_CACHE", "UNIFORM_WEIGHTS", "ACTIVATION_VEC", "GRADIENT_VEC", "MRSTFT_WG", "MRSTFT_WG_2048", "MRSTFT_WG_512", "FUSED_OLA", "OLA_WG",
+    "GATHER_FUSED", "LAZY_TIMING", "TARGET_INDEX", "IR_FFT", "DX_SCALE", "EXTENDED_AUTOTUNE", "DENSE_SHARED"))
 
 
 def without_kernel_overrides():
@@ -517,7 +574,13 @@ def run(backend):
         "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":None, "PARANAM_VULKAN_PACKED":None,
         "PARANAM_VULKAN_COOP":None, "PARANAM_VULKAN_DETERMINISTIC":None,
         "PARANAM_VULKAN_PRECISION_CHECK":1}):
-        rows = _cpu(deadline) if backend=="cpu" else _vulkan(deadline,directory)
+        if backend=="cpu":
+            rows = _cpu(deadline)
+        else:
+            dense = _dense_vulkan(directory,min(deadline,time.monotonic()+15))
+            rows = _vulkan(deadline,directory)
+            if rows:
+                rows[0]["dense_candidates"]=dense
         _publish(backend,rows,directory if backend=="vulkan" else None)
     print("Hardware optimization completed.",flush=True)
     return 0

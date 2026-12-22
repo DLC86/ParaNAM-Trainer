@@ -13,7 +13,9 @@ pytestmark = pytest.mark.skipif(not vulkan_model.available(), reason="Vulkan lib
 
 
 @pytest.mark.parametrize("slope", [0.0, 0.01])
-def test_conditioner_matches_numpy(slope):
+@pytest.mark.parametrize("dense_shared", [0,1])
+def test_conditioner_matches_numpy(slope, dense_shared, monkeypatch):
+    monkeypatch.setenv("PARANAM_VULKAN_DENSE_SHARED",str(dense_shared))
     from paranam.vulkan_hyper import VulkanHyper
 
     rng = np.random.default_rng(3)

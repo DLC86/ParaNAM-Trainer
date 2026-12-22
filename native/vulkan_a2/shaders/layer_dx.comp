@@ -68,7 +68,32 @@ shared f16vec2 wp[C * PAIRS * K];  // [dPre channel][output pair][tap]
 layout(push_constant) uniform P { uint dpB, dpS, n, dOB, dOS, dxB, dxS, Lin, D, wB, wS, last; } p;
 layout(constant_id = 3) const bool WEIGHT_LAYOUT = false;
 layout(constant_id = 4) const bool WEIGHT_VEC4 = false;
-layout(std430, set=0, binding=0) readonly buffer WeightVectors { vec4 weight4[]; };
+layout(std430, set=0, binding=0) readonly restrict buffer WeightVectors { vec4 weight4[]; };
+layout(std430, set=0, binding=0) readonly restrict buffer ScalarWeights { float weightsRO[]; };
+layout(constant_id = 6) const bool UNIFORM_WEIGHTS = false;
+layout(constant_id = 7) const int UNIFORM_VECS = 1;
+layout(constant_id = 8) const bool VECTOR_READ = false;
+layout(std140, set=0, binding=2) uniform UniformWeights { vec4 uniform4[UNIFORM_VECS]; };
+#ifdef H16
+layout(std430, set=0, binding=0) readonly buffer VectorSamples { uvec2 samples4[]; };
+#else
+layout(std430, set=0, binding=0) readonly buffer VectorSamples { vec4 samples4[]; };
+#endif
+float sampleRead(uint base, uint off, uint size) {
+    // Do not touch the previous/next region for unaligned starts or tails.
+    if (VECTOR_READ && (off & ~3u)+3u < size) {
+#ifdef H16
+        if ((base & 1u)==0u) {
+            uint word = samples4[(2u*base+off)>>2][(off&3u)>>1];
+            return uintBitsToFloat(((word >> (16u*(off&1u))) & 65535u)<<16);
+        }
+#else
+        if ((base & 3u)==0u) return samples4[(base+off)>>2][off&3u];
+#endif
+    }
+    return ldG(base,off);
+}
+
 shared float w[C * C * K];
 uint weightDst(uint i) { return WEIGHT_LAYOUT ? ((i%K)*C+i/(C*K))*C+(i/K)%C : i; }
 #endif
@@ -83,16 +108,21 @@ void main() {
 #else
     uint base=p.wB+b*p.wS;
     const uint count=uint(C*C*K);
-    if(WEIGHT_VEC4 && (base&3u)==0u) {
+    if (UNIFORM_WEIGHTS) {
+        const uint words=uint(C*C*K+3*C+C*C);
+        uint at = p.wS == 0u ? 0u : b*words;
+        for(uint i=gl_LocalInvocationID.x;i<count;i+=gl_WorkGroupSize.x)
+            w[weightDst(i)]=uniform4[(at+i)>>2][(at+i)&3u];
+    } else if(WEIGHT_VEC4 && (base&3u)==0u) {
         for(uint j=gl_LocalInvocationID.x;j<count/4u;j+=gl_WorkGroupSize.x) {
             vec4 value=weight4[(base>>2)+j];
             for(uint k=0;k<4;k++) w[weightDst(4*j+k)]=value[k];
         }
         for(uint i=(count&~3u)+gl_LocalInvocationID.x;i<count;i+=gl_WorkGroupSize.x)
-            w[weightDst(i)]=m[base+i];
+            w[weightDst(i)]=weightsRO[base+i];
     } else {
         for(uint i=gl_LocalInvocationID.x;i<count;i+=gl_WorkGroupSize.x)
-            w[weightDst(i)]=m[base+i];
+            w[weightDst(i)]=weightsRO[base+i];
     }
 #endif
     barrier();
@@ -125,7 +155,7 @@ void main() {
         int t = int(u) - int(p.D) * k;
         if (t < 0 || t >= int(p.n)) continue;
         for (int c = 0; c < C; c++) {
-            float v = ldG(db, c * p.n + uint(t));
+            float v = sampleRead(db, c * p.n + uint(t), C*p.n);
             [[unroll]] for (int j = 0; j < C; j++) acc[j] += w[WEIGHT_LAYOUT ? (k*C+c)*C+j : (c*C+j)*K+k] * v;
         }
     }

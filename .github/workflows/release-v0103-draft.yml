@@ -1,18 +1,18 @@
-name: ParaNAM 0.10.2 draft release
+name: ParaNAM 0.10.3 draft release
 on:
   workflow_dispatch:
   push:
-    branches: [main, dev/0.10.2]
+    branches: [main, dev/0.10.3]
     paths-ignore: ['docs/**']
 permissions:
   contents: read
 concurrency:
-  # Allowed 0.10.2 branches share one draft; serialize release builds across refs.
-  group: paranam-v0102-draft-release
+  # Allowed 0.10.3 branches share one draft; serialize release builds across refs.
+  group: paranam-v0103-draft-release
   cancel-in-progress: false
 jobs:
   prepare-draft:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/0.10.2'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/0.10.3'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Create or locate only the 0.10.2 draft
+      - name: Create or locate only the 0.10.3 draft
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -30,26 +30,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.2 ]]
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.3 ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
-          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.10.2
-          grep -Fx 'version = "0.10.2"' pyproject.toml
+          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.10.3
+          grep -Fx 'version = "0.10.3"' pyproject.toml
           gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > releases.json
-          jq '[.[][] | select(.tag_name == "v0.10.2" or .name == "ParaNAM Trainer 0.10.2")]' releases.json > candidates.json
+          jq '[.[][] | select(.tag_name == "v0.10.3" or .name == "ParaNAM Trainer 0.10.3")]' releases.json > candidates.json
           count=$(jq length candidates.json)
           if [ "$count" = 0 ]; then
-            jq -n --arg sha "$GITHUB_SHA" --rawfile notes docs/release-0.10.2.md \
-              '{tag_name:"v0.10.2",name:"ParaNAM Trainer 0.10.2",target_commitish:$sha,draft:true,prerelease:false,body:$notes}' \
+            jq -n --arg sha "$GITHUB_SHA" --rawfile notes docs/release-0.10.3.md \
+              '{tag_name:"v0.10.3",name:"ParaNAM Trainer 0.10.3",target_commitish:$sha,draft:true,prerelease:false,body:$notes}' \
               | gh api --method POST "repos/$GH_REPO/releases" --input - > draft.json
           elif [ "$count" = 1 ]; then
             jq '.[0]' candidates.json > draft.json
           else
-            echo "Multiple 0.10.2 release candidates"; exit 1
+            echo "Multiple 0.10.3 release candidates"; exit 1
           fi
           # Never touch a published release, even if its version matches.
-          jq -e '.draft == true and .name == "ParaNAM Trainer 0.10.2" and (.tag_name == "v0.10.2" or (.tag_name | startswith("untagged-")))' draft.json
+          jq -e '.draft == true and .name == "ParaNAM Trainer 0.10.3" and (.tag_name == "v0.10.3" or (.tag_name | startswith("untagged-")))' draft.json
           id=$(jq -er .id draft.json)
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
           jq '{id,name,tag_name,draft,target_commitish,html_url}' draft.json
@@ -69,8 +69,8 @@ jobs:
           fetch-depth: 0
       - name: Check release version
         run: |
-          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.10.2
-          grep -Fx 'version = "0.10.2"' pyproject.toml
+          test "$(python3 -c 'import runpy; print(runpy.run_path("paranam/__init__.py")["__version__"])')" = 0.10.3
+          grep -Fx 'version = "0.10.3"' pyproject.toml
       - id: select
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,7 +260,7 @@ jobs:
   # Validate the same artifact aggregation and the local signer's provenance
   # policy on development branches, without touching any GitHub release in this job.
   verify-dev-artifacts:
-    if: ${{ !cancelled() && (github.ref == 'refs/heads/dev/0.10.2') && needs.targets.result == 'success' && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && (github.ref == 'refs/heads/dev/0.10.3') && needs.targets.result == 'success' && needs.build.result == 'success' }}
     needs: [targets, build]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -280,13 +280,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/dev/0.10.2 ]]
+          [[ "$GITHUB_REF" = refs/heads/dev/0.10.3 ]]
           packages=(
-            installers/ParaNAM-Trainer-0.10.2-Windows-x64-Setup.exe
-            installers/ParaNAM-Trainer-0.10.2-Linux-amd64.deb
-            installers/ParaNAM-Trainer-0.10.2-Linux-x86_64.tar.gz
-            installers/ParaNAM-Trainer-0.10.2-macOS-arm64.dmg
-            installers/ParaNAM-Trainer-0.10.2-macOS-x86_64.dmg
+            installers/ParaNAM-Trainer-0.10.3-Windows-x64-Setup.exe
+            installers/ParaNAM-Trainer-0.10.3-Linux-amd64.deb
+            installers/ParaNAM-Trainer-0.10.3-Linux-x86_64.tar.gz
+            installers/ParaNAM-Trainer-0.10.3-macOS-arm64.dmg
+            installers/ParaNAM-Trainer-0.10.3-macOS-x86_64.dmg
             installers/windows-build-inventory.cdx.json
             installers/linux-build-inventory.cdx.json
             installers/macos-arm64-build-inventory.cdx.json
@@ -295,12 +295,12 @@ jobs:
           for package in "${packages[@]}"; do
             test -s "$package"
             gh attestation verify "$package" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-v0102-draft.yml" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-v0103-draft.yml" \
               --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
               --deny-self-hosted-runners
           done
   draft-release:
-    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.build.result == 'success' && needs.prepare-draft.result == 'success' && (github.ref == 'refs/heads/main' || ((github.ref == 'refs/heads/dev/0.10.2') && needs.verify-dev-artifacts.result == 'success')) }}
+    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.build.result == 'success' && needs.prepare-draft.result == 'success' && (github.ref == 'refs/heads/main' || ((github.ref == 'refs/heads/dev/0.10.3') && needs.verify-dev-artifacts.result == 'success')) }}
     needs: [targets, build, prepare-draft, verify-dev-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -316,7 +316,7 @@ jobs:
           pattern: ParaNAM-*
           path: installers
           merge-multiple: true
-      - name: Upload verified 0.10.2 installers to draft
+      - name: Upload verified 0.10.3 installers to draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -324,7 +324,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.2 ]]
+          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.3 ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
@@ -345,11 +345,11 @@ jobs:
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
           packages=(
-            installers/ParaNAM-Trainer-0.10.2-Windows-x64-Setup.exe
-            installers/ParaNAM-Trainer-0.10.2-Linux-amd64.deb
-            installers/ParaNAM-Trainer-0.10.2-Linux-x86_64.tar.gz
-            installers/ParaNAM-Trainer-0.10.2-macOS-arm64.dmg
-            installers/ParaNAM-Trainer-0.10.2-macOS-x86_64.dmg
+            installers/ParaNAM-Trainer-0.10.3-Windows-x64-Setup.exe
+            installers/ParaNAM-Trainer-0.10.3-Linux-amd64.deb
+            installers/ParaNAM-Trainer-0.10.3-Linux-x86_64.tar.gz
+            installers/ParaNAM-Trainer-0.10.3-macOS-arm64.dmg
+            installers/ParaNAM-Trainer-0.10.3-macOS-x86_64.dmg
             installers/windows-build-inventory.cdx.json
             installers/linux-build-inventory.cdx.json
             installers/macos-arm64-build-inventory.cdx.json
@@ -358,11 +358,11 @@ jobs:
           for package in "${packages[@]}"; do test -s "$package"; done
           endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
           gh api "$endpoint" > before.json
-          jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.2" and (.tag_name == "v0.10.2" or (.tag_name | startswith("untagged-")))' before.json
+          jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.3" and (.tag_name == "v0.10.3" or (.tag_name | startswith("untagged-")))' before.json
           # A draft may intentionally be refreshed from an explicitly allowed branch.
           # Recheck the live release before each mutation; never reopen a public release.
           assert_draft() {
-            gh api "$endpoint" | jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.2" and (.tag_name == "v0.10.2" or (.tag_name | startswith("untagged-")))' >/dev/null
+            gh api "$endpoint" | jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.10.3" and (.tag_name == "v0.10.3" or (.tag_name | startswith("untagged-")))' >/dev/null
           }
           declare -A staged original
           asset_api="repos/$GH_REPO/releases/assets"
@@ -391,7 +391,7 @@ jobs:
           if ! git fetch --no-tags origin "$GITHUB_REF" ||
              ! branch_head=$(git rev-parse FETCH_HEAD) ||
              ! publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head") ||
-             ! git show "$publish_head:docs/release-0.10.2.md" > release-notes.md; then
+             ! git show "$publish_head:docs/release-0.10.3.md" > release-notes.md; then
             for id in "${staged[@]}"; do
               assert_draft
               gh api --method DELETE "$asset_api/$id" --silent ||
@@ -445,9 +445,9 @@ jobs:
           done
           assert_draft
           jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
-            '{tag_name:"v0.10.2",target_commitish:$sha,body:$notes}' \
+            '{tag_name:"v0.10.3",target_commitish:$sha,body:$notes}' \
             | gh api --method PATCH "$endpoint" --input - > verified.json
-          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.10.2" and (.assets | map(select(.name != "release-manifest.json")) | length == 9)' verified.json
+          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.10.3" and (.assets | map(select(.name != "release-manifest.json")) | length == 9)' verified.json
           for package in "${packages[@]}"; do
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
             jq -e --arg name "${package##*/}" --arg digest "$digest" '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' verified.json

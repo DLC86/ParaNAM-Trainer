@@ -423,7 +423,8 @@ struct Base {
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
     uint32_t vendorID = 0, hardwareID = 0, hardwareDriver = 0;
-    bool physicalGPU = false, cooperative = false, cooperativeAvailable = false;
+    bool physicalGPU = false, cooperative = false, cooperativeAvailable = false, radv = false;
+    uint32_t uniformBase = 0, uniformVecs = 1;
     std::string spectralTuneShape = "spectral";
     uint32_t deviceGroupSize = 1;
     bool half16 = false;  // 16-bit storage buffer access, enabled when the device has it
@@ -462,7 +463,7 @@ struct Base {
             inst = peer->inst; phys = peer->phys; dev = peer->dev; queue = peer->queue; family = peer->family;
             uploadQueue = peer->uploadQueue; uploadFamily = peer->uploadFamily;
             limits = peer->limits; tsPeriod = peer->tsPeriod; deviceName = peer->deviceName;
-            driver = peer->driver; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
+            driver = peer->driver; radv = peer->radv; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
             half16 = peer->half16; float16 = peer->float16;
             hardwareID = peer->hardwareID; hardwareDriver = peer->hardwareDriver; physicalGPU = peer->physicalGPU; cooperativeAvailable = peer->cooperativeAvailable; cooperative = cooperativeAvailable;
             deviceGroupSize = peer->deviceGroupSize;
@@ -523,6 +524,7 @@ struct Base {
         const VkPhysicalDeviceProperties& pr = pr2.properties;
         deviceName = pr.deviceName;
         driver = std::string(drv.driverName) + (drv.driverInfo[0] ? std::string(" ") + drv.driverInfo : std::string());
+        radv = drv.driverID == VK_DRIVER_ID_MESA_RADV;
         subgroupSize = sub.subgroupSize;
         vendorID = pr.vendorID; hardwareID = pr.deviceID; hardwareDriver = pr.driverVersion;
         physicalGPU = pr.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
@@ -739,7 +741,7 @@ struct Base {
         if (arenaFloats * 4 > limits.maxStorageBufferRange)
             throw std::runtime_error(deviceName + ": a " + std::to_string(arenaFloats * 4 / 1000000) + " MB storage buffer exceeds the device limit; reduce NY or batch size");
         auto allocateBuffers = [&]() {
-            makeBuffer(arenaFloats * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            makeBuffer(arenaFloats * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, arena, arenaMem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             makeBuffer(stagingFloats * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, staging, stagingMem);
@@ -770,24 +772,26 @@ struct Base {
 
         VkDescriptorSetLayoutBinding bindings[] = {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
         VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dli.bindingCount = 2; dli.pBindings = bindings;
+        dli.bindingCount = 3; dli.pBindings = bindings;
         CHECK(vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl));
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+        VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 1; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
         CHECK(vkCreateDescriptorPool(dev, &dpi, nullptr, &pool));
         VkDescriptorSetAllocateInfo dsa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; dsa.descriptorPool = pool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &dsl;
         CHECK(vkAllocateDescriptorSets(dev, &dsa, &set));
         VkDescriptorBufferInfo dbi[] = {{arena, 0, VK_WHOLE_SIZE},
-            {audioStorage ? audioStorage->buffer : arena, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet wr[2]{};
-        for (uint32_t i = 0; i < 2; ++i) {
+            {audioStorage ? audioStorage->buffer : arena, 0, VK_WHOLE_SIZE},
+            {arena, uint64_t(uniformBase)*4, uint64_t(uniformVecs)*16}};
+        VkWriteDescriptorSet wr[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = set;
             wr[i].dstBinding = i; wr[i].descriptorCount = 1;
-            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
+            wr[i].descriptorType = i == 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
         }
-        vkUpdateDescriptorSets(dev, 2, wr, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 3, wr, 0, nullptr);
         VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 1; pli.pSetLayouts = &dsl;
         pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
@@ -1577,6 +1581,12 @@ struct HyperSpec {
 struct HyperPart {
     static constexpr uint32_t kSums = 2048;
     bool compactNorm = true;
+    std::vector<int> denseMode;
+    std::string denseKey(const Base& o, int l) const {
+        return o.deviceName+"|"+o.driver+"|"+std::to_string(o.hardwareID)+"|"+
+            std::to_string(o.hardwareDriver)+"|"+std::to_string(o.deviceIndex)+"|"+
+            std::to_string(size[l])+":"+std::to_string(size[l+1]);
+    }
     uint32_t normFloats() const { return compactNorm ? kSums / 64 : kSums; }
     // Adam settings, uploaded with each step: apply (0: none), clip factor, lr/(1-0.9^t) of the base and of the MLP,
     // 1-0.999^t, weight multiplier of each (AdamW decay), L2 decay.
@@ -1596,6 +1606,14 @@ struct HyperPart {
         for (int i = 0; i <= spec.layers; i++) {
             if (spec.sizes[i] < 1 || spec.sizes[i] > 65536) throw std::runtime_error("invalid conditioner layer size");
             size.push_back(spec.sizes[i]);
+        }
+        denseMode.resize(spec.layers,0);
+        const char* denseOverride=std::getenv("PARANAM_VULKAN_DENSE_SHARED");
+        const char* deterministic=std::getenv("PARANAM_VULKAN_DETERMINISTIC");
+        if (!(deterministic && std::atoi(deterministic))) for (int l=0;l<spec.layers;++l) {
+            std::array<int,1> saved{};
+            if(denseOverride) denseMode[l]=std::atoi(denseOverride)!=0;
+            else if(readOnlyTune() && loadTune("dense-v1",denseKey(o,l),saved) && saved[0]==1) denseMode[l]=1;
         }
         for (int l = 0; l < spec.layers; l++) { at.push_back(nParams); nParams += size[l] * size[l + 1] + size[l + 1]; }
         const uint32_t out = size.back();
@@ -1628,7 +1646,7 @@ struct HyperPart {
     void forward(Base& o, uint32_t W) {
         const int L = int(size.size()) - 1;
         for (int l = 0; l < L; l++)
-            pass(o, 0, P.base + at[l], P.base + at[l] + size[l] * size[l + 1], h[l].base, h[l + 1].base, l + 1 < L ? 1 : 0,
+            pass(o, denseMode[l] ? 11 : 0, P.base + at[l], P.base + at[l] + size[l] * size[l + 1], h[l].base, h[l + 1].base, l + 1 < L ? 1 : 0,
                  size[l + 1], size[l], size[l + 1]);
         pass(o, 1, h[L].base, anchor.base, 0, anchored.base, 0, size[L], 0, size[L]);
         pass(o, 2, h[L].base, base.base, anchored.base, W, fwdT.base, count, 0, count);
@@ -1725,7 +1743,7 @@ struct Engine : Base {
     uint32_t L[24], n[23], wOff[23], headOff;
     int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64, weightVec4 = 0;
     int dxWG = 64, dpreWG = 64, wgradTree = 0, tileRows = 4, tapGroup = 1, scopedForward = 0, coopDirect = 0, coopDXCache = 0;
-    int fusedGather = 0, lazyTiming = 0;
+    int fusedGather = 0, lazyTiming = 0, uniformWeights = 0, activationVec = 0, gradientVec = 0;
     bool validWG(int v) const {
         return (v == 32 || v == 64 || v == 128 || v == 256) &&
             uint32_t(v) <= limits.maxComputeWorkGroupSize[0] && uint32_t(v) <= limits.maxComputeWorkGroupInvocations;
@@ -1800,6 +1818,31 @@ struct Engine : Base {
         vkCmdPipelineBarrier(cur,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0,0,nullptr,count,bs,0,nullptr);
     }
+    // Copy only the current layer into a small uniform range, including the
+    // batch-specific weights when they fit. Static/resident weights copy once.
+    // The existing SSBO path handles oversized layers without changing arithmetic.
+    bool prepareUniformWeights(int layer) {
+        if (!uniformWeights || uniformVecs <= 1) return false;
+        uint32_t words = C*C*kK[layer] + 3*C + C*C;
+        uint32_t windows = W.stride ? uint32_t(B) : 1u;
+        if (uint64_t(words)*windows > uint64_t(uniformVecs)*4) return false;
+        std::vector<VkBufferCopy> regions;
+        for (uint32_t b=0;b<windows;++b)
+            regions.push_back({uint64_t(W.base+wOff[layer]+b*W.stride)*4,
+                               uint64_t(uniformBase+b*words)*4, uint64_t(words)*4});
+        VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        before.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        before.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cur,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&before,0,nullptr,0,nullptr);
+        vkCmdCopyBuffer(cur,arena,arena,uint32_t(regions.size()),regions.data());
+        VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        after.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+        after.dstAccessMask=VK_ACCESS_UNIFORM_READ_BIT;
+        vkCmdPipelineBarrier(cur,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,1,&after,0,nullptr,0,nullptr);
+        return true;
+    }
     void forwardPasses(bool resident = false) {
         { uint32_t pc[] = {in.base, in.stride, x[0].base, x[0].stride, W.base, W.stride, L0,offs.base,data.base};
           dispatch(kernel("rechannel", "rechannel_h16"), {C,6,S,resident ? 1 : 0,
@@ -1816,7 +1859,12 @@ struct Engine : Base {
             if (!cm) {
                 specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
                 specialization.push_back(forwardWG);
-                if (!packed) specialization.push_back(weightVec4);
+                if (!packed) {
+                    specialization.push_back(weightVec4);
+                    specialization.push_back(prepareUniformWeights(i));
+                    specialization.push_back(int(uniformVecs));
+                    specialization.push_back(activationVec);
+                }
             }
             if (cm) { specialization.push_back(0); specialization.push_back(coopDirect); }
             dispatch(cm ? "layer_fwd_coop" : packed ? "layer_fwd_p16" : kernel("layer_fwd", "layer_fwd_h16"),
@@ -1871,6 +1919,11 @@ struct Engine : Base {
               specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
               specialization.push_back(packed ? 0 : weightVec4);
                specialization.push_back(dxWG);
+              if (!packed) {
+                  specialization.push_back(prepareUniformWeights(i));
+                  specialization.push_back(int(uniformVecs));
+                  specialization.push_back(gradientVec);
+              }
               dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i],uint32_t(dxWG)), B, deferWgrad); } }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
@@ -2094,12 +2147,12 @@ struct Engine : Base {
         const char* mode = std::getenv("PARANAM_VULKAN_AUTOTUNE");
         if ((mode && std::atoi(mode) == 0 && !readOnlyTune()) || (!physicalGPU && (!mode || std::atoi(mode) != 2)) ||
             deterministicKernels || (!mode && uint64_t(B)*N < 8192)) return;
-        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG", "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT", "COOP_DX_CACHE"}) {
+        for (const char* knob : {"WGRAD_S", "WGRAD_SHARED", "WGRAD_SPLIT", "WGRAD_TILE", "DEFER_WGRAD", "WGRAD_ADAPTIVE", "WEIGHT_LAYOUT", "HIERARCHICAL_REDUCE", "FORWARD_WG", "WEIGHT_VEC4", "DX_WG", "DPRE_WG", "WGRAD_TREE", "WGRAD_TILE_ROWS", "WGRAD_TAP_GROUP", "SCOPED_FORWARD", "COOP_DIRECT", "COOP_DX_CACHE", "UNIFORM_WEIGHTS", "ACTIVATION_VEC", "GRADIENT_VEC"}) {
             std::string name = std::string("PARANAM_VULKAN_") + knob;
             if (std::getenv(name.c_str()) || std::getenv((name + "_C" + std::to_string(C)).c_str())) return;
         }
         const bool extended = extendedAutotune(mode);
-        using Choice = std::array<int, 16>; // old knobs, dx/dpre workgroups, tree, tile rows, tap group, scoped barriers
+        using Choice = std::array<int, 19>; // old knobs, dx/dpre workgroups, tree, tile rows, tap group, scoped barriers
         static std::mutex mutex;
         const std::string key = deviceName + "|" + driver + "|" + std::to_string(vendorID) + ":" +
             std::to_string(hardwareID) + ":" + std::to_string(hardwareDriver) + ":" +
@@ -2110,11 +2163,11 @@ struct Engine : Base {
         std::lock_guard<std::mutex> lock(mutex);
         auto apply = [&](const Choice& c) {
             wgSplit = c[0]; wgTile = c[1]; adaptiveChunks = c[2]; weightLayout = c[3]; wgShared = c[4]; hierarchicalReduce = c[5]; forwardWG = c[6]; weightVec4=c[7];
-            dxWG=c[8]; dpreWG=c[9]; wgradTree=c[10]; tileRows=c[11]; tapGroup=c[12]; scopedForward=c[13]; coopDirect=c[14]; coopDXCache=c[15];
+            dxWG=c[8]; dpreWG=c[9]; wgradTree=c[10]; tileRows=c[11]; tapGroup=c[12]; scopedForward=c[13]; coopDirect=c[14]; coopDXCache=c[15]; uniformWeights=c[16]; activationVec=c[17]; gradientVec=c[18];
             configureChunks();
         };
         Choice stored{};
-        if (loadTune("acoustic-v5",key,stored) && (stored[0]==0 || stored[0]==1) &&
+        if (loadTune("acoustic-v6",key,stored) && (stored[0]==0 || stored[0]==1) &&
             (stored[1]==0 || stored[1]==1) && (C!=16 || stored[1]==1) && (C!=3 || !stored[1]) &&
             (stored[2]==0 || stored[2]==1 || stored[2]==32 || stored[2]==64) &&
             (stored[3]==0 || stored[3]==1) && (stored[4]==0 || stored[4]==1) &&
@@ -2124,7 +2177,8 @@ struct Engine : Base {
             uint32_t(stored[6])<=limits.maxComputeWorkGroupInvocations && (stored[7]==0 || stored[7]==1) &&
             validWG(stored[8]) && validWG(stored[9]) && (stored[10]==0 || stored[10]==1) &&
             (stored[1] ? validTile(stored[11]) : stored[11]==4) &&
-            (stored[12]==1 || (stored[12]==2 && stored[1])) && (stored[13]==0 || stored[13]==1) && (stored[14]==0 || stored[14]==1) && (stored[15]==0 || stored[15]==1)) {
+            (stored[12]==1 || (stored[12]==2 && stored[1])) && (stored[13]==0 || stored[13]==1) && (stored[14]==0 || stored[14]==1) && (stored[15]==0 || stored[15]==1) &&
+            (stored[16]==0 || stored[16]==1) && (stored[17]==0 || stored[17]==1) && (stored[18]==0 || stored[18]==1)) {
             apply(stored);
             std::fprintf(stderr,"Vulkan acoustic autotune current job cache hit C=%d: split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d\n",C,stored[0],stored[1],stored[2],stored[3],stored[4],stored[5],stored[6],stored[7]); return;
         }
@@ -2140,13 +2194,14 @@ struct Engine : Base {
             }
         } restore{*this, profile, profileLayers, profileGroups, profileDispatches};
         profile = profileLayers = profileGroups = profileDispatches = false;
-        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect,coopDXCache}, winner = initial;
+        Choice initial{wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect,coopDXCache,uniformWeights,activationVec,gradientVec}, winner = initial;
         // Compare warmed candidates against the current winner in alternating order.
         std::vector<Choice> candidates{initial};
         if (C != 16 && !(h16 && cooperative && C >= 8)) {
             Choice split=initial;
             split[0]=1-wgSplit; split[1]=0; split[11]=4; split[12]=1;
             candidates.push_back(split);
+            if (wgTile) { Choice untiled=initial; untiled[0]=1; untiled[1]=0; untiled[11]=4; untiled[12]=1; candidates.push_back(untiled); }
             if (C == 8 && wgShared) { split[0]=split[1]=1; candidates.push_back(split); }
         }
         uint32_t rng = 0x7f4a7c15u;
@@ -2223,6 +2278,11 @@ struct Engine : Base {
                 layoutChoice[3] = 1 - winner[3];
                 trial(layoutChoice);
                 if(extended && C>=8) { Choice vectorChoice=winner;vectorChoice[7]=1;trial(vectorChoice); }
+                if (extended) {
+                    for (int knob : {16,17,18}) {
+                        Choice alt=winner; alt[knob]=1-alt[knob]; trial(alt);
+                    }
+                }
             }
             if (extended && uint64_t(B)*NCH >= 8) {
                 Choice hierarchy = winner;
@@ -2266,7 +2326,7 @@ struct Engine : Base {
             if(winner!=initial) { auto r=compareTune("acoustic confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
         } else stable=false;
         apply(winner);
-        if (stable || baselineMeasured) { saveTune("acoustic-v5",key,winner); }
+        if (stable || baselineMeasured) { saveTune("acoustic-v6",key,winner); }
         std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d (%s candidates)\n",
                      deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,
                      extended ? "extended" : "stable");
@@ -2766,7 +2826,7 @@ struct Engine : Base {
         if (subgroupSize < 32) wgShared = 1;  // the subgroupAdd variant keeps one row for at most two subgroups
         if (const char* v = tune("PARANAM_VULKAN_WGRAD_S")) S = std::max(1, std::atoi(v));
         if (const char* v = tune("PARANAM_VULKAN_WGRAD_SPLIT")) wgSplit = std::atoi(v) != 0;
-        wgTile = C == 16;
+        wgTile = C == 16 || (radv && C == 8 && validTile(4));
         if (const char* v = tune("PARANAM_VULKAN_WGRAD_TILE")) wgTile = C == 16 || (C == 8 && std::atoi(v) != 0);
         if (const char* v = std::getenv("PARANAM_VULKAN_DEFER_WGRAD")) deferWgrad = std::atoi(v) != 0;
         // Activations in fp16 and layer gradients in bf16 (experimental: changes the results).
@@ -2807,6 +2867,9 @@ struct Engine : Base {
             weightLayout=1;
         if (const char* v = tune("PARANAM_VULKAN_WEIGHT_LAYOUT")) weightLayout = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_WEIGHT_VEC4")) weightVec4 = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_UNIFORM_WEIGHTS")) uniformWeights = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_ACTIVATION_VEC")) activationVec = std::atoi(v) != 0;
+        if (const char* v = tune("PARANAM_VULKAN_GRADIENT_VEC")) gradientVec = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_HIERARCHICAL_REDUCE")) hierarchicalReduce = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_FORWARD_WG")) {
             int value = std::atoi(v);
@@ -2816,6 +2879,7 @@ struct Engine : Base {
         if (const char* v=tune("PARANAM_VULKAN_DX_WG")) if(validWG(std::atoi(v))) dxWG=std::atoi(v);
         if (const char* v=tune("PARANAM_VULKAN_DPRE_WG")) if(validWG(std::atoi(v))) dpreWG=std::atoi(v);
         if (const char* v=tune("PARANAM_VULKAN_WGRAD_TREE")) wgradTree=std::atoi(v)!=0;
+        if (radv && wgTile && validTile(2)) tileRows=2;
         if (const char* v=tune("PARANAM_VULKAN_WGRAD_TILE_ROWS")) if(wgTile && validTile(std::atoi(v))) tileRows=std::atoi(v);
         if (const char* v=tune("PARANAM_VULKAN_WGRAD_TAP_GROUP")) if(wgTile && std::atoi(v)==2) tapGroup=2;
         if (const char* v=tune("PARANAM_VULKAN_SCOPED_FORWARD")) scopedForward=std::atoi(v)!=0;
@@ -2823,7 +2887,7 @@ struct Engine : Base {
         if (const char* v=tune("PARANAM_VULKAN_COOP_DX_CACHE")) coopDXCache=std::atoi(v)!=0;
         if (const char* v=std::getenv("PARANAM_VULKAN_GATHER_FUSED")) fusedGather=std::atoi(v)!=0;
         if (const char* v=std::getenv("PARANAM_VULKAN_LAZY_TIMING")) lazyTiming=std::atoi(v)!=0;
-        if (deterministicKernels) { fusedGather=lazyTiming=0; adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; weightVec4=0;
+        if (deterministicKernels) { wgTile=C==16; fusedGather=lazyTiming=0; adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; weightVec4=0; uniformWeights=activationVec=gradientVec=0;
             dxWG=dpreWG=64; wgradTree=0; tileRows=4; tapGroup=1; scopedForward=0; coopDirect=0; coopDXCache=0; }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         configureChunks();
@@ -2833,7 +2897,16 @@ struct Engine : Base {
         if (fastTanh) for (int i = 0; i < 23; i++) alloc(uint64_t(C) * n[i], derivative[i]);
         alloc(uint64_t(C) * Hn, head); alloc(N, out); alloc(N, e); alloc(uint64_t(C) * Hn, dHead);
         alloc(uint64_t(C) * L0, dPre); if (deferWgrad) alloc(uint64_t(C) * L0, dPreNext); alloc(uint64_t(C) * L0, dX[0]); alloc(uint64_t(C) * L0, dX[1]);
-        alloc(count, W); alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
+        alloc(count, W);
+        // Keep a small, aligned UBO available for persisted kernel profiles.
+        // No extra allocation or copies during a training step unless selected.
+        const uint64_t alignment = std::max<uint64_t>(16, limits.minUniformBufferOffsetAlignment);
+        const uint64_t pad = ((alignment - (arenaFloats*4)%alignment)%alignment)/4;
+        const uint32_t vecs = std::min<uint32_t>(65536,limits.maxUniformBufferRange)/16;
+        if (arenaFloats+pad+uint64_t(vecs)*4 < (1ull<<32)) {
+            allocOnce(pad); uniformBase=allocOnce(uint64_t(vecs)*4); uniformVecs=vecs;
+        }
+        alloc(uint64_t(count) * NCH, part); alloc(count, G); alloc(1, dsc);
         sW = 0; sIn = sW + uint64_t(B) * count; sOut = sIn + uint64_t(B) * L0; sE = sOut + uint64_t(B) * N;
         sG = sE + uint64_t(B) * N; sSc = sG + uint64_t(B) * count; stagingFloats = sSc + B;
         if (hasStep) {
@@ -3138,6 +3211,9 @@ PUBLIC int vk_a2_fused_gather(Engine* e) { return e->dataSamples ? e->fusedGathe
 PUBLIC int vk_a2_lazy_timing(Engine* e) { return e->dataSamples && e->hyper && !e->profile && !e->splitStep() ? e->lazyTiming : 0; }
 PUBLIC int vk_a2_target_index(Engine* e) { return e->residualEnabled() && e->dataSamples ? e->targetIndexPolicy : 0; }
 PUBLIC int vk_a2_weight_vec4(Engine* e) { return !e->packed && !(e->h16 && e->cooperative && e->C>=8) ? e->weightVec4 : 0; }
+PUBLIC int vk_a2_uniform_weights(Engine* e) { return !e->packed && !(e->h16 && e->cooperative && e->C>=8) ? e->uniformWeights : 0; }
+PUBLIC int vk_a2_activation_vec(Engine* e) { return !e->packed && !(e->h16 && e->cooperative && e->C>=8) ? e->activationVec : 0; }
+PUBLIC int vk_a2_gradient_vec(Engine* e) { return !e->packed && !(e->h16 && e->cooperative && e->C>=8) ? e->gradientVec : 0; }
 PUBLIC int vk_a2_mrstft_wg(Engine* e) { return e->mrWG; }
 PUBLIC int vk_a2_mrstft_wg_2048(Engine* e) { return e->mrResolutionWG[1]; }
 PUBLIC int vk_a2_mrstft_wg_512(Engine* e) { return e->mrResolutionWG[2]; }
@@ -3459,6 +3535,12 @@ PUBLIC int vk_film_flush(Hyper* h,const float* settings,float* state) noexcept {
         std::memcpy(state,h->mapped+h->sState,size_t(h->h.stateFloats())*4);
         return 0;
     } catch (const std::exception& ex) { lastError=ex.what(); return -1; }
+}
+PUBLIC int vk_hyper_dense_physical(Hyper* h) { return h->physicalGPU; }
+PUBLIC int vk_hyper_dense_mode(Hyper* h) { return h->h.denseMode.size()==1 ? h->h.denseMode[0] : -1; }
+PUBLIC void vk_hyper_save_dense(Hyper* h) {
+    if (h->physicalGPU && h->h.denseMode.size()==1 && h->h.denseMode[0]==1)
+        saveTune("dense-v1",h->h.denseKey(*h,0),std::array<int,1>{1});
 }
 PUBLIC void vk_hyper_destroy(Hyper* h) { delete h; }
 PUBLIC int vk_hyper_set(Hyper* h, const float* params, const float* base) noexcept {

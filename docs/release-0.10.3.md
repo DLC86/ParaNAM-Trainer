@@ -1,0 +1,9 @@
+## Vulkan training and hardware optimization
+
+- Added optional uniform-buffer weight reads for conventional arithmetic, with the original storage-buffer implementation retained and a per-layer fallback for oversized weight blocks.
+- Added read-only restricted weight accesses and optional aligned vector loads for activations and input gradients, including FP16 activation and BF16 gradient storage. Scalar loads remain available.
+- Added an AMD Mesa RADV-specific weight-gradient tiling default; the benchmark can still select other supported variants.
+- Added an alternative shared-input Dense kernel for the GPU conditioner, with a separate forward/gradient benchmark and exact-geometry profile selection.
+- The hardware optimization benchmark measures the new alternatives without changing the configured arithmetic precision. Existing numerical acceptance limits remain unchanged.
+
+Thanks to Mike Oliphant and the nam-cpu-trainer/cpugrad project for the upstream optimization ideas.

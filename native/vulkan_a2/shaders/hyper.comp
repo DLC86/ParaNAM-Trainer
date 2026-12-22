@@ -13,7 +13,22 @@ shared float sums[64];
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (MODE == 0) {  // layer: y[n] = P[n, k] x + bias, through the hidden activation when e != 0
+    if (MODE == 11) { // cached input strip, identical ordered FP32 accumulation
+        uint lane=gl_LocalInvocationID.x;
+        float v=i<p.n ? m[p.b+i] : 0.0;
+        for(uint start=0; start<p.k; start+=64) {
+            uint j=start+lane;
+            sums[lane]=j<p.k ? m[p.c+j] : 0.0;
+            barrier();
+            if(i<p.n) for(uint t=0;t<min(64u,p.k-start);++t)
+                v += m[p.a+i*p.k+start+t]*sums[t];
+            barrier();
+        }
+        if(i<p.n) {
+            if(p.e!=0u && v<0.0) v*=p.slope;
+            m[p.d+i]=v;
+        }
+    } else if (MODE == 0) {  // layer: y[n] = P[n, k] x + bias, through the hidden activation when e != 0
         if (i >= p.n) return;
         float v = m[p.b + i];
         for (uint j = 0; j < p.k; j++) v += m[p.a + i * p.k + j] * m[p.c + j];

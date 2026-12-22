@@ -1385,13 +1385,15 @@ def test_joined_vulkan_spectral_keeps_loss_boundaries(monkeypatch):
 
 
 @pytest.mark.parametrize("channels,half", [(3,False),(8,False),(16,False),(8,True)])
-def test_readonly_vector_weights(monkeypatch, channels, half):
+@pytest.mark.parametrize("knob", ["WEIGHT_VEC4", "UNIFORM_WEIGHTS", "ACTIVATION_VEC", "GRADIENT_VEC"])
+def test_readonly_vector_weights(monkeypatch, channels, half, knob):
     monkeypatch.setenv("PARANAM_VULKAN_AUTOTUNE", "0")
     monkeypatch.setenv("PARANAM_VULKAN_FP16", str(int(half)))
     monkeypatch.setenv("PARANAM_VULKAN_PACKED", "0")
     monkeypatch.setenv("PARANAM_VULKAN_COOP", "0")
     monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_LAYOUT", "1")
-    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_VEC4", "0")
+    for key in ("WEIGHT_VEC4", "UNIFORM_WEIGHTS", "ACTIVATION_VEC", "GRADIENT_VEC"):
+        monkeypatch.setenv("PARANAM_VULKAN_"+key, "0")
     rng=np.random.default_rng(550)
     frames,batch=337,3
     index=_default_device_index()
@@ -1404,9 +1406,9 @@ def test_readonly_vector_weights(monkeypatch, channels, half):
     x=rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
     e=rng.normal(0,.01,(batch,frames)).astype(np.float32)
     y=baseline.forward(w,x);g=baseline.backward_sum(e)
-    monkeypatch.setenv("PARANAM_VULKAN_WEIGHT_VEC4", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_"+knob, "1")
     trial=vulkan_model.VulkanA2(channels,frames,batch,.01,index)
-    assert trial.kernel_config()["weight_vec4"]==1
+    assert trial.kernel_config()[knob.lower()]==1
     np.testing.assert_array_equal(trial.forward(w,x),y)
     np.testing.assert_array_equal(trial.backward_sum(e),g)
 
