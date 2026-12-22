@@ -457,3 +457,28 @@ def test_static_head_validation_needs_only_one_recording(workspace):
         assert (train["start_seconds"], train["stop_seconds"]) == (10.0, -9.0)
         assert (val["start_seconds"], val["stop_seconds"]) == (0.0, 9.0)
         assert (test["start_seconds"], test["stop_seconds"]) == (-9.0, None)
+
+
+def test_static_import_detects_delay_and_exports_it(window, workspace, tmp_path, monkeypatch):
+    from nam.capture.session import CaptureSession
+    from nam.capture.export import build_data_config
+    workspace.preferences["capture_type"] = "static"
+    workspace.generate_plan()
+    rate = 48000
+    x = np.zeros(20*rate, np.float32)
+    x[[int(10.5*rate),int(11.5*rate)]] = .8
+    y = np.zeros_like(x)
+    y[231:] = x[:-231]
+    monkeypatch.setattr(CaptureSession, "_input_for_split", lambda *_: (x,rate))
+    path = tmp_path/"Delayed.wav"
+    np_to_wav(y,path,rate=rate)
+    monkeypatch.setattr(window,"choose_open_files",lambda *_:([str(path)],""))
+    monkeypatch.setattr(window,"notify_error",lambda error:pytest.fail(str(error)))
+    window._attach(workspace)
+    window.navigate(2)
+    window.load_static_wav()
+    entry = workspace.static_groups()[0][0]
+    assert entry.delay == entry.qa.imported_delay == 231
+    data = build_data_config(workspace.project)
+    assert data["train"][0]["delay"] == data["validation"][0]["delay"] == 231
+    assert "231 samples" in window.capture_table.item(0,2).text()

@@ -927,10 +927,17 @@ class WizardWindow(
             button("View results", self.show_hardware_benchmark_results),
             button("Edit configuration…", self.edit_hardware_optimization),
             button("Reset optimization", self.reset_hardware_optimization),
+            button("Export profile…", self.export_hardware_profile),
+            button("Import profile…", self.import_hardware_profile),
         ]
-        for item in self.hardware_benchmark_buttons:
+        for item in self.hardware_benchmark_buttons[:5]:
             row.addWidget(item)
         panel.addLayout(row)
+        transfer = QHBoxLayout()
+        for item in self.hardware_benchmark_buttons[5:]:
+            transfer.addWidget(item)
+        transfer.addStretch()
+        panel.addLayout(transfer)
         self.hardware_cancel_button = button("Cancel benchmark", self.cancel_hardware_benchmark)
         self.hardware_cancel_button.hide()
         panel.addWidget(self.hardware_cancel_button)
@@ -1016,7 +1023,7 @@ class WizardWindow(
                                   for key, value in gains.items())
                 lines.append(f"{'Vulkan' if backend == 'vulkan' else 'Fast CPU'} {row['channels']}ch, "
                              f"NY {row['frames']}, batch {row['batch']}: {parts}")
-        dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured benchmark gain vs default (before manual edits):\n"
+        dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured benchmark gain vs default (source hardware, before manual edits):\n"
                        + ("\n".join(lines) or "No benchmark results"))
         dialog.setDetailedText(json.dumps(result, indent=2))
         dialog.exec()
@@ -1027,6 +1034,45 @@ class WizardWindow(
             return
         if dialog(self):
             self.refresh_hardware_optimization()
+
+    def export_hardware_profile(self):
+        from PySide6.QtWidgets import QInputDialog
+        from .hardware_optimization import load
+        from .hardware_profile_io import export_profile
+        if getattr(self, "_hardware_benchmark", None):
+            return
+        names = {"Vulkan": "vulkan", "Fast CPU": "cpu"}
+        available = [name for name, backend in names.items() if load(backend)]
+        if not available:
+            self.notify_error("Run a hardware benchmark before exporting a profile.")
+            return
+        name, ok = QInputDialog.getItem(self, "Export hardware profile", "Backend:", available, 0, False)
+        if not ok:
+            return
+        path, _ = self.choose_save_file("Export hardware profile", names[name] + "-profile.json", "JSON (*.json)")
+        if path:
+            try:
+                export_profile(names[name], path)
+            except (OSError, ValueError) as error:
+                self.notify_error(error)
+
+    def import_hardware_profile(self):
+        from .hardware_profile_io import import_profile
+        if getattr(self, "_hardware_benchmark", None):
+            return
+        path, _ = self.choose_open_file("Import hardware profile", "JSON (*.json)")
+        if not path:
+            return
+        if QMessageBox.question(self, "Import hardware profile?",
+            "Replace the saved profile for the imported backend? Running jobs retain their existing settings. "
+            "Imported benchmark times were measured on the source hardware. Vulkan choices only apply to exact "
+            "GPU, driver and geometry matches; other cases use defaults.") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            import_profile(path)
+            self.refresh_hardware_optimization()
+        except (OSError, ValueError, RecursionError) as error:
+            self.notify_error(error)
 
     def reset_hardware_optimization(self):
         from .hardware_optimization import reset
@@ -1414,7 +1460,7 @@ class WizardWindow(
         row.addWidget(self.record_button)
         self.load_capture_button = button("Load WAV", self.load_static_wav)
         self.load_capture_button.setToolTip(
-            "Import one or more aligned mono returns for the input selected in Plan. "
+            "Import one or more mono returns for the input selected in Plan. Timing is detected automatically when reliable. "
             "Each file becomes a named static capture."
         )
         self.load_capture_button.hide()
@@ -4780,7 +4826,9 @@ class WizardWindow(
             else (qa.loopback_delay if qa else None)
         )
         latency = "—"
-        if delay is not None and not entry.validation_from_tail:
+        if entry.validation_from_tail and qa and qa.imported_delay is not None:
+            latency = f"{qa.imported_delay} samples (imported)"
+        elif delay is not None and not entry.validation_from_tail:
             # The stored shift was applied to the audio, so undo it to recover
             # the fractional label: shift = rounded_delay - fractional_delay.
             # A legacy loopback-only fallback is already a measured delay.
@@ -4827,7 +4875,7 @@ class WizardWindow(
             self.record_button.setText("Record")
         if self.worker is None:
             self.capture_status.setText(
-                "Select a named capture to record, or load one or more aligned WAV returns for the input selected in Plan."
+                "Select a named capture to record, or load one or more WAV returns for the input selected in Plan (automatic alignment)."
                 if static
                 else ""
             )
@@ -5244,7 +5292,7 @@ class WizardWindow(
         if self.busy() or not self.workspace or self.workspace.project.capture_type != "static":
             return
         paths, _ = self.choose_open_files(
-            "Choose aligned returns for the input selected in Plan",
+            "Choose returns for the input selected in Plan (automatic alignment)",
             "WAV audio (*.wav)",
         )
         if not paths:

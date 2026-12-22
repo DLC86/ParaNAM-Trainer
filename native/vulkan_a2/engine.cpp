@@ -435,8 +435,19 @@ struct Base {
     std::map<std::string, VkShaderModule> modules;
     std::map<std::string, VkPipeline> pipes;
     VkCommandPool cpool{}; std::vector<VkCommandBuffer> cmds; VkFence fence{};
-    VkQueryPool qpool{}; double tsPeriod = 1;
+    std::vector<VkQueryPool> queryPools;
+    double tsPeriod = 1;
+    uint32_t timestampBits = 64;
     static constexpr uint32_t kQueries = 256;  // per command buffer
+    // Metal counter sample buffers are limited to 4096 entries. HyperA2
+    // with resident audio and prefetch can record more than 16 commands.
+    static constexpr uint32_t kCommandsPerQueryPool = 4096 / kQueries;
+    VkQueryPool queryPool(uint32_t command) const { return queryPools[command / kCommandsPerQueryPool]; }
+    static uint32_t queryOffset(uint32_t command) { return command % kCommandsPerQueryPool * kQueries; }
+    double elapsedMs(uint64_t a, uint64_t b) const {
+        const uint64_t mask = timestampBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << timestampBits) - 1;
+        return double((b - a) & mask) * tsPeriod * 1e-6;
+    }
     std::vector<std::vector<std::string>> qnames;
     std::vector<double> lastMs;
     std::vector<uint8_t> timingPending;
@@ -487,7 +498,7 @@ struct Base {
             context = peer->context; audioStorage = peer->audioStorage;
             inst = peer->inst; phys = peer->phys; dev = peer->dev; queue = peer->queue; family = peer->family;
             uploadQueue = peer->uploadQueue; uploadFamily = peer->uploadFamily;
-            limits = peer->limits; tsPeriod = peer->tsPeriod; deviceName = peer->deviceName;
+            limits = peer->limits; tsPeriod = peer->tsPeriod; timestampBits = peer->timestampBits; deviceName = peer->deviceName;
             driver = peer->driver; radv = peer->radv; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
             half16 = peer->half16; float16 = peer->float16;
             hardwareID = peer->hardwareID; hardwareDriver = peer->hardwareDriver; physicalGPU = peer->physicalGPU; cooperativeAvailable = peer->cooperativeAvailable; cooperative = cooperativeAvailable;
@@ -567,6 +578,7 @@ struct Base {
         family = UINT32_MAX;
         for (uint32_t i = 0; i < nq; i++) if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits) { family = i; break; }
         if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
+        timestampBits = qf[family].timestampValidBits;
         float prio[] = {1.f, 1.f};
         VkDeviceQueueCreateInfo qci[2]{};
         qci[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -823,8 +835,11 @@ struct Base {
         CHECK(vkCreatePipelineLayout(dev, &pli, nullptr, &layout));
 
         VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qpi.queryCount = kQueries * commandBuffers;
-        CHECK(vkCreateQueryPool(dev, &qpi, nullptr, &qpool));
+        for (uint32_t first = 0; first < uint32_t(commandBuffers); first += kCommandsPerQueryPool) {
+            qpi.queryCount = kQueries * std::min(kCommandsPerQueryPool, uint32_t(commandBuffers) - first);
+            queryPools.push_back(VK_NULL_HANDLE);
+            CHECK(vkCreateQueryPool(dev, &qpi, nullptr, &queryPools.back()));
+        }
         VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; cpi.queueFamilyIndex = family;
         cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         CHECK(vkCreateCommandPool(dev, &cpi, nullptr, &cpool));
@@ -849,7 +864,7 @@ struct Base {
         for (auto& m : modules) vkDestroyShaderModule(dev, m.second, nullptr);
         if (fence) vkDestroyFence(dev, fence, nullptr);
         if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
-        if (qpool) vkDestroyQueryPool(dev, qpool, nullptr);
+        for (auto query : queryPools) if (query) vkDestroyQueryPool(dev, query, nullptr);
         if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
         if (pool) vkDestroyDescriptorPool(dev, pool, nullptr);
         if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
@@ -1472,13 +1487,15 @@ struct Base {
         if (!profile) return;
         auto& names = qnames[curIdx];
         if (names.size() + 2 > kQueries) return;
-        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, curIdx * kQueries + uint32_t(names.size()));
+        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool(curIdx), queryOffset(curIdx) + uint32_t(names.size()));
         names.push_back(name);
     }
     void barrier() {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+            VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+            VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
@@ -1517,15 +1534,15 @@ struct Base {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         CHECK(vkBeginCommandBuffer(cur, &bi));
         vkCmdBindDescriptorSets(cur, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-        vkCmdResetQueryPool(cur, qpool, idx * kQueries, kQueries);
-        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, idx * kQueries);
+        vkCmdResetQueryPool(cur, queryPool(idx), queryOffset(idx), kQueries);
+        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool(idx), queryOffset(idx));
         qnames[idx].push_back("start");
     }
     void end() {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(cur, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, curIdx * kQueries + uint32_t(qnames[curIdx].size()));
+        vkCmdWriteTimestamp(cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool(curIdx), queryOffset(curIdx) + uint32_t(qnames[curIdx].size()));
         qnames[curIdx].push_back("end");
         CHECK(vkEndCommandBuffer(cur));
     }
@@ -1559,13 +1576,13 @@ struct Base {
         timingPending[idx]=0;
         auto& names = qnames[idx];
         std::vector<uint64_t> ts(names.size());
-        CHECK(vkGetQueryPoolResults(dev, qpool, idx * kQueries, uint32_t(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-        lastMs[idx] = (ts.back() - ts.front()) * tsPeriod * 1e-6;
+        CHECK(vkGetQueryPoolResults(dev, queryPool(idx), queryOffset(idx), uint32_t(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        lastMs[idx] = elapsedMs(ts.front(), ts.back());
         if (profile) {
             std::map<std::string, double> tot;
             std::map<std::string, unsigned> calls;
             for (size_t i = 1; i < ts.size(); i++) {
-                tot[names[i]] += (ts[i] - ts[i - 1]) * tsPeriod * 1e-6;
+                tot[names[i]] += elapsedMs(ts[i - 1], ts[i]);
                 ++calls[names[i]];
             }
             std::fprintf(stderr, "%s %s %.3f ms:", tag.c_str(), label, lastMs[idx]);
@@ -1584,9 +1601,9 @@ struct Base {
         if(timingPending[idx]) {
             const auto& names=qnames[idx];
             uint64_t ts[2]{};
-            if(names.size()==2 && vkGetQueryPoolResults(dev,qpool,idx*kQueries,2,sizeof(ts),ts,8,
+            if(names.size()==2 && vkGetQueryPoolResults(dev,queryPool(idx),queryOffset(idx),2,sizeof(ts),ts,8,
                     VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
-                lastMs[idx]=(ts[1]-ts[0])*tsPeriod*1e-6;
+                lastMs[idx]=elapsedMs(ts[0], ts[1]);
                 timingPending[idx]=0;
             } else return 0.;
         }
@@ -1857,7 +1874,10 @@ struct Engine : Base {
             regions.push_back({uint64_t(W.base+wOff[layer]+b*W.stride)*4,
                                uint64_t(uniformBase+b*words)*4, uint64_t(words)*4});
         VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        before.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        // Do not overwrite a uniform range still being read by a previous
+        // compute dispatch; also order consecutive arena transfers on Metal.
+        before.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
         before.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(cur,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&before,0,nullptr,0,nullptr);
@@ -3031,6 +3051,7 @@ struct Engine : Base {
             begin(4);
             copy(sConst, constBase, constants.size(), true);
             if (spec) hyper->copyConstants(*this, sHyper);
+            barrier();  // transfer visibility for compute in following submissions
             end();
             run(4, "constants");
             { LossBatchScope scope(*this); autoTuneMRSTFT(lossRegion(out),lossRegion(tgt),lossRegion(mrg),sOut,sTgt,sE); }

@@ -137,7 +137,13 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
         driver = "driver"
         def __init__(self,*args,**kwargs):
             path = os.environ.get(opt.ENV_CACHE)
-            if path and os.environ.get(opt.ENV_READONLY) != "1":
+            recording_defaults = bool(os.environ.get("PARANAM_VULKAN_RECORD_DEFAULTS"))
+            if path and recording_defaults:
+                from pathlib import Path
+                mode = 0
+                (Path(path)/"arithmetic-v3-test.tune").write_text("0")
+                (Path(path)/"default-only.tune").write_text("default")
+            elif path and os.environ.get(opt.ENV_READONLY) != "1":
                 mode = int(os.environ["PARANAM_VULKAN_BENCHMARK_ARITHMETIC"])
                 tested.append(mode)
                 from pathlib import Path
@@ -149,7 +155,7 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
             else:
                 mode = 0
             self.mode=mode
-            self.is_default=path is None
+            self.is_default=path is None or recording_defaults
             from pathlib import Path
             self.tuned=bool(path and (Path(path)/"acoustic-test.tune").exists())
             self.precision_flags=[7,15,47,23][mode]
@@ -182,6 +188,7 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
     assert row["candidates"]["cooperative_matrix"]["status"]=="numerical_mismatch"
     assert row["candidates"]["fp32"]["status"]=="below_margin"
     assert (tmp_path/"arithmetic-v3-test.tune").read_text()=="2"
+    assert (tmp_path/"default-only.tune").read_text()=="default"
     packed=row["candidates"]["packed_fp32_accumulation"]
     assert bool(packed.get("kernel_fallback")) == bool(kernel_error)
     assert (tmp_path/"acoustic-test.tune").exists() == (not kernel_error)
@@ -280,3 +287,57 @@ def test_manual_vulkan_migrates_legacy_cache_and_keeps_old_generation(profile_ro
         assert opt.ENV_CACHE not in os.environ
     with opt.training_profile({"device":"vulkan"}):
         assert os.environ[opt.ENV_CACHE]==str(opt.root()/new["generation"])
+
+
+def test_cpu_profile_portable_roundtrip_and_rejects_bad_values(profile_root, tmp_path, monkeypatch):
+    from paranam import hardware_profile_io as portable
+    opt._publish("cpu", [dict(frames=8192,batch=16,channels=[8],workers=6,
+                             fft="native-audiofft",isa="baseline")])
+    path = tmp_path / "export.json"
+    original = opt.load("cpu")
+    portable.export_profile("cpu", path)
+    opt.reset()
+    assert portable.import_profile(path) == "cpu"
+    restored = opt.load("cpu")
+    assert restored["results"] == original["results"]
+    assert restored["generation"] != original["generation"]
+    assert restored["imported"] and restored["manual"]
+    content = json.loads(path.read_text())
+    content["profile"]["results"][0]["workers"] = 100
+    path.write_text(json.dumps(content))
+    with pytest.raises(ValueError):
+        portable.import_profile(path)
+    assert opt.load("cpu") == restored
+    content["profile"]["results"][0]["workers"] = 6
+    path.write_text(json.dumps(content))
+    monkeypatch.setattr(opt, "identity", lambda backend: [1, backend, "different"])
+    with pytest.raises(ValueError):
+        portable.import_profile(path)
+
+
+def test_vulkan_portable_keeps_exact_keys_and_rejects_path_injection(profile_root, tmp_path, monkeypatch):
+    from paranam import hardware_profile_io as portable, hardware_profile_editor as editor
+    folder = tmp_path / "profile"
+    folder.mkdir()
+    key = "GPU|Driver|4098:123:456:8:8192:16:1:0:0:0:0:64:0:1:-1"
+    values = [1,0,0,0,0,0,64,0,64,64,0,4,1,0,0,0,0,0,0]
+    (folder / editor._filename("acoustic-v6",key)).write_text('"'+key+'" '+' '.join(map(str,values)))
+    opt._publish("vulkan", [dict(channels=8,frames=8192,batch=16,winner="default")],folder)
+    path = tmp_path / "vulkan-export.json"
+    portable.export_profile("vulkan", path)
+    old = opt.load("vulkan")
+    monkeypatch.setattr(opt, "identity", lambda backend:[1,backend,"another computer"])
+    assert portable.import_profile(path) == "vulkan"
+    new = opt.load("vulkan")
+    assert new["generation"] != old["generation"] and new["source_identity"] == old["identity"]
+    assert editor.records("vulkan",new)[0]["key"] == key
+    assert editor.records("vulkan",new)[0]["values"] == values
+    assert (opt.root()/old["generation"]).is_dir()
+    with opt.training_profile({"device":"vulkan"}):
+        assert os.environ["PARANAM_VULKAN_VALIDATE_PROFILE"] == "1"
+    content=json.loads(path.read_text())
+    content["native"][0]["kind"]="../escape"
+    path.write_text(json.dumps(content))
+    with pytest.raises(ValueError):
+        portable.import_profile(path)
+    assert opt.load("vulkan")==new

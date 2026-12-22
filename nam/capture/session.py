@@ -694,7 +694,7 @@ def measure_missing_imported_replicate_esr(project, project_dir):
             y = wav_to_np(project_dir / entry.y_path, rate=info.rate)
         except (OSError, EOFError, AssertionError, RuntimeError, ValueError):
             continue
-        _replicate_qa(entry.qa, entry, x, y, info.rate)
+        _replicate_qa(entry.qa, entry, x, y, info.rate, entry.qa.imported_delay or 0)
         updated |= entry.qa.replicate_esr is not None
     return updated
 
@@ -1825,7 +1825,7 @@ class CaptureSession:
                 self._capture_input_channel = None
 
     def import_static_return(self, capture_id, path):
-        """Import the selected sweep's aligned return and evaluate its held-out audio."""
+        """Import a return, detect its offset and evaluate held-out audio."""
         from ..data import wav_to_np
         import shutil
 
@@ -1850,13 +1850,18 @@ class CaptureSession:
         peak = float(_np.max(_np.abs(y)))
         if peak >= CLIPPING_THRESHOLD:
             raise CaptureSessionError("The return clips. Export it again without clipping.")
+        from .import_alignment import detect_import_delay
+        detected = detect_import_delay(x, y, rate)
+        delay = detected[0] if detected else None
         qa = _QAModel(
-            peak=_peak_to_dbfs(peak),
-            messages=["Imported WAV: alignment and stream continuity were not measured."],
+            peak=_peak_to_dbfs(peak), imported_delay=delay,
+            messages=["Imported WAV: stream continuity was not measured."],
         )
-        # Imports are already aligned. The dataset's historical -1 label
-        # does not represent a measured offset in the supplied WAV.
-        _replicate_qa(qa, group["train"], x, y, rate)
+        if detected is None:
+            qa.messages.append("Imported WAV: automatic alignment inconclusive; assumed pre-aligned.")
+        # No samples are fabricated: the signed delay is applied by the dataset
+        # loaders. Preserve historical pre-aligned import semantics if uncertain.
+        _replicate_qa(qa, group["train"], x, y, rate, delay or 0)
         root = self.project_dir.resolve()
         backup = root / "history" / ("wav-import-" + str(_time.time_ns()))
         stale = []
@@ -1883,7 +1888,7 @@ class CaptureSession:
         from .input_routes import entry_channel
         reference = channel_reference(self.project, entry_channel(self.project, entry))
         entry.return_calibration = {} if reference is None else {"output_level_dbu": reference}
-        _mark_captured(entry, delay=-1, qa=qa)
+        _mark_captured(entry, delay=-1 if delay is None else delay, qa=qa)
         validation.status = "pending"
         validation.delay = validation.qa = validation.captured_at = validation.stream_config = None
         _save_project(self.project, root)

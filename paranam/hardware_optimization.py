@@ -74,7 +74,7 @@ def reset():
 
 
 def status():
-    return "\n".join(f"{name}: " + (f"{len(p.get('results', []))} measured cases"+(" · manually edited" if p.get("manual") else "")
+    return "\n".join(f"{name}: " + (f"{len(p.get('results', []))} measured cases"+(" · imported profile" if p.get("imported") else " · manually edited" if p.get("manual") else "")
         if (p := load(key)) else "Hardware defaults (no compatible benchmark)")
         for key, name in (("cpu", "Fast CPU"), ("vulkan", "Vulkan")))
 

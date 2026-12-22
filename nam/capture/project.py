@@ -395,6 +395,8 @@ class QAModel(_BaseModel):
     peak: _Optional[float] = None
     # Compare repeated dry stimulus segments; None means no valid reference.
     replicate_esr: _Optional[float] = _Field(default=None, ge=0, allow_inf_nan=False)
+    # Offline WAV alignment, distinct from live interface latency.
+    imported_delay: _Optional[int] = None
     clipping: _Optional[bool] = None
     impulse_detected: _Optional[bool] = None
     delay_disagreement: _Optional[bool] = None

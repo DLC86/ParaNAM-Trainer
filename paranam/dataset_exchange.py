@@ -79,7 +79,7 @@ class CaptureDefinition(_Definition):
     split: Literal["train", "validation"]
     params: dict[str, _Number | str]
     path: _Name
-    delay: StrictInt = 0
+    delay: StrictInt | Literal["auto"] = 0
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -242,6 +242,15 @@ def import_dataset(manifest_path, destination):
         info, digest = checked[path]
         if info.frames != expected:
             raise ValueError(f"Capture {index} ({path.name}): expected {expected} samples, found {info.frames}")
+        if capture.delay == "auto":
+            from nam.capture.import_alignment import detect_import_delay
+            dry = sf.read(train_source if capture.split == "train" else validation_source,
+                          dtype="float32")[0]
+            wet = sf.read(path, dtype="float32")[0]
+            detected = detect_import_delay(dry, wet, manifest.sample_rate)
+            if detected is None:
+                raise ValueError(f"Capture {index} ({path.name}): automatic alignment inconclusive; specify delay explicitly")
+            capture = capture.model_copy(update={"delay": detected[0]})
         if abs(capture.delay) >= expected:
             raise ValueError(f"Capture {index}: delay must be shorter than its audio")
         captures.append((capture, path, digest, _capture_params(capture, controls, index)))

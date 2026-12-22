@@ -103,3 +103,5 @@ in LICENSE-MIT. Dependencies, fonts, graphics and recordings retain their own te
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for distribution notices and
 the original source/license locations.
+
+The offline WAV alignment, portable hardware profile workflow and Metal timestamp/transfer synchronization improvements were inspired by Mike Oliphant’s [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer) and [cpugrad](https://github.com/mikeoliphant/cpugrad/commit/8b9168773440d3d37d3754c498920d35824d044f); ParaNAM implements these using its own capture and profile formats.
