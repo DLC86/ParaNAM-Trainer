@@ -1360,10 +1360,6 @@ class Workspace:
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
             mrstft_floor_dbfs=-300.0,
-            # Static validation is a single ESR split on an epoch snapshot;
-            # overlapping it with the next GPU epoch is the default there.
-            # Parametric Train ESR stays opt-in. Explicit settings override.
-            fast_cpu_vulkan_async_validation=(kind == "static"),
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
             check_nonfinite_gradients=(kind == "parametric"),
@@ -1373,6 +1369,12 @@ class Workspace:
             trainable_ir_taps=0,
             synthetic_mute_reference_rms=False,
         )
+        # Static validation is a single ESR split on an epoch snapshot;
+        # overlapping it with the next GPU epoch is the default there.
+        # Parametric Train ESR stays opt-in. Explicit settings override.
+        # Assigned after dict() because FAST_CPU_DEFAULTS already carries
+        # this key and dict(**defaults, key=...) would duplicate it.
+        defaults["fast_cpu_vulkan_async_validation"] = kind == "static"
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
         if kind != "static":
             options["trainable_ir_taps"] = 0
