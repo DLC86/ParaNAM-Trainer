@@ -5,6 +5,9 @@
 - Added an AMD Mesa RADV-specific weight-gradient tiling default; the benchmark can still select other supported variants.
 - Added an alternative shared-input Dense kernel for the GPU conditioner, with a separate forward/gradient benchmark and exact-geometry profile selection.
 - The hardware optimization benchmark measures the new alternatives without changing the configured arithmetic precision. Existing numerical acceptance limits remain unchanged.
+- The Vulkan benchmark now measures the packed static FP32 Lite and Full shapes first, including Lite, and reserves its final budget for the Dense conditioner benchmark instead of letting Dense consume the acoustic tuning time.
+- Static Vulkan training now overlaps CPU validation ESR with the next epoch by default, with adaptive fallback to GPU ESR; parametric validation remains opt-in and explicit settings still override the default.
+- Fused Vulkan steps skip the unused RMS-level dispatch for losses that do not use it, and GPU timestamp results are read only when timings are requested instead of after every static step.
 
 Thanks to Mike Oliphant and the nam-cpu-trainer/cpugrad project for the upstream optimization ideas.
 

@@ -1369,6 +1369,12 @@ class Workspace:
             trainable_ir_taps=0,
             synthetic_mute_reference_rms=False,
         )
+        # Static validation is a single ESR split on an epoch snapshot;
+        # overlapping it with the next GPU epoch is the default there.
+        # Parametric Train ESR stays opt-in. Explicit settings override.
+        # Assigned after dict() because FAST_CPU_DEFAULTS already carries
+        # this key and dict(**defaults, key=...) would duplicate it.
+        defaults["fast_cpu_vulkan_async_validation"] = kind == "static"
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
         if kind != "static":
             options["trainable_ir_taps"] = 0
@@ -1397,7 +1403,7 @@ class Workspace:
         if type(options["fast_cpu_vulkan_mrstft_residual"]) is not bool:
             options["fast_cpu_vulkan_mrstft_residual"] = False
         if type(options["fast_cpu_vulkan_async_validation"]) is not bool:
-            options["fast_cpu_vulkan_async_validation"] = False
+            options["fast_cpu_vulkan_async_validation"] = kind == "static"
         # Automatic transfer optimization, including legacy jobs with the box unchecked.
         options["fast_cpu_vulkan_double_buffer"] = True
         # Deferred backward scheduling is unconditional; ignore old checkbox values.

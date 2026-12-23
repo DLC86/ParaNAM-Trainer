@@ -451,6 +451,12 @@ struct Base {
     std::vector<std::vector<std::string>> qnames;
     std::vector<double> lastMs;
     std::vector<uint8_t> timingPending;
+    std::vector<int> timingAlias;  // deferred timing read from another command's query pool
+    // Static step submissions defer the timestamp readback by default: the
+    // fence already proves completion, and timings are fetched on demand
+    // by timing() only when profiling or balancing asks for them.
+    // PARANAM_VULKAN_LAZY_TIMING=0 restores the eager read.
+    bool lazyStepTiming = true;
     bool profile = false;
     // PARANAM_VULKAN_PROFILE=layers: a barrier after every dispatch and one timestamp per kernel and layer, so each
     // dispatch is timed alone (overlapping dispatches such as layer_dx and layer_wgrad then run in turn).
@@ -460,6 +466,12 @@ struct Base {
     uint32_t subgroupSize = 64;
     uint32_t vendorID = 0, hardwareID = 0, hardwareDriver = 0;
     bool physicalGPU = false, cooperative = false, cooperativeAvailable = false, radv = false;
+    // The RMS level dispatch is recorded only when the job's waveform loss
+    // can set coefficient 4 (dual_file_esr_level). The worker clears
+    // PARANAM_VULKAN_LEVEL_LOSS for every other loss; standalone engines and
+    // benchmarks keep the dispatch, whose shader already early-outs on a
+    // zero coefficient.
+    bool levelLoss = true;
     uint32_t uniformBase = 0, uniformVecs = 1;
     std::string spectralTuneShape = "spectral";
     uint32_t deviceGroupSize = 1;
@@ -492,6 +504,8 @@ struct Base {
         profileDispatches = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "dispatches";
         profileLayers = profileDispatches || (profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "layers");
         profileGroups = profile && std::string(std::getenv("PARANAM_VULKAN_PROFILE")) == "groups";
+        if (const char* v = std::getenv("PARANAM_VULKAN_LEVEL_LOSS")) levelLoss = std::atoi(v) != 0;
+        if (const char* v = std::getenv("PARANAM_VULKAN_LAZY_TIMING")) lazyStepTiming = std::atoi(v) != 0;
         if (peer) {
             if (!peer->context || !peer->audioStorage) throw std::runtime_error("invalid resident audio owner");
             if (deviceIndex != peer->deviceIndex) throw std::runtime_error("shared resident audio must use the same Vulkan device");
@@ -843,7 +857,7 @@ struct Base {
         VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; cpi.queueFamilyIndex = family;
         cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         CHECK(vkCreateCommandPool(dev, &cpi, nullptr, &cpool));
-        cmds.resize(commandBuffers); qnames.resize(commandBuffers); lastMs.assign(commandBuffers, 0); timingPending.assign(commandBuffers,0);
+        cmds.resize(commandBuffers); qnames.resize(commandBuffers); lastMs.assign(commandBuffers, 0); timingPending.assign(commandBuffers,0); timingAlias.assign(commandBuffers,-1);
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cai.commandPool = cpool; cai.commandBufferCount = commandBuffers;
         CHECK(vkAllocateCommandBuffers(dev, &cai, cmds.data()));
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; CHECK(vkCreateFence(dev, &fi, nullptr, &fence));
@@ -1530,7 +1544,7 @@ struct Base {
         vkCmdCopyBuffer(cur, toArena ? staging : arena, toArena ? arena : staging, 1, &r);
     }
     void begin(int idx) {
-        cur = cmds[idx]; curIdx = idx; qnames[idx].clear(); timingPending[idx]=0;
+        cur = cmds[idx]; curIdx = idx; qnames[idx].clear(); timingPending[idx]=0; timingAlias[idx]=-1;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         CHECK(vkBeginCommandBuffer(cur, &bi));
         vkCmdBindDescriptorSets(cur, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
@@ -1572,7 +1586,7 @@ struct Base {
         if (deferFence && !profile) { pendingFenceCommand=idx; return; }
         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         cacheUploadPending = false;
-        if(deferTiming && !profile) { timingPending[idx]=1; return; }
+        if(deferTiming && !profile) { timingPending[idx]=1; timingAlias[idx]=-1; return; }
         timingPending[idx]=0;
         auto& names = qnames[idx];
         std::vector<uint64_t> ts(names.size());
@@ -1598,13 +1612,16 @@ struct Base {
     double timing(int idx) noexcept {
         try { waitPending(); } catch (...) { return 0.; }
         if(idx<0 || size_t(idx)>=lastMs.size()) return 0.;
-        if(timingPending[idx]) {
-            const auto& names=qnames[idx];
+        const int source = timingAlias[idx] >= 0 ? timingAlias[idx] : idx;
+        if(timingPending[idx] || timingPending[source]) {
+            const auto& names=qnames[source];
             uint64_t ts[2]{};
-            if(names.size()==2 && vkGetQueryPoolResults(dev,queryPool(idx),queryOffset(idx),2,sizeof(ts),ts,8,
+            if(names.size()==2 && vkGetQueryPoolResults(dev,queryPool(source),queryOffset(source),2,sizeof(ts),ts,8,
                     VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
                 lastMs[idx]=elapsedMs(ts[0], ts[1]);
                 timingPending[idx]=0;
+                timingPending[source]=0;
+                timingAlias[idx]=-1;
             } else return 0.;
         }
         return lastMs[idx];
@@ -2555,7 +2572,7 @@ struct Engine : Base {
             dispatch("ir_mse", {1}, pc, groups(N), B);
             dispatch("ir_mse", {2}, pc, irTaps-1, 1);
         } else {
-            if (waveform) {
+            if (waveform && levelLoss) {
                 uint32_t level[] = {out.base, co.base, N};
                 dispatch("loss_level", {}, level, 1, B);
             }
@@ -2600,7 +2617,7 @@ struct Engine : Base {
             uploadPartials(sAll, total);
         }
         spectralBackward(mrg, N, total);
-        { uint32_t pc[] = {out.base, co.base, N};
+        if (levelLoss) { uint32_t pc[] = {out.base, co.base, N};
           dispatch("loss_level", {}, pc, 1, B); }
         { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, N};
           dispatch("loss", {}, pc, groups(N), B); }
@@ -2616,7 +2633,7 @@ struct Engine : Base {
     // The step with the conditioner on the device: first Adam from the previous step's gradients (the host gives the
     // clip factor, which needs both widths), then the weights, forward, loss, backward down to the conditioner.
     void recordSegmentLoss() {
-        { uint32_t pc[] = {out.base, co.base, lossFrames()};
+        if (levelLoss) { uint32_t pc[] = {out.base, co.base, lossFrames()};
           dispatch("loss_level", {}, pc, 1, B); }
         { uint32_t pc[] = {out.base, tgt.base, mrg.base, e.base, co.base, lossFrames()};
           dispatch("loss", {}, pc, groups(lossFrames()), B); }
@@ -2748,12 +2765,15 @@ struct Engine : Base {
         }
         return true;
     }
-    void runStreamed(int normal, const char* label) {
+    void runStreamed(int normal, const char* label, bool deferTiming = false) {
         const int slot = selectedUpload;
         selectedUpload = -1;
-        if (slot < 0) { run(normal, label); return; }
-        run(prefetchBase + slot, label, uploads[slot].ready);
-        lastMs[normal] = lastMs[prefetchBase + slot];
+        if (slot < 0) { run(normal, label, VK_NULL_HANDLE, deferTiming); return; }
+        run(prefetchBase + slot, label, uploads[slot].ready, deferTiming);
+        if (deferTiming && !profile) {
+            timingPending[normal]=1;
+            timingAlias[normal]=prefetchBase + slot;
+        } else lastMs[normal] = lastMs[prefetchBase + slot];
         uploads[slot].pending = false;
     }
 
@@ -3318,7 +3338,7 @@ PUBLIC int vk_a2_forward(Engine* e, const float* weights, const float* input, fl
     try {
         std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
         std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
-        e->run(0, "forward");
+        e->run(0, "forward", VK_NULL_HANDLE, e->lazyStepTiming);
         std::memcpy(output, e->mapped + e->sOut, size_t(e->B) * e->N * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -3335,8 +3355,11 @@ static int backward(Engine* e, const float* error, float* result, bool summed) n
             int exponent = peak > 0 && std::isfinite(peak) ? std::max(-100, std::min(100, e->dxTarget - std::ilogb(peak) - 1)) : 0;
             e->mapped[e->sSc + b] = std::ldexp(1.f, exponent);
         }
-        e->run(summed ? 2 : 1, summed ? "backward-sum" : "backward");
-        if (summed) e->lastMs[1] = e->lastMs[2];
+        e->run(summed ? 2 : 1, summed ? "backward-sum" : "backward", VK_NULL_HANDLE, e->lazyStepTiming);
+        if (summed) {
+            if (e->lazyStepTiming && !e->profile) { e->timingPending[1]=1; e->timingAlias[1]=2; }
+            else e->lastMs[1] = e->lastMs[2];
+        }
         std::memcpy(result, e->mapped + e->sG, size_t(summed ? 1 : e->B) * e->count * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -3359,7 +3382,7 @@ PUBLIC int vk_a2_mse_masked(Engine* e, const float* weights, const float* inputs
             co[size_t(b) * Engine::kCoeffs] = b < active ? factor : 0.f;
             co[size_t(b) * Engine::kCoeffs + 6] = e->scale;
         }
-        e->run(e->mseCommand, "MSE");
+        e->run(e->mseCommand, "MSE", VK_NULL_HANDLE, e->lazyStepTiming);
         std::memcpy(gradient, e->mapped + e->sG, size_t(e->count) * 4);
         if (e->irTaps > 1) std::memcpy(gradient + e->count, e->mapped + e->sIRGrad, size_t(e->irTaps-1)*4);
         return 0;
@@ -3381,7 +3404,7 @@ PUBLIC int vk_a2_waveform(Engine* e, const float* weights, const float* inputs,
         float* co=e->mapped+e->sCo;
         std::memcpy(co,coeffs,size_t(e->B)*Engine::kCoeffs*4);
         for (int b=0;b<e->B;++b) co[size_t(b)*Engine::kCoeffs+6]*=e->scale;
-        e->run(e->acousticWaveformCommand,"acoustic waveform");
+        e->run(e->acousticWaveformCommand,"acoustic waveform",VK_NULL_HANDLE,e->lazyStepTiming);
         std::memcpy(gradient,e->mapped+e->sG,size_t(e->count)*4);
         return 0;
     } catch (const std::exception& ex) { lastError=ex.what(); return -1; }
@@ -3395,7 +3418,7 @@ PUBLIC Engine* vk_a2_create_mse_ir(int device, int channels, int frames, int bat
                                                false, -300.f, 0, nullptr, 0, nullptr, taps); }
     catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
-PUBLIC double vk_a2_mse_ms(Engine* e) noexcept { return e->lastMs[e->mseCommand]; }
+PUBLIC double vk_a2_mse_ms(Engine* e) noexcept { return e->timing(e->mseCommand); }
 
 PUBLIC int vk_a2_backward(Engine* e, const float* error, float* result) noexcept {
     return backward(e, error, result, false);
@@ -3453,7 +3476,7 @@ PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;  // head scale, as vk_a2_backward
-        e->runStreamed(3, "step");
+        e->runStreamed(3, "step", e->lazyStepTiming);
         std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -3483,7 +3506,7 @@ PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* inp
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->runStreamed(3, "step partials");
+        e->runStreamed(3, "step partials", e->lazyStepTiming);
         std::memcpy(partials, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
@@ -3492,17 +3515,17 @@ PUBLIC int vk_a2_step_finish(Engine* e, const float* whole, float* result) noexc
     try {
         if (!e->splitStep()) throw std::runtime_error("split step engine required");
         std::memcpy(e->mapped + e->sAll, whole, size_t(e->total) * e->partialFloats() * 4);
-        e->run(5, "step finish");
+        e->run(5, "step finish", VK_NULL_HANDLE, e->lazyStepTiming);
         std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
 PUBLIC double vk_a2_step_ms(Engine* e) {
-    return e->hasStep ? e->lastMs[3] + (e->splitStep() ? e->lastMs[5] : 0.) : 0.;
+    return e->hasStep ? e->timing(3) + (e->splitStep() ? e->timing(5) : 0.) : 0.;
 }
 
 // GPU time of the last forward and backward submissions, in ms
-PUBLIC void vk_a2_gpu_ms(Engine* e, double* out) { out[0] = e->lastMs[0]; out[1] = e->lastMs[1]; }
+PUBLIC void vk_a2_gpu_ms(Engine* e, double* out) { out[0] = e->timing(0); out[1] = e->timing(1); }
 
 PUBLIC Mrstft* vk_mrstft_create(int samples, int batch) noexcept {
     try { lastError.clear(); return new Mrstft(samples, batch); }
@@ -3533,7 +3556,7 @@ PUBLIC int vk_mrstft_gradient(Mrstft* m, const float* pred, const float* target,
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
-PUBLIC double vk_mrstft_gpu_ms(Mrstft* m) { return m->lastMs[0] + (m->split() ? m->lastMs[2] : 0); }
+PUBLIC double vk_mrstft_gpu_ms(Mrstft* m) { return m->timing(0) + (m->split() ? m->timing(2) : 0); }
 
 // Share of a split batch, step 1. pred, target: batch x samples. partials: per resolution, this device's windows in
 // order (batch x vk_mrstft_partial_sizes[r] floats), resolutions one after the other.
@@ -3935,12 +3958,12 @@ PUBLIC int vk_a2_resident_step(Engine* e, const float* weights, const uint32_t* 
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(6, "resident audio step");
+        e->run(6, "resident audio step", VK_NULL_HANDLE, e->lazyStepTiming);
+        if (e->lazyStepTiming && !e->profile) { e->timingPending[3]=1; e->timingAlias[3]=6; }
+        else e->lastMs[3] = e->lastMs[6];
         if (e->splitStep()) {
-            e->lastMs[3] = e->lastMs[6];
             std::memcpy(result, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
         } else {
-            e->lastMs[3] = e->lastMs[6];
             std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
         }
         return 0;

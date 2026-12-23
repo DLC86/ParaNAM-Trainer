@@ -1468,6 +1468,29 @@ def _requested_residual_mrstft(options):
 
 
 @contextmanager
+def _level_loss_scope(spec):
+    """Record the RMS level dispatch only for the loss that can use it.
+
+    Coefficient 4 of the waveform loss is nonzero only in
+    dual_file_esr_level mode; static jobs always train with MSE. The native
+    engine reads this when it records its command buffers, so the scope
+    covers the whole worker invocation and restores the previous value.
+    """
+    key = "PARANAM_VULKAN_LEVEL_LOSS"
+    previous = os.environ.get(key)
+    needed = (not spec.get("static_captures")
+              and spec.get("learning", {}).get("waveform_loss") == "dual_file_esr_level")
+    os.environ[key] = "1" if needed else "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
+@contextmanager
 def _deterministic_vulkan(spec):
     """Keep the chunk summation order fixed for reproducible native jobs."""
     key = "PARANAM_VULKAN_DETERMINISTIC"
@@ -1530,6 +1553,7 @@ def run(job, *, require_vulkan=False):
               spec.get("learning", {}).get("trainer", {}).get("deterministic", False)),
           training_profile(spec["preferences"], spec.get("learning", {}).get("trainer", {}).get("deterministic", False)),
           _requested_mac_driver(device),
+          _level_loss_scope(spec),
           _deterministic_vulkan(spec),
           _requested_residual_mrstft(spec["preferences"].get("advanced_training", {})),
           FileLock(str(project / "training" / "worker.lock"), timeout=0)):
@@ -1976,7 +2000,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 except (RuntimeError, ValueError, AttributeError) as error:
                     print(f"WARNING: Vulkan kernel diagnostics unavailable ({error})", flush=True)
         # Keep evaluation on a separate CPU pool, with immutable epoch snapshots.
-        # Opt-in until real-GPU benchmarks establish the best default.
+        # Default for static Vulkan jobs; parametric stays opt-in. Adaptive
+        # placement falls back to GPU ESR when the CPU wait is exposed.
         async_validation = audio.gpu is not None and os.environ.get("PARANAM_VULKAN_ASYNC_VALIDATION",
             "1" if options.get("fast_cpu_vulkan_async_validation") else "0") == "1"
         cpu_spare = max(0, available_cpu_workers() - workers) if audio.gpu is None else 0

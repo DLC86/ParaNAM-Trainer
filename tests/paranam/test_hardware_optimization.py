@@ -178,6 +178,9 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
         return call(), 1. if e.is_default else [1.01,.98,.85,.7][e.mode]
     monkeypatch.setattr(tune,"measure",measure)
     monkeypatch.setenv("PARANAM_VULKAN_DEVICES", "")
+    # This test exercises arithmetic selection on one 16-bit shape; case
+    # ordering and coverage are covered separately below.
+    monkeypatch.setattr(opt, "VULKAN_CASES", ((8,8192,16,1),))
     rows=opt._vulkan(180.,tmp_path)
     assert tested==[0,1,2,3]
     assert len(rows)==1
@@ -206,14 +209,39 @@ def test_benchmark_ignores_kernel_overrides_and_restores_them(monkeypatch, tmp_p
     for name in names:
         monkeypatch.setenv(name, "64")
     seen = {}
+    order = []
+    deadlines = {}
+    clock = [0.]
+    monkeypatch.setattr(opt.time, "monotonic", lambda: clock[0])
     def benchmark(deadline, directory):
         seen.update({name: os.environ.get(name) for name in names})
+        order.append("acoustic")
+        deadlines["acoustic"] = deadline
+        clock[0] = deadline  # acoustic shapes consume their whole budget
         return [{}]
+    def dense(directory, deadline):
+        order.append("dense")
+        deadlines["dense"] = deadline
+        return []
     monkeypatch.setattr(opt, "_vulkan", benchmark)
+    monkeypatch.setattr(opt, "_dense_vulkan", dense)
     monkeypatch.setattr(opt, "_publish", lambda *args: None)
     assert opt.run("vulkan") == 0
     assert seen == dict.fromkeys(names)
     assert all(os.environ[name] == "64" for name in names)
+    # Acoustic shapes run first; the dense probe keeps its reserved budget
+    # at the end of the same soft deadline.
+    assert order == ["acoustic", "dense"]
+    assert deadlines["dense"] - deadlines["acoustic"] == pytest.approx(
+        opt.DENSE_BUDGET_SECONDS, abs=1)
+
+
+def test_vulkan_benchmark_cases_cover_packed_static_fp32_first():
+    # Both packed branches at the default static geometry, FP32 before
+    # 16-bit, ahead of every secondary shape.
+    assert opt.VULKAN_CASES[:4] == ((8,8192,16,0),(3,8192,16,0),
+                                    (8,8192,16,1),(3,8192,16,1))
+    assert len(set(opt.VULKAN_CASES)) == len(opt.VULKAN_CASES)
 
 
 def test_benchmark_clears_every_override_of_the_native_search():
