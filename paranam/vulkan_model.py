@@ -87,6 +87,11 @@ def _library():
                                               ctypes.c_int, ctypes.c_float]
             lib.vk_a2_create_step.restype = handle
             lib.vk_a2_step.argtypes = [handle, array, array, array, array, array]
+            if hasattr(lib, "vk_a2_step_shared"):
+                lib.vk_a2_step_shared.argtypes = lib.vk_a2_step.argtypes
+                lib.vk_a2_step_shared.restype = ctypes.c_int
+                lib.vk_a2_shared_weights.argtypes = [handle]
+                lib.vk_a2_shared_weights.restype = ctypes.c_int
             lib.vk_a2_step_ms.argtypes = [handle]
             lib.vk_a2_step_ms.restype = ctypes.c_double
         if hasattr(lib, "vk_a2_enable_prefetch"):
@@ -105,12 +110,20 @@ def _library():
             lib.vk_a2_step_partials.restype = ctypes.c_int
             lib.vk_a2_step_finish.argtypes = [handle, array, array]
             lib.vk_a2_step_finish.restype = ctypes.c_int
+            if hasattr(lib, "vk_a2_step_partials_shared"):
+                lib.vk_a2_step_partials_shared.argtypes = lib.vk_a2_step_partials.argtypes
+                lib.vk_a2_step_partials_shared.restype = ctypes.c_int
+                lib.vk_a2_step_finish_shared.argtypes = lib.vk_a2_step_finish.argtypes
+                lib.vk_a2_step_finish_shared.restype = ctypes.c_int
         if hasattr(lib, "vk_a2_create_resident_step"):
             lib.vk_a2_create_resident_step.argtypes = [ctypes.c_int]*5 + [
                 ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_uint64]
             lib.vk_a2_create_resident_step.restype = handle
             uints = np.ctypeslib.ndpointer(np.uint32, flags="C_CONTIGUOUS")
             lib.vk_a2_resident_step.argtypes = [handle, array, uints, array, array]
+            if hasattr(lib, "vk_a2_resident_step_shared"):
+                lib.vk_a2_resident_step_shared.argtypes = lib.vk_a2_resident_step.argtypes
+                lib.vk_a2_resident_step_shared.restype = ctypes.c_int
             if hasattr(lib, "vk_a2_create_shared_resident_step"):
                 lib.vk_a2_create_shared_resident_step.argtypes = [handle] + lib.vk_a2_create_resident_step.argtypes
                 lib.vk_a2_create_shared_resident_step.restype = handle
@@ -306,6 +319,13 @@ def prepare_resident_spectra(engine, offsets):
         raise RuntimeError(f"Vulkan target spectra failed: {engine.lib.vk_a2_error().decode(errors='replace')}")
 
 
+def shared_weights_enabled():
+    """One weight vector uploaded once per fused step (W.stride=0) instead of
+    replicated per window. Numerically identical; PARANAM_VULKAN_SHARED_WEIGHTS=0
+    restores the replicated upload for A/B measurement."""
+    return os.environ.get("PARANAM_VULKAN_SHARED_WEIGHTS", "1") != "0"
+
+
 def enable_batch_uploads(engines):
     """Allocate transfer slots only after all training/audio arenas are ready."""
     enabled = 0
@@ -396,6 +416,7 @@ class VulkanA2:
         if data is not None and peer is None and upload_resident_audio(lib, self.handle, data):
             raise RuntimeError(f"Vulkan training audio upload failed: {lib.vk_a2_error().decode(errors='replace')}")
         self.residual_enabled = bool(hasattr(lib, "vk_a2_residual_enabled") and lib.vk_a2_residual_enabled(self.handle))
+        self.shared_weights = bool(hasattr(lib, "vk_a2_shared_weights") and lib.vk_a2_shared_weights(self.handle))
         self.spectral_data = data if self.residual_enabled else None
         self.precision_flags = (lib.vk_a2_precision_flags(self.handle)
                                 if hasattr(lib, "vk_a2_precision_flags") else None)
@@ -475,8 +496,16 @@ class VulkanA2:
         coefficients = np.ascontiguousarray(coefficients, np.float32)
         if target.shape != (self.batch, self.frames) or coefficients.shape != (self.batch, 8):
             raise ValueError("Vulkan A2 step batch shape mismatch")
+        weights = np.ascontiguousarray(weights, np.float32)
+        shared = weights.ndim == 1
+        if shared and not (self.shared_weights and shared_weights_enabled()):
+            weights = np.repeat(weights[None, :], self.batch, axis=0)
+            shared = False
+        if weights.shape != ((self.count,) if shared else (self.batch, self.count)):
+            raise ValueError("Vulkan A2 step weights shape mismatch")
         result = np.empty(self.count, np.float32)
-        if self.lib.vk_a2_step(self.handle, weights, inputs, target, coefficients, result):
+        fn = self.lib.vk_a2_step_shared if shared else self.lib.vk_a2_step
+        if fn(self.handle, weights, inputs, target, coefficients, result):
             raise RuntimeError(f"Vulkan A2 step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
@@ -484,12 +513,18 @@ class VulkanA2:
         weights = np.ascontiguousarray(weights, np.float32)
         offsets = np.ascontiguousarray(offsets, np.uint32)
         coefficients = np.ascontiguousarray(coefficients, np.float32)
-        if weights.shape != (self.batch, self.count) or offsets.shape != (self.batch, 2) or coefficients.shape != (self.batch, 8):
+        shared = weights.ndim == 1
+        if shared and not (self.shared_weights and shared_weights_enabled()):
+            weights = np.repeat(weights[None, :], self.batch, axis=0)
+            shared = False
+        if weights.shape != ((self.count,) if shared else (self.batch, self.count)) or offsets.shape != (self.batch, 2) or coefficients.shape != (self.batch, 8):
             raise ValueError("Vulkan resident step batch shape mismatch")
         sizes = self.step_partial_sizes() if self.total != self.batch else None
         result = np.empty(self.batch*sum(sizes) if sizes else self.count, np.float32)
+        self._shared_partials = shared  # split finish must match the partials' weight stride
         prepare_resident_spectra(self, offsets)
-        if self.lib.vk_a2_resident_step(self.handle, weights, offsets, coefficients, result):
+        fn = self.lib.vk_a2_resident_step_shared if shared else self.lib.vk_a2_resident_step
+        if fn(self.handle, weights, offsets, coefficients, result):
             raise RuntimeError(f"Vulkan resident step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         if sizes:
             bounds = np.cumsum([0] + [self.batch*n for n in sizes])
@@ -507,14 +542,20 @@ class VulkanA2:
         inputs = np.ascontiguousarray(inputs, np.float32)
         target = np.ascontiguousarray(target, np.float32)
         coefficients = np.ascontiguousarray(coefficients, np.float32)
-        if (weights.shape != (self.batch, self.count)
+        shared = weights.ndim == 1
+        if shared and not (self.shared_weights and shared_weights_enabled()):
+            weights = np.repeat(weights[None, :], self.batch, axis=0)
+            shared = False
+        if (weights.shape != ((self.count,) if shared else (self.batch, self.count))
                 or inputs.shape != (self.batch, self.frames + RECEPTIVE_FIELD)
                 or target.shape != (self.batch, self.frames)
                 or coefficients.shape != (self.batch, 8)):
             raise ValueError("Vulkan split step batch shape mismatch")
+        self._shared_partials = shared
         sizes = self.step_partial_sizes()
         result = np.empty(self.batch * sum(sizes), np.float32)
-        if self.lib.vk_a2_step_partials(self.handle, weights, inputs, target, coefficients, result):
+        fn = self.lib.vk_a2_step_partials_shared if shared else self.lib.vk_a2_step_partials
+        if fn(self.handle, weights, inputs, target, coefficients, result):
             raise RuntimeError(f"Vulkan split step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         bounds = np.cumsum([0] + [self.batch * n for n in sizes])
         return [result[a:b].reshape(self.batch, n) for a, b, n in zip(bounds, bounds[1:], sizes)]
@@ -526,7 +567,9 @@ class VulkanA2:
             raise ValueError("Vulkan split step needs the whole batch partials in order")
         flat = np.ascontiguousarray(np.concatenate([p.ravel() for p in whole]), np.float32)
         result = np.empty(self.count, np.float32)
-        if self.lib.vk_a2_step_finish(self.handle, flat, result):
+        fn = (self.lib.vk_a2_step_finish_shared if getattr(self, "_shared_partials", False)
+              else self.lib.vk_a2_step_finish)
+        if fn(self.handle, flat, result):
             raise RuntimeError(f"Vulkan split step failed: {self.lib.vk_a2_error().decode(errors='replace')}")
         return result
 
@@ -571,10 +614,12 @@ def native_kernel_config(self):
     self.lib.vk_a2_kernel_config(self.handle, out)
     result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
                   layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
-    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size", "dx_wg", "dpre_wg", "wgrad_tree", "tile_rows", "tap_group", "scoped_forward", "coop_direct", "coop_dx_cache", "uniform_weights", "activation_vec", "gradient_vec", "fused_gather", "lazy_timing", "target_index", "mrstft_wg_2048", "mrstft_wg_512", "ola_wg", "fused_ola"):
+    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size", "dx_wg", "dpre_wg", "wgrad_tree", "tile_rows", "tap_group", "scoped_forward", "coop_direct", "coop_dx_cache", "uniform_weights", "activation_vec", "gradient_vec", "fused_gather", "lazy_timing", "target_index", "mrstft_wg_2048", "mrstft_wg_512", "ola_wg", "fused_ola", "shared_weights", "dual_queue"):
         fn = getattr(self.lib, "vk_a2_"+field, None)
         if fn is not None:
             result[field] = int(fn(self.handle))
+    if hasattr(self.lib, "vk_a2_residual_enabled"):
+        result["mrstft_residual"] = int(bool(self.lib.vk_a2_residual_enabled(self.handle)))
     return result
 
 
@@ -1111,12 +1156,14 @@ class VulkanPair:
 
     def step_resident(self, weights, offsets, coefficients):
         def chain(side):
-            w = self._weights(side, weights, self.batch)
+            w = self._step_weights(side, weights, self.batch)
             if not self.devices:
                 return self.engines[side].resident_step(w, offsets, coefficients)
             parts = self.parts[side]
             partials = list(self._devices.map(
-                lambda i: parts[i].resident_step(*(a[slice(*self.bounds[i])] for a in (w, offsets, coefficients))),
+                lambda i: parts[i].resident_step(w if w.ndim == 1 else w[slice(*self.bounds[i])],
+                                                 offsets[slice(*self.bounds[i])],
+                                                 coefficients[slice(*self.bounds[i])]),
                 range(len(parts))))
             whole = [np.concatenate([p[r] for p in partials], axis=0) for r in range(3)]
             grads = list(self._devices.map(lambda part: part.step_finish(whole), parts))
@@ -1135,9 +1182,12 @@ class VulkanPair:
 
         def chain(side):
             parts = self.parts[side]
-            w = self._weights(side, weights, self.batch)
+            w = self._step_weights(side, weights, self.batch)
             partials = list(self._devices.map(
-                lambda i: parts[i].step_partials(*(a[slice(*self.bounds[i])] for a in (w, x, targets, coefficients))),
+                lambda i: parts[i].step_partials(w if w.ndim == 1 else w[slice(*self.bounds[i])],
+                                                 x[slice(*self.bounds[i])],
+                                                 targets[slice(*self.bounds[i])],
+                                                 coefficients[slice(*self.bounds[i])]),
                 range(len(parts))))
             # Same per-resolution, per-window order as SplitSpectral and a whole batch.
             whole = [np.concatenate([p[r] for p in partials], axis=0) for r in range(3)]
@@ -1150,7 +1200,7 @@ class VulkanPair:
         """step() with the loss on the GPU too, one submission per side; only for a whole batch on one device.
         The batch gradient per side (one weight vector for all windows), (count,); None if inactive."""
         x = self._inputs(samples)
-        return self._both(lambda s: self.engines[s].step(self._weights(s, weights, len(samples)), x,
+        return self._both(lambda s: self.engines[s].step(self._step_weights(s, weights, len(samples)), x,
                                                           targets, coefficients), self._chains)
 
     def partial_spectral(self, side, prediction, target):
@@ -1207,6 +1257,17 @@ class VulkanPair:
             w = w[..., :self.engines[side].count]
         out[:count] = w if w.ndim == 2 else w[None, :]
         return out
+
+    def _step_weights(self, side, weights, count):
+        """Fused-step weights: a 1D vector stays 1D (uploaded once, W.stride=0)
+        when every engine of the side supports shared weights and they are
+        enabled; per-window 2D weights keep the replicated upload."""
+        w = np.asarray(weights[side], np.float32)
+        if (w.ndim == 1 and count == self.batch and not self.ir_taps
+                and shared_weights_enabled()
+                and all(getattr(e, "shared_weights", False) for e in self._side_engines(side))):
+            return np.ascontiguousarray(w[:self.engines[side].count], np.float32)
+        return self._weights(side, weights, count)
 
     def _forward_side(self, side, weights, count, x):
         raw = self._run(side, "forward", self._weights(side, weights, count), x)

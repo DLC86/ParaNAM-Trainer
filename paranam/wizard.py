@@ -2066,11 +2066,11 @@ class WizardWindow(
         self.advanced_fields["fast_cpu_vulkan_16bit"] = half
         advanced_form.addRow(half)
         half.toggled.connect(self.save_preferences)
-        residual = QCheckBox("MRSTFT residual FFT (experimental - significantly slows down training)")
+        residual = QCheckBox("MRSTFT residual FFT")
         residual.setToolTip(
             "Vulkan only. Precalculates target spectra in double precision and uses the FFT of the "
             "prediction error to improve numerical accuracy near convergence. Uses an adaptive GPU cache "
-            "and may significantly slow training, especially on cache misses. Off by default; only affects GPU MRSTFT."
+            "with resident offset lookup. On by default for static training; only affects GPU MRSTFT."
         )
         self.advanced_fields["fast_cpu_vulkan_mrstft_residual"] = residual
         advanced_form.addRow(residual)

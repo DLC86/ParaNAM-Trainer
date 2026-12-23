@@ -331,6 +331,7 @@ template<class Submit> double tuneBlock(Submit timed) {
 // They use the same logical device and queue, with external host synchronization.
 struct DeviceContext {
     VkInstance inst{}; VkDevice dev{}; std::mutex queueMutex;
+    VkQueue sideQueue{};  // second compute queue for the peer width, when requested and available
     ~DeviceContext() { if (dev) vkDestroyDevice(dev, nullptr); if (inst) vkDestroyInstance(inst, nullptr); }
 };
 struct AudioStorage {
@@ -430,6 +431,7 @@ struct Base {
     std::shared_ptr<DeviceContext> context;
     std::shared_ptr<AudioStorage> audioStorage;
     VkInstance inst{}; VkPhysicalDevice phys{}; VkDevice dev{}; VkQueue queue{}, uploadQueue{}; uint32_t family = 0, uploadFamily = 0;
+    bool dualQueue = false;  // this engine submits on the context's second compute queue
     VkBuffer arena{}, staging{}; VkDeviceMemory arenaMem{}, stagingMem{}; float* mapped = nullptr;
     VkDescriptorSetLayout dsl{}; VkDescriptorPool pool{}; VkDescriptorSet set{}; VkPipelineLayout layout{};
     std::map<std::string, VkShaderModule> modules;
@@ -510,7 +512,13 @@ struct Base {
             if (!peer->context || !peer->audioStorage) throw std::runtime_error("invalid resident audio owner");
             if (deviceIndex != peer->deviceIndex) throw std::runtime_error("shared resident audio must use the same Vulkan device");
             context = peer->context; audioStorage = peer->audioStorage;
-            inst = peer->inst; phys = peer->phys; dev = peer->dev; queue = peer->queue; family = peer->family;
+            inst = peer->inst; phys = peer->phys; dev = peer->dev; family = peer->family;
+            // Lite and Full already submit from two host threads with private
+            // arenas/fences; a second queue in the same family lets the GPU
+            // overlap them. Opt-in: PARANAM_VULKAN_DUAL_QUEUE=1.
+            const char* dual = std::getenv("PARANAM_VULKAN_DUAL_QUEUE");
+            dualQueue = dual && std::atoi(dual) != 0 && context->sideQueue != VK_NULL_HANDLE;
+            queue = dualQueue ? context->sideQueue : peer->queue;
             uploadQueue = peer->uploadQueue; uploadFamily = peer->uploadFamily;
             limits = peer->limits; tsPeriod = peer->tsPeriod; timestampBits = peer->timestampBits; deviceName = peer->deviceName;
             driver = peer->driver; radv = peer->radv; subgroupSize = peer->subgroupSize; vendorID = peer->vendorID;
@@ -593,7 +601,7 @@ struct Base {
         for (uint32_t i = 0; i < nq; i++) if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits) { family = i; break; }
         if (family == UINT32_MAX) throw std::runtime_error("no compute queue");
         timestampBits = qf[family].timestampValidBits;
-        float prio[] = {1.f, 1.f};
+        float prio[] = {1.f, 1.f, 1.f};
         VkDeviceQueueCreateInfo qci[2]{};
         qci[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qci[0].queueFamilyIndex = family; qci[0].queueCount = 1; qci[0].pQueuePriorities = prio;
@@ -601,8 +609,15 @@ struct Base {
         uploadFamily = family;
         bool wantUpload = false;
         if (const char* v = std::getenv("PARANAM_VULKAN_DOUBLE_BUFFER")) wantUpload = std::atoi(v) != 0;
+        // Reserve queue index 1 of the compute family for the peer width
+        // (Lite/Full overlap) when requested; uploads take the next index.
+        bool wantDual = false;
+        if (const char* v = std::getenv("PARANAM_VULKAN_DUAL_QUEUE")) wantDual = std::atoi(v) != 0;
+        if (wantDual && qf[family].queueCount >= 2) qci[0].queueCount = 2;
+        else wantDual = false;
+        uint32_t uploadIndex = 0;
         if (wantUpload) {
-            // Prefer a dedicated transfer family, otherwise a second handle
+            // Prefer a dedicated transfer family, otherwise another handle
             // in the compute family. A single queue cannot overlap submissions.
             for (uint32_t i = 0; i < nq; ++i)
                 if (qf[i].queueCount && (qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
@@ -613,8 +628,10 @@ struct Base {
                 qci[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
                 qci[1].queueFamilyIndex = uploadFamily; qci[1].queueCount = 1; qci[1].pQueuePriorities = prio;
                 queueInfos = 2;
-            } else if (qf[family].queueCount >= 2) qci[0].queueCount = 2;
-            else wantUpload = false;
+            } else if (qf[family].queueCount > qci[0].queueCount) {
+                uploadIndex = qci[0].queueCount;
+                qci[0].queueCount += 1;
+            } else wantUpload = false;
         }
         VkPhysicalDeviceShaderFloat16Int8Features f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
         VkPhysicalDevice16BitStorageFeatures s16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
@@ -680,14 +697,14 @@ struct Base {
             dci.enabledExtensionCount = uint32_t(extensions.size());
             created = vkCreateDevice(phys, &dci, nullptr, &dev);
         }
-        if (created != VK_SUCCESS && wantUpload) {
-            wantUpload = false; uploadFamily = family; qci[0].queueCount = 1;
+        if (created != VK_SUCCESS && (wantUpload || wantDual)) {
+            wantUpload = false; wantDual = false; uploadFamily = family; qci[0].queueCount = 1;
             dci.queueCreateInfoCount = 1;
             CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
         } else CHECK(created);
         cooperativeAvailable = cooperative;
         vkGetDeviceQueue(dev, family, 0, &queue);
-        if (wantUpload) vkGetDeviceQueue(dev, uploadFamily, uploadFamily == family ? 1 : 0, &uploadQueue);
+        if (wantUpload) vkGetDeviceQueue(dev, uploadFamily, uploadFamily == family ? uploadIndex : 0, &uploadQueue);
         // Software Vulkan CI can exercise the exact slot and semaphore path
         // on one queue. This is diagnostic only and never enabled by the UI.
         if (!uploadQueue && std::getenv("PARANAM_VULKAN_TEST_UPLOAD_QUEUE") &&
@@ -696,6 +713,7 @@ struct Base {
         }
         context = std::make_shared<DeviceContext>();
         context->inst = inst; context->dev = dev;
+        if (wantDual) vkGetDeviceQueue(dev, family, 1, &context->sideQueue);
     }
 
     uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid = 0) {
@@ -1071,10 +1089,12 @@ struct Base {
             return;
         }
         targetCache.resize(size_t(slots));
-        const char* tuneMode=std::getenv("PARANAM_VULKAN_AUTOTUNE");
+        // Resident offsets index an immutable upload (revision-invalidated on
+        // re-upload), so offset lookup is exact and avoids stacking, hashing
+        // and comparing every target window on every step. Content lookup
+        // remains available for A/B and deterministic runs.
+        targetIndexPolicy=1;
         if (const char* v=std::getenv("PARANAM_VULKAN_TARGET_INDEX")) targetIndexPolicy=std::atoi(v)!=0 ? 1 : 0;
-        else if (extendedAutotune(tuneMode) && (!tuneMode || std::atoi(tuneMode)!=0) &&
-                 (physicalGPU || (tuneMode && std::atoi(tuneMode)==2))) targetIndexPolicy=-1;
         if (const char* d=std::getenv("PARANAM_VULKAN_DETERMINISTIC")) if(std::atoi(d)) targetIndexPolicy=0;
         cacheIndex = allocOnce(B);
         cacheBase = allocOnce(slots * cacheStride);
@@ -1849,6 +1869,10 @@ struct Engine : Base {
     Region in, x[23], act[23], head, out, e, dHead, dPre, dPreNext, dX[2], W, part, G, dsc;  // dsc: each window's gradient scale (packed)
     uint64_t sW, sIn, sOut, sE, sG, sSc;
     int prefetchBase = -1, waveformCommand = -1, waveformDataCommand = -1, mseCommand = -1, acousticWaveformCommand = -1;
+    // Shared-weight step variants (W.stride=0): one weight vector for every
+    // window, uploaded once instead of replicated per window. Recorded only
+    // for non-conditioner step engines; -1 when unavailable.
+    int sharedStepCommand = -1, sharedResidentCommand = -1, sharedSplitFinishCommand = -1, sharedPrefetchBase = -1;
     int dxTarget = -4;  // packed: each window's largest |error| is scaled to about 2^dxTarget (flat from -12 to 6 on DC30)
 
     std::vector<int> spec(int K) const { return {C, K, S}; }
@@ -2592,9 +2616,13 @@ struct Engine : Base {
 
     // A whole training step in one submission: forward, the batch MRSTFT gradient, the waveform loss gradient
     // (loss.comp, from per-window coefficients) and backward.
-    void recordStep(bool fromData = false, int slot = -1) {
-        begin(slot >= 0 ? prefetchBase + slot : fromData ? 6 : 3);
-        copy(sW, W.base, uint64_t(B) * count, true);
+    void recordStep(bool fromData = false, int slot = -1, bool shared = false) {
+        const uint32_t stride = W.stride;
+        if (shared) W.stride = 0;  // every window reads the one uploaded weight vector
+        begin(slot >= 0 ? (shared ? sharedPrefetchBase : prefetchBase) + slot
+              : fromData ? (shared ? sharedResidentCommand : 6)
+              : (shared ? sharedStepCommand : 3));
+        copy(sW, W.base, shared ? uint64_t(count) : uint64_t(B) * count, true);
         copyBatchAudio(fromData, slot);
         copyTargetIndices();
         copy(sCo, co.base, uint64_t(B) * kCoeffs, true);
@@ -2610,10 +2638,10 @@ struct Engine : Base {
         if (splitStep()) {
             downloadPartials(sPart);
             end();
-            if (slot >= 0) return;  // the existing split-finish command is reused
+            if (slot >= 0) { W.stride = stride; return; }  // the split-finish command is reused
             // The host gathers every device's sums in batch order. Keep the
             // forward activations and spectra resident for the second submit.
-            begin(5);
+            begin(shared ? sharedSplitFinishCommand : 5);
             uploadPartials(sAll, total);
         }
         spectralBackward(mrg, N, total);
@@ -2628,6 +2656,7 @@ struct Engine : Base {
         backwardPasses(true);
         copy(G.base, sG, count, false);
         end();
+        W.stride = stride;
     }
 
     // The step with the conditioner on the device: first Adam from the previous step's gradients (the host gives the
@@ -2761,19 +2790,32 @@ struct Engine : Base {
         if (!allocateUploads(inputBytes() + targetBytes())) return false;
         for (int slot = 0; slot < 2; ++slot) {
             if (hyper) recordHyperStep(false, slot);
-            else recordStep(false, slot);
+            else {
+                recordStep(false, slot);
+                if (sharedPrefetchBase >= 0) recordStep(false, slot, true);
+            }
         }
         return true;
     }
-    void runStreamed(int normal, const char* label, bool deferTiming = false) {
+    void runStreamed(int normal, const char* label, bool deferTiming = false, bool shared = false,
+                     int command = -1) {
         const int slot = selectedUpload;
         selectedUpload = -1;
-        if (slot < 0) { run(normal, label, VK_NULL_HANDLE, deferTiming); return; }
-        run(prefetchBase + slot, label, uploads[slot].ready, deferTiming);
+        if (slot < 0) {
+            const int cmd = command >= 0 ? command : normal;
+            run(cmd, label, VK_NULL_HANDLE, deferTiming);
+            if (cmd != normal) {  // keep timing(normal) reading this submission
+                if (deferTiming && !profile) { timingPending[normal]=1; timingAlias[normal]=cmd; }
+                else lastMs[normal] = lastMs[cmd];
+            }
+            return;
+        }
+        const int base = shared ? sharedPrefetchBase : prefetchBase;
+        run(base + slot, label, uploads[slot].ready, deferTiming);
         if (deferTiming && !profile) {
             timingPending[normal]=1;
-            timingAlias[normal]=prefetchBase + slot;
-        } else lastMs[normal] = lastMs[prefetchBase + slot];
+            timingAlias[normal]=base + slot;
+        } else lastMs[normal] = lastMs[base + slot];
         uploads[slot].pending = false;
     }
 
@@ -2791,7 +2833,7 @@ struct Engine : Base {
         auto rebuild=[&]() {
             recordForward();
             if(hyper) { recordHyperStep(true); recordHyperStep(true,-1,true); }
-            else recordStep(true);
+            else { recordStep(true); if (sharedResidentCommand >= 0) recordStep(true, -1, true); }
         };
         if (recordTuneDefaults()) { saveTune("resident-gather",key,std::array<int,2>{int(fusedGather),int(lazyTiming)}); return; }
         std::array<int,2> stored{};
@@ -3063,8 +3105,16 @@ struct Engine : Base {
                 waveformCommand = commands++;
                 if (samples) waveformDataCommand = commands++;
             }
-            if (!spec) { mseCommand = commands++; acousticWaveformCommand = commands++; }
-            if (uploadQueue) { prefetchBase = commands; commands += 2; }
+            if (!spec) {
+                mseCommand = commands++; acousticWaveformCommand = commands++;
+                sharedStepCommand = commands++;
+                if (samples) sharedResidentCommand = commands++;
+                if (splitStep()) sharedSplitFinishCommand = commands++;
+            }
+            if (uploadQueue) {
+                prefetchBase = commands; commands += 2;
+                if (!spec) { sharedPrefetchBase = commands; commands += 2; }
+            }
             { LossBatchScope scope(*this); openBuffers(commands); }
             std::memcpy(mapped + sConst, constants.data(), constants.size() * 4);
             if (spec) std::memcpy(mapped + sHyper, hyper->constants.data(), hyper->constants.size() * 4);
@@ -3084,6 +3134,10 @@ struct Engine : Base {
             // Split hyper uses command 5 for state upload, not the ordinary split finish.
             if (!spec || (!splitStep() && lossSegments == 1 && !wholeLossRows)) recordStep();
             if (samples && !spec) recordStep(true);
+            if (!spec) {
+                recordStep(false, -1, true);
+                if (samples) recordStep(true, -1, true);
+            }
             if (spec) recordHyper();
         } else {
             alloc(N, tgt); alloc(kCoeffs, co);
@@ -3463,11 +3517,12 @@ PUBLIC int vk_a2_select_prefetch(Engine* e, int slot) noexcept {
 // vk_a2_forward, the loss gradient and vk_a2_backward_sum (one weight vector for all windows) in one submission. target: batch x frames. coeffs: batch x 8,
 // per window: waveform error factor, pre-emphasised error factor, pre-emphasis, MRSTFT factor, RMS level factor
 // (0: none), target level in dB, factor of the whole gradient, unused. result: count, the summed gradient.
-PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const float* target, const float* coeffs,
-                      float* result) noexcept {
+static int stepImpl(Engine* e, const float* weights, const float* input, const float* target, const float* coeffs,
+                    float* result, bool shared) noexcept {
     try {
         if (!e->hasStep || e->splitStep()) throw std::runtime_error("vk_a2_step needs a whole-batch step engine");
-        std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
+        if (shared && e->sharedStepCommand < 0) throw std::runtime_error("shared-weight step unavailable");
+        std::memcpy(e->mapped + e->sW, weights, size_t(shared ? 1 : e->B) * e->count * 4);
         if (e->selectedUpload < 0) {
             std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
             std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
@@ -3476,11 +3531,23 @@ PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;  // head scale, as vk_a2_backward
-        e->runStreamed(3, "step", e->lazyStepTiming);
+        e->runStreamed(3, "step", e->lazyStepTiming, shared, shared ? e->sharedStepCommand : -1);
         std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
+PUBLIC int vk_a2_step(Engine* e, const float* weights, const float* input, const float* target, const float* coeffs,
+                      float* result) noexcept {
+    return stepImpl(e, weights, input, target, coeffs, result, false);
+}
+// As vk_a2_step, but weights is ONE vector (count) shared by every window:
+// uploaded once, read with W.stride=0. Numerically identical to replicating it.
+PUBLIC int vk_a2_step_shared(Engine* e, const float* weights, const float* input, const float* target,
+                             const float* coeffs, float* result) noexcept {
+    return stepImpl(e, weights, input, target, coeffs, result, true);
+}
+PUBLIC int vk_a2_shared_weights(Engine* e) { return e->sharedStepCommand >= 0 ? 1 : 0; }
+PUBLIC int vk_a2_dual_queue(Engine* e) { return e->dualQueue ? 1 : 0; }
 // Two submissions for one share of a multi-device batch, with globally normalized MRSTFT.
 PUBLIC Engine* vk_a2_create_split_step(int device, int channels, int frames, int batch, int total, float scale,
                                        int fastTanh, float floorDbfs) noexcept {
@@ -3493,11 +3560,12 @@ PUBLIC Engine* vk_a2_create_split_step(int device, int channels, int frames, int
 PUBLIC void vk_a2_step_partial_sizes(Engine* e, size_t* out) {
     for (int i = 0; i < 3; i++) out[i] = e->partialSize(e->res[i]);
 }
-PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* input, const float* target,
-                              const float* coeffs, float* partials) noexcept {
+static int stepPartialsImpl(Engine* e, const float* weights, const float* input, const float* target,
+                            const float* coeffs, float* partials, bool shared) noexcept {
     try {
         if (!e->splitStep()) throw std::runtime_error("split step engine required");
-        std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
+        if (shared && e->sharedStepCommand < 0) throw std::runtime_error("shared-weight step unavailable");
+        std::memcpy(e->mapped + e->sW, weights, size_t(shared ? 1 : e->B) * e->count * 4);
         if (e->selectedUpload < 0) {
             std::memcpy(e->mapped + e->sIn, input, size_t(e->B) * e->L0 * 4);
             std::memcpy(e->mapped + e->sTgt, target, size_t(e->B) * e->N * 4);
@@ -3506,19 +3574,40 @@ PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* inp
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->runStreamed(3, "step partials", e->lazyStepTiming);
+        e->runStreamed(3, "step partials", e->lazyStepTiming, shared, shared ? e->sharedStepCommand : -1);
         std::memcpy(partials, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
 }
-PUBLIC int vk_a2_step_finish(Engine* e, const float* whole, float* result) noexcept {
+PUBLIC int vk_a2_step_partials(Engine* e, const float* weights, const float* input, const float* target,
+                              const float* coeffs, float* partials) noexcept {
+    return stepPartialsImpl(e, weights, input, target, coeffs, partials, false);
+}
+PUBLIC int vk_a2_step_partials_shared(Engine* e, const float* weights, const float* input, const float* target,
+                                     const float* coeffs, float* partials) noexcept {
+    return stepPartialsImpl(e, weights, input, target, coeffs, partials, true);
+}
+static int stepFinishImpl(Engine* e, const float* whole, float* result, bool shared) noexcept {
     try {
         if (!e->splitStep()) throw std::runtime_error("split step engine required");
+        if (shared && e->sharedSplitFinishCommand < 0) throw std::runtime_error("shared-weight step unavailable");
         std::memcpy(e->mapped + e->sAll, whole, size_t(e->total) * e->partialFloats() * 4);
-        e->run(5, "step finish", VK_NULL_HANDLE, e->lazyStepTiming);
+        const int cmd = shared ? e->sharedSplitFinishCommand : 5;
+        e->run(cmd, "step finish", VK_NULL_HANDLE, e->lazyStepTiming);
+        if (shared) {
+            if (e->lazyStepTiming && !e->profile) { e->timingPending[5]=1; e->timingAlias[5]=cmd; }
+            else e->lastMs[5] = e->lastMs[cmd];
+        }
         std::memcpy(result, e->mapped + e->sG, size_t(e->count) * 4);
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_step_finish(Engine* e, const float* whole, float* result) noexcept {
+    return stepFinishImpl(e, whole, result, false);
+}
+// Finish for a partials pass recorded with shared weights (backward reads W.stride=0).
+PUBLIC int vk_a2_step_finish_shared(Engine* e, const float* whole, float* result) noexcept {
+    return stepFinishImpl(e, whole, result, true);
 }
 PUBLIC double vk_a2_step_ms(Engine* e) {
     return e->hasStep ? e->timing(3) + (e->splitStep() ? e->timing(5) : 0.) : 0.;
@@ -3944,23 +4033,25 @@ PUBLIC Engine* vk_a2_create_resident_step(int device, int channels, int frames, 
     } catch (const std::exception& ex) { lastError = ex.what(); return nullptr; }
 }
 // For a whole batch return a summed gradient; for a share return MRSTFT partials.
-PUBLIC int vk_a2_resident_step(Engine* e, const float* weights, const uint32_t* offsets,
-                               const float* coeffs, float* result) noexcept {
+static int residentStepImpl(Engine* e, const float* weights, const uint32_t* offsets,
+                            const float* coeffs, float* result, bool shared) noexcept {
     try {
         if (!e->dataSamples || e->hyper) throw std::runtime_error("resident audio step engine required");
+        if (shared && e->sharedResidentCommand < 0) throw std::runtime_error("shared-weight step unavailable");
         for (int b = 0; b < e->B; b++)
             if (uint64_t(offsets[2 * b]) + e->L0 > e->dataSamples ||
                 uint64_t(offsets[2 * b + 1]) + e->N > e->dataSamples)
                 throw std::runtime_error("window outside the training data");
-        std::memcpy(e->mapped + e->sW, weights, size_t(e->B) * e->count * 4);
+        std::memcpy(e->mapped + e->sW, weights, size_t(shared ? 1 : e->B) * e->count * 4);
         std::memcpy(e->mapped + e->sOffs, offsets, size_t(e->B) * 8);
         e->prepareResidentSpectra();
         float* co = e->mapped + e->sCo;
         std::memcpy(co, coeffs, size_t(e->B) * Engine::kCoeffs * 4);
         for (int b = 0; b < e->B; b++) co[size_t(b) * Engine::kCoeffs + 6] *= e->scale;
-        e->run(6, "resident audio step", VK_NULL_HANDLE, e->lazyStepTiming);
-        if (e->lazyStepTiming && !e->profile) { e->timingPending[3]=1; e->timingAlias[3]=6; }
-        else e->lastMs[3] = e->lastMs[6];
+        const int cmd = shared ? e->sharedResidentCommand : 6;
+        e->run(cmd, "resident audio step", VK_NULL_HANDLE, e->lazyStepTiming);
+        if (e->lazyStepTiming && !e->profile) { e->timingPending[3]=1; e->timingAlias[3]=cmd; }
+        else e->lastMs[3] = e->lastMs[cmd];
         if (e->splitStep()) {
             std::memcpy(result, e->mapped + e->sPart, size_t(e->B) * e->partialFloats() * 4);
         } else {
@@ -3968,6 +4059,15 @@ PUBLIC int vk_a2_resident_step(Engine* e, const float* weights, const uint32_t* 
         }
         return 0;
     } catch (const std::exception& ex) { lastError = ex.what(); return -1; }
+}
+PUBLIC int vk_a2_resident_step(Engine* e, const float* weights, const uint32_t* offsets,
+                               const float* coeffs, float* result) noexcept {
+    return residentStepImpl(e, weights, offsets, coeffs, result, false);
+}
+// As vk_a2_resident_step, but weights is ONE vector (count) shared by every window.
+PUBLIC int vk_a2_resident_step_shared(Engine* e, const float* weights, const uint32_t* offsets,
+                                      const float* coeffs, float* result) noexcept {
+    return residentStepImpl(e, weights, offsets, coeffs, result, true);
 }
 
 PUBLIC double vk_a2_hyper_training_ms(Engine* e, int fromData) noexcept {

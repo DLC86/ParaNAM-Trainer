@@ -136,6 +136,17 @@ def test_async_validation_defaults_on_for_static_only(workspace):
     assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is True
 
 
+def test_mrstft_residual_defaults_on_for_static_only(workspace):
+    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is True
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_mrstft_residual"] is False
+    # Legacy static jobs saved the hidden checkbox off; the automatic
+    # optimization still applies (env PARANAM_VULKAN_MRSTFT_RESIDUAL=0 opts out).
+    workspace.preferences["advanced_static"] = {"fast_cpu_vulkan_mrstft_residual": False}
+    workspace.preferences["advanced_parametric"] = {"fast_cpu_vulkan_mrstft_residual": True}
+    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is True
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_mrstft_residual"] is True
+
+
 def test_checkpoint_rows_are_hidden_for_static_training(window, workspace):
     window._attach(workspace)
     form = window.advanced_panel.layout()

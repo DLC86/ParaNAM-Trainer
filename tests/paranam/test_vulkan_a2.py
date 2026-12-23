@@ -747,6 +747,61 @@ def test_residual_fused_and_resident_steps_match(monkeypatch, dtype):
     result = sum(p.step_finish(whole) for p in parts)
     np.testing.assert_allclose(result, expected, rtol=2e-4, atol=2e-5*np.abs(expected).max())
 
+def test_shared_weight_steps_match_replicated(monkeypatch):
+    """One shared weight vector (W.stride=0, uploaded once) must give the
+    replicated upload's gradients for streamed, resident and split steps;
+    distinct per-window weights keep the replicated path."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.delenv("PARANAM_VULKAN_SHARED_WEIGHTS", raising=False)
+    device = _default_device_index()
+    rng = np.random.default_rng(7)
+    frames, batch = 2048, 4
+    x = rng.normal(0, .1, (batch, frames+vulkan_model.RECEPTIVE_FIELD)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    co = np.zeros((batch, 8), np.float32)
+    co[:, 0] = 1. / (batch*frames)
+    co[:, 3] = .0005
+    co[:, 6] = 1.
+    for channels in (3, 8):
+        engine = vulkan_model.VulkanA2(channels, frames, batch, .01, device, single_submit=True)
+        if not engine.shared_weights:
+            pytest.skip("shared-weight step unavailable in this library")
+        assert engine.kernel_config()["shared_weights"] == 1
+        w = _weights(engine.count, channels, rng)
+        replicated = engine.step(np.repeat(w[None], batch, axis=0), x, y, co)
+        shared = engine.step(w, x, y, co)
+        np.testing.assert_array_equal(shared, replicated)
+        # Opting out replicates the 1D vector host-side, same result.
+        monkeypatch.setenv("PARANAM_VULKAN_SHARED_WEIGHTS", "0")
+        np.testing.assert_array_equal(engine.step(w, x, y, co), replicated)
+        monkeypatch.delenv("PARANAM_VULKAN_SHARED_WEIGHTS")
+        # Resident step on the same windows.
+        block = np.concatenate((x.ravel(), y.ravel()))
+        offsets = np.array([(i*x.shape[1], x.size+i*frames) for i in range(batch)], np.uint32)
+        resident = vulkan_model.VulkanA2(channels, frames, batch, .01, device,
+                                         single_submit=True, data=block)
+        np.testing.assert_array_equal(resident.resident_step(w, offsets, co), replicated)
+        np.testing.assert_array_equal(
+            resident.resident_step(np.repeat(w[None], batch, axis=0), offsets, co), replicated)
+        # Split shares: shared partials + shared finish.
+        parts = [vulkan_model.VulkanA2(channels, frames, n, .01, device, single_submit=True, total=batch)
+                 for n in (3, 1)]
+        partials = [p.step_partials(w, x[c], y[c], co[c])
+                    for p, c in zip(parts, (slice(0, 3), slice(3, 4)))]
+        whole = [np.concatenate([p[r] for p in partials]) for r in range(3)]
+        np.testing.assert_allclose(sum(p.step_finish(whole) for p in parts), replicated,
+                                   rtol=2e-4, atol=2e-5*np.abs(replicated).max())
+        # Resident split shares: shared resident partials + shared finish.
+        rparts = [vulkan_model.VulkanA2(channels, frames, n, .01, device, single_submit=True,
+                                        total=batch, data=block)
+                  for n in (3, 1)]
+        rpartials = [p.resident_step(w, offsets[c], co[c])
+                     for p, c in zip(rparts, (slice(0, 3), slice(3, 4)))]
+        rwhole = [np.concatenate([p[r] for p in rpartials]) for r in range(3)]
+        np.testing.assert_allclose(sum(p.step_finish(rwhole) for p in rparts), replicated,
+                                   rtol=2e-4, atol=2e-5*np.abs(replicated).max())
+
+
 @pytest.mark.parametrize("channels", [3, 8, 16])
 def test_deferred_weight_gradient_dependencies(monkeypatch, channels):
     rng = np.random.default_rng(42)
@@ -1005,6 +1060,38 @@ def test_compact_fused_exchange_matches_legacy(monkeypatch, resident):
         assert np.isfinite(actual).all()
         assert np.linalg.norm(actual-reference) <= 1e-4*np.linalg.norm(reference)
 
+
+
+def test_dual_queue_resident_pair_matches_single_queue(monkeypatch):
+    """Lite/Full on two compute queues (opt-in) must not change gradients."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_SINGLE_SUBMIT", "1")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "0")
+    batch, frames = 4, 2048
+    rng = np.random.default_rng(11)
+    x = rng.normal(0, .1, (batch, frames + vulkan_model.RECEPTIVE_FIELD)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    block = np.concatenate((x.ravel(), y.ravel()))
+    offsets = np.array([(i*x.shape[1], x.size+i*frames) for i in range(batch)], np.uint32)
+    co = np.zeros((batch, 8), np.float32)
+    co[:, 0] = 1. / (batch*frames)
+    co[:, 3], co[:, 6] = .0005, 1.
+    results = []
+    for dual in ("0", "1"):
+        monkeypatch.setenv("PARANAM_VULKAN_DUAL_QUEUE", dual)
+        pair = vulkan_model.VulkanPair(frames, batch, (.01, .02))
+        pair.attach_spectral()
+        pair.attach_data(block)
+        weights = [_weights(pair.engines[side].count, channels, np.random.default_rng(side))
+                   for side, channels in enumerate(vulkan_model.CHANNELS)]
+        if dual == "1":
+            # 1 only when the compute family exposes a second queue.
+            assert pair.engines[1].kernel_config()["dual_queue"] in (0, 1)
+            assert pair.engines[0].kernel_config()["dual_queue"] == 0
+        results.append(pair.step_resident(weights, offsets, co))
+        del pair
+    for reference, actual in zip(*results):
+        np.testing.assert_array_equal(actual, reference)
 
 
 @pytest.mark.parametrize("residual", [False, True])
