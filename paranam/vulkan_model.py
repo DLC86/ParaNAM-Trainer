@@ -187,7 +187,7 @@ def _library():
                 fn.restype = ctypes.c_uint32
         for name in ("dx_wg","dpre_wg","wgrad_tree","tile_rows","tap_group","scoped_forward",
                      "coop_direct","coop_dx_cache","uniform_weights","activation_vec","gradient_vec","fused_gather","lazy_timing","target_index","mrstft_wg_2048",
-                     "mrstft_wg_512","ola_wg","fused_ola", "defer_wgrad", "compact_partials"):
+                     "mrstft_wg_512","ola_wg","fused_ola", "defer_wgrad", "compact_partials", "shared_weights", "dual_queue"):
             fn = getattr(lib,"vk_a2_"+name,None)
             if fn is not None:
                 fn.argtypes = [handle]

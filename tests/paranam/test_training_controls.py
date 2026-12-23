@@ -780,9 +780,10 @@ def test_vulkan_option_default_and_visible_for_automatic(window, workspace, monk
     window.advanced_toggle.setChecked(True)
     field = window.advanced_fields[key]
     form = window.advanced_panel.layout()
-    default = key == "fast_cpu_vulkan_16bit"
+    # 16-bit and (since Phase 2) Vulkan MRSTFT residual default on for static.
+    default = key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual")
     assert form.isRowVisible(field) and field.isChecked() == default
-    if default:
+    if key == "fast_cpu_vulkan_16bit":
         assert field.text() == "16-bit GPU training"
         field.setChecked(False)
         assert Workspace(workspace.directory).training_options()[key] is False
@@ -801,7 +802,7 @@ def test_vulkan_option_default_and_visible_for_automatic(window, workspace, monk
         assert not form.isRowVisible(field)
     window.accelerator.setCurrentIndex(window.accelerator.findData("auto"))
     if key == "fast_cpu_vulkan_mrstft_residual":
-        assert field.text() == "MRSTFT residual FFT (experimental - significantly slows down training)"
+        assert field.text() == "MRSTFT residual FFT"
         fit = window.advanced_fields["fit_mrstft"]
         fit.setChecked(False)
         assert not field.isEnabled() and field.isChecked()
