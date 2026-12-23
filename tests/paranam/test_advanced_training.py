@@ -124,6 +124,18 @@ def test_static_rms_default_off_and_preserves_existing_explicit_setting(
     assert window.advanced_fields["rms_loss_normalization"].isChecked()
 
 
+def test_async_validation_defaults_on_for_static_only(workspace):
+    assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is True
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_async_validation"] is False
+    # An explicit saved setting still wins over the type-specific default.
+    workspace.preferences["advanced_static"] = {"fast_cpu_vulkan_async_validation": False}
+    workspace.preferences["advanced_parametric"] = {"fast_cpu_vulkan_async_validation": True}
+    assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is False
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_async_validation"] is True
+    workspace.preferences["advanced_static"] = {"fast_cpu_vulkan_async_validation": "yes"}
+    assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is True
+
+
 def test_checkpoint_rows_are_hidden_for_static_training(window, workspace):
     window._attach(workspace)
     form = window.advanced_panel.layout()

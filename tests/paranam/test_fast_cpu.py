@@ -931,6 +931,26 @@ def test_requested_residual_mrstft_environment_restored(monkeypatch, option, key
     assert os.environ.get(key) == override
 
 
+@pytest.mark.parametrize("spec,expected", [
+    # Static jobs always train with MSE, whatever the recipe says.
+    ({"static_captures": [{}], "learning": {"waveform_loss": "dual_file_esr_level"}}, "0"),
+    ({"learning": {"waveform_loss": "dual_file_esr_level"}}, "1"),
+    ({"learning": {"waveform_loss": "dual_file_esr"}}, "0"),
+    ({"learning": {"waveform_loss": "mse"}}, "0"),
+    ({}, "0"),
+])
+def test_level_loss_scope_matches_waveform_loss(monkeypatch, spec, expected):
+    import os
+    from paranam.fast_cpu_training import _level_loss_scope
+    key = "PARANAM_VULKAN_LEVEL_LOSS"
+    monkeypatch.setenv(key, "previous")
+    with pytest.raises(RuntimeError, match="training interrupted"):
+        with _level_loss_scope(spec):
+            assert os.environ[key] == expected
+            raise RuntimeError("training interrupted")
+    assert os.environ[key] == "previous"
+
+
 def test_fast_cpu_residual_defaults_preserve_legacy_fingerprint(tmp_path):
     from paranam.workspace import Workspace
 

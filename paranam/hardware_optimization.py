@@ -17,6 +17,16 @@ import uuid
 SCHEMA = 3
 ENV_CACHE = "PARANAM_VULKAN_TUNE_CACHE_DIR"
 ENV_READONLY = "PARANAM_VULKAN_TUNE_READONLY"
+# (channels, frames, batch, storage16) in priority order. The packed static
+# shapes at the default 8192/16 geometry come first, FP32 before 16-bit, so
+# the soft benchmark deadline cannot starve either Lite or Full of the exact
+# profile ordinary static training loads.
+VULKAN_CASES = ((8,8192,16,0),(3,8192,16,0),(8,8192,16,1),(3,8192,16,1),
+                (8,4096,8,1),(3,2048,4,0),(16,4096,8,1),(8,16384,16,1),
+                (8,48000,4,1))
+# The HyperA2 dense probe runs after the acoustic cases, in time reserved
+# from the same soft deadline instead of ahead of them.
+DENSE_BUDGET_SECONDS = 15
 
 
 def root():
@@ -313,7 +323,7 @@ def kernel_step_errors(output, gradient, reference_output, reference_gradient):
 
 
 def _dense_vulkan(directory, deadline):
-    """Measure isolated dense layers before acoustic tuning; exact geometry
+    """Measure isolated dense layers after acoustic tuning; exact geometry
     profiles may be reused by resident HyperA2 and standalone FiLMA2."""
     import ctypes
     import numpy as np
@@ -378,9 +388,7 @@ def _vulkan(deadline, directory):
     rows = []
     devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",") if x.strip()] or [None]
     # Finish all arithmetic modes of a shape before checking the soft deadline.
-    cases = [(8,8192,16,1),(8,8192,16,0),(3,8192,16,1),
-             (8,4096,8,1),(3,2048,4,0),(16,4096,8,1),(8,16384,16,1),(8,48000,4,1)]
-    for c, frames, batch, half in cases:
+    for c, frames, batch, half in VULKAN_CASES:
         for device in devices:
             if time.monotonic() >= deadline:
                 return rows
@@ -599,13 +607,20 @@ def run(backend):
         **without_kernel_overrides(), "PARANAM_NATIVE_AUTOTUNE":1, "PARANAM_VULKAN_AUTOTUNE":1,
         "PARANAM_VULKAN_HEURISTIC":1, ENV_READONLY:None,
         "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":None, "PARANAM_VULKAN_RECORD_DEFAULTS":None, "PARANAM_VULKAN_VALIDATE_PROFILE":None, "PARANAM_VULKAN_PACKED":None,
+        # Benchmark coefficients never set the RMS level factor, matching
+        # the static MSE step training records.
+        "PARANAM_VULKAN_LEVEL_LOSS":0,
         "PARANAM_VULKAN_COOP":None, "PARANAM_VULKAN_DETERMINISTIC":None,
         "PARANAM_VULKAN_PRECISION_CHECK":1}):
         if backend=="cpu":
             rows = _cpu(deadline)
         else:
-            dense = _dense_vulkan(directory,min(deadline,time.monotonic()+15))
-            rows = _vulkan(deadline,directory)
+            # Reserve the dense probe's budget at the end: acoustic shapes
+            # (including both packed static branches) are measured first and
+            # cannot be crowded out by the HyperA2-only dense candidates.
+            rows = _vulkan(deadline-DENSE_BUDGET_SECONDS,directory)
+            dense = _dense_vulkan(directory,min(deadline,
+                                                time.monotonic()+DENSE_BUDGET_SECONDS))
             if rows:
                 rows[0]["dense_candidates"]=dense
         _publish(backend,rows,directory if backend=="vulkan" else None)

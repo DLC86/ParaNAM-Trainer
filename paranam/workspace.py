@@ -1360,6 +1360,10 @@ class Workspace:
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
             mrstft_floor_dbfs=-300.0,
+            # Static validation is a single ESR split on an epoch snapshot;
+            # overlapping it with the next GPU epoch is the default there.
+            # Parametric Train ESR stays opt-in. Explicit settings override.
+            fast_cpu_vulkan_async_validation=(kind == "static"),
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
             check_nonfinite_gradients=(kind == "parametric"),
@@ -1397,7 +1401,7 @@ class Workspace:
         if type(options["fast_cpu_vulkan_mrstft_residual"]) is not bool:
             options["fast_cpu_vulkan_mrstft_residual"] = False
         if type(options["fast_cpu_vulkan_async_validation"]) is not bool:
-            options["fast_cpu_vulkan_async_validation"] = False
+            options["fast_cpu_vulkan_async_validation"] = kind == "static"
         # Automatic transfer optimization, including legacy jobs with the box unchecked.
         options["fast_cpu_vulkan_double_buffer"] = True
         # Deferred backward scheduling is unconditional; ignore old checkbox values.

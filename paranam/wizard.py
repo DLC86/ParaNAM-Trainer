@@ -2079,7 +2079,7 @@ class WizardWindow(
         for key, title, hint in (
             ("fast_cpu_vulkan_async_validation", "Asynchronous CPU ESR (experimental)",
              "Calculate Validation ESR and Train ESR on the CPU while the GPU trains the next epoch. "
-             "Uses a separate epoch snapshot and CPU threads. Automatically falls back to GPU ESR if faster; periodically rechecks CPU overlap. May change ESR slightly."),
+             "Uses a separate epoch snapshot and CPU threads. On by default for static training. Automatically falls back to GPU ESR if faster; periodically rechecks CPU overlap. May change ESR slightly."),
         ):
             option = QCheckBox(title)
             option.setToolTip(hint)
