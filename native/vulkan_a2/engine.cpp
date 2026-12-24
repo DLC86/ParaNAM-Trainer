@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -225,7 +226,7 @@ template<size_t N> bool loadTune(const std::string& kind,const std::string& key,
             const auto name=entry.path().filename().string();
             if (name.rfind(kind+"-",0)==0 && read(entry.path(),N)) return true;
         }
-        if (kind=="acoustic-v6" && N==19) {
+        if ((kind=="acoustic-v7" || kind=="acoustic-v6") && N==19) {
             for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
                 if (!entry.is_regular_file() || entry.path().extension()!=".tune") continue;
                 if (entry.path().filename().string().rfind("acoustic-v5-",0)==0 && read(entry.path(),16)) return true;
@@ -463,6 +464,11 @@ struct Base {
     // PARANAM_VULKAN_PROFILE=layers: a barrier after every dispatch and one timestamp per kernel and layer, so each
     // dispatch is timed alone (overlapping dispatches such as layer_dx and layer_wgrad then run in turn).
     bool profileLayers = false, profileGroups = false, profileDispatches = false;
+    // Per-kernel profile totals for stdout: stderr is invisible in the
+    // worker log, so PARANAM_VULKAN_PROFILE=layers aggregates here and
+    // prints a throttled summary the training log actually shows.
+    std::map<std::string, double> profileTot;
+    int profileSubmissions = 0;
     int layerTag = -1;  // layer index appended to dispatch names while profiling layers
     std::string deviceName, driver, tag;
     uint32_t subgroupSize = 64;
@@ -1625,6 +1631,25 @@ struct Base {
                 if (profileDispatches) std::fprintf(stderr, "ms/%u", calls[t.first]);
             }
             std::fprintf(stderr, "\n");
+            if (profileLayers || profileDispatches) {
+                for (auto& t : tot) {
+                    std::string name = t.first;
+                    size_t dot = name.rfind('.');
+                    if (dot != std::string::npos && dot + 3 == name.size() &&
+                        std::isdigit((unsigned char)name[dot + 1]) && std::isdigit((unsigned char)name[dot + 2]))
+                        name = name.substr(0, dot);
+                    size_t bracket = name.find('[');
+                    if (bracket != std::string::npos) name = name.substr(0, bracket);
+                    profileTot[name] += t.second;
+                }
+                if (++profileSubmissions % 128 == 0) {
+                    std::printf("Vulkan profile %s %s: mean ms/submission over %d:", tag.c_str(), label, profileSubmissions);
+                    for (auto& t : profileTot)
+                        std::printf(" %s %.3f", t.first.c_str(), t.second / profileSubmissions);
+                    std::printf("\n");
+                    std::fflush(stdout);
+                }
+            }
         }
     }
     // The compute fence has already completed. Do not fetch query results
@@ -1823,6 +1848,7 @@ struct Engine : Base {
     uint32_t L[24], n[23], wOff[23], headOff;
     int adaptiveChunks = 0, weightLayout = 0, hierarchicalReduce = 0, forwardWG = 64, weightVec4 = 0;
     int dxWG = 64, dpreWG = 64, wgradTree = 0, tileRows = 4, tapGroup = 1, scopedForward = 0, coopDirect = 0, coopDXCache = 0;
+    int dxSlide = 4, scopedBackward = 1;  // backward memory-traffic defaults; env opt-outs below
     int fusedGather = 0, lazyTiming = 0, uniformWeights = 0, activationVec = 0, gradientVec = 0;
     bool validWG(int v) const {
         return (v == 32 || v == 64 || v == 128 || v == 256) &&
@@ -1901,6 +1927,22 @@ struct Engine : Base {
         if (fastTanh) add(derivative[i]);
         vkCmdPipelineBarrier(cur,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0,0,nullptr,count,bs,0,nullptr);
+    }
+    // Backward analogue: a layer dispatch only writes one gradient region
+    // (dPre from layer_dpre, dX from layer_dx, dHead from head_bwd), so the
+    // availability/visibility dependency can be scoped to that region
+    // instead of flushing every arena region with a global memory barrier.
+    void regionBarrier(Region r) {
+        VkBufferMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = arena;
+        b.offset = uint64_t(r.base)*4;
+        b.size = uint64_t(r.stride)*B*4;
+        vkCmdPipelineBarrier(cur,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,0,nullptr,1,&b,0,nullptr);
     }
     // Copy only the current layer into a small uniform range, including the
     // batch-specific weights when they fit. Static/resident weights copy once.
@@ -1982,7 +2024,8 @@ struct Engine : Base {
 
     void backwardPasses(bool summed) {
         { uint32_t pc[] = {e.base, e.stride, N, dHead.base, dHead.stride, Hn, W.base + headOff, W.stride};
-          dispatch("head_bwd", spec(6), pc, groups(Hn), B, deferWgrad); }
+          dispatch("head_bwd", spec(6), pc, groups(Hn), B, deferWgrad && !scopedBackward);
+          if (deferWgrad && scopedBackward) regionBarrier(dHead); }
         { uint32_t pc[] = {e.base, e.stride, N, head.base, head.stride, Hn, part.base, headOff, count, NCH};
           dispatch("head_wgrad", spec(6), pc, NCH, B, !deferWgrad); }
         int cur_dx = 0;  // dX[cur_dx] receives this layer's input gradient; the other holds dOut
@@ -1995,7 +2038,8 @@ struct Engine : Base {
             { uint32_t pc[] = {dOut.base, dOut.stride, act[i].base, act[i].stride, n[i], dHead.base, dHead.stride, Hn,
                                W.base + wOff[i], W.stride, last ? 1u : 0u, pre.base, pre.stride,
                                derivative[i].base, derivative[i].stride};
-              dispatch(kernel("layer_dpre", "layer_dpre_h16"), {C, kK[i], S, fastTanh ? 1 : 0, 0, dpreWG}, pc, groups(n[i],uint32_t(dpreWG)), B); }
+              dispatch(kernel("layer_dpre", "layer_dpre_h16"), {C, kK[i], S, fastTanh ? 1 : 0, 0, dpreWG}, pc, groups(n[i],uint32_t(dpreWG)), B, !scopedBackward);
+              if (scopedBackward) regionBarrier(pre); }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], dOut.base, dOut.stride, dIn.base, dIn.stride, L[i],
                                uint32_t(kD[i]), W.base + wOff[i], W.stride, last ? 1u : 0u, dsc.base};
               auto specialization = spec(kK[i]);
@@ -2006,12 +2050,24 @@ struct Engine : Base {
               specialization.push_back(packed ? (packedAcc32 ? 1 : 0) : weightLayout);
               specialization.push_back(packed ? 0 : weightVec4);
                specialization.push_back(dxWG);
+              int slide = 1;
               if (!packed) {
                   specialization.push_back(prepareUniformWeights(i));
                   specialization.push_back(int(uniformVecs));
                   specialization.push_back(gradientVec);
+                  // Sliding dPre register cache (layer_dx SLIDE): only where
+                  // the tap cache fits registers (K<=6, C<=8).
+                  slide = (dxSlide > 1 && kK[i] <= 6 && C <= 8) ? dxSlide : 1;
+                  specialization.push_back(slide);
               }
-              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc, groups(L[i],uint32_t(dxWG)), B, deferWgrad); } }
+              // Slide threads tile outputs in blocks of D*slide with D
+              // threads per block, so the thread count is blocks*D.
+              uint32_t dxThreads = slide > 1
+                  ? ((L[i] + uint32_t(kD[i]) * slide - 1) / (uint32_t(kD[i]) * slide)) * uint32_t(kD[i])
+                  : L[i];
+              dispatch(packed ? "layer_dx_p16" : kernel("layer_dx", "layer_dx_h16"), specialization, pc,
+                       groups(dxThreads, uint32_t(dxWG)), B, deferWgrad && !scopedBackward);
+              if (deferWgrad && scopedBackward) regionBarrier(dIn); } }
             { uint32_t pc[] = {pre.base, pre.stride, n[i], x[i].base, x[i].stride, L[i], dOut.base, dOut.stride,
                                act[i].base, act[i].stride, in.base, in.stride, L0, uint32_t(kD[i]), last ? 1u : 0u,
                                part.base, wOff[i], count, layerChunks[i], NCH};
@@ -2255,12 +2311,12 @@ struct Engine : Base {
             configureChunks();
         };
         if (recordTuneDefaults()) {
-            saveTune("acoustic-v6",key,Choice{wgSplit,wgTile,adaptiveChunks,weightLayout,wgShared,hierarchicalReduce,forwardWG,weightVec4,
+            saveTune("acoustic-v7",key,Choice{wgSplit,wgTile,adaptiveChunks,weightLayout,wgShared,hierarchicalReduce,forwardWG,weightVec4,
                 dxWG,dpreWG,wgradTree,tileRows,tapGroup,scopedForward,coopDirect,coopDXCache,uniformWeights,activationVec,gradientVec});
             return;
         }
         Choice stored{};
-        if (loadTune("acoustic-v6",key,stored) && (stored[0]==0 || stored[0]==1) &&
+        if (loadTune("acoustic-v7",key,stored) && (stored[0]==0 || stored[0]==1) &&
             (stored[1]==0 || stored[1]==1) && (C!=16 || stored[1]==1) && (C!=3 || !stored[1]) &&
             (stored[2]==0 || stored[2]==1 || stored[2]==32 || stored[2]==64) &&
             (stored[3]==0 || stored[3]==1) && (stored[4]==0 || stored[4]==1) &&
@@ -2454,7 +2510,7 @@ struct Engine : Base {
             if(winner!=initial) { auto r=compareTune("acoustic confirm",initial,winner,sampleChoice);stable &= r.stable;if(!r.faster) winner=initial; }
         } else stable=false;
         apply(winner);
-        if (stable || baselineMeasured) { saveTune("acoustic-v6",key,winner); }
+        if (stable || baselineMeasured) { saveTune("acoustic-v7",key,winner); }
         std::fprintf(stderr, "Vulkan kernel autotune (%s, C=%d, batch=%d, NY=%u): split=%d tile=%d adaptive=%d layout=%d shared=%d hierarchy=%d forward_wg=%d vec4=%d (%s candidates)\n",
                      deviceName.c_str(), C, B, N, wgSplit, wgTile, adaptiveChunks, weightLayout, wgShared, hierarchicalReduce, forwardWG, weightVec4,
                      extended ? "extended" : "stable");
@@ -3021,6 +3077,8 @@ struct Engine : Base {
         if (const char* v = tune("PARANAM_VULKAN_ACTIVATION_VEC")) activationVec = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_GRADIENT_VEC")) gradientVec = std::atoi(v) != 0;
         if (const char* v = tune("PARANAM_VULKAN_HIERARCHICAL_REDUCE")) hierarchicalReduce = std::atoi(v) != 0;
+        if (wgShared) wgradTree = 1;
+        if (vendorID == 0x10DE && C == 8) { dxWG = 256; forwardWG = 128; }
         if (const char* v = tune("PARANAM_VULKAN_FORWARD_WG")) {
             int value = std::atoi(v);
             if ((value == 32 || value == 64 || value == 128 || value == 256) &&
@@ -3028,6 +3086,19 @@ struct Engine : Base {
         }
         if (const char* v=tune("PARANAM_VULKAN_DX_WG")) if(validWG(std::atoi(v))) dxWG=std::atoi(v);
         if (const char* v=tune("PARANAM_VULKAN_DPRE_WG")) if(validWG(std::atoi(v))) dpreWG=std::atoi(v);
+        // Backward defaults measured into the code (RTX 4060 profile: Full
+        // backward 6.35ms of 11.1ms GPU/batch, memory-bound): parallel tree
+        // reduction for the shared wgrad transpose instead of one lane
+        // serially summing 64 shared values per weight, and the workgroup
+        // sizes the autotuner kept selecting on NVIDIA Full width. Saved
+        // profiles from older builds are invalidated by the acoustic-v7
+        // cache key so these defaults actually take effect; explicit env
+        // overrides below still win.
+        if (const char* v = std::getenv("PARANAM_VULKAN_DX_SLIDE")) {
+            int value = std::atoi(v);
+            dxSlide = (value == 1 || value == 2 || value == 4 || value == 8) ? value : 1;
+        }
+        if (const char* v = std::getenv("PARANAM_VULKAN_SCOPED_BACKWARD")) scopedBackward = std::atoi(v) != 0;
         if (const char* v=tune("PARANAM_VULKAN_WGRAD_TREE")) wgradTree=std::atoi(v)!=0;
         if (radv && wgTile && validTile(2)) tileRows=2;
         if (const char* v=tune("PARANAM_VULKAN_WGRAD_TILE_ROWS")) if(wgTile && validTile(std::atoi(v))) tileRows=std::atoi(v);
@@ -3038,7 +3109,7 @@ struct Engine : Base {
         if (const char* v=std::getenv("PARANAM_VULKAN_GATHER_FUSED")) fusedGather=std::atoi(v)!=0;
         if (const char* v=std::getenv("PARANAM_VULKAN_LAZY_TIMING")) lazyTiming=std::atoi(v)!=0;
         if (deterministicKernels) { wgTile=C==16; fusedGather=lazyTiming=0; adaptiveChunks = 0; weightLayout = 0; hierarchicalReduce = 0; forwardWG = 64; weightVec4=0; uniformWeights=activationVec=gradientVec=0;
-            dxWG=dpreWG=64; wgradTree=0; tileRows=4; tapGroup=1; scopedForward=0; coopDirect=0; coopDXCache=0; }
+            dxWG=dpreWG=64; wgradTree=0; scopedBackward=0; tileRows=4; tapGroup=1; scopedForward=0; coopDirect=0; coopDXCache=0; }
         NCH = (L0 + 64 * S - 1) / (64 * S);
         configureChunks();
         alloc(L0, in);
@@ -3368,6 +3439,8 @@ PUBLIC int vk_a2_tap_group(Engine* e) { return e->wgTile && !(e->h16 && e->coope
 PUBLIC int vk_a2_coop_dx_cache(Engine* e) { return e->cooperative && e->h16 && e->C>=8 ? e->coopDXCache : 0; }
 PUBLIC int vk_a2_coop_direct(Engine* e) { return e->cooperative && e->h16 && e->C>=8 ? e->coopDirect : 0; }
 PUBLIC int vk_a2_scoped_forward(Engine* e) { return e->scopedForward; }
+PUBLIC int vk_a2_scoped_backward(Engine* e) { return e->scopedBackward; }
+PUBLIC int vk_a2_dx_slide(Engine* e) { return !e->packed && e->C <= 8 ? e->dxSlide : 1; }
 PUBLIC int vk_a2_defer_wgrad(Engine* e) { return e->deferWgrad; }
 PUBLIC int vk_a2_compact_partials(Engine* e) { return e->compactPartials; }
 PUBLIC int vk_a2_fused_gather(Engine* e) { return e->dataSamples ? e->fusedGather : 0; }

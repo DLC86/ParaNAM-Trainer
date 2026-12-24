@@ -1062,6 +1062,46 @@ def test_compact_fused_exchange_matches_legacy(monkeypatch, resident):
 
 
 
+def test_backward_memory_defaults_match_opt_outs(monkeypatch):
+    """dx sliding dPre cache + scoped backward barriers + wgrad tree
+    reduction (defaults) must match the opted-out backward within FP32
+    summation-order tolerance; the slide itself keeps per-output order."""
+    monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "0")
+    for name in ("PARANAM_VULKAN_DX_SLIDE", "PARANAM_VULKAN_SCOPED_BACKWARD",
+                 "PARANAM_VULKAN_WGRAD_TREE", "PARANAM_VULKAN_WGRAD_TREE_C8"):
+        monkeypatch.delenv(name, raising=False)
+    device = _default_device_index()
+    rng = np.random.default_rng(11)
+    frames, batch = 2048, 4
+    x = rng.normal(0, .1, (batch, frames+vulkan_model.RECEPTIVE_FIELD)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    co = np.zeros((batch, 8), np.float32)
+    co[:, 0] = 1. / (batch*frames)
+    co[:, 3] = .0005
+    co[:, 6] = 1.
+    for channels in (3, 8):
+        engine = vulkan_model.VulkanA2(channels, frames, batch, .01, device, single_submit=True)
+        cfg = engine.kernel_config()
+        if cfg is None or "dx_slide" not in cfg:
+            pytest.skip("backward memory defaults unavailable in this library")
+        assert cfg["dx_slide"] == 4 and cfg["scoped_backward"] == 1
+        w = _weights(engine.count, channels, rng)
+        actual = engine.step(np.repeat(w[None], batch, axis=0), x, y, co)
+        del engine
+        monkeypatch.setenv("PARANAM_VULKAN_DX_SLIDE", "1")
+        monkeypatch.setenv("PARANAM_VULKAN_SCOPED_BACKWARD", "0")
+        monkeypatch.setenv("PARANAM_VULKAN_WGRAD_TREE", "0")
+        reference_engine = vulkan_model.VulkanA2(channels, frames, batch, .01, device,
+                                                 single_submit=True)
+        reference = reference_engine.step(np.repeat(w[None], batch, axis=0), x, y, co)
+        del reference_engine
+        for name in ("PARANAM_VULKAN_DX_SLIDE", "PARANAM_VULKAN_SCOPED_BACKWARD",
+                     "PARANAM_VULKAN_WGRAD_TREE"):
+            monkeypatch.delenv(name)
+        np.testing.assert_allclose(actual, reference, rtol=2e-4,
+                                   atol=2e-5*np.abs(reference).max())
+
 def test_dual_queue_resident_pair_matches_single_queue(monkeypatch):
     """Lite/Full on two compute queues (opt-in) must not change gradients."""
     monkeypatch.setenv("PARANAM_VULKAN_FP16", "0")

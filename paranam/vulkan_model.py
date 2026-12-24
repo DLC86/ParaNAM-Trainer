@@ -187,7 +187,7 @@ def _library():
                 fn.restype = ctypes.c_uint32
         for name in ("dx_wg","dpre_wg","wgrad_tree","tile_rows","tap_group","scoped_forward",
                      "coop_direct","coop_dx_cache","uniform_weights","activation_vec","gradient_vec","fused_gather","lazy_timing","target_index","mrstft_wg_2048",
-                     "mrstft_wg_512","ola_wg","fused_ola", "defer_wgrad", "compact_partials", "shared_weights", "dual_queue"):
+                     "mrstft_wg_512","ola_wg","fused_ola", "defer_wgrad", "compact_partials", "shared_weights", "dual_queue", "scoped_backward", "dx_slide"):
             fn = getattr(lib,"vk_a2_"+name,None)
             if fn is not None:
                 fn.argtypes = [handle]
@@ -614,7 +614,7 @@ def native_kernel_config(self):
     self.lib.vk_a2_kernel_config(self.handle, out)
     result = dict(split=bool(out[0]), tiled=bool(out[1]), weight_layout=bool(out[2]),
                   layer_samples=out[3:26].tolist(), head_samples=int(out[26]))
-    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size", "dx_wg", "dpre_wg", "wgrad_tree", "tile_rows", "tap_group", "scoped_forward", "coop_direct", "coop_dx_cache", "uniform_weights", "activation_vec", "gradient_vec", "fused_gather", "lazy_timing", "target_index", "mrstft_wg_2048", "mrstft_wg_512", "ola_wg", "fused_ola", "shared_weights", "dual_queue"):
+    for field in ("forward_wg", "weight_vec4", "hierarchical_reduce", "ir_fft_size", "mrstft_wg", "wgrad_shared", "adaptive_chunks", "precision_check", "device_group_size", "dx_wg", "dpre_wg", "wgrad_tree", "tile_rows", "tap_group", "scoped_forward", "coop_direct", "coop_dx_cache", "uniform_weights", "activation_vec", "gradient_vec", "fused_gather", "lazy_timing", "target_index", "mrstft_wg_2048", "mrstft_wg_512", "ola_wg", "fused_ola", "shared_weights", "dual_queue", "scoped_backward", "dx_slide"):
         fn = getattr(self.lib, "vk_a2_"+field, None)
         if fn is not None:
             result[field] = int(fn(self.handle))

@@ -73,6 +73,11 @@ layout(std430, set=0, binding=0) readonly restrict buffer ScalarWeights { float 
 layout(constant_id = 6) const bool UNIFORM_WEIGHTS = false;
 layout(constant_id = 7) const int UNIFORM_VECS = 1;
 layout(constant_id = 8) const bool VECTOR_READ = false;
+// SLIDE > 1: one thread computes SLIDE outputs spaced D apart (u, u+D, ...).
+// dPre[c][u-D*k] for the next output is dPre[c][u-D*(k-1)], so a register
+// sliding cache of the K tap values per channel replaces K global loads per
+// output with one. Accumulation order per output is unchanged (bit-identical).
+layout(constant_id = 9) const int SLIDE = 1;
 layout(std140, set=0, binding=2) uniform UniformWeights { vec4 uniform4[UNIFORM_VECS]; };
 #ifdef H16
 layout(std430, set=0, binding=0) readonly buffer VectorSamples { uvec2 samples4[]; };
@@ -126,6 +131,44 @@ void main() {
     }
 #endif
     barrier();
+#ifndef PACKED
+    if (SLIDE > 1) {
+        uint gid = gl_GlobalInvocationID.x;
+        uint u0 = (gid / p.D) * (p.D * uint(SLIDE)) + gid % p.D;
+        if (u0 >= p.Lin) return;
+        uint rf = p.Lin - p.n;
+        uint db = p.dpB + b * p.dpS;
+        float v[C * K];
+        [[unroll]] for (int c = 0; c < C; c++)
+            [[unroll]] for (int k = 0; k < K; k++) {
+                int t = int(u0) - int(p.D) * k;
+                v[c * K + k] = (t >= 0 && t < int(p.n))
+                    ? sampleRead(db, c * p.n + uint(t), C * p.n) : 0.0;
+            }
+        for (int sIdx = 0; sIdx < SLIDE; sIdx++) {
+            uint u = u0 + uint(sIdx) * p.D;
+            if (u >= p.Lin) break;
+            float acc[C];
+            for (int j = 0; j < C; j++)
+                acc[j] = (p.last == 0 && u >= rf) ? ldG(p.dOB + b * p.dOS, j * p.n + u - rf) : 0.0;
+            [[unroll]] for (int k = 0; k < K; k++)
+                [[unroll]] for (int c = 0; c < C; c++) {
+                    float d = v[c * K + k];
+                    [[unroll]] for (int j = 0; j < C; j++)
+                        acc[j] += w[WEIGHT_LAYOUT ? (k * C + c) * C + j : (c * C + j) * K + k] * d;
+                }
+            for (int j = 0; j < C; j++) stG(p.dxB + b * p.dxS, j * p.Lin + u, acc[j]);
+            if (sIdx + 1 < SLIDE && u + p.D < p.Lin) {
+                uint t = u + p.D;
+                [[unroll]] for (int c = 0; c < C; c++) {
+                    [[unroll]] for (int k = K - 1; k > 0; k--) v[c * K + k] = v[c * K + k - 1];
+                    v[c * K] = t < p.n ? sampleRead(db, c * p.n + t, C * p.n) : 0.0;
+                }
+            }
+        }
+        return;
+    }
+#endif
     uint u = gl_GlobalInvocationID.x;
     if (u >= p.Lin) return;
     uint rf = p.Lin - p.n;
