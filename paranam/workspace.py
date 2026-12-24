@@ -1402,12 +1402,9 @@ class Workspace:
             options["fast_cpu_vulkan_16bit"] = True
         if type(options["fast_cpu_vulkan_mrstft_residual"]) is not bool:
             options["fast_cpu_vulkan_mrstft_residual"] = False
-        if kind == "static":
-            # Residual MRSTFT with resident target spectra is the static
-            # default (the wizard row is hidden; legacy jobs saved it off).
-            # The native cache falls back to dual-real FFT when its budget
-            # does not fit, and PARANAM_VULKAN_MRSTFT_RESIDUAL=0 opts out.
-            options["fast_cpu_vulkan_mrstft_residual"] = True
+        # Residual MRSTFT stays opt-in: measured significantly slower on
+        # RTX 4060 even with resident target spectra. Never force it on;
+        # the advanced-settings checkbox is authoritative.
         if type(options["fast_cpu_vulkan_async_validation"]) is not bool:
             options["fast_cpu_vulkan_async_validation"] = kind == "static"
         # Automatic transfer optimization, including legacy jobs with the box unchecked.

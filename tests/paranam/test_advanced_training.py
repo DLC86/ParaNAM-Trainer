@@ -136,14 +136,13 @@ def test_async_validation_defaults_on_for_static_only(workspace):
     assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is True
 
 
-def test_mrstft_residual_defaults_on_for_static_only(workspace):
-    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is True
+def test_mrstft_residual_is_opt_in_and_checkbox_is_authoritative(workspace):
+    # Measured significantly slower on RTX 4060: never default or force on.
+    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is False
     assert workspace.training_options("parametric")["fast_cpu_vulkan_mrstft_residual"] is False
-    # Legacy static jobs saved the hidden checkbox off; the automatic
-    # optimization still applies (env PARANAM_VULKAN_MRSTFT_RESIDUAL=0 opts out).
     workspace.preferences["advanced_static"] = {"fast_cpu_vulkan_mrstft_residual": False}
     workspace.preferences["advanced_parametric"] = {"fast_cpu_vulkan_mrstft_residual": True}
-    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is True
+    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is False
     assert workspace.training_options("parametric")["fast_cpu_vulkan_mrstft_residual"] is True
 
 

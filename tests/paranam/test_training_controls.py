@@ -802,7 +802,7 @@ def test_vulkan_option_default_and_visible_for_automatic(window, workspace, monk
         assert not form.isRowVisible(field)
     window.accelerator.setCurrentIndex(window.accelerator.findData("auto"))
     if key == "fast_cpu_vulkan_mrstft_residual":
-        assert field.text() == "MRSTFT residual FFT"
+        assert field.text() == "MRSTFT residual FFT (experimental - significantly slows down training)"
         fit = window.advanced_fields["fit_mrstft"]
         fit.setChecked(False)
         assert not field.isEnabled() and field.isChecked()
