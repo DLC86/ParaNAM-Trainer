@@ -506,7 +506,7 @@ class QueueActions:
             return
         labels = {"auto": "Automatic", "cpu": "CPU", "gpu": "GPU",
                   "colab_auto": "Colab (Automatic)", "fast_cpu": "Fast CPU",
-                  "kaggle": "Kaggle", "vulkan": "Vulkan GPU", **MAC_VULKAN_DEVICES}
+                  "kaggle": "Kaggle", "vulkan": "Vulkan GPU", "bolt": "Bolt", **MAC_VULKAN_DEVICES}
         choices = [labels[device] for device in options]
         chosen, ok = QInputDialog.getItem(self, "Switch training device",
                                         "Select the device for this training instance:", choices, 0, False)

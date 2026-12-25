@@ -1125,7 +1125,7 @@ class TrainingQueue:
             atomic_write_json(job / "command.json", {})
             self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
             progress = training.job_progress(job)
-            progress.update(status="queued", message="Waiting to resume Fast CPU training")
+            progress.update(status="queued", message="Waiting to resume training")
             atomic_write_json(job / "progress.json", progress)
             return self.get(identifier)
         if batch_size is not None:

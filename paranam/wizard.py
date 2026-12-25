@@ -80,7 +80,7 @@ from nam.capture.project import (
     PROJECT_FILENAME, AudioSettingsModel, CaptureProject, atomic_write_json, save_project,
 )
 from nam.capture.session import CaptureSession, timebase_problem
-from .fast_cpu_options import CLOUD_TRAINING_DEVICES, NATIVE_TRAINING_DEVICES, MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
+from .fast_cpu_options import BOLT_DEVICE, CLOUD_TRAINING_DEVICES, NATIVE_TRAINING_DEVICES, MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
 from .workspace import Workspace, control_from_dict, read_json
 from .value_format import format_knob_value
 from .plan_rules_ui import PlanRuleDialog, describe_rule
@@ -1648,6 +1648,7 @@ class WizardWindow(
         self.accelerator.addItem("PyTorch GPU", "gpu")
         self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
         self.accelerator.addItem("CPU — works on every supported computer", "cpu")
+        self.accelerator.addItem("Bolt — separate program (experimental)", BOLT_DEVICE)
         self._refresh_local_training_devices()
         self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
         self.accelerator.setItemData(
@@ -2302,7 +2303,7 @@ class WizardWindow(
         if training_device_supported():
             self.resume_device.addItem("Vulkan GPU", "vulkan")
             self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
-        for device, name in MAC_VULKAN_DEVICES.items():
+        for device, name in (*MAC_VULKAN_DEVICES.items(), (BOLT_DEVICE, "Bolt")):
             self.resume_device.addItem(name, device)
             self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
         resume_options.addWidget(label("Resume batch size"))
@@ -2374,6 +2375,7 @@ class WizardWindow(
     def _refresh_local_training_devices(self):
         from .fast_cpu_model import available as native_available
         from .vulkan_model import training_device_available, mac_driver_available
+        from .bolt_training import available as bolt_available, UNAVAILABLE as BOLT_UNAVAILABLE
 
         choices = (
             ("vulkan", training_device_available(), "Use the native Vulkan training engine.",
@@ -2382,6 +2384,8 @@ class WizardWindow(
              "No compatible PyTorch GPU runtime is available."),
             ("fast_cpu", native_available(), "Use the native Fast CPU training engine.",
              "Native Fast CPU engine unavailable on this installation or processor."),
+            (BOLT_DEVICE, bolt_available(), "Train parametric models with Bolt, a separate Vulkan program.",
+             BOLT_UNAVAILABLE),
         )
         for device, available, tooltip, unavailable in choices:
             item = self.accelerator.model().item(self.accelerator.findData(device))
@@ -2417,14 +2421,15 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_threads", "fast_cpu_profile"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native and device != BOLT_DEVICE)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], device == "fast_cpu")
         vulkan = (device in VULKAN_TRAINING_DEVICES
                   or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
                   or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                     "fast_cpu_vulkan_async_validation"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
+            self.advanced_panel.layout().setRowVisible(
+                self.advanced_fields[key], vulkan or (device == BOLT_DEVICE and key == "fast_cpu_vulkan_16bit"))
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 

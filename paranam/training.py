@@ -26,7 +26,7 @@ from nam.models.losses import (
     waveform_loss_settings,
 )
 from .recipes import effective_lr_decay
-from .fast_cpu_options import uses_cloud_vulkan, uses_native_training
+from .fast_cpu_options import BOLT_DEVICE, uses_cloud_vulkan, uses_native_training
 from .workspace import Workspace, read_json
 
 TERMINAL = {"completed", "paused", "stopped", "failed", "needs_captures"}
@@ -846,6 +846,11 @@ def make_job(workspace, resume=False, job_directory=None):
                 from .cloud_vulkan import available as cloud_available
                 if not cloud_available():
                     raise ValueError("This installation does not include the Linux Vulkan training libraries.")
+            elif prefs["device"] == BOLT_DEVICE:
+                from .bolt_training import UNAVAILABLE, available as bolt_available, refuse_unsupported
+                refuse_unsupported(dict(model=model, preferences=prefs, static_captures=is_static))
+                if not bolt_available():
+                    raise ValueError(UNAVAILABLE)
             elif not available():
                 raise ValueError("The Fast CPU native engine is unavailable on this computer")
             if is_static:

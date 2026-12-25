@@ -7,12 +7,12 @@ import tempfile
 import zipfile
 
 from nam.capture.project import atomic_write_json
-from .fast_cpu_options import (NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES,
+from .fast_cpu_options import (BOLT_DEVICE, NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES,
                                MAC_VULKAN_DEVICES, uses_cloud_vulkan, uses_native_training)
 from .workspace import Workspace, read_json
 from . import training
 
-DEVICES = ("auto", "cpu", "gpu", "fast_cpu", *VULKAN_TRAINING_DEVICES, "colab_auto", "kaggle")
+DEVICES = ("auto", "cpu", "gpu", "fast_cpu", *VULKAN_TRAINING_DEVICES, BOLT_DEVICE, "colab_auto", "kaggle")
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
 INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
 CLOUD = {"colab_auto", "kaggle", "colab"}
@@ -25,6 +25,7 @@ def _has_training_state(job, spec):
         or any(job.glob("resume-*.ckpt")) or any(job.glob("resume-*.ckpt.bak"))
         or any(job.glob("member-*/*.ckpt"))
         or spec.get("restore_colab_checkpoint")
+        or (job / "pnam-resume.bin").exists()  # Bolt
     )
 
 
@@ -48,6 +49,12 @@ def switch_options(entry):
     from .vulkan_model import training_device_available, mac_driver_available
     if not training_device_available():
         options.remove("vulkan")
+    # Bolt keeps its own checkpoint: an instance can move to or from it only before training starts.
+    from .bolt_training import available as bolt_available
+    if old == BOLT_DEVICE and (trained or active):
+        return []
+    if trained or active or spec.get("static_captures") or not bolt_available():
+        options = [d for d in options if d != BOLT_DEVICE]
     options = [d for d in options if d not in MAC_VULKAN_DEVICES or mac_driver_available(d)]
     if old == "colab_auto":
         state = read_json(job / "colab.json", {})

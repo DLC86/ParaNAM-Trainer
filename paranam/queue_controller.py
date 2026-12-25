@@ -11,7 +11,7 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, Sign
 from nam.capture.project import atomic_write_json
 from . import training
 from .remote_training import REMOTE_DEVICES
-from .fast_cpu_options import VULKAN_TRAINING_DEVICES
+from .fast_cpu_options import BOLT_DEVICE, VULKAN_TRAINING_DEVICES
 from .training_queue import TrainingQueue, ACTIVE, FINISHED, process_alive
 from .workspace import read_json
 
@@ -131,7 +131,7 @@ class QueueController(QObject):
         device = entry.get("device", "auto")
         if device in ("cpu", "fast_cpu"):
             return "cpu"
-        if device in ("gpu", "cuda", "mps", *VULKAN_TRAINING_DEVICES):
+        if device in ("gpu", "cuda", "mps", BOLT_DEVICE, *VULKAN_TRAINING_DEVICES):
             return "gpu"
         return "gpu" if (self._auto_can_try_vulkan(entry)
                          or (not entry.get("automatic_gpu_unavailable") and self._auto_has_gpu())) else "cpu"
@@ -336,7 +336,7 @@ class QueueController(QObject):
 
         if entry.get("automatic_vulkan_selected") and spec["preferences"]["device"] == "vulkan":
             args.append("--automatic-vulkan")
-        if slot == "gpu" and spec["preferences"]["device"] not in VULKAN_TRAINING_DEVICES:
+        if slot == "gpu" and spec["preferences"]["device"] not in (BOLT_DEVICE, *VULKAN_TRAINING_DEVICES):
             args.append("--require-gpu")
             if spec["preferences"]["device"] in ("auto", "gpu") and gpu_runtime.ready():
                 args.append("--gpu-runtime")

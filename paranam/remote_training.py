@@ -33,6 +33,8 @@ def device_label(device, progress):
     if device in REMOTE_DEVICES:
         vulkan = name.startswith("Vulkan GPU")
         return REMOTE_DEVICES[device] + (" · Vulkan GPU" if vulkan else "")
+    if device == "bolt":
+        return "Bolt"
     if device in VULKAN_TRAINING_DEVICES or name.startswith("Vulkan GPU"):
         if progress.get("device") == "cpu":
             return "Fast CPU"

@@ -122,7 +122,11 @@ def main():
                 try:
                     import json
                     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
-                    from .fast_cpu_options import NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES
+                    from .fast_cpu_options import BOLT_DEVICE, NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES
+                    if preferences.get("device") == BOLT_DEVICE:
+                        from .bolt_training import run as run_bolt
+                        run_bolt(job)
+                        return 0
                     if preferences.get("device") in NATIVE_TRAINING_DEVICES:
                         from .fast_cpu_training import run, VulkanUnavailable
                         try:
