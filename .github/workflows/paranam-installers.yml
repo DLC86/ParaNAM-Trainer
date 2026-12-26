@@ -49,7 +49,9 @@ jobs:
       max-parallel: 6
       matrix:
         include: ${{ fromJSON(needs.targets.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
+    # windows-latest now selects VS 2026/MSVC 19.52, which crashes in code generation.
+    # Same choice as the 0.10.3 release workflow: use the stable VS 2022 image.
+    runs-on: ${{ matrix.id == 'windows' && 'windows-2022' || matrix.os }}
     timeout-minutes: 60
     env:
       QT_QPA_PLATFORM: offscreen
