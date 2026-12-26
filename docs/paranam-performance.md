@@ -42,10 +42,5 @@ The reference configuration enables torch.compile, whereas the self-contained
 app keeps it disabled to avoid requiring a local compiler/toolkit. The benchmark
 does not attribute any benefit to compilation, since both sides ran eager.
 
-Reproduce from a developer environment with a CUDA PyTorch installation:
-
-```sh
-python packaging/benchmark_training.py --output benchmark.json
-```
-
-Use `--gpu-runtime` to select an already installed ParaNAM GPU engine.
+The CUDA PyTorch benchmark script that produced these numbers was removed
+with the PyTorch GPU training devices; the figures above are historical.

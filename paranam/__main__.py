@@ -26,35 +26,10 @@ def main():
         from .update_install import apply_update
 
         return apply_update(args[1])
-    if args and args[0] == "--gpu-probe":
-        from .gpu_runtime import write_probe
-
-        return write_probe(args[1])
-    if args and args[0] == "--install-gpu":
-        from .gpu_runtime import install
-
-        result = Path(args[1]) if len(args) > 1 else None
-        try:
-            data = install()
-            if result:
-                import json
-
-                result.write_text(json.dumps({**data, "ok": True}), encoding="utf-8")
-            return 0
-        except Exception as error:
-            if result:
-                import json
-                import traceback
-
-                result.write_text(
-                    json.dumps(
-                        dict(
-                            ok=False, error=str(error), traceback=traceback.format_exc()
-                        )
-                    ),
-                    encoding="utf-8",
-                )
-            return 1
+    if args and args[0] in ("--gpu-probe", "--install-gpu"):
+        print("CUDA/ROCm runtime installation is removed; training uses the "
+              "cpugrad GPU/CPU backend.", flush=True)
+        return 2
     if args and args[0] == "--configure-installation":
         from .installer_gpu import configure
 
@@ -122,44 +97,33 @@ def main():
                 try:
                     import json
                     preferences = json.loads((job / "spec.json").read_text(encoding="utf-8")).get("preferences", {})
-                    from .fast_cpu_options import NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES
-                    if preferences.get("device") in NATIVE_TRAINING_DEVICES:
-                        from .fast_cpu_training import run, VulkanUnavailable
-                        try:
-                            if preferences.get("device") in VULKAN_TRAINING_DEVICES:
-                                run(job, require_vulkan=True)
-                            else:
-                                run(job)
-                        except VulkanUnavailable as error:
-                            if "--automatic-vulkan" in args:
-                                print(f"Automatic: {error}; returning to queue for fallback.", flush=True)
-                                return 76
-                            raise
-                        return 0
-                    from .training_environment import prepare_worker_environment
-
-                    prepare_worker_environment(job)
-                    if "--gpu-runtime" in args:
-                        from . import gpu_runtime
-
-                        gpu_runtime.activate()
-                        if not gpu_runtime.can_compute()[0]:
-                            if "--require-gpu" in args:
-                                if preferences.get("device") == "auto":
-                                    print("Automatic: GPU startup probe failed; returning to queue.", flush=True)
-                                    return 75
-                                raise RuntimeError("GPU unavailable. Retry with CPU or restore the GPU runtime.")
-                            os.environ["PARANAM_FORCE_CPU"] = "1"
-                    if "--require-gpu" in args:
-                        import torch
-                        if not (torch.cuda.is_available() or torch.backends.mps.is_available()):
-                            if preferences.get("device") == "auto":
-                                print("Automatic: GPU is unavailable; returning to queue.", flush=True)
-                                return 75
-                            raise RuntimeError("GPU unavailable. Retry with CPU or restore the GPU runtime.")
-                    from .training import run_job
-
-                    run_job(job)
+                    # Four-device model: every local job runs the cpugrad
+                    # backend.  Legacy values (vulkan/fast_cpu/PyTorch
+                    # gpu/cpu/auto/mac drivers) map explicitly; the
+                    # migration is logged by the native worker.
+                    from .fast_cpu_options import migrate_preferences
+                    migrated = dict(preferences)
+                    notes = migrate_preferences(migrated)
+                    for note in notes:
+                        print(f"Device migration: {note}", flush=True)
+                    device = migrated.get("device", "gpu")
+                    if device in ("kaggle", "colab_auto"):
+                        raise RuntimeError(
+                            "Cloud jobs run in the Kaggle/Colab notebook, not the local worker")
+                    if not (job / "fast-cpu-template.json").is_file():
+                        raise RuntimeError(
+                            "This job was frozen for a removed training backend "
+                            f"({preferences.get('device')!r}) and has no cpugrad template; "
+                            "requeue it from the project so it is converted explicitly "
+                            "instead of silently changing backend")
+                    from .fast_cpu_training import run, VulkanUnavailable
+                    try:
+                        run(job, require_vulkan=(device == "gpu"))
+                    except VulkanUnavailable as error:
+                        if "--automatic-vulkan" in args:
+                            print(f"Automatic: {error}; returning to queue for fallback.", flush=True)
+                            return 76
+                        raise
                     return 0
                 except Exception as error:
                     traceback.print_exc()
@@ -417,14 +381,6 @@ def main():
         sys.stderr = sys.stdout
     try:
         from .wizard import WizardWindow
-        from . import gpu_runtime
-
-        if sys.platform != "darwin" and not gpu_runtime.choice_made():
-            from .gpu_setup import show_setup
-
-            splash.hide()
-            show_setup()
-            splash.show()
 
         window = WizardWindow()
         # Give the actual Qt top-level HWND an explicit taskbar icon too.

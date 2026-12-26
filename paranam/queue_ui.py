@@ -504,9 +504,8 @@ class QueueActions:
         options = switch_options(entry)
         if not options:
             return
-        labels = {"auto": "Automatic", "cpu": "CPU", "gpu": "GPU",
-                  "colab_auto": "Colab (Automatic)", "fast_cpu": "Fast CPU",
-                  "kaggle": "Kaggle", "vulkan": "Vulkan GPU", **MAC_VULKAN_DEVICES}
+        from .fast_cpu_options import DEVICE_LABELS
+        labels = dict(DEVICE_LABELS)
         choices = [labels[device] for device in options]
         chosen, ok = QInputDialog.getItem(self, "Switch training device",
                                         "Select the device for this training instance:", choices, 0, False)
@@ -885,7 +884,9 @@ class QueueActions:
                 max(
                     0,
                     self.resume_device.findData(
-                        spec.get("preferences", {}).get("device", "auto")
+                        __import__("paranam.fast_cpu_options", fromlist=["canonical_device"])
+                        .canonical_device(spec.get("preferences", {}).get("device", "gpu"))[0]
+                        if spec.get("preferences", {}).get("device", "gpu") != "auto" else "gpu"
                     ),
                 )
             )

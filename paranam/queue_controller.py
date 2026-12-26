@@ -112,12 +112,9 @@ class QueueController(QObject):
 
     @staticmethod
     def _auto_has_gpu():
-        from . import gpu_runtime
-
-        if gpu_runtime.ready():
-            return True
-        import torch
-        return bool(torch.cuda.is_available() or torch.backends.mps.is_available())
+        from . import gpugrad_model
+        from .vulkan_model import training_device_available
+        return gpugrad_model.available() or training_device_available()
 
     @staticmethod
     def _auto_can_try_vulkan(entry):
@@ -128,11 +125,18 @@ class QueueController(QObject):
                 and training_device_available())
 
     def _local_slot(self, entry):
+        from .fast_cpu_options import canonical_device
         device = entry.get("device", "auto")
-        if device in ("cpu", "fast_cpu"):
+        if device != "auto":
+            try:
+                device, _ = canonical_device(device)
+            except ValueError:
+                device = "cpu"
+        if device == "cpu":
             return "cpu"
-        if device in ("gpu", "cuda", "mps", *VULKAN_TRAINING_DEVICES):
+        if device == "gpu":
             return "gpu"
+        # Legacy Automatic resolves into GPU/CPU, never a fifth choice.
         return "gpu" if (self._auto_can_try_vulkan(entry)
                          or (not entry.get("automatic_gpu_unavailable") and self._auto_has_gpu())) else "cpu"
 
@@ -332,14 +336,8 @@ class QueueController(QObject):
         process.finished.connect(self._local_finished_signal)
         process.errorOccurred.connect(self._local_error_signal)
         args = ["--train-worker", str(job)]
-        from . import gpu_runtime
-
-        if entry.get("automatic_vulkan_selected") and spec["preferences"]["device"] == "vulkan":
+        if entry.get("automatic_vulkan_selected"):
             args.append("--automatic-vulkan")
-        if slot == "gpu" and spec["preferences"]["device"] not in VULKAN_TRAINING_DEVICES:
-            args.append("--require-gpu")
-            if spec["preferences"]["device"] in ("auto", "gpu") and gpu_runtime.ready():
-                args.append("--gpu-runtime")
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam"] + args
         process.start(sys.executable, args)
@@ -506,11 +504,11 @@ class QueueController(QObject):
             progress = training.job_progress(entry["job"])
             state = progress.get("status")
             if (slot == "gpu" and code == 76 and entry.get("automatic_vulkan_selected")
-                    and entry.get("device") == "vulkan" and not entry.get("switch_device")):
+                    and entry.get("device") in ("gpu", "vulkan") and not entry.get("switch_device")):
                 retry_vulkan = True
                 state = ("stopped" if entry["state"] == "stopping" else
                          "paused" if entry["state"] == "pausing" or not self.enabled else "queued")
-                progress.update(status=state, message="Vulkan unavailable; trying the next Automatic backend")
+                progress.update(status=state, message="GPU unavailable; Automatic will use CPU")
                 atomic_write_json(Path(entry["job"]) / "progress.json", progress)
             elif (slot == "gpu" and code == 75 and entry.get("device") == "auto"
                     and entry["state"] not in ("pausing", "stopping")
@@ -558,11 +556,11 @@ class QueueController(QObject):
             guard.release()
         if retry_vulkan:
             try:
-                self.store.switch_device(current, "auto")
+                self.store.switch_device(current, "cpu")
                 self.store.update(current, automatic_vulkan_unavailable=True,
                                   automatic_vulkan_selected=False)
                 progress = training.job_progress(entry["job"])
-                progress["message"] = "Vulkan unavailable; Automatic will try PyTorch GPU, Fast CPU, then CPU"
+                progress["message"] = "GPU unavailable; Automatic resolved to CPU (cpugrad)"
                 atomic_write_json(Path(entry["job"]) / "progress.json", progress)
             except Exception as error:
                 # A conversion which cannot preserve a checkpoint must never
@@ -575,7 +573,8 @@ class QueueController(QObject):
         self.changed.emit()
 
     def switch_device(self, identifier, device, *, colab_accelerator=None, kaggle_username=None):
-        from .device_transfer import validate_switch
+        from .device_transfer import validate_switch, _canonical_target
+        device = _canonical_target(device)
         entry = self.store.get(identifier)
         validate_switch(entry, device)
         if self.is_active(identifier):

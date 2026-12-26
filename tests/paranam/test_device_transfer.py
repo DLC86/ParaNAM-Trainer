@@ -25,17 +25,17 @@ def test_switch_running_job_waits_for_worker_exit(workspace, tmp_path, qapp, mon
     controller.store.update(identifier, state="running")
     controller.enabled = True
     monkeypatch.setattr(controller, "tick", lambda: None)
-    controller.switch_device(identifier, "auto")
+    controller.switch_device(identifier, "cpu")
     assert controller.store.get(identifier)["state"] == "pausing"
     assert read_json(job / "command.json") == {"action": "switch_device"}
     assert read_json(job / "spec.json") == old
     atomic_write_json(job / "progress.json", {"status": "paused", "completed_epoch": 1})
     controller._finish_local("cpu", 0, identifier)
     updated = controller.store.get(identifier)
-    assert updated["state"] == "queued" and updated["device"] == "auto"
+    assert updated["state"] == "queued" and updated["device"] == "cpu"
     assert not updated["switch_device"]
     assert controller.active_id is None
-    assert read_json(job / "spec.json")["preferences"]["device"] == "auto"
+    assert read_json(job / "spec.json")["preferences"]["device"] == "cpu"
     assert read_json(job / "spec.json")["data"] == old["data"]
     assert read_json(job / "spec.json")["model"] == old["model"]
     assert training.job_progress(job)["completed_epoch"] == 1
@@ -243,10 +243,10 @@ def test_native_template_switch_before_training(workspace, tmp_path, monkeypatch
     # The preparation also applies control display indices; use a stub template
     # here to test routing independently of the platform's native library.
     monkeypatch.setattr("nam.capture.export.apply_model_display_indices", lambda *a, **k: None)
-    store.switch_device(entry["id"], "fast_cpu")
+    store.switch_device(entry["id"], "cpu")
     assert read_json(job / "fast-cpu-template.json")["native_recipe_version"] == 2
     assert store.get(entry["id"])["state"] == "queued"
-    assert read_json(job / "spec.json")["preferences"]["device"] == "fast_cpu"
+    assert read_json(job / "spec.json")["preferences"]["device"] == "cpu"
     store.switch_device(entry["id"], "cpu")
     assert read_json(job / "spec.json")["preferences"]["device"] == "cpu"
 
@@ -309,7 +309,7 @@ def test_automatic_selects_native_for_fresh_job(workspace, tmp_path, monkeypatch
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
     selected = automatic_cpu_fallback(store, entry)
-    assert selected["device"] == "fast_cpu"
+    assert selected["device"] == "cpu"
     assert selected["state"] == "queued"
     assert selected["id"] == entry["id"]
     assert workspace.preferences["device"] == "auto"
@@ -359,7 +359,7 @@ def test_queue_state_colors_match_batch_and_parent(window):
 
 
 
-def test_automatic_vulkan_is_first_and_falls_back_to_pytorch_gpu(workspace, tmp_path, monkeypatch):
+def test_automatic_gpu_is_first_and_falls_back_to_cpu(workspace, tmp_path, monkeypatch):
     from paranam import fast_cpu_model, fast_cpu_prepare, vulkan_model
     from paranam.device_transfer import automatic_vulkan_fallback
     small_ready(workspace)
@@ -374,15 +374,15 @@ def test_automatic_vulkan_is_first_and_falls_back_to_pytorch_gpu(workspace, tmp_
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
     assert controller._local_slot(entry) == "gpu"
     selected = automatic_vulkan_fallback(controller.store, entry)
-    assert selected["device"] == "vulkan" and selected["automatic_vulkan_selected"]
+    assert selected["device"] == "gpu" and selected["automatic_vulkan_selected"]
     controller.store.update(identifier, state="starting")
     controller.local_ids["gpu"] = identifier
     controller.enabled = True
     controller._finish_local("gpu", 76, identifier)
     updated = controller.store.get(identifier)
-    assert updated["device"] == "auto" and updated["state"] == "queued"
+    assert updated["device"] == "cpu" and updated["state"] == "queued"
     assert updated["automatic_vulkan_unavailable"] and not updated["automatic_vulkan_selected"]
-    assert controller._local_slot(updated) == "gpu"
+    assert controller._local_slot(updated) == "cpu"
     assert not controller._auto_can_try_vulkan(updated)
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
     assert controller._local_slot(updated) == "cpu"

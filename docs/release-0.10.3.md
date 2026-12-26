@@ -1,3 +1,22 @@
+## cpugrad engine and the four training devices
+
+- Training now runs on the native **cpugrad** engine (IllusionFpv's `pnam`
+  fork of Mike Oliphant's cpugrad, pinned at build time): the gpugrad Vulkan
+  backend for GPU training and the cpugrad CPU kernels for CPU training,
+  including on Kaggle and Colab via the bundled Linux
+  `libparanam_cpugrad.so`.
+- There are exactly four training devices: **GPU**, **CPU**, **Kaggle** and
+  **Colab**. The Automatic device is removed. Legacy selections migrate:
+  Vulkan GPU and PyTorch GPU become GPU; Fast CPU and PyTorch CPU become CPU.
+- The separate Vulkan A2 engine and the PyTorch CUDA/ROCm/Metal training
+  devices are removed, along with the optional NVIDIA/CUDA runtime download
+  and installer task. No CUDA or ROCm libraries are bundled or downloaded;
+  GPU training uses the system Vulkan driver. PyTorch remains only for
+  checkpoint evaluation, export and playback/compare model handling.
+
+The Vulkan A2 optimization notes below describe the engine this replaces and
+are retained as development history.
+
 ## Vulkan training and hardware optimization
 
 - Added optional uniform-buffer weight reads for conventional arithmetic, with the original storage-buffer implementation retained and a per-layer fallback for oversized weight blocks.

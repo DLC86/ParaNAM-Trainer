@@ -43,7 +43,7 @@ DEFAULTS = {
     "epochs": 100,
     "batch_size": 16,
     "static_batch_size": 16,
-    "device": "auto",
+    "device": "gpu",
     "rounds": 2,
     "additions": 8,
     "ensemble_members": 2,
@@ -174,6 +174,10 @@ class Workspace:
         self.project._global_capture_audio_options = True
         stored = read_json(self.directory / "paranam.json", {})
         self.preferences = {**DEFAULTS, **stored}
+        # Four-device model: legacy saved devices point at the matching
+        # cpugrad backend (GPU/CPU/Kaggle/Colab); notes surface in the UI.
+        from .fast_cpu_options import migrate_preferences
+        self.device_migration_notes = migrate_preferences(self.preferences)
         # Only the selected training input is used for new anchor/chunk plans.
         # Existing dry WAVs and queued snapshots are never modified in place.
         self.preferences.pop("chunk_anchor", None)
@@ -357,9 +361,8 @@ class Workspace:
         )
         batch_size, advanced_parametric = new_project_training_defaults("parametric")
         static_batch_size, advanced_static = new_project_training_defaults("static")
-        from .cloud_vulkan import available as cloud_vulkan_available
         workspace.preferences.update(
-            cloud_training_engine="vulkan" if cloud_vulkan_available() else "pytorch",
+            cloud_training_engine="vulkan",
             n_train=suggested_train,
             n_validation=suggested_val,
             lhs_method="sobol",

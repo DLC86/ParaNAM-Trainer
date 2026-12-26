@@ -1,4 +1,4 @@
-# Build on the target OS; all Python/Qt/Torch dependencies live inside this bundle.
+# Build on the target OS; all Python/Qt/native dependencies live inside this bundle.
 import os
 import sys
 import platform
@@ -25,7 +25,7 @@ if sys.platform == "win32":
     # build.py generates the multi-resolution icon before PyInstaller runs.
     # Make it available to Qt as well as the native launcher resource.
     data.append((str(root / "packaging" / "icon.ico"), "paranam/assets"))
-for package in ("nam", "paranam", "pytorch_lightning", "lightning_fabric", "librosa", "scipy", "torchmetrics"):
+for package in ("nam", "paranam", "pytorch_lightning", "lightning_fabric", "librosa", "scipy"):
     data += collect_data_files(package)
 # Lightning checks these paths on disk before importing checkpoint version info.
 for package in ("pytorch_lightning", "lightning_fabric"):
@@ -34,6 +34,11 @@ binaries = []
 binaries += collect_dynamic_libs("paranam")
 for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
     data.append((str(path), "licenses/fast-cpu"))
+# cpugrad (IllusionFpv pnam) licenses harvested by packaging/build_cpugrad.py;
+# the build folder is build/cpugrad or build/cpugrad-clang (Windows clang-cl).
+for folder in ("build/cpugrad", "build/cpugrad-clang"):
+    for path in (root / folder).glob("LICENSE-*.txt"):
+        data.append((str(path), "licenses/cpugrad"))
 runtime = root / "external" / "playback-runtime"
 for path, target in (
     (runtime / "LICENSE", "licenses/playback-plugin"),
@@ -58,12 +63,9 @@ if sys.platform.startswith("linux"):
     if not paths:
         raise RuntimeError("Build host is missing libportaudio2")
     binaries.append((paths[0], "."))
-    try:
-        binaries += collect_dynamic_libs("nvidia")
-        data += collect_data_files("nvidia", includes=["**/LICENSE*", "**/license*"])
-    except Exception:
-        pass
-if sys.platform == "darwin" and (root / "paranam" / "libparanam_vulkan_a2.dylib").is_file():
+    # No NVIDIA/CUDA libraries are bundled: GPU training is the native
+    # cpugrad Vulkan backend, not PyTorch CUDA/ROCm.
+if sys.platform == "darwin" and (root / "paranam" / "libparanam_cpugrad.dylib").is_file():
     # Keep the loader and portable ICD manifests together with the application.
     # Intel never uses KosmicKrisp; including its ARM-only library would break
     # the Intel/Monterey Mach-O checks.

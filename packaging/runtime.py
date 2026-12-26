@@ -6,7 +6,6 @@ from pathlib import Path
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 os.environ.setdefault("NUMBA_DISABLE_JIT", "1")
-os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 if sys.platform == "win32":
     os.environ.setdefault("SD_ENABLE_ASIO", "1")
     cache = (

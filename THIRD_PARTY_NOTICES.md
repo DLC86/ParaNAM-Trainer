@@ -43,10 +43,8 @@ training-inputs-v1 release. Source URLs, sample counts and SHA-256 hashes are
 recorded in paranam/assets/manifest.json. They are bundled for offline capture,
 credited to their respective authors, and are not synthetic substitutes.
 
-Optional NVIDIA acceleration downloads the redistributable runtime libraries supplied
-by official PyTorch/NVIDIA wheels and retains their complete license notices. No CUDA toolkit or local
-compiler is used. An NVIDIA driver compatible with that wheel is provided by the
-operating system/user's normal graphics driver installation, not this application.
+No CUDA or ROCm runtime is bundled or downloaded; GPU training uses the
+native cpugrad Vulkan backend against the operating system's graphics driver.
 
 
 The Inter typeface is bundled under the SIL Open Font License 1.1; its full license
@@ -92,6 +90,17 @@ the actual source revisions, not the latest upstream release:
   (BSD-style notices, Julien Pommier and upstream contributors): the native
   double-precision and SIMD single-precision MRSTFT backends. Original notices
   are retained from the source files and dependency directories.
+- [cpugrad (pnam fork)](https://github.com/IllusionFpv/cpugrad/tree/7eaf505b7e9fcf8700284c2370187f798a5401bd),
+  IllusionFpv's fork of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
+  Mike Oliphant), pinned at `7eaf505b7e9fcf8700284c2370187f798a5401bd` on
+  branch `pnam`. Its CPU kernels and gpugrad Vulkan backend -- including
+  IllusionFpv's spectral-convergence MR-STFT loss and 16-bit support --
+  are compiled into ParaNAM's `paranam_cpugrad` library
+  (`native/cpugrad`), which also ships to Kaggle/Colab workers as
+  `libparanam_cpugrad.so` in the cloud source bundle. The build fetches
+  the exact pinned tree and its recursive NeuralAudio/Eigen/AudioDSP
+  submodules and preserves their license and notice files
+  (`licenses/cpugrad` in the installer, `licenses/` in the cloud bundle).
 - ParaNAM's Vulkan engine in `native/vulkan_a2` implements its own shader
   and training integration, based on the A2 math and inspired by the
   [gpugrad Vulkan backend](https://github.com/mikeoliphant/cpugrad).
@@ -104,7 +113,8 @@ the actual source revisions, not the latest upstream release:
 
 Build instructions and pinned source retrieval are in
 `packaging/build_fast_cpu.py`, `packaging/build_vulkan_a2.py`,
-`native/fast_cpu/CMakeLists.txt` and `native/vulkan_a2/CMakeLists.txt`.
+`packaging/build_cpugrad.py`, `native/fast_cpu/CMakeLists.txt`,
+`native/vulkan_a2/CMakeLists.txt` and `native/cpugrad/CMakeLists.txt`.
 The corresponding source of each released build is identified by its GitHub
 release/build commit and the pinned dependency revisions. Source, patches,
 build scripts and dependency retrieval information are available from

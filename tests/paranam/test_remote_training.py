@@ -197,15 +197,15 @@ def test_queue_dispatches_kaggle_while_local_worker_is_running(window, workspace
 
 
 @pytest.mark.parametrize("configured,progress,label", [
-    ("auto", {"device": "cuda:0"}, "GPU"), ("auto", {"device": "mps"}, "GPU"),
-    ("auto", {"device": "cpu"}, "CPU"), ("fast_cpu", {}, "Fast CPU"),
-    ("colab", {"device": "cuda:0"}, "Colab"),
-    ("kaggle", {"device_name": "Vulkan GPU (Tesla T4)"}, "Kaggle · Vulkan GPU"),
-    ("vulkan", {"device_name": "Vulkan GPU (Apple M4; KosmicKrisp)"}, "KosmicKrisp GPU"),
-    ("auto", {"device_name": "Vulkan GPU (Apple M4; MoltenVK)"}, "MoltenVK GPU"),
-    ("moltenvk", {}, "MoltenVK GPU"), ("kosmickrisp", {}, "KosmicKrisp GPU"),
-    ("vulkan", {"device_name": "Vulkan GPU (RTX 4060)"}, "Vulkan GPU"),
-    ("moltenvk", {"device": "cpu"}, "Fast CPU"),
+    # Four-device model: GPU, CPU, Kaggle, Colab.  Legacy values map onto it.
+    ("auto", {"device_name": "Vulkan GPU (RTX 4060)"}, "GPU"),
+    ("auto", {"device": "cpu"}, "CPU"), ("fast_cpu", {}, "CPU"),
+    ("cpu", {}, "CPU"), ("gpu", {}, "GPU"),
+    ("colab", {}, "Colab"), ("colab_auto", {}, "Colab"),
+    ("kaggle", {"device_name": "Vulkan GPU (Tesla T4)"}, "Kaggle · GPU"),
+    ("vulkan", {"device_name": "Vulkan GPU (RTX 4060)"}, "GPU"),
+    ("moltenvk", {}, "GPU"), ("kosmickrisp", {}, "GPU"),
+    ("gpu", {"device": "cpu"}, "CPU"),
 ])
 def test_device_labels_show_actual_local_device_and_remote_provider(configured, progress, label):
     assert remote.device_label(configured, progress) == label

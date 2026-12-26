@@ -61,6 +61,9 @@ def smoke_test(executable, report, environment):
 
 def main():
     parser = argparse.ArgumentParser()
+    # Installer flavor label only (Inno Setup define / Debian staging name),
+    # not a training device: the devices are GPU, CPU, Kaggle and Colab.
+    # "Metal" is the legacy macOS label the workflows still pass.
     parser.add_argument("--flavor", default="CPU", choices=("CPU", "Metal"))
     parser.add_argument("--skip-freeze", action="store_true")
     args = parser.parse_args()
@@ -86,18 +89,15 @@ def main():
 
         build_playback()
         build_cpu_trainer()
-        from build_vulkan_a2 import build as build_vulkan_engine
+        from build_cpugrad import build as build_cpugrad_engine
 
-        # Optional Vulkan engine; SDK-enabled builds can require it on all platforms.
-        build_vulkan_engine(required=os.environ.get("PARANAM_REQUIRE_VULKAN") == "1")
-        if sys.platform in ("win32", "linux"):
-            import torch
-
-            if torch.version.cuda is not None:
-                raise RuntimeError(
-                    "Unified installers must be built from a CPU PyTorch environment"
-                )
-            run(sys.executable, "packaging/make_gpu_manifest.py")
+        # cpugrad engine (IllusionFpv pnam fork) is the GPU training engine:
+        # gpugrad Vulkan backend when the SDK is there, CPU-only otherwise.
+        # SDK-enabled release builds require it (PARANAM_REQUIRE_VULKAN=1).
+        # The old Vulkan A2 engine is no longer built into installers;
+        # build_vulkan_a2.py remains only as the CI entry point that chains
+        # this build. No CUDA/ROCm PyTorch runtime is bundled or downloaded.
+        build_cpugrad_engine(required=os.environ.get("PARANAM_REQUIRE_VULKAN") == "1")
         run(
             sys.executable,
             "-m",
@@ -161,22 +161,20 @@ def main():
     if sys.platform == "darwin" and arch == "x86_64":
         run(sys.executable, "packaging/verify_monterey.py", executable.parents[2])
     if os.environ.get("PARANAM_REQUIRE_VULKAN") == "1":
-        name = {"win32": "paranam_vulkan_a2.dll", "darwin": "libparanam_vulkan_a2.dylib"}.get(
-            sys.platform, "libparanam_vulkan_a2.so")
+        name = {"win32": "paranam_cpugrad.dll", "darwin": "libparanam_cpugrad.dylib"}.get(
+            sys.platform, "libparanam_cpugrad.so")
         if not any(bundle.rglob(name)):
-            raise RuntimeError(f"The Vulkan engine ({name}) is missing from the frozen bundle")
+            raise RuntimeError(f"The cpugrad engine ({name}) is missing from the frozen bundle")
     # Test the frozen bundle, not the developer's Python environment.
     smoke = ROOT / "build" / "bundle-smoke.json"
     from validate_bundle import (
         clean_environment,
         validate_training,
         validate_static,
-        validate_installer_configuration,
     )
 
     environment = clean_environment()
     smoke_test(executable, smoke, environment)
-    validate_installer_configuration(executable, ROOT / "build")
     validate_training(executable, ROOT / "build")
     validate_static(executable, ROOT / "build")
     if sys.platform == "win32":
@@ -302,7 +300,7 @@ def main():
             "libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, "
             "libxcb-render-util0, libxcb-xinerama0, libxcb-xkb1, libxcb-shape0, libfontconfig1, libdbus-1-3\n"
             "Description: Guided parametric amp capture and HyperA2 training\n"
-            " Bundles Python, Qt, PyTorch and the capture/training dependencies.\n",
+            " Bundles Python, Qt, the native cpugrad engine and the capture/playback dependencies.\n",
             encoding="utf-8",
         )
         run(

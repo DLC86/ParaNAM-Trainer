@@ -135,9 +135,11 @@ def ir_method(frames,taps):
 
 
 class IRKernel:
-    def __init__(self, channels, frames, scale, activation, taps):
-        from .fast_cpu_model import Kernel
-        self.kernel = Kernel(channels, frames+taps-1, scale, activation)
+    def __init__(self, channels, frames, scale, activation, taps, kernel=None):
+        if kernel is None:
+            from .fast_cpu_model import Kernel
+            kernel = Kernel(channels, frames+taps-1, scale, activation)
+        self.kernel = kernel
         self.count = self.kernel.count+taps-1
         self.method = ir_method(frames,taps)
 

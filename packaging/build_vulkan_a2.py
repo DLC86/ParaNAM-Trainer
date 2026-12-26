@@ -53,6 +53,15 @@ def build(required=False):
     run("cmake", "-S", ROOT / "native/vulkan_a2", "-B", output, *options)
     run("cmake", "--build", output, "--config", "Release", "--parallel", "2")
     run("cmake", "--install", output, "--config", "Release", "--prefix", ROOT / "paranam")
+    # Chain the cpugrad engine (its replacement) so every workflow that
+    # builds the Vulkan engine -- tests, cloud, installers -- also compiles
+    # it, with no workflow edits. The SDK is known present here, so AUTO
+    # resolves to the GPU build; required propagates PARANAM_REQUIRE_VULKAN.
+    # build.py hooks build_cpugrad in directly as well (for SDK-less CPU
+    # builds); its in-process guard makes the second call a no-op.
+    sys.path.insert(0, str(ROOT / "packaging"))
+    from build_cpugrad import build as build_cpugrad_engine
+    build_cpugrad_engine(required=required)
     return True
 
 

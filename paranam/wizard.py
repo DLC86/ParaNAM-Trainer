@@ -922,8 +922,8 @@ class WizardWindow(
             "Kaggle and Colab always use hardware defaults.", "muted"))
         row = QHBoxLayout()
         self.hardware_benchmark_buttons = [
-            button("Run Vulkan benchmark", lambda: self.run_hardware_benchmark("vulkan")),
-            button("Run Fast CPU benchmark", lambda: self.run_hardware_benchmark("cpu")),
+            button("Run GPU benchmark", lambda: self.run_hardware_benchmark("vulkan")),
+            button("Run CPU benchmark", lambda: self.run_hardware_benchmark("cpu")),
             button("View results", self.show_hardware_benchmark_results),
             button("Edit configuration…", self.edit_hardware_optimization),
             button("Reset optimization", self.reset_hardware_optimization),
@@ -1021,7 +1021,7 @@ class WizardWindow(
                 row["gain_percent"] = gains
                 parts = ", ".join(f"{key}: {value:+.1f}%" if value is not None else f"{key}: N/A"
                                   for key, value in gains.items())
-                lines.append(f"{'Vulkan' if backend == 'vulkan' else 'Fast CPU'} {row['channels']}ch, "
+                lines.append(f"{'GPU' if backend == 'vulkan' else 'CPU'} {row['channels']}ch, "
                              f"NY {row['frames']}, batch {row['batch']}: {parts}")
         dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured benchmark gain vs default (source hardware, before manual edits):\n"
                        + ("\n".join(lines) or "No benchmark results"))
@@ -1041,7 +1041,7 @@ class WizardWindow(
         from .hardware_profile_io import export_profile
         if getattr(self, "_hardware_benchmark", None):
             return
-        names = {"Vulkan": "vulkan", "Fast CPU": "cpu"}
+        names = {"GPU": "vulkan", "CPU": "cpu"}
         available = [name for name, backend in names.items() if load(backend)]
         if not available:
             self.notify_error("Run a hardware benchmark before exporting a profile.")
@@ -1634,37 +1634,24 @@ class WizardWindow(
         self.batch_size.setToolTip(
             "16 matches the official A2 recipe. Reduce it if GPU memory is insufficient; it can also be changed before resuming."
         )
+        # Exactly four training devices, all on the cpugrad backend.
         self.accelerator = QComboBox()
-        self.accelerator.addItem(
-            "Automatic — Vulkan / GPU / Fast CPU / CPU", "auto"
-        )
-        self.accelerator.setItemData(0, "Priority: Vulkan GPU, PyTorch GPU (CUDA or Metal), Fast CPU, then PyTorch CPU. "
-                                     "Only compatible engines are selected; existing checkpoints are preserved.",
-                                     Qt.ItemDataRole.ToolTipRole)
-        self.accelerator.addItem("Vulkan GPU", "vulkan")
-        if sys.platform == "darwin":
-            for device, name in MAC_VULKAN_DEVICES.items():
-                self.accelerator.addItem(name, device)
-        self.accelerator.addItem("PyTorch GPU", "gpu")
-        self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
-        self.accelerator.addItem("CPU — works on every supported computer", "cpu")
+        self.accelerator.addItem("GPU", "gpu")
+        self.accelerator.addItem("CPU", "cpu")
         self._refresh_local_training_devices()
-        self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
+        self.accelerator.addItem("Kaggle", "kaggle")
         self.accelerator.setItemData(
             self.accelerator.count() - 1, "Uploads training captures to a private Kaggle dataset.",
             Qt.ItemDataRole.ToolTipRole,
         )
-        self.accelerator.addItem("Colab — automatic remote GPU", "colab_auto")
-        self.accelerator.addItem("Colab (Manual) — run in a notebook", "colab")
+        self.accelerator.addItem("Colab", "colab_auto")
         form.addRow("Epochs per model / round", self.epochs)
         form.addRow("Training device", self.accelerator)
-        from .cloud_vulkan import available as cloud_vulkan_available
+        # Cloud jobs always run the cpugrad GPU backend; the combo is kept
+        # (hidden, single entry) only so saved preferences round-trip.
         self.cloud_training_engine = QComboBox()
-        self.cloud_training_engine.addItem("Vulkan GPU", "vulkan")
-        self.cloud_training_engine.addItem("PyTorch (CUDA)", "pytorch")
-        self.cloud_training_engine.model().item(0).setEnabled(cloud_vulkan_available())
-        self.cloud_training_engine.setCurrentIndex(0 if cloud_vulkan_available() else 1)
-        self.cloud_training_engine.setToolTip("Vulkan uses the native training engine on the remote NVIDIA GPU.")
+        self.cloud_training_engine.addItem("GPU (cpugrad)", "vulkan")
+        self.cloud_training_engine.setToolTip("Kaggle/Colab run the cpugrad GPU engine on the remote NVIDIA GPU.")
         self.cloud_engine_form = form
         form.addRow("Training engine", self.cloud_training_engine)
         form.setRowVisible(self.cloud_training_engine, False)
@@ -2203,10 +2190,6 @@ class WizardWindow(
         )
         layout.addWidget(self.metadata_card)
         layout.addWidget(self.training_settings)
-        if sys.platform != "darwin":
-            self.gpu_setup_button = button("Add NVIDIA GPU support", self.configure_gpu)
-            box.addWidget(self.gpu_setup_button)
-            self.refresh_gpu_button()
         self.train_button = button("Add to queue", lambda: self.start_training(), True)
         self._partial_capture_click = _DisabledButtonTestClick(
             self.train_button, lambda: self.start_training(allow_partial=True)
@@ -2293,18 +2276,9 @@ class WizardWindow(
         self.resume_batch_size = QSpinBox()
         self.resume_batch_size.setRange(1, 128)
         self.resume_device = QComboBox()
-        self.resume_device.addItem("Automatic", "auto")
-        self.resume_device.addItem("CPU", "cpu")
-        self.resume_device.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
-        self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
-        # Keep legacy frozen Vulkan jobs recognizable in the read-only resume UI.
-        from .vulkan_model import training_device_supported
-        if training_device_supported():
-            self.resume_device.addItem("Vulkan GPU", "vulkan")
-            self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
-        for device, name in MAC_VULKAN_DEVICES.items():
-            self.resume_device.addItem(name, device)
-            self.resume_device.model().item(self.resume_device.count() - 1).setEnabled(False)
+        for label, device in (("GPU", "gpu"), ("CPU", "cpu"),
+                              ("Kaggle", "kaggle"), ("Colab", "colab_auto")):
+            self.resume_device.addItem(label, device)
         resume_options.addWidget(label("Resume batch size"))
         resume_options.addWidget(self.resume_batch_size)
         resume_options.addWidget(label("Device"))
@@ -2372,70 +2346,50 @@ class WizardWindow(
         layout.addWidget(self.training_tabs, 1)
 
     def _refresh_local_training_devices(self):
+        from . import gpugrad_model
         from .fast_cpu_model import available as native_available
-        from .vulkan_model import training_device_available, mac_driver_available
+        from .vulkan_model import training_device_available
 
+        # Transitional: the legacy engines count as available until the
+        # cpugrad DSO is packaged; the worker prefers cpugrad when present.
         choices = (
-            ("vulkan", training_device_available(), "Use the native Vulkan training engine.",
-             "Vulkan training engine unavailable on this installation or processor."),
-            ("gpu", QueueController._auto_has_gpu(), "Use PyTorch GPU (CUDA, ROCm or Metal).",
-             "No compatible PyTorch GPU runtime is available."),
-            ("fast_cpu", native_available(), "Use the native Fast CPU training engine.",
-             "Native Fast CPU engine unavailable on this installation or processor."),
+            ("gpu", gpugrad_model.available() or training_device_available(),
+             "Train on this computer's GPU (cpugrad/Vulkan).",
+             "GPU training engine unavailable on this installation or processor."),
+            ("cpu", gpugrad_model.cpu_available() or native_available(),
+             "Train on this computer's CPU (cpugrad).",
+             "CPU training engine unavailable on this installation or processor."),
         )
         for device, available, tooltip, unavailable in choices:
             item = self.accelerator.model().item(self.accelerator.findData(device))
             item.setEnabled(available)
             item.setToolTip(tooltip if available else unavailable)
-        for device, name in MAC_VULKAN_DEVICES.items():
-            index = self.accelerator.findData(device)
-            if index < 0:
-                continue
-            available = mac_driver_available(device)
-            item = self.accelerator.model().item(index)
-            item.setEnabled(available)
-            item.setToolTip(f"Force {name} without driver fallback." if available else
-                            f"{name} requires a compatible Mac and installed Vulkan driver.")
 
     def _refresh_engine_settings(self, *_):
         device = self.accelerator.currentData()
         cloud = device in CLOUD_TRAINING_DEVICES
-        from .fast_cpu_model import available as native_available
-        native = (device in NATIVE_TRAINING_DEVICES
-                  or (device == "auto" and native_available())
-                  or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
-        self.cloud_engine_form.setRowVisible(self.cloud_training_engine, cloud)
+        native = True  # GPU/CPU/Kaggle/Colab all run the cpugrad backend
+        self.cloud_engine_form.setRowVisible(self.cloud_training_engine, False)
         self.kaggle_account_button.setVisible(device == "kaggle")
         self.colab_account_button.setVisible(device == "colab_auto")
         expanded = self.advanced_toggle.isChecked()
         self.advanced_panel.setVisible(expanded)
         self.native_advanced_panel.hide()
+        # cuDNN benchmark is a retired PyTorch/CUDA setting: kept in saved
+        # options for fingerprint compatibility, never shown or applied.
         self.advanced_panel.layout().setRowVisible(
-            self.advanced_fields["cudnn_benchmark"],
-            (cloud and not native) or (device in ("auto", "gpu") and self._cuda_training_available()),
-        )
+            self.advanced_fields["cudnn_benchmark"], False)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
-        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], device == "fast_cpu")
-        vulkan = (device in VULKAN_TRAINING_DEVICES
-                  or (device == "auto" and self.accelerator.model().item(self.accelerator.findData("vulkan")).isEnabled())
-                  or (cloud and self.cloud_training_engine.currentData() == "vulkan"))
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], device == "cpu")
+        vulkan = device == "gpu" or cloud
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                     "fast_cpu_vulkan_async_validation"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
-
-    def _cuda_training_available(self):
-        if sys.platform == "darwin":
-            return False
-        from . import gpu_runtime
-        if gpu_runtime.ready():
-            return True
-        import torch
-        return torch.version.cuda is not None and torch.cuda.is_available()
 
     def _deterministic_changed(self, enabled):
         benchmark = self.advanced_fields["cudnn_benchmark"]
@@ -2832,7 +2786,6 @@ class WizardWindow(
         self.play_transport_bar.setVisible(index != 5 and listening)
         self.footer_note.setVisible(index != 5 and not listening)
         if index == 3:
-            self.refresh_gpu_button()
             self.refresh_rate_preview()
         if index == 5:
             self.refresh_play_models()
@@ -3052,27 +3005,23 @@ class WizardWindow(
             self.anchor_seconds.setValue(prefs.get("anchor_seconds", 10))
             self.chunk_seconds.setRange(1, 1e9)
             self.chunk_seconds.setValue(prefs.get("chunk_seconds", 10))
-            from .cloud_vulkan import available as cloud_vulkan_available
-            cloud_available = cloud_vulkan_available()
-            self.cloud_training_engine.model().item(self.cloud_training_engine.findData("vulkan")).setEnabled(cloud_available)
-            cloud_engine = prefs.get("cloud_training_engine", "vulkan" if cloud_available else "pytorch")
-            if cloud_engine == "vulkan" and not cloud_available:
-                cloud_engine = "pytorch"
-            self.cloud_training_engine.setCurrentIndex(
-                max(0, self.cloud_training_engine.findData(cloud_engine))
-            )
+            self.cloud_training_engine.setCurrentIndex(0)
             self._refresh_local_training_devices()
-            device = prefs["device"]
-            if device == "fast_cpu" and workspace.training_options()["fast_cpu_vulkan"]:
-                device = "vulkan"
-            elif device in ("cuda", "mps"):
-                device = "gpu"
-            if device in MAC_VULKAN_DEVICES and self.accelerator.findData(device) < 0:
-                self.accelerator.addItem(MAC_VULKAN_DEVICES[device], device)
-                self._refresh_local_training_devices()
-            # Retain saved explicit choices even on a different computer.
-            # The worker reports an unavailable backend rather than silently
-            # running on another resource; Automatic is always selectable.
+            # Legacy devices map onto GPU/CPU/Kaggle/Colab explicitly; the
+            # note is shown, and save_preferences() persists the new value.
+            from .fast_cpu_options import migrate_preferences
+            migration = dict(prefs)
+            if workspace.training_options().get("fast_cpu_vulkan"):
+                migration["advanced_training"] = {"fast_cpu_vulkan": True}
+            notes = migrate_preferences(migration)
+            device = migration["device"]
+            if notes:
+                self._device_migration_notes = notes
+                if hasattr(self, "training_status"):
+                    self.training_status.setText("Device migration: " + "; ".join(notes))
+            # Retain the mapped choice even on a different computer; the
+            # worker reports an unavailable backend rather than silently
+            # running on another resource.
             self.accelerator.setCurrentIndex(max(0, self.accelerator.findData(device)))
         finally:
             self._loading = False
@@ -5634,20 +5583,6 @@ class WizardWindow(
             self.capture_progress.setValue(0)
         if self.cancel_token:
             self.cancel_token.cancel()
-
-    def configure_gpu(self):
-        if self.busy():
-            return
-        from .gpu_setup import show_setup
-
-        show_setup(selected=True, parent=self)
-        self.refresh_gpu_button()
-
-    def refresh_gpu_button(self):
-        if hasattr(self, "gpu_setup_button"):
-            from .gpu_runtime import ready
-
-            self.gpu_setup_button.setVisible(not ready())
 
     def export_best_model(self):
         entry = self.queue_controller.store.get(self.selected_job_id) if self.selected_job_id else None

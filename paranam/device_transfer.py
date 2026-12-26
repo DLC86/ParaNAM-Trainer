@@ -12,7 +12,7 @@ from .fast_cpu_options import (NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES,
 from .workspace import Workspace, read_json
 from . import training
 
-DEVICES = ("auto", "cpu", "gpu", "fast_cpu", *VULKAN_TRAINING_DEVICES, "colab_auto", "kaggle")
+DEVICES = ("gpu", "cpu", "kaggle", "colab_auto")  # GPU, CPU, Kaggle, Colab
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
 INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
 CLOUD = {"colab_auto", "kaggle", "colab"}
@@ -29,9 +29,8 @@ def _has_training_state(job, spec):
 
 
 def _destination_preferences(preferences, device):
-    engine = "vulkan" if device in CLOUD and (
-        preferences.get("device") in VULKAN_TRAINING_DEVICES or uses_cloud_vulkan(preferences)) else "pytorch"
-    return {**preferences, "device": device, "cloud_training_engine": engine}
+    # Cloud always runs the cpugrad GPU backend.
+    return {**preferences, "device": device, "cloud_training_engine": "vulkan"}
 
 
 def switch_options(entry):
@@ -45,10 +44,10 @@ def switch_options(entry):
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
     options = list(DEVICES)
-    from .vulkan_model import training_device_available, mac_driver_available
-    if not training_device_available():
-        options.remove("vulkan")
-    options = [d for d in options if d not in MAC_VULKAN_DEVICES or mac_driver_available(d)]
+    from . import gpugrad_model
+    from .vulkan_model import training_device_available
+    if not (gpugrad_model.available() or training_device_available()):
+        options.remove("gpu")
     if old == "colab_auto":
         state = read_json(job / "colab.json", {})
         if active and state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):
@@ -93,11 +92,24 @@ def switch_options(entry):
         if not available():
             options = [d for d in options if not uses_cloud_vulkan(_destination_preferences(prefs, d))]
     if spec["preferences"].get("mode") == "active_learning":
-        options = [d for d in options if d not in (*NATIVE_TRAINING_DEVICES, "colab_auto", "kaggle")]
-    return [d for d in options if d != old]
+        options = []
+    from .fast_cpu_options import canonical_device
+    try:
+        old_canonical, _ = canonical_device(old) if old != "auto" else ("auto", None)
+    except ValueError:
+        old_canonical = old
+    return [d for d in options if d != old_canonical]
+
+
+def _canonical_target(device):
+    from .fast_cpu_options import canonical_device, resolve_automatic_device
+    if device == "auto":
+        return resolve_automatic_device()
+    return canonical_device(device)[0]
 
 
 def validate_switch(entry, device):
+    device = _canonical_target(device)
     if device not in switch_options(entry):
         raise ValueError("This device switch cannot safely preserve the current training. "
                          "The previous backend must provide a compatible durable checkpoint.")
@@ -109,6 +121,7 @@ def validate_switch(entry, device):
 
 def change_device(store, identifier, device, *, resume=False, colab_accelerator=None,
                   kaggle_username=None):
+    device = _canonical_target(device)
     entry = store.get(identifier)
     validate_switch({**entry, "switch_device": None} if entry else None, device)
     if entry["state"] in ACTIVE_STATES:
@@ -227,7 +240,7 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         elif was_native and not native:
             from .native_transfer import convert_job
             convert_job(job, spec, native=False)
-        if device == "fast_cpu":
+        if device == "cpu":
             spec["preferences"].get("advanced_training", {}).pop("fast_cpu_vulkan", None)
         workspace.save()
         spec["preferences"]["device"] = device
@@ -256,48 +269,50 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
 
 
 def automatic_vulkan_fallback(store, entry):
-    """Try the native Vulkan backend without losing a frozen optimizer state."""
+    """Try the GPU (cpugrad) backend without losing a frozen optimizer state."""
     if entry.get("device") != "auto" or entry.get("state") != "queued":
         return entry
     job = Path(entry["job"])
+    from . import gpugrad_model
     from .vulkan_model import training_device_available
-    if not training_device_available() or "vulkan" not in switch_options(entry):
+    if not (gpugrad_model.available() or training_device_available()) or "gpu" not in switch_options(entry):
         return store.update(entry["id"], automatic_vulkan_unavailable=True)
     try:
-        updated = store.switch_device(entry["id"], "vulkan")
+        updated = store.switch_device(entry["id"], "gpu")
     except (ValueError, NotImplementedError) as error:
         with (job / "worker.log").open("a", encoding="utf-8") as log:
             log.write("Automatic: Vulkan unavailable for this recipe: " + str(error) + "\n")
         return store.update(entry["id"], automatic_vulkan_unavailable=True)
     with (job / "worker.log").open("a", encoding="utf-8") as log:
-        log.write("Automatic: trying Vulkan GPU first.\n")
+        log.write("Automatic: resolved to GPU (cpugrad) first.\n")
     return store.update(updated["id"], automatic_vulkan_selected=True)
 
 
 def automatic_cpu_fallback(store, entry):
-    """Select Fast CPU for compatible fresh or resumable Automatic jobs.
+    """Select CPU (cpugrad) for compatible fresh or resumable Automatic jobs.
 
-    Unsupported/corrupt checkpoints remain on PyTorch; never discard an
+    Unsupported/corrupt checkpoints are left untouched; never discard an
     existing optimizer state merely to use the native engine.
     """
     if entry.get("device") != "auto" or entry.get("state") != "queued":
         return entry
     job = Path(entry["job"])
     spec = read_json(job / "spec.json", {})
-    if not spec or "fast_cpu" not in switch_options(entry):
+    if not spec or "cpu" not in switch_options(entry):
         return entry
+    from . import gpugrad_model
     from .fast_cpu_model import available
-    if not available():
+    if not (gpugrad_model.cpu_available() or available()):
         return entry
     try:
-        updated = store.switch_device(entry["id"], "fast_cpu")
+        updated = store.switch_device(entry["id"], "cpu")
     except (ValueError, NotImplementedError) as error:
-        # Unsupported native recipes are still valid PyTorch CPU jobs.
+        # Unsupported recipes fail explicitly rather than changing backend silently.
         with (job / "worker.log").open("a", encoding="utf-8") as log:
             log.write("Automatic: Fast CPU unavailable for this recipe: " + str(error) + "\n")
         return store.get(entry["id"])
     with (job / "worker.log").open("a", encoding="utf-8") as log:
-        log.write("Automatic: no usable GPU; selected Fast CPU.\n")
+        log.write("Automatic: no usable GPU; resolved to CPU (cpugrad).\n")
     return updated
 
 

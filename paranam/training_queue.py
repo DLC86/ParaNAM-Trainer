@@ -24,6 +24,18 @@ ACTIVE = {"starting", "running", "scoring", "pausing", "stopping"}
 FINISHED = {"completed", "needs_captures", "paused", "stopped", "failed", "interrupted"}
 
 
+
+def _canonical_entry_device(device):
+    """Existing jobs point at the matching cpugrad device; Automatic is
+    resolved by the queue controller into GPU/CPU, never shown as a choice."""
+    if device == "auto":
+        return device
+    from .fast_cpu_options import canonical_device
+    try:
+        return canonical_device(device)[0]
+    except ValueError:
+        return device
+
 def immutable_audio(source, cache):
     """Never hardlink a mutable project recording into a running training job."""
     source = Path(source).resolve(strict=True)
@@ -687,7 +699,8 @@ class TrainingQueue:
                 created_at=manifest.get("created_at", specfile.stat().st_mtime),
                 state=state,
                 legacy=not spec.get("queue_snapshot"),
-                device=manifest.get("device") or spec.get("preferences", {}).get("device", "auto"),
+                device=_canonical_entry_device(
+                    manifest.get("device") or spec.get("preferences", {}).get("device", "auto")),
             )
             if entry["device"] == "kaggle":
                 entry["kaggle_username"] = manifest.get("kaggle_username", "")
@@ -1139,8 +1152,8 @@ class TrainingQueue:
                 )
             ] = batch_size
         if device is not None:
-            if device not in ("auto", "cpu"):
-                raise ValueError("Choose Automatic or CPU for this instance")
+            if device not in ("gpu", "cpu"):
+                raise ValueError("Choose GPU or CPU for this instance")
             workspace.preferences["device"] = device
         # The job belongs to its own snapshot, never the currently open UI project.
         (workspace.directory / "training").mkdir(exist_ok=True)

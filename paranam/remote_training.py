@@ -28,27 +28,21 @@ def preferred_device(entry, spec):
 
 
 def device_label(device, progress):
-    from .fast_cpu_options import MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
+    from .fast_cpu_options import DEVICE_LABELS, canonical_device
     name = str(progress.get("device_name") or "")
-    if device in REMOTE_DEVICES:
+    if device == "auto":
+        # Automatic resolved into GPU/CPU; label by what actually ran.
+        return "GPU" if name.startswith("Vulkan GPU") else "CPU"
+    try:
+        canonical, _ = canonical_device(device)
+    except ValueError:
+        canonical = device
+    if canonical in REMOTE_DEVICES:
         vulkan = name.startswith("Vulkan GPU")
-        return REMOTE_DEVICES[device] + (" · Vulkan GPU" if vulkan else "")
-    if device in VULKAN_TRAINING_DEVICES or name.startswith("Vulkan GPU"):
-        if progress.get("device") == "cpu":
-            return "Fast CPU"
-        if name.startswith("Vulkan GPU"):
-            for driver, label in MAC_VULKAN_DEVICES.items():
-                if driver in name.lower():
-                    return label
-        return MAC_VULKAN_DEVICES.get(device, "Vulkan GPU")
-    if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
-        return "Fast CPU"
-    actual = (progress.get("device") or "").split(":")[0]
-    if actual == "cpu" or device == "cpu":
-        return "CPU"
-    if actual in ("cuda", "mps", "xpu") or device in ("gpu", "cuda", "mps", "xpu"):
-        return "GPU"
-    return "Automatic"
+        return REMOTE_DEVICES[canonical] + (" · GPU" if vulkan else "")
+    if canonical == "gpu" or name.startswith("Vulkan GPU"):
+        return "CPU" if progress.get("device") == "cpu" else "GPU"
+    return DEVICE_LABELS.get(canonical, "GPU")
 
 
 def source_bundle(root, destination):
@@ -194,9 +188,9 @@ def prepare(job, *, flat_source=False):
         from .fast_cpu_options import uses_cloud_vulkan
         native = uses_cloud_vulkan(spec["preferences"])
         if native:
-            from .cloud_vulkan import bundle_has_libraries
-            if not bundle_has_libraries(source):
-                raise ValueError("This installation does not include the Linux Vulkan training libraries.")
+            from .cloud_vulkan import bundle_has_cpugrad
+            if not bundle_has_cpugrad(source):
+                raise ValueError("This installation does not include the Linux cpugrad GPU training library.")
         entries = [spec["data"].get("common", {})]
         for split in ("train", "validation", "train_evaluation"):
             entries.extend(spec["data"].get(split, []))
@@ -300,50 +294,6 @@ def stage_paranam(bundle, work):
     print("ParaNAM training package verified; starting Python " + sys.version.split()[0], flush=True)
     return source
 
-def check_cuda_runtime(environment, source):
-    # Probe in the same interpreter and environment as the training worker.
-    # This also diagnoses retries that reuse an older uploaded source tree.
-    probe = """
-import os
-import shutil
-import subprocess
-import torch
-
-print("Cloud GPU diagnostic: PyTorch=" + str(torch.__version__)
-      + ", compiled CUDA=" + str(torch.version.cuda)
-      + ", CUDA_VISIBLE_DEVICES=" + repr(os.environ.get("CUDA_VISIBLE_DEVICES")), flush=True)
-smi = shutil.which("nvidia-smi")
-if smi:
-    try:
-        result = subprocess.run([smi, "-L"], capture_output=True, text=True, timeout=15)
-        print("nvidia-smi (exit " + str(result.returncode) + "): "
-              + (result.stdout + result.stderr).strip(), flush=True)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print("nvidia-smi failed: " + str(error), flush=True)
-else:
-    print("nvidia-smi not found", flush=True)
-
-available = torch.cuda.is_available()
-print("CUDA available=" + str(available) + ", device count="
-      + str(torch.cuda.device_count()), flush=True)
-if torch.version.cuda is None:
-    raise RuntimeError("The cloud image contains a CPU-only PyTorch build. Select a GPU runtime with a CUDA-enabled image.")
-if not available:
-    try:
-        torch.cuda.init()
-    except Exception as error:
-        raise RuntimeError("CUDA initialization failed: " + str(error)) from error
-    raise RuntimeError("No CUDA GPU is available after requesting a GPU runtime.")
-for index in range(torch.cuda.device_count()):
-    print("CUDA device " + str(index) + ": " + torch.cuda.get_device_name(index), flush=True)
-# Verify a real CUDA operation, not just device enumeration.
-x = torch.ones(8, device="cuda:0", requires_grad=True)
-x.square().sum().backward()
-torch.cuda.synchronize(0)
-print("CUDA forward/backward probe passed", flush=True)
-"""
-    subprocess.run([sys.executable, "-c", probe], cwd=str(source), env=environment, check=True)
-
 
 def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=None):
     source = stage_paranam(bundle, work)
@@ -368,13 +318,16 @@ def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=No
         (work / "epoch-target.json").write_text(json.dumps({"epochs": int(epoch_target)}))
     # Training consumes existing WAVs, not audio devices. The capture backend
     # imports sounddevice lazily; never install desktop audio drivers in the cloud.
+    import json as _json
+    _prefs = _json.loads((work / "spec.json").read_text(encoding="utf-8"))["preferences"]
+    # Kaggle/Colab always run the cpugrad GPU backend; a saved legacy
+    # cloud_training_engine="pytorch" migrates to it (logged by the worker).
+    if _prefs.get("device") not in ("kaggle", "colab", "colab_auto"):
+        raise RuntimeError("Remote training only runs on Kaggle/Colab with the cpugrad GPU backend; requeue this job on Kaggle or Colab.")
     dependencies = {
-        "pytorch_lightning": "pytorch-lightning<=2.6.1", "wavio": "wavio>=0.0.5",
-        "tensorboard": "tensorboard", "tqdm": "tqdm",
-        "filelock": "filelock", "psutil": "psutil", "librosa": "librosa", "requests": "requests",
-        "pydantic": "pydantic>=2.0.0", "matplotlib": "matplotlib",
+        "filelock": "filelock", "psutil": "psutil",
+        "pydantic": "pydantic>=2.0.0",
         "soundfile": "soundfile", "scipy": "scipy", "numpy": "numpy",
-        "safetensors": "safetensors>=0.5",
     }
     missing = [requirement for module, requirement in dependencies.items()
                if importlib.util.find_spec(module) is None]
@@ -388,13 +341,7 @@ def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=No
                 + ". Check the notebook Internet setting and PyPI connectivity, then retry."
             ) from error
     environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
-    import json
-    preferences = json.loads((work / "spec.json").read_text(encoding="utf-8"))["preferences"]
-    vulkan = preferences.get("device") in ("kaggle", "colab", "colab_auto") and preferences.get("cloud_training_engine") == "vulkan"
-    if not vulkan:
-        check_cuda_runtime(environment, source)
-    worker = "paranam.cloud_vulkan" if vulkan else "paranam.remote_worker"
-    subprocess.run([sys.executable, "-m", worker, str(work.resolve())],
+    subprocess.run([sys.executable, "-m", "paranam.cloud_vulkan", str(work.resolve())],
                    cwd=str(source), env=environment, check=True)
 '''
 

@@ -19,13 +19,13 @@ dependencies = [
     "matplotlib",
     "numpy",
     "pydantic>=2.0.0",
+    # torch/pytorch_lightning remain for checkpoint ESR, export and
+    # playback/compare model handling (CPU builds); GPU training is the
+    # native cpugrad Vulkan backend, with no CUDA/ROCm PyTorch runtime.
     "pytorch_lightning<=2.6.1",  # Issue 656
-    "scipy",  # Required by auraloss
+    "scipy",  # Required by auraloss; also capture/playback DSP
     "sounddevice",
-    "tensorboard",
     "torch",
-    # `transformers` is not required, but if you have it, it needs to be recent
-    # enough so I'm adding it.
     "PySide6>=6.8,<7",
     "filelock",
     "cryptography>=41",
@@ -44,12 +44,6 @@ cloud = [
     # Kaggle generated API models import six, but its wheel omits the requirement.
     "six>=1.16,<2",
 ]
-# Optional features
-transformers-compat = [
-    "transformers>=4",  # Issue-294
-    "numpy",  # NB: Older PyTorch versions require numpy<2
-]
-
 test = [
     "jsonschema>=4.18,<5",
     "pytest",

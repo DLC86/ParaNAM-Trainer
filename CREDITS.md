@@ -30,7 +30,7 @@ attribution; this summary does not replace it.
 
 **[Mike Oliphant](https://github.com/mikeoliphant)** — [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer) is the inspiration and source of the native A2 forward/backward kernels used by Fast CPU. ParaNAM integrates the pinned trainer and its dependencies with its own static and parametric Full/Lite training, conditioning and losses. See [native/fast_cpu](native/fast_cpu/README.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the pinned source, original licenses and attribution. The single-submission Vulkan training step, with the loss on the GPU, follows the approach of the Vulkan backend in Mike Oliphant's [cpugrad](https://github.com/mikeoliphant/cpugrad).
 
-**[IllusionFpv](https://github.com/IllusionFpv)** — contributed further performance optimizations to the Fast CPU training backend, as well as the AMD ROCm convolution backward optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)).
+**[IllusionFpv](https://github.com/IllusionFpv)** — contributed further performance optimizations to the Fast CPU training backend, as well as the AMD ROCm convolution backward optimization ([PR #11](https://github.com/DLC86/ParaNAM-Trainer/pull/11)). His [cpugrad fork](https://github.com/IllusionFpv/cpugrad) (`pnam` branch: gpugrad Vulkan backend with spectral-convergence MR-STFT and 16-bit support, building on Mike Oliphant's cpugrad) is pinned as the source of ParaNAM's `paranam_cpugrad` native engine, including the Linux library shipped to Kaggle/Colab workers. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the pinned revision and licenses.
 
 **[Faverooo](https://github.com/Faverooo)** — source of the Dual File-normalized
 ESR objective and inspiration for the Colab-based FiLMA2 training presets. The
@@ -74,7 +74,6 @@ Thanks to the authors and maintainers of these projects and their dependencies:
 | SoundFile and libsndfile contributors; Warren Weckesser and wavio contributors | WAV/audio file I/O — [SoundFile](https://github.com/bastibe/python-soundfile), [libsndfile](https://github.com/libsndfile/libsndfile), [wavio](https://github.com/WarrenWeckesser/wavio) |
 | Pydantic, filelock, psutil, tqdm and TensorBoard contributors | Validation, process/file handling and training support — [Pydantic](https://github.com/pydantic/pydantic), [filelock](https://github.com/tox-dev/filelock), [psutil](https://github.com/giampaolo/psutil), [tqdm](https://github.com/tqdm/tqdm), [TensorBoard](https://github.com/tensorflow/tensorboard) |
 | PyInstaller, Inno Setup, CMake and platform packaging-tool contributors | Application and installer build tools — [PyInstaller](https://pyinstaller.org/), [Inno Setup](https://jrsoftware.org/isinfo.php), [CMake](https://cmake.org/) |
-| NVIDIA and PyTorch contributors | Optional GPU runtime, redistributed through the official wheels with their own notices and terms. |
 
 Each component retains its own license. The combined application is distributed
 under GPL-3.0-only; original MIT-covered upstream code retains its MIT notice

@@ -845,9 +845,11 @@ def make_job(workspace, resume=False, job_directory=None):
             if uses_cloud_vulkan(prefs):
                 from .cloud_vulkan import available as cloud_available
                 if not cloud_available():
-                    raise ValueError("This installation does not include the Linux Vulkan training libraries.")
-            elif not available():
-                raise ValueError("The Fast CPU native engine is unavailable on this computer")
+                    raise ValueError("This installation does not include the Linux cpugrad GPU training library for Kaggle/Colab.")
+            else:
+                from . import gpugrad_model
+                if not (gpugrad_model.cpu_available() or available()):
+                    raise ValueError("The cpugrad native engine is unavailable on this computer")
             if is_static:
                 metadata = dict(workspace.project.user_metadata)
                 for key in ("input_level_dbu", "output_level_dbu"):
@@ -864,7 +866,7 @@ def make_job(workspace, resume=False, job_directory=None):
                                       seed=learning.get("seed", 938))
             template["native_recipe_version"] = 2
             if model["loss"]["mrstft_weight"] and options["ny"] <= 1024:
-                raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
+                raise ValueError("MRSTFT training requires NY greater than 1024 samples")
             learning["trainer"]["benchmark"] = False
             if is_static:
                 # The PyTorch static path uses joint -18 dBFS target scaling,

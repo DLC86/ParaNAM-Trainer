@@ -59,26 +59,21 @@ Choose the package for your computer from the linked release:
 
 | System | Package | Training options |
 | --- | --- | --- |
-| Windows 10/11 x64 | Setup `.exe` | CPU, Fast CPU (AVX2); optional NVIDIA GPU support |
-| macOS Apple Silicon | `.dmg` | Apple Metal, CPU, Fast CPU (where available) |
-| macOS Intel | `.dmg` | CPU, Fast CPU (where available) |
-| Ubuntu/Debian-compatible Linux x64 | `.deb` | CPU, Fast CPU (where available); optional NVIDIA GPU support |
-| Other compatible Linux x64 desktops | Portable `.tar.gz` | CPU, Fast CPU (where available); optional NVIDIA GPU support |
+| Windows 10/11 x64 | Setup `.exe` | GPU, CPU, Kaggle, Colab |
+| macOS Apple Silicon | `.dmg` | GPU, CPU, Kaggle, Colab |
+| macOS Intel | `.dmg` | GPU, CPU, Kaggle, Colab |
+| Ubuntu/Debian-compatible Linux x64 | `.deb` | GPU, CPU, Kaggle, Colab |
+| Other compatible Linux x64 desktops | Portable `.tar.gz` | GPU, CPU, Kaggle, Colab |
 
-Kaggle and Colab cloud GPU training are available on all supported desktop platforms with an eligible account and Internet connection. The app disables Fast CPU when the native library or required CPU features are unavailable.
+Kaggle and Colab cloud training are available on all supported desktop platforms with an eligible account and Internet connection. The CPU device uses the native cpugrad kernels; the GPU device uses its Vulkan backend when a supported GPU is present.
 
-The installers include Python, Qt, PyTorch, the audio libraries and the bundled
-capture signals. End users do not need Anaconda, a CUDA toolkit, build tools or a
-terminal. Install your audio interface's normal driver.
+The installers include Python, Qt, the native cpugrad training engine, the
+audio libraries and the bundled capture signals. End users do not need
+Anaconda, a CUDA/ROCm toolkit, build tools or a terminal; GPU training uses
+the system Vulkan driver. Install your audio interface's normal driver.
+CPU training and the bundled capture signals work offline.
 
-Windows setup offers optional NVIDIA support, with its progress shown inside the
-installer. Linux offers it on first launch. You can also use **Add NVIDIA GPU
-support** on the **Train** page; the button is hidden when the component is already
-installed. The GPU engine is downloaded from official sources, stored outside the
-app and reused across updates. A compatible NVIDIA driver is required. CPU
-training and the bundled capture signals work offline.
-
-All 0.9.3 desktop installers include CPython 3.12 and PySide6/Qt 6.12.1. Managed NVIDIA runtime upgrades remove obsolete components safely, preserve compatible cached downloads and check peak required disk space. macOS uses Metal where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
+All 0.9.3 desktop installers include CPython 3.12 and PySide6/Qt 6.12.1. macOS uses Vulkan (MoltenVK/KosmicKrisp) where supported, with separate Apple Silicon and Intel packages. The macOS installers require macOS 14 (Sonoma) or newer and include the Cocoa accessibility fixes. Windows 10 22H2/11 and Ubuntu 22.04 or compatible newer distributions remain targeted.
 Builds are unsigned, so macOS may require allowing the app through its normal
 security interface. Linux packages target Ubuntu 22.04 or newer and compatible
 system libraries.
@@ -228,13 +223,28 @@ cuDNN Benchmark is enabled by default for static and parametric training and all
 
 **Default** in the Training preset selector restores the capture type's default advanced settings and batch size, plus the 200-epoch budget for parametric models. Personal presets save only Advanced training settings and batch size; loading them does not change epochs or the selected device. Unsaved advanced settings are labelled **(not saved)**. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
-#### Training devices and Fast CPU
+#### Training devices
 
-Select **Automatic** to try Vulkan GPU first on supported Windows/Linux/macOS installations, then PyTorch GPU (CUDA, ROCm or Metal), Fast CPU, and finally PyTorch CPU. **Vulkan GPU**, **PyTorch GPU**, **Fast CPU (Mike Oliphant)** and **CPU** are also explicitly selectable. Explicit GPU selections require their selected backend; Automatic is the fallback mode. Vulkan accelerates the native A2 and MRSTFT passes; only compatible engines and checkpoint conversions are used. **16-bit GPU training (experimental)** is an opt-in Advanced setting for Vulkan (including Automatic when Vulkan is available, and cloud Vulkan). It reduces intermediate memory traffic with FP16 activations and BF16 layer gradients, and uses packed FP16 arithmetic for A2 Full on capable GPUs; weights, weight-gradient sums and Adam stay FP32. The option is off by default, including in the Default preset. Results may differ slightly from FP32; see [benchmarks and limitations](docs/vulkan-packed-math.md). On macOS, Vulkan selects KosmicKrisp on eligible Apple Silicon/macOS 26 or newer, with MoltenVK as fallback and on older Macs. Both are explicitly selectable on compatible systems, and the Queue reports the actual driver. Vulkan on macOS remains experimental; physical GPU compatibility must be verified. The PyTorch GPU fallback retains the optimized convolution backward path on compatible AMD ROCm installations; no ROCm installation is bundled.
+There are exactly four training devices, all running the native **cpugrad**
+engine (IllusionFpv's `pnam` fork of Mike Oliphant's cpugrad):
 
-Fast CPU supports static A2, HyperWavenet A2, FiLMA2 Neural and FiLMA2 Linear. It uses native A2 kernels, parallel training windows, reused forward/backward state and native spectral-loss computation. Conditioning and Adam/AdamW updates are performed outside PyTorch. Architecture-specific objectives, Full/Lite checkpoint selection, RMS/SNR options and learning-rate schedules remain available as appropriate.
+- **GPU** — the gpugrad Vulkan backend on a supported local GPU. On macOS,
+  Vulkan runs through KosmicKrisp on eligible Apple Silicon/macOS 26 or
+  newer, with MoltenVK as fallback and on older Macs.
+- **CPU** — the cpugrad CPU kernels on this computer.
+- **Kaggle** — a Kaggle GPU notebook running the bundled Linux cpugrad library.
+- **Colab** — a Google Colab GPU runtime (automatic or manual notebook)
+  running the same bundled library.
 
-Selecting Fast CPU reveals three additional **Advanced training settings**:
+There is no Automatic device and no PyTorch CUDA/ROCm/Metal training device;
+PyTorch remains only for checkpoint evaluation, export and playback/compare
+model handling. Saved projects and jobs from older versions are migrated:
+Vulkan GPU and PyTorch GPU selections become **GPU**; Fast CPU and PyTorch
+CPU selections become **CPU**.
+
+The CPU device supports static A2, HyperWavenet A2, FiLMA2 Neural and FiLMA2 Linear. It uses native A2 kernels, parallel training windows, reused forward/backward state and native spectral-loss computation. Conditioning and Adam/AdamW updates are performed outside PyTorch. Architecture-specific objectives, Full/Lite checkpoint selection, RMS/SNR options and learning-rate schedules remain available as appropriate.
+
+Selecting the CPU device reveals three additional **Advanced training settings**:
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -261,29 +271,29 @@ replace an earlier run. See the [0.9.2 release notes](docs/release-0.9.2.md) for
 ### Queue — manage jobs, progress and exports
 
 The **Device** column shows where a training job runs. One local job, one Kaggle
-job and one automatic Colab job can run concurrently. Remote training supports static `.nam` and
+job and one Colab job can run concurrently. Remote training supports static `.nam` and
 parametric `.pnam` exports, with live progress, ESR and log updates.
 
 - **Kaggle.** The desktop installer includes the official [Kaggle CLI](https://github.com/Kaggle/kaggle-cli).
-  Select **Kaggle — remote GPU**, click **Kaggle account…** and sign in in your browser.
+  Select **Kaggle**, click **Kaggle account…** and sign in in your browser.
   ParaNAM obtains the username from the authenticated account. Verify your phone number on Kaggle to enable GPU and Internet access. Starting the queue creates a private dataset
   for the selected captures and a private GPU notebook requesting a T4 GPU runtime. ParaNAM tracks the
   notebook, streams logs and imports its completed models. New interactive Kaggle sessions support cooperative pause, stop and device switching at a complete epoch boundary; ParaNAM downloads and verifies the checkpoint before releasing the GPU. Resume reuses the private capture dataset and restores the checkpoint. Older batch notebook versions retain their legacy cancellation behavior.
-- **Colab (automatic).** Select **Colab — automatic remote GPU**, authorize the Google
+- **Colab (automatic).** Select **Colab**, authorize the Google
   Colab CLI client in **Colab account and GPU…**, paste Google's consent code and
   select a GPU. Start the queue to allocate, upload, train, monitor and import
   automatically. Use Stop to release the runtime, or **Pause selected training** to save and download a durable training checkpoint before releasing the GPU. **Resume** allocates a new runtime and restores the checkpoint (the frozen capture package is uploaded again). An interrupted connection may
   require Retry or disconnecting the runtime in Colab Manage sessions. Compute
   units may be consumed; free access is not guaranteed. A working system keyring
   is required.
-- **Colab (Manual).** Select **Colab (Manual) — run in a notebook** and start the queue to create
+- **Colab (manual).** With **Colab** selected, choose the manual notebook mode and start the queue to create
   the two input files. Right-click its row and select **Open Colab package…**.
   Sign in to Google in your browser, upload `ParaNAM-Colab.ipynb`, choose a GPU
   runtime and run the cell. Select `paranam-input.zip` at the upload prompt.
   When Colab downloads the result ZIP, select **Import Colab results…** on the
   same row. The Colab run continues independently of training on your computer.
 
-Remote runs use the frozen ParaNAM recipe. Vulkan GPU is the default Training engine on Kaggle and Colab when the bundled Linux runtime is available; PyTorch (CUDA) remains selectable. The selected engine is probed before training. Automatic Colab and interactive Kaggle support checkpoint pause/resume; manual Colab does not. Kaggle Retry reconnects to an existing run or retries while reusing the private dataset. Compatible Kaggle T4 ×2 sessions can split the native Vulkan batch across both GPUs. Provider quotas, runtime availability and account eligibility remain outside ParaNAM's control; real cloud checkpoint recovery requires account-level validation.
+Remote runs use the frozen ParaNAM recipe. The bundled Linux cpugrad library (`libparanam_cpugrad.so`, GPU build) is the Training engine on Kaggle and Colab; it is probed before training. Automatic Colab and interactive Kaggle support checkpoint pause/resume; manual Colab does not. Kaggle Retry reconnects to an existing run or retries while reusing the private dataset. Compatible Kaggle T4 ×2 sessions can split the native cpugrad batch across both GPUs. Provider quotas, runtime availability and account eligibility remain outside ParaNAM's control; real cloud checkpoint recovery requires account-level validation.
 
 The queue accepts static batches and parametric jobs and retains completed jobs.
 Every instance keeps its own snapshot of recordings, settings and calibration.
@@ -411,15 +421,15 @@ python packaging/build.py --flavor CPU
 
 Build on the target OS. Windows packaging uses Inno Setup, macOS uses `hdiutil`,
 and Linux uses `dpkg-deb`; the native installer workflow provisions these tools.
-Windows/Linux bundles use CPU PyTorch with an optional managed NVIDIA engine.
-macOS builds use `--flavor Metal`; Intel uses the last official Intel-compatible
-PyTorch 2.2.2. The optional Fast CPU backend uses Mike Oliphant's native A2
+Windows/Linux bundles ship the native cpugrad engine; no CUDA/ROCm PyTorch
+runtime is bundled or downloaded. Intel macOS uses the last official
+Intel-compatible PyTorch 2.2.2 for checkpoint/playback handling. The optional Fast CPU backend uses Mike Oliphant's native A2
 training kernels from [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer). The Windows Fast CPU engine requires AVX2; native builds prefer clang-cl 19 or newer with Ninja and fall back to MSVC. See [native build instructions](native/fast_cpu/README.md).
 
 ParaNAM is based on DLC86's `Knobs+Switch` trainer branch. The original
 documentation is retained in [README_UPSTREAM.md](README_UPSTREAM.md).
 The combined application is distributed under [GPL-3.0-only](LICENSE),
-including the native Fast CPU and Vulkan engines. Original MIT-covered upstream
+including the native Fast CPU and cpugrad engines. Original MIT-covered upstream
 code retains its [MIT license](LICENSE-MIT). See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [CREDITS.md](CREDITS.md) for
 component-specific licenses, source revisions and credits. The interface uses the TTS logo and title font
@@ -449,7 +459,7 @@ read silence and do not receive the test tone.
 
 Headless Linux installer builds also require `xvfb` and `xauth` for the frozen application's native XCB GUI smoke test. These are build/test tools, not end-user package dependencies.
 
-Local queue scheduling supports one CPU (including Fast CPU) and one GPU training instance concurrently, alongside independent remote providers. Automatic uses the CPU slot if neither Vulkan nor a PyTorch GPU is usable. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.
+Local queue scheduling supports one CPU-device and one GPU-device training instance concurrently, alongside the Kaggle and Colab remote devices. Intel macOS installers use Qt 6.8.3 and validate the Monterey deployment target; other installers retain Qt 6.12.1.
 
 For parametric capture, **Fixed anchor + rotating chunks** keeps the first 10 seconds of each bundled input as a timing lead and the final 9 seconds for Train ESR. The adjustable training anchor starts after the lead, and the rotating chunks come from the remaining training audio after the anchor. Custom inputs start the anchor at the beginning of the file and receive a separate timing lead and Train ESR reference. Anchor and chunk durations are bounded by the available audio. Every physical capture retains its exact dry input and source sample range. To use the new layout for an existing bundled plan, apply the plan again and record the affected training takes. Existing queued jobs keep their original dry WAVs.
 
@@ -461,4 +471,4 @@ Right-click a compatible job and choose **Switch training device**. A running jo
 
 Device switching supports compatible native/PyTorch checkpoints, including Adam and LR scheduler state, and portable cloud checkpoints. Compatible completed jobs retain their completion status and timestamp. No training state is discarded to force an incompatible switch.
 
-Automatic tries Vulkan GPU, PyTorch GPU, Fast CPU and PyTorch CPU in that order. A Vulkan initialization failure returns the instance to the queue for the next backend rather than silently occupying the GPU slot with CPU training. Unsupported checkpoint conversions never discard the existing training state.
+The selected device is explicit: GPU, CPU, Kaggle or Colab. A GPU initialization failure returns the instance to the queue rather than silently occupying the GPU slot with CPU training; switch the job's device to CPU to run it locally on the CPU. Unsupported checkpoint conversions never discard the existing training state.

@@ -17,7 +17,9 @@ import soundfile as sf
 
 from nam._training_defaults import DEFAULT_WEIGHT_DECAY
 from .fast_cpu_model import Conditioner, hidden_slope, FilmBranch, HyperBranch, Kernel, Spectral, SpectralCache, spectral_cache_budget, has_native_mrstft
-from .fast_cpu_options import MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
+from .fast_cpu_options import (CLOUD_TRAINING_DEVICES, MAC_VULKAN_DEVICES,
+                               VULKAN_TRAINING_DEVICES, canonical_device,
+                               migrate_preferences, resolve_automatic_device)
 from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
 from .model_names import model_basename
@@ -25,6 +27,22 @@ from .batch_timing import BatchTiming
 from .training_log import epoch_line
 from .progress_reporter import ProgressReporter
 from . import native_autotune as autotune
+
+
+def gpu_capability(gpu, name, default=True):
+    """Legacy-Vulkan machinery gate: cpugrad declares capabilities;
+    engines without the declaration keep the legacy behaviour."""
+    if gpu is None:
+        return False
+    capabilities = getattr(gpu, "capabilities", None)
+    if isinstance(capabilities, dict) and name in capabilities:
+        return bool(capabilities[name])
+    return bool(getattr(gpu, name, default))
+
+
+def cpugrad_cpu_selected():
+    from . import gpugrad_model
+    return gpugrad_model.cpu_available()
 
 
 def read(path, default=None):
@@ -219,10 +237,14 @@ class Audio:
     def kernel(self, channels, frames, scale):
         activation = getattr(self.model, "activation", "LeakyReLU")
         taps = getattr(self.model, "ir_taps", 0)
+        kernel = None
+        if cpugrad_cpu_selected():
+            from .gpugrad_model import CpugradKernel
+            kernel = CpugradKernel(channels, frames + max(0, taps - 1), scale, activation)
         if taps:
             from .trainable_ir import IRKernel
-            return IRKernel(channels, frames, scale, activation, taps)
-        return Kernel(channels, frames, scale, activation)
+            return IRKernel(channels, frames, scale, activation, taps, kernel=kernel)
+        return kernel if kernel is not None else Kernel(channels, frames, scale, activation)
 
     def batch_kernels(self, count):
         """One Lite/Full kernel pair per batch window, so a backward reuses
@@ -248,6 +270,19 @@ class Audio:
             raise ValueError("PARANAM_FAST_CPU_MRSTFT must be native-pffft, native-audiofft or numpy")
         if choice == "numpy":
             return None
+        from . import gpugrad_model
+        if gpugrad_model.cpu_mrstft_available():
+            if getattr(self, "spectral_cache", None) is None:
+                self.spectral_cache = gpugrad_model.CpugradSpectralCache(spectral_cache_budget())
+            while len(self.spectral) < count:
+                self.spectral.append(gpugrad_model.CpugradSpectralState(
+                    self.frames, choice == "native-pffft",
+                    getattr(self, "mrstft_floor_dbfs", -300.0), cache=self.spectral_cache,
+                    residual=os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL") == "1"))
+            if getattr(self, "reported_cpu_residual", False) is False and os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL") == "1":
+                print(f"Fast CPU MRSTFT residual FFT: {'active' if all(state.residual for state in self.spectral) else 'unavailable; direct FFT fallback'}", flush=True)
+                self.reported_cpu_residual = True
+            return self.spectral[:count]
         if not self.spectral and not has_native_mrstft():
             if not getattr(self, "warned_mrstft", False):
                 print("WARNING: the Fast CPU library predates the native MRSTFT; using NumPy. "
@@ -375,6 +410,8 @@ class Audio:
         return candidate
 
     def _joined_vulkan(self, samples, targets, pool):
+        if not gpu_capability(self.gpu, "joined"):
+            return None
         mode = os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS", "auto")
         from .vulkan_model import physical_engine
         if (mode == "0" or (mode == "auto" and (not autotune.enabled() or
@@ -481,6 +518,8 @@ class Audio:
 
     def partial_vulkan_step(self, weights, samples, targets, coefficients):
         """Keep both waveform and spectral loss on GPU for short batches."""
+        if not gpu_capability(self.gpu, "partial_step"):
+            return None
         count = len(samples)
         if getattr(self.model, "ir_taps", 0) or getattr(self, "_partial_gpu_unavailable", False):
             return None
@@ -602,6 +641,11 @@ def native_adam():
     global _adam
     if _adam is None:
         _adam = False
+        if os.environ.get("PARANAM_NATIVE_ADAM", "1") != "0":
+            from . import gpugrad_model
+            _adam = gpugrad_model.adam_update() or False
+            if _adam:
+                return _adam
         from . import fast_cpu_model
         if os.environ.get("PARANAM_NATIVE_ADAM", "1") != "0" and fast_cpu_model.available():
             lib = ctypes.CDLL(str(fast_cpu_model.library_path().resolve()))
@@ -713,7 +757,8 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
     # still use the existing padding path.
     mode = os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","auto")
     positions = {pos for _,pos in windows}
-    potentially_joined = (not hyper and len(positions) == count and count%2==0 and
+    potentially_joined = (not hyper and gpu_capability(gpu, "joined", default=False)
+                          and len(positions) == count and count%2==0 and
                           mode != "0" and (mode=="1" or autotune.enabled()) and
                           all(pos+frames in positions or pos-frames in positions for pos in positions))
     if gpu is not None and offsets is None and not potentially_joined:
@@ -746,6 +791,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             gradient += spectral_weight*spectral_scale*spectral
         return gradient * reduction
     if (audio.gpu is not None and audio.gpu_spectral is not None and device_offsets is None
+            and gpu_capability(audio.gpu, "joined")
             and not round_streamed_audio and hasattr(audio, "joined_vulkan_gradients")
             and isinstance(samples,list)
             and os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","auto") != "0"):
@@ -913,8 +959,20 @@ def effective_native_options(options, batch, deterministic, *, vulkan=False):
 
 
 def effective_engine(options, device=None):
-    """Select the native engine, including the flag used by older jobs."""
-    requested = device in VULKAN_TRAINING_DEVICES or options.get("fast_cpu_vulkan") is True
+    """Select the native engine for the four-device model.
+
+    GPU/Kaggle/Colab run the cpugrad GPU engine, CPU the cpugrad CPU
+    engine.  Legacy device values (vulkan, fast_cpu, mac drivers, the
+    fast_cpu_vulkan flag) map onto those; Automatic resolves to GPU when
+    the cpugrad library is present, else CPU.  The developer env override
+    still wins.
+    """
+    if device == "auto":
+        device = resolve_automatic_device()
+    elif device is not None:
+        device, _ = canonical_device(device)
+    requested = device == "gpu" or device in CLOUD_TRAINING_DEVICES \
+        or options.get("fast_cpu_vulkan") is True
     engine = os.environ.get("PARANAM_FAST_CPU_ENGINE", "vulkan" if requested else "cpu").lower()
     if engine not in ("cpu", "vulkan"):
         raise ValueError("PARANAM_FAST_CPU_ENGINE must be cpu or vulkan")
@@ -1281,6 +1339,10 @@ def calibrate_buffering(owner, audio, model, controls, spectral_weight):
 
 def calibrate_cpu_batch(audio, batch, workers, backend, options, spectral_weight, *, recheck=False):
     """Tune independent windows/CPU threads and FFT backend without Adam or checkpoint changes."""
+    if cpugrad_cpu_selected():
+        # Saved/autotuned legacy choices do not describe the cpugrad CPU
+        # engine; keep the explicit options until cpugrad calibration exists.
+        return workers, "native-audiofft" if backend == "auto" else backend
     if audio.deterministic or not autotune.enabled():
         return workers, "native-audiofft" if backend=="auto" else backend
     from .fast_cpu_model import library_path
@@ -1428,6 +1490,99 @@ def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required
     return True
 
 
+def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False,
+                   half=False, devices=None):
+    """Put the A2 (and training MRSTFT) on the cpugrad GPU engine.
+
+    False, with a warning, if impossible and not required; an explicit GPU
+    request (required=True: GPU device, Kaggle/Colab, mac legacy) hard-fails
+    instead of silently training somewhere else.  The MRSTFT residual
+    checkbox is authoritative: residual is requested from the backend
+    exactly when PARANAM_VULKAN_MRSTFT_RESIDUAL=1 (set from the checkbox),
+    never enabled by default and never dropped silently.
+    """
+    from . import gpugrad_model
+    if not gpugrad_model.available():
+        message = (f"GPU was requested but the cpugrad library is not installed "
+                   f"({gpugrad_model.library_path()})")
+        if required:
+            raise VulkanUnavailable(message)
+        print(f"WARNING: {message}; training on the CPU.", flush=True)
+        return False
+    try:
+        if devices is None:
+            raw = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
+            devices = [int(d) for d in raw.split(",")] if raw else None
+            single = os.environ.get("PARANAM_VULKAN_DEVICE", "").strip()
+            if devices is None and single:
+                devices = [int(single)]
+        spectral = bool(spectral_weight and frames > 1024 and gpu_mrstft)
+        residual = bool(spectral and os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL") == "1")
+        audio.gpu = gpugrad_model.GpugradPair(
+            frames, batch, audio.model.scales, audio.active_sides, devices,
+            activation=getattr(audio.model, "activation", "LeakyReLU"),
+            ir_taps=getattr(audio.model, "ir_taps", 0),
+            channels=getattr(audio.model, "channels", (3, 8)),
+            half=half, deterministic=bool(getattr(audio, "deterministic", False)),
+            floor_dbfs=audio.mrstft_floor_dbfs, residual=residual, spectral=spectral)
+        if spectral:
+            audio.gpu_spectral = audio.gpu.spectral
+    except (OSError, RuntimeError, ValueError) as error:
+        audio.gpu = audio.gpu_spectral = None
+        if required:
+            raise VulkanUnavailable(f"cpugrad GPU unavailable ({error})") from error
+        print(f"WARNING: cpugrad GPU unavailable ({error}); training on the CPU.", flush=True)
+        return False
+    driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
+    # The A2 runs on the GPU (gpugrad); the MRSTFT spectral gradient runs
+    # on the mrstft_* states of the same DSO, because gpugrad's GPU
+    # spectral term is residual-only and the checkbox is authoritative.
+    print(f"GPU: A2 on cpugrad/gpugrad ({audio.gpu.device}{driver}; "
+          f"library {gpugrad_model.version()})"
+          f"{'; MRSTFT spectral gradient on cpugrad CPU states' if audio.gpu_spectral is not None else ''}",
+          flush=True)
+    if spectral:
+        active = all(state.residual_enabled for state in audio.gpu.spectral
+                     if state is not None)
+        print(f"MRSTFT residual FFT: {'requested and active' if residual and active else 'off'}",
+              flush=True)
+    report = audio.gpu.precision_report()
+    print(f"GPU precision: 16-bit checkbox {'ON' if half else 'OFF'}", flush=True)
+    for record in report:
+        storage = record["storage16"]
+        mode = ("16-bit activations/gradients (gpugrad half memory, FP32 head sum)"
+                if storage else "FP32 storage and arithmetic")
+        print(f"  {record['width']} on {record['device']}: {mode}", flush=True)
+    if half and any(r["storage16"] is not True for r in report):
+        print("WARNING: 16-bit storage was requested but deterministic mode "
+              "forces it off in the cpugrad engine.", flush=True)
+    return True
+
+
+def attach_training_gpu(audio, frames, batch, spectral_weight, gpu_mrstft, *,
+                        required=False, half=False, requested_driver=None):
+    """Route a GPU-device job to the cpugrad backend.
+
+    The cpugrad DSO is the only GPU engine: there is no legacy Vulkan
+    fallback.  An explicit GPU/Kaggle/Colab request (required=True)
+    hard-fails when the DSO is absent, CPU-only, or cannot create an
+    engine, rather than silently training on another backend; a
+    non-explicit request returns False and the caller trains on CPU.
+    Legacy macOS driver devices migrate to GPU with the system Vulkan
+    driver (the migration note is printed by migrate_preferences).
+    """
+    if requested_driver in MAC_VULKAN_DEVICES:
+        print(f"NOTE: {MAC_VULKAN_DEVICES[requested_driver]} now uses the "
+              "cpugrad GPU backend with the system Vulkan driver.", flush=True)
+    if attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft,
+                      required=required, half=half):
+        # Saved legacy-Vulkan hardware profiles must not steer cpugrad.
+        for key in ("PARANAM_VULKAN_TUNE_CACHE_DIR", "PARANAM_VULKAN_TUNE_READONLY",
+                    "PARANAM_VULKAN_VALIDATE_PROFILE"):
+            os.environ.pop(key, None)
+        return True
+    return False
+
 @contextmanager
 def _requested_residual_mrstft(options):
     """Keep per-job native FFT and shader choices active, including later Vulkan resident replicas.
@@ -1559,11 +1714,14 @@ def run(job, *, require_vulkan=False):
           FileLock(str(project / "training" / "worker.lock"), timeout=0)):
         from .training_log import member_marker
         print(member_marker(-1), end="", flush=True)
-        print("Fast CPU (Mike Oliphant): preparing training data", flush=True)
+        for note in migrate_preferences(spec["preferences"]):
+            print(f"Device migration: {note}", flush=True)
+        print("cpugrad: preparing training data", flush=True)
         with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
             reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
-                           device_name="Fast CPU (Mike Oliphant)")
-            return _run(job, spec, project, reporter, require_vulkan=require_vulkan or device in MAC_VULKAN_DEVICES)
+                           device_name="CPU (cpugrad)")
+            return _run(job, spec, project, reporter, require_vulkan=require_vulkan or device in MAC_VULKAN_DEVICES
+                        or spec["preferences"].get("device") in ("gpu", "kaggle", "colab_auto"))
 
 
 def _noise_power(project, row, settings, rate, synthetic):
@@ -1758,18 +1916,20 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         from nam._training_defaults import mrstft_floor_dbfs
         audio.mrstft_floor_dbfs = mrstft_floor_dbfs(loss_config)
         if engine == "vulkan":
-            if attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, required=cloud_vulkan or require_vulkan,
-                             half=options.get("fast_cpu_vulkan_16bit", True) is True):
+            if attach_training_gpu(audio, frames, batch, spectral_weight, gpu_mrstft,
+                                   required=cloud_vulkan or require_vulkan,
+                                   half=options.get("fast_cpu_vulkan_16bit", True) is True,
+                                   requested_driver=prefs.get("device")):
                 requested_driver = prefs.get("device")
                 if requested_driver in MAC_VULKAN_DEVICES and requested_driver not in audio.gpu.driver.lower():
                     raise VulkanUnavailable(f"{MAC_VULKAN_DEVICES[requested_driver]} was requested but the actual driver is {audio.gpu.driver}")
                 details = audio.gpu.device
                 if sys.platform == "darwin" and audio.gpu.driver:
                     details += f"; {audio.gpu.driver}"
-                progress_write(device="vulkan", device_name=f"Vulkan GPU ({details})")
+                progress_write(device="vulkan", device_name=f"Vulkan GPU ({details})")  # prefix parsed by queue/cloud labels
             else:
-                progress_write(device="cpu", device_name="Fast CPU (Vulkan GPU fallback)")
-        if audio.gpu is None and not isa_calibrated:
+                progress_write(device="cpu", device_name="CPU (cpugrad, GPU fallback)")
+        if audio.gpu is None and not isa_calibrated and not cpugrad_cpu_selected():
             from .fast_cpu_model import calibrate_native_isa
             from .hardware_optimization import apply_cpu_isa
             apply_cpu_isa(prefs, deterministic)
@@ -1779,7 +1939,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             print(f"Fast CPU native ISA: {isa}; calibration ms: {times}; "
                   f"AMX {'enabled' if os.environ.get('PARANAM_FAST_CPU_AMX') == '1' else 'off'}", flush=True)
             isa_calibrated = True
-        if audio.gpu is None:
+        if audio.gpu is None and cpugrad_cpu_selected():
+            print(f"CPU (cpugrad): {workers} workers | MRSTFT {backend}", flush=True)
+        elif audio.gpu is None:
             from .hardware_optimization import cpu_choices
             workers,selected_backend=cpu_choices(prefs,frames,batch,workers,backend,options,deterministic,
                 channels=[model.channels[i] for i in audio.active_sides])
@@ -1930,7 +2092,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         device_data = None
         resident_data = None
         wanted = "1"  # Automatic for old and new jobs; environment overrides are for diagnostics.
-        hyper_on_device = os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1" and audio.gpu is not None
+        hyper_on_device = (os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1"
+                           and gpu_capability(audio.gpu, "resident"))
         eligible = (hyper_on_device and (audio.gpu.single_submit or audio.gpu.split_submit
                                          or (not spectral_weight and frames > 1024))
                     and not model.film and not model.static and active_views is None)
@@ -1965,7 +2128,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     print("Vulkan: waveform-only batches keep the conditioner and Adam resident", flush=True)
         # Audio residency is useful even when the conditioner/optimizer cannot
         # run on the device (FiLM, heterogeneous GPUs, or memory fallback).
-        if (device_net is None and audio.gpu is not None
+        if (device_net is None and gpu_capability(audio.gpu, "resident")
                 and (audio.gpu.single_submit or audio.gpu.split_submit)
                 and os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1"):
             from .vulkan_hyper import audio_cache_candidates, print_audio_cache
@@ -2253,7 +2416,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             print(f"{'Vulkan' if audio.gpu is not None else 'Fast CPU'}: asynchronous batch preparation (two host buffers)", flush=True)
 
         gpu_uploads = False
-        if audio.gpu is not None and prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER", "1") == "1":
+        if gpu_capability(audio.gpu, "prefetch") and prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER", "1") == "1":
             from .vulkan_model import select_batch_uploads
             upload_owner = device_net if device_net is not None else audio.gpu
             cached_data = device_data if device_net is not None else resident_data
@@ -2384,7 +2547,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 squares = device_net.step(p, samples, targets, coefficients)
                             else:
                                 squares = device_net.step_data(p, offsets, coefficients)
-                        if audio.gpu.devices and done%8==0:
+                        if audio.gpu.devices and gpu_capability(audio.gpu, "autotune") and done%8==0:
                             audio.gpu.record_balance_sample(device_net,spectral=not waveform_only,from_data=offsets is not None)
                         if profile:
                             timings = (device_net.waveform_timings(offsets is not None) if waveform_only
@@ -2430,7 +2593,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 acoustic = audio.gpu_mse_gradients(weights, samples, targets, 1., pool)
                             else:
                                 acoustic = audio.cpu_mse_gradients(weights, samples, targets, 1., pool)
-                    if audio.gpu is not None and audio.gpu.devices and len(windows)==batch and done%8==0:
+                    if audio.gpu is not None and audio.gpu.devices and gpu_capability(audio.gpu, "autotune") and len(windows)==batch and done%8==0:
                         audio.gpu.record_balance_sample(spectral=bool(spectral_weight and index not in synthetic_indices))
                     if profile and audio.gpu is not None:
                         # Read the native timestamps before validation overwrites them.
@@ -2532,18 +2695,19 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     progress_write(status="paused", eta=None, batch_fraction=1,
                                    message="Device switch: complete native epoch checkpoint saved")
                     return
-                if audio.gpu is not None and autotune.enabled() and not deterministic and audit_profiles is None:
+                if gpu_capability(audio.gpu, "autotune") and autotune.enabled() and not deterministic and audit_profiles is None:
                     audit_profiles=list(autotune.vulkan_audit_profiles(audio.gpu,
                         residual=os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL")=="1"))
                     audit_overrides=autotune.report_profile(
                         device_net.kernel_report() if device_net is not None else audio.gpu.kernel_report(),
                         audio.gpu.channels)
-                recheck = tune_watch.observe(epoch_rate, periodic=bool(audio.gpu is not None and
+                recheck = tune_watch.observe(epoch_rate, periodic=bool(
+                    gpu_capability(audio.gpu, "autotune") and
                     (audit_profiles or audio.gpu.devices)))
                 # ThroughputWatch counts epochs in this worker, including a
                 # resumed job. Never bypass its cooldown using absolute epochs.
                 active_job = epoch<epoch_limit() and action not in ("stop","pause","switch_device")
-                if (audio.gpu is not None and not deterministic and autotune.enabled() and active_job
+                if (gpu_capability(audio.gpu, "autotune") and not deterministic and autotune.enabled() and active_job
                         and recheck):
                     from .vulkan_model import physical_engine
                     # Explicit overrides and software Vulkan retain their choices.
@@ -2606,6 +2770,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         cached_data=device_data if device_net is not None else resident_data
                         all_resident=cached_data is not None and all(np.all(o>=0) for o in cached_data)
                         gpu_uploads=bool(not all_resident and prefetch_enabled and
+                            gpu_capability(audio.gpu, "prefetch") and
                             os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER","1")=="1" and upload_owner.enable_batch_uploads())
                         if gpu_uploads:
                             gpu_uploads=calibrate_buffering(upload_owner,audio,model,train[0][2],spectral_weight)

@@ -65,7 +65,7 @@ def main():
         {"name": "paranam:build:python", "value": platform.python_version()},
         {"name": "paranam:build:source", "value": git("rev-parse", "HEAD")},
     ]
-    for prefix in ("", "build/nam-cpu-trainer", "build/cpugrad-optimized"):
+    for prefix in ("", "build/nam-cpu-trainer", "build/cpugrad-optimized", "build/cpugrad-pnam"):
         if prefix and not Path(prefix).is_dir():
             continue
         args = ["-C", prefix] if prefix else []
