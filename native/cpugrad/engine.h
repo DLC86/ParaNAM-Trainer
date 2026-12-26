@@ -295,6 +295,10 @@ PNAM_PUBLIC int pnam_gpu_tuning(PnamGpuEngine* e, int side, int uniform, uint32_
 // Optional timestamp profiling. A negative time means timestamps are unavailable.
 PNAM_PUBLIC int pnam_gpu_profile(PnamGpuEngine* e, int side, int enabled);
 PNAM_PUBLIC double pnam_gpu_weight_grad_us(PnamGpuEngine* e, int side);
+// Name remains valid until kernel times are cleared. NULL marks the end.
+PNAM_PUBLIC const char* pnam_gpu_kernel_time(PnamGpuEngine* e, int side, size_t index,
+                                             double* us, size_t* count);
+PNAM_PUBLIC int pnam_gpu_clear_kernel_times(PnamGpuEngine* e, int side);
 
 // Adds a side; returns its index (>= 0) or PNAM_ERR. channels 3 or 8
 // (16 is CPU-only). ir_taps 0 or 2..8192.

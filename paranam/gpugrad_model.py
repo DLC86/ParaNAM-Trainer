@@ -64,6 +64,7 @@ import ctypes
 import os
 from pathlib import Path
 import sys
+import time
 
 import numpy as np
 
@@ -135,6 +136,7 @@ _SYMBOLS = (
     "pnam_gpu_backward_per_window", "pnam_gpu_step",
     "pnam_gpu_step_per_window", "pnam_gpu_step_begin", "pnam_gpu_step_finish",
     "pnam_gpu_tuning", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
+    "pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times",
     "a2_create", "a2_create_activation", "a2_destroy", "a2_count",
     "a2_forward", "a2_backward", "a2_mse",
     "mrstft_create", "mrstft_create_floor", "mrstft_destroy",
@@ -194,6 +196,10 @@ class _Library:
         sig("pnam_gpu_tuning", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_uint32], ctypes.c_int)
         sig("pnam_gpu_profile", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_weight_grad_us", [handle, ctypes.c_int], ctypes.c_double)
+        sig("pnam_gpu_kernel_time", [handle, ctypes.c_int, ctypes.c_size_t,
+                                    ctypes.POINTER(ctypes.c_double),
+                                    ctypes.POINTER(ctypes.c_size_t)], ctypes.c_char_p)
+        sig("pnam_gpu_clear_kernel_times", [handle, ctypes.c_int], ctypes.c_int)
         for name in ("pnam_gpu_forward", "pnam_gpu_forward_per_window"):
             # targets/errors are nullable: pass None or an array, so the
             # pointer slots stay untyped (c_void_p accepts both via .ctypes).
@@ -458,6 +464,7 @@ class _Engine:
         self._last_weights = None   # (count,) shared or (batch, count)
         self._last_inputs = None
         self._last_per_window = False
+        self.last_step_ms = 0.
 
     def close(self):
         if getattr(self, "handle", None):
@@ -478,6 +485,21 @@ class _Engine:
 
     def weight_grad_us(self):
         return float(self.lib.symbols["pnam_gpu_weight_grad_us"](self.handle, self.side))
+
+    def kernel_times(self):
+        if not all(self.lib.has(n) for n in ("pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times")):
+            return {}
+        result = {}
+        us, count = ctypes.c_double(), ctypes.c_size_t()
+        for i in range(4096):
+            name = self.lib.symbols["pnam_gpu_kernel_time"](
+                self.handle, self.side, i, ctypes.byref(us), ctypes.byref(count))
+            if not name:
+                break
+            result[name.decode(errors="replace")] = (us.value / 1000., count.value)
+        self.lib.check(self.lib.symbols["pnam_gpu_clear_kernel_times"](
+            self.handle, self.side), "cpugrad GPU clear timings")
+        return result
 
     def __del__(self):
         try:
@@ -537,6 +559,7 @@ class _Engine:
                 "MR-STFT is residual-only and the residual checkbox is "
                 "authoritative; use the mrstft_* spectral gradient instead")
         result = np.empty(self.count, np.float32)
+        started = time.perf_counter()
         status = self.lib.symbols["pnam_gpu_step"](
             self.handle, self.side,
             np.ascontiguousarray(weights, np.float32),
@@ -544,6 +567,7 @@ class _Engine:
             np.ascontiguousarray(targets, np.float32),
             np.ascontiguousarray(coefficients, np.float32), result, None)
         self.lib.check(status, "cpugrad GPU step")
+        self.last_step_ms = (time.perf_counter() - started) * 1000.
         self._last_weights = None
         return result
 
@@ -552,19 +576,23 @@ class _Engine:
 
     def spectral_begin(self, weights, inputs, targets, coefficients, total):
         norms = np.empty(6, np.float32)
+        started = time.perf_counter()
         status = self.lib.symbols["pnam_gpu_step_begin"](
             self.handle, self.side, np.ascontiguousarray(weights, np.float32),
             np.ascontiguousarray(inputs, np.float32),
             np.ascontiguousarray(targets, np.float32),
             np.ascontiguousarray(coefficients, np.float32), total, norms)
         self.lib.check(status, "cpugrad GPU spectral begin")
+        self.last_step_ms = (time.perf_counter() - started) * 1000.
         return norms
 
     def spectral_finish(self, norms):
         result = np.empty(self.count, np.float32)
+        started = time.perf_counter()
         status = self.lib.symbols["pnam_gpu_step_finish"](
             self.handle, self.side, np.ascontiguousarray(norms, np.float32), result, None)
         self.lib.check(status, "cpugrad GPU spectral finish")
+        self.last_step_ms += (time.perf_counter() - started) * 1000.
         self._last_weights = None
         return result
 
@@ -582,16 +610,15 @@ class GpugradSpectral:
     """
 
     def __init__(self, lib, samples, batch, device=None, floor_dbfs=-300.0,
-                 residual=False, deterministic=False, spectral_convergence=True):
+                 residual=False, deterministic=False, spectral_convergence=True, cache=None):
         self.lib = lib
         self.samples, self.batch = samples, batch
         self.floor_dbfs = floor_dbfs
         self.residual_requested = bool(residual)
         self.spectral_convergence = bool(spectral_convergence)
-        if not cpu_mrstft_available():
-            lib.require(_CPU_MRSTFT_REQUIRED, "MRSTFT")
+        lib.require(_CPU_MRSTFT_REQUIRED, "MRSTFT")
         self.states = [CpugradSpectralState(samples, False, floor_dbfs,
-                                            residual=residual)
+                                            cache=cache, residual=residual, library=lib)
                        for _ in range(batch)]
         self.residual_enabled = all(state.residual for state in self.states)
         if residual and not self.residual_enabled:
@@ -643,7 +670,7 @@ class GpugradPair:
     """
 
     backend = "cpugrad"
-    capabilities = {"resident": False, "autotune": False, "joined": False,
+    capabilities = {"resident": False, "autotune": False, "joined": False, "balance": True,
                     "prefetch": False, "partial_step": False,
                     "hardware_profile": False, "multi_device": True}
     resident = False
@@ -656,7 +683,7 @@ class GpugradPair:
                  activation="LeakyReLU", ir_taps=0, channels=CHANNELS,
                  half=False, deterministic=False, floor_dbfs=-300.0,
                  residual=False, spectral=False, library=None,
-                 spectral_convergence=True):
+                 spectral_convergence=True, partition_sizes=None):
         if activation not in ACTIVATIONS:
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
         self.channels = tuple(channels)
@@ -686,11 +713,21 @@ class GpugradPair:
         devices = devices[:batch]
         self.devices = devices if len(devices) > 1 else None
         self.device_index = devices[0]
-        self.sizes = _shares(batch, len(devices))
+        self.sizes = _shares(batch, len(devices)) if partition_sizes is None else list(partition_sizes)
+        if (len(self.sizes) != len(devices) or any(type(n) is not int or n < 1 for n in self.sizes)
+                or sum(self.sizes) != batch):
+            raise ValueError("Invalid cpugrad GPU partition")
         self.bounds = list(zip(np.cumsum([0, *self.sizes[:-1]]), np.cumsum(self.sizes)))
         self.parts = [None, None]
         self.engines = [None, None]
         self.spectral = [None, None]
+        self.spectral_cache = None
+        self._partial = None
+        self._partial_rejected = set()
+        self._profiling = False
+        self._last_partial = False
+        self._last_timed = False
+        self._balance_samples = []
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="cpugrad-side")
         self._spectra = ThreadPoolExecutor(2, thread_name_prefix="cpugrad-mrstft")
         # Native CPU FFT calls release the GIL. Share window workers between
@@ -728,6 +765,10 @@ class GpugradPair:
 
     # -- lifecycle -----------------------------------------------------
     def close(self):
+        partial = getattr(self, "_partial", None)
+        if partial is not None:
+            self._partial = None
+            partial.close()
         # Finish spectral work before releasing its native states or workers.
         for name in ("_spectra", "_spectral_windows"):
             pool = getattr(self, name, None)
@@ -740,6 +781,10 @@ class GpugradPair:
             spectral = getattr(self, "spectral", [None, None])[side]
             if spectral is not None:
                 spectral.close()
+        cache = getattr(self, "spectral_cache", None)
+        if cache is not None:
+            cache.close()
+            self.spectral_cache = None
         self.parts = [None, None]
         self.engines = [None, None]
         self.spectral = [None, None]
@@ -759,11 +804,14 @@ class GpugradPair:
         self.floor_dbfs = floor_dbfs
         self.residual_requested = bool(residual)
         self.spectral_convergence = bool(spectral_convergence)
+        if self.spectral_cache is None:
+            from .fast_cpu_model import spectral_cache_budget
+            self.spectral_cache = CpugradSpectralCache(spectral_cache_budget(), library=self.lib)
         for side in self.active_sides:
             self.spectral[side] = GpugradSpectral(
                 self.lib, self.frames, self.batch, self.device_index,
                 floor_dbfs, residual=residual, deterministic=self.deterministic,
-                spectral_convergence=spectral_convergence)
+                spectral_convergence=spectral_convergence, cache=self.spectral_cache)
 
     # -- reporting -----------------------------------------------------
     def _side_engines(self, side):
@@ -792,10 +840,59 @@ class GpugradPair:
                 for i, engine in enumerate(self.parts[side])]
 
     def batch_gpu_timings(self, *, spectral=False):
-        return {}  # engine.h exposes no timing query
+        if not self._profiling:
+            return {}
+        if self._last_partial and self._partial is not None:
+            return self._partial.batch_gpu_timings(spectral=spectral)
+        timings = {}
+        for side in self.active_sides:
+            for i, engine in enumerate(self.parts[side]):
+                for name, (ms, _) in engine.kernel_times().items():
+                    # These are GPU kernel times, summed over dispatches.
+                    timings[f"{('Lite', 'Full')[side]} GPU {i} {name}"] = ms
+        return timings
+
+    def enable_profiling(self):
+        names = ("pnam_gpu_profile", "pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times")
+        if not all(self.lib.has(n) for n in names):
+            return False
+        for side in self.active_sides:
+            for engine in self.parts[side]:
+                engine.profile(True)
+        self._profiling = True
+        return True
 
     def record_balance_sample(self, owner=None, spectral=False, from_data=False):
-        return None  # autotune capability is off; shares stay fixed
+        if not self.devices or not self._last_timed:
+            return
+        times = [max(self.parts[s][i].last_step_ms for s in self.active_sides)
+                 for i in range(len(self.sizes))]
+        if all(np.isfinite(t) and t > 0 for t in times):
+            self._balance_samples = (self._balance_samples + [times])[-16:]
+
+    def balance_proposal(self):
+        if not self.devices or len(self._balance_samples) < 8:
+            return None
+        times = np.median(self._balance_samples, axis=0)
+        self._balance_samples.clear()
+        rates = np.asarray(self.sizes) / times
+        from .vulkan_model import shares
+        sizes = [int(n) for n in shares(self.batch, len(self.devices), rates)]
+        if sizes != self.sizes and max(np.asarray(sizes) / rates) < .9 * max(times):
+            return sizes
+        return None
+
+    def clone_partition(self, sizes):
+        candidate = GpugradPair(
+            self.frames, self.batch, self.scales, self.active_sides, self.devices,
+            activation=self.activation, ir_taps=self.ir_taps, channels=self.channels,
+            half=self.half, deterministic=self.deterministic, floor_dbfs=self.floor_dbfs,
+            residual=self.residual_requested, spectral=any(s is not None for s in self.spectral),
+            library=self.lib, spectral_convergence=self.spectral_convergence,
+            partition_sizes=sizes)
+        if self._profiling:
+            candidate.enable_profiling()
+        return candidate
 
     # -- batch plumbing -------------------------------------------------
     def _inputs(self, samples):
@@ -919,6 +1016,8 @@ class GpugradPair:
         This is the path every waveform/spectral advanced setting takes:
         the loss gradient is computed by the training loop, unchanged.
         """
+        self._last_timed = False
+        self._last_partial = False
         x = self._inputs(samples)
         count = len(samples)
 
@@ -928,6 +1027,34 @@ class GpugradPair:
 
         return self._both(chain)
 
+    def _partial_pair(self, count):
+        """Reuse a correctly sized GPU engine for the final short batch.
+
+        Never pad spectral norms with synthetic windows. If the extra arena
+        does not fit, retain the established host fallback.
+        """
+        if (not 0 < count < self.batch or self.ir_taps or self.residual_requested
+                or not (self.lib.capabilities() or 0) & CAP_GPU_DIRECT_MRSTFT
+                or count in self._partial_rejected):
+            return None
+        if self._partial is not None and self._partial.batch != count:
+            self._partial.close()
+            self._partial = None
+        if self._partial is None:
+            try:
+                self._partial = GpugradPair(
+                    self.frames, count, self.scales, self.active_sides,
+                    self.devices or [self.device_index], activation=self.activation,
+                    channels=self.channels, half=self.half, deterministic=self.deterministic,
+                    floor_dbfs=self.floor_dbfs, spectral_convergence=self.spectral_convergence,
+                    library=self.lib)
+                if self._profiling:
+                    self._partial.enable_profiling()
+            except (RuntimeError, MemoryError, OSError):
+                self._partial_rejected.add(count)
+                return None
+        return self._partial
+
     def spectral_step(self, weights, samples, targets, coefficients):
         """Run direct MR-STFT on the GPU, sharing norms across devices.
 
@@ -935,6 +1062,12 @@ class GpugradPair:
         residual FFT, trainable IR, padded batches and older libraries retain
         their established behavior.
         """
+        self._last_timed = False
+        self._last_partial = len(samples) < self.batch
+        if len(samples) < self.batch:
+            partial = self._partial_pair(len(samples))
+            return (partial.spectral_step(weights, samples, targets, coefficients)
+                    if partial is not None else None)
         if (self.residual_requested or self.ir_taps or len(samples) != self.batch
                 or not (self.lib.capabilities() or 0) & CAP_GPU_DIRECT_MRSTFT
                 or not all(self.lib.has(n) for n in
@@ -968,24 +1101,30 @@ class GpugradPair:
                 combined = np.sqrt(np.sum(np.square(np.asarray(norms, np.float64)), axis=0))
                 return np.sum(list(pool.map(lambda p: p.spectral_finish(combined), parts)), axis=0)
 
-        return self._both(chain)
+        result = self._both(chain)
+        self._last_timed = True
+        return result
 
     def mse_step(self, weights, samples, targets, multiplier):
         """Summed MSE gradient per side (mean over windows, as the CPU path).
 
         Uses the fused native step (pnam_gpu_step, spectral column zero)
-        for shared weights on a full batch; a short final batch cannot
-        use it -- native coefficients must be homogeneous, so padded
-        windows could not be zero-weighted -- and takes the generic
-        forward/backward path.  Either way the objective is
+        for shared weights on a full batch. Short batches use a cached
+        smaller engine when available, or the generic path. The objective is
         ``multiplier * mean((pred-target)^2)`` per side.
         """
+        self._last_timed = False
         count = len(samples)
+        self._last_partial = count < self.batch
         if not 0 < count <= self.batch:
             return None
         targets = np.ascontiguousarray(targets, np.float32)
         if targets.shape != (count, self.frames):
             return None
+        if count < self.batch:
+            partial = self._partial_pair(count)
+            if partial is not None:
+                return partial.mse_step(weights, samples, targets, multiplier)
         factor = 2 * multiplier / (count * self.frames)
         if not self.ir_taps and count == self.batch and \
                 self.lib.has("pnam_gpu_step") and \
@@ -1010,7 +1149,9 @@ class GpugradPair:
                         range(len(parts))))
                 return np.sum(grads, axis=0)
 
-            return self._both(chain)
+            result = self._both(chain)
+            self._last_timed = True
+            return result
         outputs = self.forward(weights, samples)
         errors = [None, None]
         for side in self.active_sides:

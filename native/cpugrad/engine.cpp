@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <iterator>
 #include <tuple>
 #include <cmath>
 #include <complex>
@@ -1607,6 +1608,8 @@ struct GpuSideBase {
     virtual void tuning(bool uniform, uint32_t maxSums) = 0;
     virtual void profile(bool enabled) = 0;
     virtual double weightGradUs() const = 0;
+    virtual const char* kernelTime(size_t index, double* us, size_t* count) const = 0;
+    virtual void clearKernelTimes() = 0;
     virtual void forward(const float* weights, const float* inputs, float* outputs) = 0;
     virtual void backward(const float* weights, const float* inputs, const float* error,
                           float* gradient) = 0;
@@ -1635,6 +1638,8 @@ struct GpuSide : GpuSideBase {
     int pendingTotal = 0;
     bool pending = false;
     bool spectralReady = false;
+    bool stepRecordingValid = false;
+    std::array<float, PNAM_COEFFS> stepRecordingCoeffs{};
     std::vector<float> pendingTail, pendingDTail, hostA, hostB;
 
     static size_t probeCount() {
@@ -1695,10 +1700,12 @@ struct GpuSide : GpuSideBase {
     size_t count() const override { return weightCount + irTail; }
     int channels() const override { return C; }
     void tuning(bool uniform, uint32_t maxSums) override {
+        stepRecordingValid = false;
         context.SetUniformWeights(uniform);
         context.SetWeightGradMaxSums(maxSums);
     }
     void profile(bool enabled) override {
+        stepRecordingValid = false;
         context.ResetKernelTimes();
         context.SetProfiling(enabled);
     }
@@ -1714,6 +1721,16 @@ struct GpuSide : GpuSideBase {
         }
         return count ? us / double(count) : -1.;
     }
+    const char* kernelTime(size_t index, double* us, size_t* count) const override {
+        const auto& times = context.GetKernelTimes();
+        if (index >= times.size()) return nullptr;
+        auto it = times.begin();
+        std::advance(it, index);
+        *us = it->second.microseconds;
+        *count = it->second.count;
+        return it->first.c_str();
+    }
+    void clearKernelTimes() override { context.ResetKernelTimes(); }
 
     void buildWeightMap() {
         std::vector<float> indices(weightCount);
@@ -1848,6 +1865,7 @@ struct GpuSide : GpuSideBase {
     }
 
     void forward(const float* weights, const float* inputs, float* outputs) override {
+        stepRecordingValid = false;
         setWeights(weights);
         context.ZeroGradients();
         uploadData(inputs, nullptr);
@@ -1883,7 +1901,17 @@ struct GpuSide : GpuSideBase {
         uploadData(inputs, targets);
         context.SelectRecording(0);
         if (!level && !irTail) {
-            // Single submission: forward, waveform, MR-STFT, backward.
+            // The recording includes the parameter upload. Refresh its host
+            // staging and data each step, then reuse the same command buffer
+            // while the loss constants and kernel configuration are unchanged.
+            if (stepRecordingValid && context.CanResubmit() &&
+                std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
+                context.Resubmit();
+                if (outputsOrNull) context.Download(output, outputsOrNull);
+                readGradient(gradient);
+                return;
+            }
+            stepRecordingValid = false;
             context.Begin();
             recordForward();
             recordWaveform(coeffs);
@@ -1896,11 +1924,14 @@ struct GpuSide : GpuSideBase {
             model.Backward(input, dRaw, dInput);
             context.RecordDownloadParameters();
             context.Submit();
+            std::copy_n(coeffs, PNAM_COEFFS, stepRecordingCoeffs.begin());
+            stepRecordingValid = true;
             if (outputsOrNull) context.Download(output, outputsOrNull);
             readGradient(gradient);
             return;
         }
         // Host phases for level / IR around the same kernels.
+        stepRecordingValid = false;
         context.Begin();
         recordForward();
         context.Submit();
@@ -1920,6 +1951,7 @@ struct GpuSide : GpuSideBase {
 
     void stepBegin(const float* weights, const float* inputs, const float* targets,
                    const float* coeffs, int totalBatch, float* norms) override {
+        stepRecordingValid = false;
         require(!options.mrstft_residual, "GPU split MR-STFT requires direct FFT");
         if (!spectralReady) {
             mrStft->EnableConvergence();
@@ -2124,6 +2156,28 @@ PNAM_PUBLIC double pnam_gpu_weight_grad_us(PnamGpuEngine* e, int side) {
     (void)e; (void)side;
     return -1.;
 #endif
+}
+PNAM_PUBLIC const char* pnam_gpu_kernel_time(PnamGpuEngine* e, int side, size_t index,
+                                             double* us, size_t* count) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    if (!us || !count) return nullptr;
+    try { return sideAt(e, side).kernelTime(index, us, count); }
+    catch (...) { return nullptr; }
+#else
+    (void)e; (void)side; (void)index; (void)us; (void)count;
+    return nullptr;
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_clear_kernel_times(PnamGpuEngine* e, int side) {
+    return guard([&]() -> int {
+#ifndef PNAM_CPUGRAD_NO_GPU
+        sideAt(e, side).clearKernelTimes();
+        return PNAM_OK;
+#else
+        (void)e; (void)side;
+        return fail("built without gpugrad/Vulkan");
+#endif
+    });
 }
 PNAM_PUBLIC int pnam_gpu_add_side(PnamGpuEngine* e, int channels, float head_scale,
                                   int activation, int ir_taps) {

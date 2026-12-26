@@ -775,7 +775,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                          prepared_coefficients=None):
     count = len(samples)
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
-            and not synthetic and count == audio.gpu.batch and device_offsets is None
+            and not synthetic and 0 < count <= audio.gpu.batch and device_offsets is None
             and not round_streamed_audio and hasattr(audio.gpu, "spectral_step")):
         coefficients = prepared_coefficients
         if coefficients is None:
@@ -1128,6 +1128,24 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 reduction=reduction,device_waveform=bool(net and net.waveform_supported))
         def trial(gpu,net,data,resident,probe_windows=windows):
             idx,controls,x,y,offsets,co,hyper=prepare_probe(gpu,net,data,resident,probe_windows)
+            if getattr(gpu, "backend", None) == "cpugrad":
+                probe = Audio(model, audio.frames)
+                probe.active_sides = audio.active_sides
+                probe.gpu = gpu
+                probe.gpu_spectral = gpu.spectral if any(s is not None for s in gpu.spectral) else None
+                probe.mrstft_floor_dbfs = audio.mrstft_floor_dbfs
+                probe.mrstft_spectral_convergence = getattr(audio, "mrstft_spectral_convergence", True)
+                def cpugrad_probe():
+                    weights = model.forward(controls)
+                    synthetic = idx in synthetic_indices
+                    if modern and (waveform == "mse" or synthetic) and (not spectral_weight or synthetic):
+                        scale = (1. if synthetic and waveform != "mse" else scales[idx]) * reduction
+                        return probe.gpu_mse_gradients(weights, x, y, scale, pool)
+                    if use_recipe:
+                        return parametric_gradients(pool, probe, weights, x, y, learning, energies[idx],
+                            synthetic, scales[idx], spectral_weight, reduction, spectral_scales[idx])
+                    return probe.gpu_mse_gradients(weights, x, y, 1., pool)
+                return cpugrad_probe
             if hyper:
                 if offsets is not None:
                     # Compare the base resident engines, not nested mixed/joined
@@ -2111,6 +2129,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                    required=cloud_vulkan or require_vulkan,
                                    half=options.get("fast_cpu_vulkan_16bit", True) is True,
                                    requested_driver=prefs.get("device")):
+                if profile and hasattr(audio.gpu, "enable_profiling"):
+                    audio.gpu.enable_profiling()
                 requested_driver = prefs.get("device")
                 if requested_driver in MAC_VULKAN_DEVICES and requested_driver not in audio.gpu.driver.lower():
                     raise VulkanUnavailable(f"{MAC_VULKAN_DEVICES[requested_driver]} was requested but the actual driver is {audio.gpu.driver}")
@@ -2789,7 +2809,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 acoustic = audio.gpu_mse_gradients(weights, samples, targets, 1., pool)
                             else:
                                 acoustic = audio.cpu_mse_gradients(weights, samples, targets, 1., pool)
-                    if audio.gpu is not None and audio.gpu.devices and gpu_capability(audio.gpu, "autotune") and len(windows)==batch and done%8==0:
+                    if (audio.gpu is not None and audio.gpu.devices and
+                            (gpu_capability(audio.gpu, "autotune") or gpu_capability(audio.gpu, "balance", False))
+                            and len(windows)==batch and done%8==0):
                         audio.gpu.record_balance_sample(spectral=bool(spectral_weight and index not in synthetic_indices))
                     if profile and audio.gpu is not None:
                         # Read the native timestamps before validation overwrites them.
@@ -2891,6 +2913,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     progress_write(status="paused", eta=None, batch_fraction=1,
                                    message="Device switch: complete native epoch checkpoint saved")
                     return
+                if (gpu_capability(audio.gpu, "balance", False) and audio.gpu.devices
+                        and not deterministic and epoch < epoch_limit()):
+                    probe_windows = next((w for w in batches if len(w) == batch and w[0][0] not in synthetic_indices), None)
+                    result = rebalance_training(audio, model, moments, optimizer, clip, train, probe_windows,
+                        device_net, device_data, resident_data, spectral_weight, learning, energies, scales,
+                        spectral_scales, reduction, synthetic_indices, use_recipe, modern, waveform, pool=pool,
+                        remaining_batches=max(0, epoch_limit()-epoch)*total)
+                    if result is not None:
+                        audio.gpu, device_net, device_data, resident_data = result
+                        audio.gpu_spectral = audio.gpu.spectral if any(s is not None for s in audio.gpu.spectral) else None
                 if gpu_capability(audio.gpu, "autotune") and autotune.enabled() and not deterministic and audit_profiles is None:
                     audit_profiles=list(autotune.vulkan_audit_profiles(audio.gpu,
                         residual=os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL")=="1"))

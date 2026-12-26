@@ -8,6 +8,45 @@ import pytest
 from paranam import gpugrad_model as gm
 
 
+def test_balance_requires_measurements_and_predicts_improvement():
+    pair = gm.GpugradPair.__new__(gm.GpugradPair)
+    pair.devices, pair.batch, pair.sizes = [0, 1], 16, [8, 8]
+    pair.active_sides = (0,)
+    pair.parts = [[SimpleNamespace(last_step_ms=8.), SimpleNamespace(last_step_ms=16.)], None]
+    pair._balance_samples, pair._last_timed = [], True
+    assert pair.balance_proposal() is None
+    for _ in range(8):
+        pair.record_balance_sample()
+    proposed = pair.balance_proposal()
+    assert sum(proposed) == 16 and proposed[0] > proposed[1]
+    pair.parts = [None, None]
+
+
+def test_short_batch_reuses_exact_size_and_falls_back_on_allocation_error(monkeypatch):
+    pair = gm.GpugradPair.__new__(gm.GpugradPair)
+    pair.batch, pair.ir_taps, pair.residual_requested = 4, 0, False
+    pair.lib = SimpleNamespace(capabilities=lambda: gm.CAP_GPU_DIRECT_MRSTFT)
+    pair.frames, pair.scales, pair.active_sides = 2048, (1., 1.), (0,)
+    pair.devices, pair.device_index = None, 0
+    pair.activation, pair.channels = "LeakyReLU", (3, 8)
+    pair.half, pair.deterministic, pair.floor_dbfs = False, False, -300.
+    pair.spectral_convergence, pair._profiling = True, False
+    pair._partial, pair._partial_rejected = None, set()
+    class Partial:
+        def __init__(self, frames, count, *args, **kwargs):
+            if count == 2:
+                raise MemoryError()
+            self.batch = count
+        def close(self):
+            pass
+    monkeypatch.setattr(gm, "GpugradPair", Partial)
+    assert pair._partial_pair(3) is pair._partial_pair(3)
+    assert pair._partial_pair(2) is None
+    assert pair._partial_pair(2) is None
+    pair._partial = None
+    pair.parts = [None, None]
+
+
 def test_cpu_spectral_window_pool_matches_serial():
     class State:
         samples = 2048
@@ -94,5 +133,12 @@ def test_gpu_direct_spectral_matches_host(convergence):
         actual = pair.spectral_step(weights, samples, targets, co)[0]
         np.testing.assert_allclose(actual, expected, rtol=.03, atol=2e-5)
         assert np.linalg.norm(actual - expected) < .02 * np.linalg.norm(expected)
+        # A second step must refresh both weights and audio on resubmission.
+        weights[0] *= .97
+        samples *= .91
+        targets *= 1.03
+        actual = pair.spectral_step(weights, samples, targets, co)[0]
+        expected = pair.step(weights, samples, loss, summed=True)[0]
+        np.testing.assert_allclose(actual, expected, rtol=.03, atol=2e-5)
     finally:
         pair.close()
