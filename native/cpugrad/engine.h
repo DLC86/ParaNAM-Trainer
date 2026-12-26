@@ -70,7 +70,7 @@ PNAM_PUBLIC const char* pnam_cpugrad_version(void);
 // Thread-local message for the last failing call on this thread ("" if none).
 PNAM_PUBLIC const char* pnam_last_error(void);
 // Bitmask of compiled-in capabilities: 1 CPU graph, 2 GPU (gpugrad),
-// 4 per-window GPU path, 8 conditioner, 16 trainable IR.
+// 4 per-window GPU path, 8 conditioner, 16 trainable IR, 32 direct GPU MR-STFT.
 PNAM_PUBLIC uint32_t pnam_capabilities(void);
 // 1 when this build links gpugrad (Vulkan GPU backend), 0 for a CPU-only
 // build (PNAM_CPUGRAD_NO_GPU). The Kaggle/Colab cloud probe uses it to

@@ -187,7 +187,7 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void) {
     caps |= 1;
 #endif
 #ifndef PNAM_CPUGRAD_NO_GPU
-    caps |= 2 | 4;
+    caps |= 2 | 4 | 32;  // GPU direct MR-STFT split step
 #endif
     return caps;
 }
@@ -1634,6 +1634,7 @@ struct GpuSide : GpuSideBase {
     std::array<float, PNAM_COEFFS> pendingCoeffs{};
     int pendingTotal = 0;
     bool pending = false;
+    bool spectralReady = false;
     std::vector<float> pendingTail, pendingDTail, hostA, hostB;
 
     static size_t probeCount() {
@@ -1679,7 +1680,10 @@ struct GpuSide : GpuSideBase {
         for (int w = 0; w < batch; w++) offsets[w] = uint32_t(size_t(w) * (inLen + frames));
         context.UploadNow(offsetsTable, offsets.data(), offsets.size());
         mrStft = std::make_unique<gpugrad::GpuMrStftLoss>(context, frames);
-        if (options.mrstft_spectral_convergence) mrStft->EnableConvergence();
+        if (options.mrstft_spectral_convergence) {
+            mrStft->EnableConvergence();
+            spectralReady = true;
+        }
         context.CreateData(size_t(batch) * (inLen + frames));
         buildWeightMap();
         hostA.assign(size_t(batch) * std::max(rawFrames, size_t(frames)), 0.f);
@@ -1863,6 +1867,16 @@ struct GpuSide : GpuSideBase {
 
     void step(const float* weights, const float* inputs, const float* targets,
               const float* coeffs, float* gradient, float* outputsOrNull) override {
+        if (coeffs[3] != 0.f) {
+            require(!options.mrstft_residual, "GPU MR-STFT requires direct FFT");
+            if (!options.mrstft_spectral_convergence) {
+                float norms[6];
+                stepBegin(weights, inputs, targets, coeffs, batch, norms);
+                stepFinish(norms, gradient);
+                if (outputsOrNull) context.Download(output, outputsOrNull);
+                return;
+            }
+        }
         const bool level = levelActive(coeffs);
         setWeights(weights);
         context.ZeroGradients();
@@ -1906,6 +1920,11 @@ struct GpuSide : GpuSideBase {
 
     void stepBegin(const float* weights, const float* inputs, const float* targets,
                    const float* coeffs, int totalBatch, float* norms) override {
+        require(!options.mrstft_residual, "GPU split MR-STFT requires direct FFT");
+        if (!spectralReady) {
+            mrStft->EnableConvergence();
+            spectralReady = true;
+        }
         const bool level = levelActive(coeffs);
         setWeights(weights);
         context.ZeroGradients();
@@ -1945,6 +1964,14 @@ struct GpuSide : GpuSideBase {
             context.Begin();
             setMrStftTerm(pendingCoeffs.data());
             mrStft->RecordRest(dOutput, 1.0 / pendingTotal, pendingTotal);
+            if (!irTail) {
+                gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
+                model.Backward(input, dRaw, dInput);
+                context.RecordDownloadParameters();
+                context.Submit();
+                readGradient(gradient);
+                return;
+            }
             context.Submit();
         }
         backwardFromDOutput(gradient);

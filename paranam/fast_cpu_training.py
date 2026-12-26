@@ -774,6 +774,18 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                          timer=PhaseTimer(False), device_offsets=None, round_streamed_audio=False,
                          prepared_coefficients=None):
     count = len(samples)
+    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
+            and not synthetic and count == audio.gpu.batch and device_offsets is None
+            and not round_streamed_audio and hasattr(audio.gpu, "spectral_step")):
+        coefficients = prepared_coefficients
+        if coefficients is None:
+            coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
+            coefficients[:, 3] = spectral_weight * spectral_scale
+            coefficients[:, 6] = reduction
+        with timer("cpugrad GPU spectral step"):
+            result = audio.gpu.spectral_step(weights, samples, targets, coefficients)
+        if result is not None:
+            return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     def side_loss(side, pred):
         spectral_job = None
         if spectral_weight and not synthetic and (count == audio.gpu.batch

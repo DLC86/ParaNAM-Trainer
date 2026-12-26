@@ -50,18 +50,9 @@ failure.  Backward requires the matching forward (shared vs per-window)
 on the same engine; ``_Engine`` re-runs a per-window forward when the
 training loop asks for per-window gradients after a shared forward.
 
-MR-STFT residual FFT and the checkbox: gpugrad's GPU spectral term is
-always the residual formulation, and the engine has no standalone GPU
-spectral-gradient entry point.  The checkbox is authoritative, so this
-module never puts a spectral weight (coefficient column 3) into a GPU
-step -- the fused step is used only for the waveform MSE subset
-(columns 0 and 6) -- and the spectral gradient is computed by the
-``mrstft_*`` states of the same DSO, direct when the checkbox is off
-and residual only when it is explicitly on (refused, never silently
-dropped or forced, when the DSO cannot honour the request).  The
-``mrstft_residual`` engine option therefore only describes the
-host-side stats formulation and is passed exactly as requested; it
-never claims residual is off for a GPU spectral term that is not run.
+Direct MR-STFT can run on the GPU with the native fused or split step.
+Residual FFT requests use the CPU states, since the GPU split path computes
+direct spectra. Older libraries and unsupported batches also use the host path.
 
 Trainable IR is applied on the host (``paranam.trainable_ir``), as with
 the legacy Vulkan pair: the engine frames include the IR tail and the
@@ -92,6 +83,7 @@ CAP_GPU = 2
 CAP_PER_WINDOW_GPU = 4
 CAP_CONDITIONER = 8
 CAP_TRAINABLE_IR = 16
+CAP_GPU_DIRECT_MRSTFT = 32
 
 
 class CpugradUnavailable(RuntimeError):
@@ -415,6 +407,8 @@ class _Engine:
         self.channels, self.frames, self.batch = channels, frames, batch
         self.device_index = device
         self.half, self.deterministic = bool(half), bool(deterministic)
+        self.residual_requested = bool(residual)
+        self.spectral_convergence = bool(spectral_convergence)
         lib.require(_GPU_REQUIRED, "GPU engine")
         if not lib.has_gpu():
             raise CpugradUnavailable(
@@ -534,12 +528,10 @@ class _Engine:
         return result.sum(axis=0) if summed else result
 
     def step(self, weights, inputs, targets, coefficients):
-        """Fused shared-weight step; coefficients must be homogeneous.
-
-        Callers keep the spectral column (3) at zero: gpugrad's GPU
-        MR-STFT is residual-only (see module docstring).
-        """
-        if np.any(coefficients[:, 3] != 0):
+        """Fused shared-weight step with homogeneous coefficients."""
+        if np.any(coefficients[:, 3] != 0) and not (
+                not self.residual_requested and self.spectral_convergence
+                and (self.lib.capabilities() or 0) & CAP_GPU_DIRECT_MRSTFT):
             raise CpugradUnavailable(
                 "refusing a GPU step with a spectral coefficient: gpugrad "
                 "MR-STFT is residual-only and the residual checkbox is "
@@ -557,6 +549,24 @@ class _Engine:
 
     def step_ms(self):
         return 0.0  # engine.h exposes no timing query
+
+    def spectral_begin(self, weights, inputs, targets, coefficients, total):
+        norms = np.empty(6, np.float32)
+        status = self.lib.symbols["pnam_gpu_step_begin"](
+            self.handle, self.side, np.ascontiguousarray(weights, np.float32),
+            np.ascontiguousarray(inputs, np.float32),
+            np.ascontiguousarray(targets, np.float32),
+            np.ascontiguousarray(coefficients, np.float32), total, norms)
+        self.lib.check(status, "cpugrad GPU spectral begin")
+        return norms
+
+    def spectral_finish(self, norms):
+        result = np.empty(self.count, np.float32)
+        status = self.lib.symbols["pnam_gpu_step_finish"](
+            self.handle, self.side, np.ascontiguousarray(norms, np.float32), result, None)
+        self.lib.check(status, "cpugrad GPU spectral finish")
+        self._last_weights = None
+        return result
 
 
 class GpugradSpectral:
@@ -905,6 +915,48 @@ class GpugradPair:
         def chain(side):
             prediction = self._forward_side(side, weights, count, x)[:count]
             return self._backward_side(side, loss(side, prediction), count, summed)
+
+        return self._both(chain)
+
+    def spectral_step(self, weights, samples, targets, coefficients):
+        """Run direct MR-STFT on the GPU, sharing norms across devices.
+
+        Return None when the existing host path is needed. In particular,
+        residual FFT, trainable IR, padded batches and older libraries retain
+        their established behavior.
+        """
+        if (self.residual_requested or self.ir_taps or len(samples) != self.batch
+                or not (self.lib.capabilities() or 0) & CAP_GPU_DIRECT_MRSTFT
+                or not all(self.lib.has(n) for n in
+                           ("pnam_gpu_step", "pnam_gpu_step_begin", "pnam_gpu_step_finish"))
+                or any(np.ndim(weights[s]) != 1 for s in self.active_sides)):
+            return None
+        co = np.ascontiguousarray(coefficients, np.float32)
+        y = np.ascontiguousarray(targets, np.float32)
+        if co.shape != (self.batch, 8) or y.shape != (self.batch, self.frames):
+            return None
+        # Native split steps accept scalar coefficients except target level.
+        if any(np.any(co[:, f] != co[0, f]) for f in (0, 1, 2, 3, 4, 6)):
+            return None
+        x = self._inputs(samples)
+
+        def chain(side):
+            parts = self.parts[side]
+            w = np.ascontiguousarray(weights[side], np.float32)
+
+            def begin(i):
+                sl = slice(*self.bounds[i])
+                return parts[i].spectral_begin(w, x[sl], y[sl], co[sl], self.batch)
+
+            if len(parts) == 1:
+                if self.spectral_convergence:
+                    return parts[0].step(w, x, y, co)
+                norms = [begin(0)]
+                return parts[0].spectral_finish(norms[0])
+            with ThreadPoolExecutor(len(parts), thread_name_prefix="cpugrad-device") as pool:
+                norms = list(pool.map(begin, range(len(parts))))
+                combined = np.sqrt(np.sum(np.square(np.asarray(norms, np.float64)), axis=0))
+                return np.sum(list(pool.map(lambda p: p.spectral_finish(combined), parts)), axis=0)
 
         return self._both(chain)
 

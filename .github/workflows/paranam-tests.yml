@@ -113,6 +113,13 @@ jobs:
         run: |
           python packaging/build_fast_cpu.py
           python packaging/build_vulkan_a2.py
+      - name: Verify cpugrad GPU spectral gradients against the host path
+        timeout-minutes: 30
+        env:
+          PARANAM_TEST_CPUGRAD_GPU: '1'
+        run: |
+          python packaging/build_cpugrad.py --gpu ON --required
+          python -m pytest tests/paranam/test_cpugrad_gpu_spectral.py -v -o addopts=
       - name: Vulkan engine against Fast CPU (only unsupported Cooperative Matrix may be skipped)
         timeout-minutes: 30
         shell: bash
