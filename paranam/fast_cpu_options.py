@@ -18,7 +18,9 @@ is reported to the user/log, never applied silently to a frozen job):
 * ``colab`` (manual notebook), ``colab_auto`` -> ``colab_auto``
 
 ``auto``/Automatic is not a device any more: it resolves to ``gpu`` when a
-cpugrad GPU library is present and to ``cpu`` otherwise (see
+cpugrad library built with the GPU backend is present and to ``cpu``
+otherwise -- a CPU-only DSO is present on every install, so its mere
+presence must not resolve Automatic to a GPU it cannot run (see
 ``resolve_automatic_device``).
 """
 
@@ -75,9 +77,11 @@ def resolve_automatic_device(preferences=None):
     """Automatic resolves into the four devices; it is not a fifth choice."""
     from . import gpugrad_model
     from .vulkan_model import training_device_available
-    # Same GPU availability the device menu and queue use, so Automatic
-    # never resolves to CPU while the GPU choice is enabled (or vice versa).
-    return "gpu" if gpugrad_model.available() or training_device_available() else "cpu"
+    # GPU availability, not DSO presence: the CPU-only cpugrad build
+    # (CI, CPU-only installs) exports no GPU backend, so resolving
+    # Automatic to "gpu" there sent the worker at an accelerator that
+    # does not exist.  gpu_available() probes the built-in backend.
+    return "gpu" if gpugrad_model.gpu_available() or training_device_available() else "cpu"
 
 
 def migrate_preferences(preferences, *, resolve_auto=True):

@@ -112,7 +112,11 @@ def test_remote_worker_trains_from_relocated_bundle(
         bound_spec = remote._read(worker_job / "spec.json")
         assert Path(bound_spec["project"]) == cloud / "project"
         assert Path(bound_spec["models_directory"]) == cloud / "models"
-        assert bound_spec["preferences"]["device"] == provider
+        # Legacy "colab" (manual notebook) migrates onto the four-device
+        # model in the worker: the bound spec carries canonical
+        # "colab_auto" (menu label "Colab"), never a fifth device.
+        assert bound_spec["preferences"]["device"] == (
+            "colab_auto" if provider == "colab" else provider)
         model = {
             "architecture": ("ParametricSlimmableContainer"
                              if flavor_for(bound_spec) == "packed" else "HyperA2"),

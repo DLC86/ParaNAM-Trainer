@@ -546,6 +546,25 @@ def test_attach_gpugrad_required_and_auto(fake_lib, monkeypatch, capsys):
     assert native.attach_gpugrad(audio, 2048, 4, 0.0005, True, required=True)
     assert audio.gpu.spectral[0].residual_enabled is True
     audio.gpu.close()
+    # At MRSTFT weight 0 no spectral state is attached, but both MRSTFT
+    # contracts are still logged: residual off (even with the checkbox
+    # env set, there is no MRSTFT term to apply it to) and spectral
+    # convergence on by default, off only when explicitly disabled.
+    capsys.readouterr()
+    audio = fake_audio()
+    assert native.attach_gpugrad(audio, 2048, 4, 0.0, True, required=True)
+    assert audio.gpu_spectral is None
+    out = capsys.readouterr().out
+    assert "MRSTFT residual FFT: off" in out
+    assert "MRSTFT spectral convergence: on" in out
+    audio.gpu.close()
+    audio = fake_audio()
+    audio.mrstft_spectral_convergence = False
+    assert native.attach_gpugrad(audio, 2048, 4, 0.0, True, required=True)
+    out = capsys.readouterr().out
+    assert "MRSTFT residual FFT: off" in out
+    assert "MRSTFT spectral convergence: off (log-magnitude only)" in out
+    audio.gpu.close()
 
 
 def test_attach_gpugrad_unavailable_semantics(tmp_path, monkeypatch, capsys):
@@ -687,11 +706,13 @@ def test_four_device_model_and_legacy_mapping(monkeypatch):
     notes = migrate_preferences(prefs)
     assert prefs["device"] == "gpu" and prefs["cloud_training_engine"] == "vulkan"
     assert len(notes) == 3
-    monkeypatch.setattr(gm, "available", lambda: True)
+    # Automatic keys on the GPU backend being built in, not on the DSO
+    # merely being present (a CPU-only build resolves to CPU).
+    monkeypatch.setattr(gm, "gpu_available", lambda: True)
     prefs = {"device": "auto"}
     notes = migrate_preferences(prefs)
     assert prefs["device"] == "gpu" and "Automatic" in notes[0]
-    monkeypatch.setattr(gm, "available", lambda: False)
+    monkeypatch.setattr(gm, "gpu_available", lambda: False)
     prefs = {"device": "auto"}
     migrate_preferences(prefs)
     assert prefs["device"] == "cpu"

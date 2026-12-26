@@ -757,12 +757,20 @@ void fft_inplace(std::vector<std::complex<T>>& a, bool inverse) {
     const double pi = 3.14159265358979323846;
     for (size_t len = 2; len <= n; len <<= 1) {
         const double angle = 2 * pi / double(len) * (inverse ? 1 : -1);
-        const std::complex<T> wlen(T(std::cos(angle)), T(std::sin(angle)));
+        const std::complex<double> wlen(std::cos(angle), std::sin(angle));
         for (size_t i = 0; i < n; i += len) {
-            std::complex<T> w(1, 0);
+            // Recur the twiddle in double even for the float32 FFT:
+            // multiplying it in float drifts the phase over len/2 steps
+            // (~40x the spectrum error of correctly rounded twiddles at
+            // len=2048), and the MRSTFT derivative's 1/magnitude^2
+            // factor amplifies that drift at the window edges.  The
+            // data path stays in T; only the twiddle is rounded from
+            // the double recurrence.
+            std::complex<double> w(1, 0);
             for (size_t k = 0; k < len / 2; k++) {
+                const std::complex<T> twiddle(T(w.real()), T(w.imag()));
                 const std::complex<T> u = a[i + k];
-                const std::complex<T> v = a[i + k + len / 2] * w;
+                const std::complex<T> v = a[i + k + len / 2] * twiddle;
                 a[i + k] = u + v;
                 a[i + k + len / 2] = u - v;
                 w *= wlen;

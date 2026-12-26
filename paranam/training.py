@@ -2148,10 +2148,11 @@ def run_job(job):
                     learning["train_dataloader"]["sampler_seed"] = seed
                     learning["val_dataloader"]["sampler_seed"] = seed + 1
                 learning["trainer"]["enable_progress_bar"] = False
-                if (
-                    spec["preferences"]["device"] == "auto"
-                    and os.environ.get("PARANAM_FORCE_CPU") == "1"
-                ):
+                if os.environ.get("PARANAM_FORCE_CPU") == "1":
+                    # Force means force: Automatic may already have been
+                    # resolved to "gpu" by a device switch before the
+                    # queue/test set this, and the legacy Lightning
+                    # worker has no GPU backend to offer then.
                     learning["trainer"]["accelerator"] = "cpu"
                 pinned = (
                     learning["trainer"]["accelerator"] != "cpu"

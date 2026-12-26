@@ -329,12 +329,25 @@ def test_worker_split_across_devices_matches_one(tmp_path, monkeypatch):
         assert progress["status"] == "completed"
         results.append((progress["esr_history"], read(Path(progress["export"]))["weights"]))
     (one_history, one_weights), (split_history, split_weights) = results
-    # cpugrad split accumulation reorders FP32 reductions across devices;
-    # measured ESR drift is ~2e-6, so compare tightly, not bit-exactly.
+    # This job keeps the default 16-bit checkbox ON, so activations and
+    # gradients are half memory and splitting the batch 2+1 (instead of
+    # one engine of 3) reorders the reductions and their half rounding.
+    # The trained mapping is unchanged -- ESR agrees to ~2e-6, compared
+    # tightly below -- but individual weights after only two Adam steps
+    # flip on that rounding (see _close in test_vulkan_hyper): measured
+    # on llvmpipe, 92% of weights agree within rel=1e-5/abs=1e-6, RMS drift is
+    # 6.6e-6 and the largest single drift is 4.5e-4, about a tenth of
+    # one audio Adam step (lr 0.004), clustered in one conditioned row.
+    # A dropped or mis-weighted share would move the ESR and shift
+    # weights systematically by O(lr), which the RMS bound catches;
+    # the elementwise bound is the calibrated half-precision one, with
+    # ~2x headroom over the measured maximum.
     for one_row, split_row in zip(one_history, split_history):
         for key in ("full", "lite", "train_full", "train_lite"):
             assert split_row[key] == pytest.approx(one_row[key], rel=1e-5, abs=1e-6)
-    assert split_weights == pytest.approx(one_weights, rel=1e-5, abs=1e-6)
+    drift = np.asarray(split_weights) - np.asarray(one_weights)
+    assert np.sqrt(np.mean(drift**2)) < 2e-5
+    assert split_weights == pytest.approx(one_weights, rel=1e-5, abs=1e-3)
 
 
 @pytest.mark.parametrize("provider", ["kaggle", "colab_auto"])

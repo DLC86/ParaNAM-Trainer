@@ -10,7 +10,14 @@ import time
 class ProgressReporter:
     def __init__(self, job, reader, writer, warn):
         self.path = Path(job) / "progress.json"
-        self.data = reader(self.path) if self.path.is_file() else {}
+        # Always ask the reader, even when the file is missing: a
+        # recovery-aware reader rebuilds progress from a surviving
+        # checkpoint in that case too. Plain readers raise
+        # FileNotFoundError (or return None) for a fresh job.
+        try:
+            self.data = reader(self.path) or {}
+        except FileNotFoundError:
+            self.data = {}
         # progress.json schema invariant: consumers (validator, queue UI,
         # device transfer) read completed_epoch unconditionally; a fresh
         # or pre-epoch paused job has completed zero epochs.

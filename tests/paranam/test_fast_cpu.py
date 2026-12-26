@@ -1307,7 +1307,11 @@ def test_checkpoint_payload_exports_initial_pause_checkpoint(tmp_path):
     state = dict(epoch=0, step=0, best=float("inf"), lite_best=float("inf"))
     for i, param in enumerate(model.params):
         state[f"w{i}"] = param
-    np.savez(job / "resume-0.ckpt", **state)
+    # Stream, as every production writer does: np.savez(path) appends
+    # ".npz" to a path not ending in it, so resume-0.ckpt would never
+    # exist and checkpoint_payload would (correctly) return None.
+    with open(job / "resume-0.ckpt", "wb") as stream:
+        np.savez(stream, **state)
     spec = dict(model=dict(metadata={}),
                 static_captures=[dict(id="a", name="Capture 1", metadata={})])
     payload = checkpoint_payload(job, spec, 0)

@@ -969,7 +969,7 @@ def effective_engine(options, device=None):
     GPU/Kaggle/Colab run the cpugrad GPU engine, CPU the cpugrad CPU
     engine.  Legacy device values (vulkan, fast_cpu, mac drivers, the
     fast_cpu_vulkan flag) map onto those; Automatic resolves to GPU when
-    the cpugrad library is present, else CPU.  The developer env override
+    the cpugrad GPU backend is built in, else CPU.  The developer env override
     still wins.
     """
     if device == "auto":
@@ -1548,16 +1548,18 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
           f"library {gpugrad_model.version()})"
           f"{'; MRSTFT spectral gradient on cpugrad CPU states' if audio.gpu_spectral is not None else ''}",
           flush=True)
-    # Always state the residual contract, even at MRSTFT weight 0: the
-    # checkbox is authoritative and the log is the user's guarantee.
+    # Always state both MRSTFT contracts, even at MRSTFT weight 0 (where
+    # no spectral state is attached): the checkboxes are authoritative
+    # and the log is the user's guarantee.  Spectral convergence stays
+    # on unless explicitly disabled; residual stays off unless
+    # explicitly requested and active.
     active = bool(spectral) and all(state.residual_enabled for state in audio.gpu.spectral
                                     if state is not None)
     print(f"MRSTFT residual FFT: {'requested and active' if residual and active else 'off'}",
           flush=True)
-    if spectral:
-        print("MRSTFT spectral convergence: "
-              f"{'on' if getattr(audio, 'mrstft_spectral_convergence', True) else 'off (log-magnitude only)'}",
-              flush=True)
+    print("MRSTFT spectral convergence: "
+          f"{'on' if getattr(audio, 'mrstft_spectral_convergence', True) else 'off (log-magnitude only)'}",
+          flush=True)
     report = audio.gpu.precision_report()
     print(f"GPU precision: 16-bit checkbox {'ON' if half else 'OFF'}", flush=True)
     for record in report:
@@ -1746,8 +1748,51 @@ def run(job, *, require_vulkan=False):
         device = spec["preferences"].get("device")
         for note in migrate_preferences(spec["preferences"]):
             print(f"Device migration: {note}", flush=True)
+        learning = spec.setdefault("learning", {})
+        if (spec.get("queue_snapshot")
+                and learning.get("snr_weighted_loss_normalization")
+                and "snr_noise_powers" not in learning):
+            # Older queue snapshots renamed recordings without keeping
+            # the noise measurement, and the frozen paths no longer
+            # match the original captures_raw manifest. Recover it
+            # only from matching source WAVs, as the PyTorch worker
+            # did; recomputing from the frozen path cannot match.
+            from .training_queue import freeze_snr_noise
+            from .workspace import Workspace
+
+            learning["snr_noise_powers"] = freeze_snr_noise(
+                spec["original_project"], Workspace(Path(spec["project"]))
+            )
+            save(job / "spec.json", spec)
+        if (spec.get("static_captures") is None
+                and "rms_loss_normalization" not in learning
+                and learning.get("waveform_loss", "mse") == "mse"):
+            # Legacy parametric specs predate the RMS toggle; the
+            # PyTorch worker defaulted it on for MSE.
+            learning["rms_loss_normalization"] = True
         print("cpugrad: preparing training data", flush=True)
-        with ProgressReporter(job, read, save, lambda message: print(message, flush=True)) as reporter:
+        # Progress must go through recovery, not a raw JSON read: a blackout
+        # can leave progress.json as NUL bytes while the native checkpoint
+        # is complete. Holding worker.lock, this worker is the one reader
+        # allowed to rebuild progress from that checkpoint (external
+        # readers defer to Review recovery); an unrecoverable file must
+        # stop the worker before the reporter overwrites the damaged bytes.
+        from .recovery import RecoveryRequired, require_resolved
+        from .workspace import read_json
+
+        def progress_reader(path):
+            return read_json(path, {}, worker_lock_held=True)
+
+        reporter = ProgressReporter(
+            job, progress_reader, save, lambda message: print(message, flush=True)
+        )
+        if reporter.data.get("recovery_required"):
+            raise RecoveryRequired(
+                reporter.data.get("message")
+                or "Resolve the damaged training progress before resuming."
+            )
+        require_resolved(job / "progress.json")
+        with reporter:
             reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
                            device_name="CPU (cpugrad)")
             return _run(job, spec, project, reporter, require_vulkan=require_vulkan or device in MAC_VULKAN_DEVICES
