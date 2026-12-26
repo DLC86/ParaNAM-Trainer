@@ -36,8 +36,8 @@ def export_profile(backend, path):
     if not profile:
         raise ValueError("No compatible configuration to export")
     native = [{"kind": r["kind"], "key": r["key"], "values": r["values"]}
-              for r in editor.records(backend, profile)] if backend == "vulkan" else []
-    if backend == "vulkan" and not native:
+              for r in editor.records(backend, profile)] if backend == "vulkan" and profile.get("engine") != "cpugrad" else []
+    if backend == "vulkan" and not native and profile.get("engine") != "cpugrad":
         raise ValueError("No native Vulkan choices found; run the benchmark again")
     data = {k: v for k, v in profile.items() if k != "generation"}
     _write(path, dict(format=FORMAT, version=VERSION, backend=backend,
@@ -67,6 +67,15 @@ def _validate_rows(backend, rows):
                for k in ("frames", "batch")):
             raise ValueError("Invalid batch or frame count")
         c = row.get("channels")
+        if "cpu_step_ms" in row:
+            if type(c) is not int or c not in (3,8) or type(row.get("threads")) is not int or not 1 <= row["threads"] <= min(32,row["batch"]):
+                raise ValueError("Invalid cpugrad CPU configuration")
+            if backend=="vulkan" and (type(row.get("half")) is not bool
+                    or row.get("gpu_status") not in ("measured","unavailable","numerical_mismatch")
+                    or type(row.get("uniform")) is not bool
+                    or row.get("max_sums") not in (0,32,64,128)):
+                raise ValueError("Invalid cpugrad GPU configuration")
+            continue
         if backend == "cpu":
             if not isinstance(c, list) or not c or any(type(n) is not int or n not in (3, 8, 16) for n in c):
                 raise ValueError("Invalid CPU channels")
@@ -155,7 +164,7 @@ def import_profile(path):
     saved = profile.get("identity")
     if not isinstance(saved, list) or not saved or saved[0] != current[0]:
         raise ValueError("Incompatible hardware profile schema")
-    if backend == "cpu" and not opt.compatible_identity(saved, current):
+    if (backend == "cpu" or profile.get("engine")=="cpugrad") and not opt.compatible_identity(saved, current):
         raise ValueError("Fast CPU profile does not match this computer's CPU/OS/affinity")
     _validate_rows(backend, profile.get("results"))
     if "benchmark_results" in profile:
@@ -165,12 +174,14 @@ def import_profile(path):
                    or not isinstance(item.get("values"), list)
                    for item in profile["manual_choices"])):
         raise ValueError("Invalid manual choice summary")
-    native = _native_records(data.get("native")) if backend == "vulkan" else {}
+    native = _native_records(data.get("native")) if backend == "vulkan" and profile.get("engine")!="cpugrad" else {}
+    if profile.get("engine")=="cpugrad" and data.get("native") != []:
+        raise ValueError("Unexpected native records in cpugrad profile")
     if backend == "cpu" and data.get("native") != []:
         raise ValueError("Unexpected native records in CPU profile")
     # Keep the original hardware and measurements as provenance, but mark
     # externally sourced settings as unmeasured on this installation.
-    result = {k: profile[k] for k in ("results", "benchmark_results", "completed",
+    result = {k: profile[k] for k in ("engine", "results", "benchmark_results", "completed",
                                      "manual_choices") if k in profile}
     result.update(identity=current, source_identity=profile.get("source_identity", saved),
                   generation=uuid.uuid4().hex, manual=True, imported=True)
@@ -178,7 +189,7 @@ def import_profile(path):
     json.dumps(result, allow_nan=False)
     folder = opt.root() / result["generation"]
     try:
-        if native:
+        if native or (backend=="vulkan" and profile.get("engine")=="cpugrad"):
             folder.mkdir(parents=True)
             for name, content in native.items():
                 (folder / name).write_text(content, encoding="utf-8")

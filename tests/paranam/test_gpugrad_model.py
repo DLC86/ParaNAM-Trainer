@@ -690,9 +690,9 @@ def test_four_device_model_and_legacy_mapping(monkeypatch):
     from paranam.fast_cpu_options import (DEVICE_LABELS, TRAINING_DEVICES,
                                           canonical_device, migrate_preferences,
                                           uses_cloud_vulkan, uses_native_training)
-    assert TRAINING_DEVICES == ("gpu", "cpu", "kaggle", "colab_auto")
+    assert TRAINING_DEVICES == ("auto", "gpu", "cpu", "kaggle", "colab_auto")
     assert [DEVICE_LABELS[d] for d in TRAINING_DEVICES] == \
-        ["GPU", "CPU", "Kaggle", "Colab"]
+        ["Auto", "GPU", "CPU", "Kaggle", "Colab"]
     mapping = {"vulkan": "gpu", "kosmickrisp": "gpu", "moltenvk": "gpu",
                "gpu": "gpu", "cuda": "gpu", "mps": "gpu",
                "fast_cpu": "cpu", "cpu": "cpu",
@@ -708,11 +708,11 @@ def test_four_device_model_and_legacy_mapping(monkeypatch):
     assert len(notes) == 3
     # Automatic keys on the GPU backend being built in, not on the DSO
     # merely being present (a CPU-only build resolves to CPU).
-    monkeypatch.setattr(gm, "gpu_available", lambda: True)
+    monkeypatch.setattr("paranam.fast_cpu_options._automatic_gpu_name", lambda: "Test GPU")
     prefs = {"device": "auto"}
     notes = migrate_preferences(prefs)
     assert prefs["device"] == "gpu" and "Automatic" in notes[0]
-    monkeypatch.setattr(gm, "gpu_available", lambda: False)
+    monkeypatch.setattr("paranam.fast_cpu_options._automatic_gpu_name", lambda: None)
     prefs = {"device": "auto"}
     migrate_preferences(prefs)
     assert prefs["device"] == "cpu"
@@ -735,14 +735,15 @@ def test_effective_engine_device_mapping(fake_lib, monkeypatch):
     assert effective_engine({}, "auto") == "vulkan"  # fake DSO present
 
 
-def test_wizard_menu_has_exactly_four_devices():
+def test_wizard_menu_includes_auto():
     source = (os.path.join(os.path.dirname(__file__), "..", "..",
                            "paranam", "wizard.py"))
     text = open(source, encoding="utf-8").read()
     menu = text[text.index("self.accelerator = QComboBox()"):]
     menu = menu[:menu.index("form.addRow(\"Epochs per model")]
     items = [line for line in menu.splitlines() if "accelerator.addItem" in line]
-    assert items == ['        self.accelerator.addItem("GPU", "gpu")',
+    assert items == ['        self.accelerator.addItem("Auto", "auto")',
+                     '        self.accelerator.addItem("GPU", "gpu")',
                      '        self.accelerator.addItem("CPU", "cpu")',
                      '        self.accelerator.addItem("Kaggle", "kaggle")',
                      '        self.accelerator.addItem("Colab", "colab_auto")']

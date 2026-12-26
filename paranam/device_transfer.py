@@ -12,7 +12,7 @@ from .fast_cpu_options import (NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES,
 from .workspace import Workspace, read_json
 from . import training
 
-DEVICES = ("gpu", "cpu", "kaggle", "colab_auto")  # GPU, CPU, Kaggle, Colab
+DEVICES = ("auto", "gpu", "cpu", "kaggle", "colab_auto")
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
 INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
 CLOUD = {"colab_auto", "kaggle", "colab"}
@@ -121,9 +121,7 @@ def switch_options(entry):
 
 
 def _canonical_target(device):
-    from .fast_cpu_options import canonical_device, resolve_automatic_device
-    if device == "auto":
-        return resolve_automatic_device()
+    from .fast_cpu_options import canonical_device
     return canonical_device(device)[0]
 
 

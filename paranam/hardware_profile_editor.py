@@ -104,6 +104,11 @@ def _native_records(profile):
 
 def fields(record):
     kind=record["kind"]
+    if kind=="cpugrad-cpu":
+        return (("CPU workers",numbers(*range(1,min(32,record["batch"])+1))),)
+    if kind=="cpugrad-gpu":
+        return (("Uniform weights",BOOL), ("Weight-gradient limit",
+                ((0,"Device default"),(32,"32"),(64,"64"),(128,"128"))))
     if kind=="cpu-isa":
         from .fast_cpu_model import _isa_path
         choices=(("baseline","Baseline (AVX2 / NEON)"),("avx512","AVX-512"),("sve","ARM SVE"),("sve2","ARM SVE2"))
@@ -121,6 +126,18 @@ def fields(record):
     return schema
 
 def records(backend,profile):
+    if profile.get("engine")=="cpugrad":
+        out=[]
+        for i,r in enumerate(profile.get("results",[])):
+            label=f"cpugrad · {r['channels']}ch, NY {r['frames']}, batch {r['batch']}"
+            if backend=="cpu":
+                out.append(dict(kind="cpugrad-cpu",key=str(i),batch=r["batch"],
+                                label=label,values=[r["threads"]]))
+            elif r.get("gpu_status")=="measured":
+                out.append(dict(kind="cpugrad-gpu",key=str(i),label=label+
+                                f" · {r.get('device')} · {'16' if r.get('half') else '32'} bit",
+                                values=[int(r["uniform"]),r["max_sums"]]))
+        return out
     if backend=="vulkan":
         return _native_records(profile)
     rows=profile.get("results",[])
@@ -170,6 +187,17 @@ def save(backend,profile,edits):
         data["benchmark_results"]=copy.deepcopy(data["results"])
     data["manual"]=True
     data["generation"]=uuid.uuid4().hex
+    if data.get("engine")=="cpugrad":
+        if backend=="vulkan":
+            shutil.copytree(opt.root()/current["generation"],opt.root()/data["generation"])
+        for r,vals in changes:
+            row=data["results"][int(r["key"])]
+            if r["kind"]=="cpugrad-cpu":
+                row["threads"]=vals[0]
+            else:
+                row.update(uniform=bool(vals[0]),max_sums=vals[1])
+        opt.write_profile(backend,data)
+        return True
     if backend=="vulkan":
         folder=opt.root()/data["generation"]
         shutil.copytree(opt.root()/current["generation"],folder)

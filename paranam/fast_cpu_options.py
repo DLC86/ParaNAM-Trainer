@@ -35,8 +35,8 @@ VULKAN_TRAINING_DEVICES = GPU_TRAINING_DEVICES
 VULKAN_TRAINING_DEVICES_LEGACY = ("vulkan", *MAC_VULKAN_DEVICES)
 NATIVE_TRAINING_DEVICES = ("gpu", "cpu")
 CLOUD_TRAINING_DEVICES = ("kaggle", "colab_auto")
-TRAINING_DEVICES = ("gpu", "cpu", "kaggle", "colab_auto")
-DEVICE_LABELS = {"gpu": "GPU", "cpu": "CPU", "kaggle": "Kaggle", "colab_auto": "Colab"}
+TRAINING_DEVICES = ("auto", "gpu", "cpu", "kaggle", "colab_auto")
+DEVICE_LABELS = {"auto": "Auto", "gpu": "GPU", "cpu": "CPU", "kaggle": "Kaggle", "colab_auto": "Colab"}
 
 LEGACY_DEVICE_MAP = {
     "vulkan": "gpu", "kosmickrisp": "gpu", "moltenvk": "gpu",
@@ -74,14 +74,22 @@ def canonical_device(device, preferences=None):
 
 
 def resolve_automatic_device(preferences=None):
-    """Automatic resolves into the four devices; it is not a fifth choice."""
+    """Prefer a compatible measured recommendation, then GPU, then CPU."""
+    from .hardware_optimization import benchmark_device
+    try:
+        name = _automatic_gpu_name()
+    except (RuntimeError, OSError):
+        name = None
+    return (benchmark_device(preferences, name) or "gpu") if name else "cpu"
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _automatic_gpu_name():
     from . import gpugrad_model
-    from .vulkan_model import training_device_available
-    # GPU availability, not DSO presence: the CPU-only cpugrad build
-    # (CI, CPU-only installs) exports no GPU backend, so resolving
-    # Automatic to "gpu" there sent the worker at an accelerator that
-    # does not exist.  gpu_available() probes the built-in backend.
-    return "gpu" if gpugrad_model.gpu_available() or training_device_available() else "cpu"
+    return gpugrad_model.device_name()
 
 
 def migrate_preferences(preferences, *, resolve_auto=True):

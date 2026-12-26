@@ -2120,6 +2120,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   f"AMX {'enabled' if os.environ.get('PARANAM_FAST_CPU_AMX') == '1' else 'off'}", flush=True)
             isa_calibrated = True
         if audio.gpu is None and cpugrad_cpu_selected():
+            from .hardware_optimization import cpu_choices
+            workers, backend = cpu_choices(prefs, frames, batch, workers, backend, options,
+                                           deterministic, channels=[model.channels[i] for i in audio.active_sides])
+            audio.mrstft_backend = backend
             print(f"CPU (cpugrad): {workers} workers | MRSTFT {backend}", flush=True)
         elif audio.gpu is None:
             from .hardware_optimization import cpu_choices

@@ -100,41 +100,19 @@ def test_packaged_drivers_point_inside_the_application(mac, tmp_path):
 
 
 
-def test_macos_automatic_prefers_vulkan_over_metal(mac):
-    from paranam import fast_cpu_model, vulkan_model
+def test_automatic_uses_cpugrad_gpu_and_falls_back(monkeypatch):
+    from paranam import fast_cpu_options
     from paranam.queue_controller import QueueController
 
-    mac.setattr(vulkan_model, "available", lambda: True)
-    mac.setattr(fast_cpu_model, "available", lambda: True)
-    assert vulkan_model.training_device_supported()
-    assert vulkan_model.training_device_available()
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
+    monkeypatch.setattr("paranam.hardware_optimization.benchmark_device", lambda *args: None)
     entry = {"device": "auto"}
     assert QueueController._auto_can_try_vulkan(entry)
-
-    # The GPU slot is chosen for Vulkan even when PyTorch Metal is unavailable.
-    class Controller:
-        _auto_can_try_vulkan = staticmethod(QueueController._auto_can_try_vulkan)
-        _auto_has_gpu = staticmethod(lambda: False)
-
-    controller = Controller()
-    assert QueueController._local_slot(controller, entry) == "gpu"
-    failed = dict(entry, automatic_vulkan_unavailable=True)
-    assert not QueueController._auto_can_try_vulkan(failed)
-    assert QueueController._local_slot(controller, failed) == "cpu"
-    controller._auto_has_gpu = lambda: True
-    assert QueueController._local_slot(controller, failed) == "gpu"
-    mac.setattr(vulkan_model, "available", lambda: False)
+    assert QueueController._local_slot(None, entry) == "gpu"
+    assert QueueController._local_slot(None, dict(entry, automatic_gpu_unavailable=True)) == "cpu"
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: None)
     assert not QueueController._auto_can_try_vulkan(entry)
-
-
-def test_macos_automatic_vulkan_on_intel(mac):
-    from paranam import fast_cpu_model, vulkan_model
-    from paranam.queue_controller import QueueController
-    mac.setattr(vulkan_driver.platform, "machine", lambda: "x86_64")
-    mac.setattr(vulkan_model, "available", lambda: True)
-    mac.setattr(fast_cpu_model, "available", lambda: True)
-    assert QueueController._auto_can_try_vulkan({"device": "auto"})
-    assert vulkan_driver.select(lambda: True) == "MoltenVK"
+    assert QueueController._local_slot(None, entry) == "cpu"
 
 
 def test_vulkan_mixed_precision_is_enabled_by_default():

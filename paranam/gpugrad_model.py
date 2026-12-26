@@ -142,6 +142,7 @@ _SYMBOLS = (
     "pnam_gpu_forward_per_window", "pnam_gpu_backward",
     "pnam_gpu_backward_per_window", "pnam_gpu_step",
     "pnam_gpu_step_per_window", "pnam_gpu_step_begin", "pnam_gpu_step_finish",
+    "pnam_gpu_tuning", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
     "a2_create", "a2_create_activation", "a2_destroy", "a2_count",
     "a2_forward", "a2_backward", "a2_mse",
     "mrstft_create", "mrstft_create_floor", "mrstft_destroy",
@@ -198,6 +199,9 @@ class _Library:
         sig("pnam_gpu_side_count", [handle, ctypes.c_int], ctypes.c_size_t)
         sig("pnam_gpu_side_channels", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_set_weights", [handle, ctypes.c_int, f32], ctypes.c_int)
+        sig("pnam_gpu_tuning", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_uint32], ctypes.c_int)
+        sig("pnam_gpu_profile", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_weight_grad_us", [handle, ctypes.c_int], ctypes.c_double)
         for name in ("pnam_gpu_forward", "pnam_gpu_forward_per_window"):
             # targets/errors are nullable: pass None or an array, so the
             # pointer slots stay untyped (c_void_p accepts both via .ctypes).
@@ -344,6 +348,24 @@ def has_gpu():
         return False
 
 
+def device_name(device=None):
+    """Probe the physical GPU without allocating a training graph."""
+    if not gpu_available():
+        return None
+    lib = _library()
+    options = _GpuOptions(struct_size=ctypes.sizeof(_GpuOptions), batch=1, frames=1,
+                          device_index=-1 if device is None else int(device),
+                          mrstft_floor_dbfs=-300., mrstft_spectral_convergence=1)
+    handle = lib.symbols["pnam_gpu_create_ex"](ctypes.byref(options))
+    if not handle:
+        return None
+    try:
+        name = lib.symbols["pnam_gpu_device_name"](handle)
+        return name.decode(errors="replace") if name else None
+    finally:
+        lib.symbols["pnam_gpu_destroy"](handle)
+
+
 def cpu_available():
     if not available():
         return False
@@ -447,6 +469,21 @@ class _Engine:
         if getattr(self, "handle", None):
             self.lib.symbols["pnam_gpu_destroy"](self.handle)
             self.handle = None
+
+    def tuning(self, uniform=False, max_sums=0):
+        self.lib.require(("pnam_gpu_tuning",), "GPU tuning")
+        if not 0 <= int(max_sums) <= 0xffffffff:
+            raise ValueError("Invalid GPU weight-gradient limit")
+        self.lib.check(self.lib.symbols["pnam_gpu_tuning"](
+            self.handle, self.side, int(bool(uniform)), int(max_sums)), "cpugrad GPU tuning")
+
+    def profile(self, enabled):
+        self.lib.require(("pnam_gpu_profile", "pnam_gpu_weight_grad_us"), "GPU profiling")
+        self.lib.check(self.lib.symbols["pnam_gpu_profile"](
+            self.handle, self.side, int(bool(enabled))), "cpugrad GPU profiling")
+
+    def weight_grad_us(self):
+        return float(self.lib.symbols["pnam_gpu_weight_grad_us"](self.handle, self.side))
 
     def __del__(self):
         try:
@@ -656,6 +693,14 @@ class GpugradPair:
                             spectral_convergence=spectral_convergence)
                     for size, device in zip(self.sizes, devices)]
                 self.engines[side] = self.parts[side][0]
+            if not deterministic:
+                from .hardware_optimization import gpu_tuning
+                for side in self.active_sides:
+                    for engine in self.parts[side]:
+                        choice = gpu_tuning(self.engine_frames, engine.batch, self.channels[side],
+                                            half, engine.device, engine.device_index)
+                        if choice is not None:
+                            engine.tuning(*choice)
             names = [e.device for e in self.parts[self.active_sides[0]]]
             self.device = " + ".join(names) if len(set(names)) > 1 else \
                 (f"{len(names)} x {names[0]}" if len(names) > 1 else names[0])

@@ -885,7 +885,7 @@ class QueueActions:
                     self.resume_device.findData(
                         __import__("paranam.fast_cpu_options", fromlist=["canonical_device"])
                         .canonical_device(spec.get("preferences", {}).get("device", "gpu"))[0]
-                        if spec.get("preferences", {}).get("device", "gpu") != "auto" else "gpu"
+                        if spec.get("preferences", {}).get("device", "gpu") != "auto" else "auto"
                     ),
                 )
             )
@@ -1169,7 +1169,7 @@ class QueueActions:
         # GPU/CPU are the cpugrad devices now, not a reason to disable the
         # resume batch/device choices (NATIVE_TRAINING_DEVICES used to mean
         # only fast_cpu/vulkan).  Cloud jobs resume on their provider.
-        local = self.resume_device.currentData() in ("gpu", "cpu")
+            local = self.resume_device.currentData() in ("auto", "gpu", "cpu")
         self.resume_batch_size.setEnabled(not multiple and resumable and local)
         self.resume_device.setEnabled(not multiple and resumable and local)
         self.resume_options_widget.hide()

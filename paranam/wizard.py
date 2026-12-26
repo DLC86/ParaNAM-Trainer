@@ -1634,8 +1634,10 @@ class WizardWindow(
         self.batch_size.setToolTip(
             "16 matches the official A2 recipe. Reduce it if GPU memory is insufficient; it can also be changed before resuming."
         )
-        # Exactly four training devices, all on the cpugrad backend.
         self.accelerator = QComboBox()
+        self.accelerator.addItem("Auto", "auto")
+        self.accelerator.setItemData(0, "Use the local benchmark, or prefer GPU when no result is available.",
+                                     Qt.ItemDataRole.ToolTipRole)
         self.accelerator.addItem("GPU", "gpu")
         self.accelerator.addItem("CPU", "cpu")
         self._refresh_local_training_devices()
@@ -2288,7 +2290,7 @@ class WizardWindow(
         self.resume_batch_size = QSpinBox()
         self.resume_batch_size.setRange(1, 128)
         self.resume_device = QComboBox()
-        for device_label, device in (("GPU", "gpu"), ("CPU", "cpu"),
+        for device_label, device in (("Auto", "auto"), ("GPU", "gpu"), ("CPU", "cpu"),
                               ("Kaggle", "kaggle"), ("Colab", "colab_auto")):
             self.resume_device.addItem(device_label, device)
         resume_options.addWidget(label("Resume batch size"))
@@ -3026,7 +3028,7 @@ class WizardWindow(
             migration = dict(prefs)
             if workspace.training_options().get("fast_cpu_vulkan"):
                 migration["advanced_training"] = {"fast_cpu_vulkan": True}
-            notes = migrate_preferences(migration)
+            notes = migrate_preferences(migration, resolve_auto=False)
             device = migration["device"]
             if notes:
                 self._device_migration_notes = notes

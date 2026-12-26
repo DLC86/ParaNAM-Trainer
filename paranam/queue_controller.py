@@ -112,17 +112,23 @@ class QueueController(QObject):
 
     @staticmethod
     def _auto_has_gpu():
-        from . import gpugrad_model
-        from .vulkan_model import training_device_available
-        return gpugrad_model.available() or training_device_available()
+        from .fast_cpu_options import _automatic_gpu_name
+        try:
+            return bool(_automatic_gpu_name())
+        except (RuntimeError, OSError):
+            return False
 
     @staticmethod
     def _auto_can_try_vulkan(entry):
-        from .vulkan_model import training_device_available
+        from .fast_cpu_options import resolve_automatic_device
+        from .workspace import read_json
+        if entry.get("device") != "auto":
+            return False
+        spec = read_json(Path(entry["job"]) / "spec.json", {}, tolerate_corrupt=True) if entry.get("job") else {}
         return (entry.get("device") == "auto"
                 and not entry.get("automatic_vulkan_unavailable")
                 and not entry.get("automatic_gpu_unavailable")
-                and training_device_available())
+                and resolve_automatic_device(spec.get("preferences")) == "gpu")
 
     def _local_slot(self, entry):
         from .fast_cpu_options import canonical_device
@@ -136,9 +142,12 @@ class QueueController(QObject):
             return "cpu"
         if device == "gpu":
             return "gpu"
-        # Legacy Automatic resolves into GPU/CPU, never a fifth choice.
-        return "gpu" if (self._auto_can_try_vulkan(entry)
-                         or (not entry.get("automatic_gpu_unavailable") and self._auto_has_gpu())) else "cpu"
+        from .fast_cpu_options import resolve_automatic_device
+        from .workspace import read_json
+        if entry.get("automatic_gpu_unavailable") or entry.get("automatic_vulkan_unavailable"):
+            return "cpu"
+        spec = read_json(Path(entry["job"]) / "spec.json", {}, tolerate_corrupt=True) if entry.get("job") else {}
+        return resolve_automatic_device(spec.get("preferences"))
 
     def reconcile_interrupted(self):
         from .recovery import RecoveryRequired

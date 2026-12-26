@@ -226,7 +226,7 @@ def test_benchmark_ignores_kernel_overrides_and_restores_them(monkeypatch, tmp_p
     monkeypatch.setattr(opt, "_vulkan", benchmark)
     monkeypatch.setattr(opt, "_dense_vulkan", dense)
     monkeypatch.setattr(opt, "_publish", lambda *args: None)
-    assert opt.run("vulkan") == 0
+    assert opt._run_legacy("vulkan") == 0
     assert seen == dict.fromkeys(names)
     assert all(os.environ[name] == "64" for name in names)
     # Acoustic shapes run first; the dense probe keeps its reserved budget

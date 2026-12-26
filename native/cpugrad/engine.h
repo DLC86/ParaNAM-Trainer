@@ -290,6 +290,12 @@ PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create_ex(const PnamGpuOptions* options);
 PNAM_PUBLIC void pnam_gpu_destroy(PnamGpuEngine* e);
 PNAM_PUBLIC const char* pnam_gpu_device_name(PnamGpuEngine* e);
 
+// Set before the next step. Zero selects the device's default gradient limit.
+PNAM_PUBLIC int pnam_gpu_tuning(PnamGpuEngine* e, int side, int uniform, uint32_t max_sums);
+// Optional timestamp profiling. A negative time means timestamps are unavailable.
+PNAM_PUBLIC int pnam_gpu_profile(PnamGpuEngine* e, int side, int enabled);
+PNAM_PUBLIC double pnam_gpu_weight_grad_us(PnamGpuEngine* e, int side);
+
 // Adds a side; returns its index (>= 0) or PNAM_ERR. channels 3 or 8
 // (16 is CPU-only). ir_taps 0 or 2..8192.
 PNAM_PUBLIC int pnam_gpu_add_side(PnamGpuEngine* e, int channels, float head_scale,

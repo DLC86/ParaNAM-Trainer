@@ -1604,6 +1604,9 @@ struct GpuSideBase {
     virtual ~GpuSideBase() = default;
     virtual size_t count() const = 0;       // incl. IR tail
     virtual int channels() const = 0;
+    virtual void tuning(bool uniform, uint32_t maxSums) = 0;
+    virtual void profile(bool enabled) = 0;
+    virtual double weightGradUs() const = 0;
     virtual void forward(const float* weights, const float* inputs, float* outputs) = 0;
     virtual void backward(const float* weights, const float* inputs, const float* error,
                           float* gradient) = 0;
@@ -1687,6 +1690,26 @@ struct GpuSide : GpuSideBase {
 
     size_t count() const override { return weightCount + irTail; }
     int channels() const override { return C; }
+    void tuning(bool uniform, uint32_t maxSums) override {
+        context.SetUniformWeights(uniform);
+        context.SetWeightGradMaxSums(maxSums);
+    }
+    void profile(bool enabled) override {
+        context.ResetKernelTimes();
+        context.SetProfiling(enabled);
+    }
+    double weightGradUs() const override {
+        const auto& times = context.GetKernelTimes();
+        double us = 0;
+        size_t count = 0;
+        for (const auto& entry : times) {
+            if (entry.first == "conv_weight_grad" || entry.first == "conv_weight_grad_h16") {
+                us += entry.second.microseconds;
+                count += entry.second.count;
+            }
+        }
+        return count ? us / double(count) : -1.;
+    }
 
     void buildWeightMap() {
         std::vector<float> indices(weightCount);
@@ -2043,6 +2066,37 @@ PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create(int batch, int frames, int half, int 
 PNAM_PUBLIC void pnam_gpu_destroy(PnamGpuEngine* e) { delete e; }
 PNAM_PUBLIC const char* pnam_gpu_device_name(PnamGpuEngine* e) {
     return e ? e->deviceName.c_str() : "";
+}
+PNAM_PUBLIC int pnam_gpu_tuning(PnamGpuEngine* e, int side, int uniform, uint32_t maxSums) {
+    return guard([&]() -> int {
+#ifndef PNAM_CPUGRAD_NO_GPU
+        sideAt(e, side).tuning(uniform != 0, maxSums);
+        return PNAM_OK;
+#else
+        (void)e; (void)side; (void)uniform; (void)maxSums;
+        return fail("built without gpugrad/Vulkan");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_profile(PnamGpuEngine* e, int side, int enabled) {
+    return guard([&]() -> int {
+#ifndef PNAM_CPUGRAD_NO_GPU
+        sideAt(e, side).profile(enabled != 0);
+        return PNAM_OK;
+#else
+        (void)e; (void)side; (void)enabled;
+        return fail("built without gpugrad/Vulkan");
+#endif
+    });
+}
+PNAM_PUBLIC double pnam_gpu_weight_grad_us(PnamGpuEngine* e, int side) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    try { return sideAt(e, side).weightGradUs(); }
+    catch (...) { return -1.; }
+#else
+    (void)e; (void)side;
+    return -1.;
+#endif
 }
 PNAM_PUBLIC int pnam_gpu_add_side(PnamGpuEngine* e, int channels, float head_scale,
                                   int activation, int ir_taps) {

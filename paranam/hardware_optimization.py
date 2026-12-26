@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 
-SCHEMA = 3
+SCHEMA = 4
 ENV_CACHE = "PARANAM_VULKAN_TUNE_CACHE_DIR"
 ENV_READONLY = "PARANAM_VULKAN_TUNE_READONLY"
 # (channels, frames, batch, storage16) in priority order. The packed static
@@ -37,17 +37,12 @@ def root():
 
 def identity(backend):
     from . import native_autotune as tune
-    if backend == "vulkan":
-        from .vulkan_model import library_path
-        binaries = [library_path()]
-    else:
-        from .fast_cpu_model import _baseline_path, _isa_path
-        binaries = [_baseline_path(), *filter(None, (_isa_path(a) for a in ("avx512", "sve", "sve2")))]
-    # Include the benchmark/training implementation, not just the native DLL.
-    code = [Path(__file__), Path(__file__).with_name("fast_cpu_training.py"),
-            Path(__file__).with_name("native_autotune.py")]
-    return [SCHEMA, tune.hardware_identity(),
-            [[p.name, tune.binary_identity(p)] for p in binaries + code]]
+    from . import gpugrad_model as gpu
+    try:
+        version = gpu.version() if gpu.available() else "unavailable"
+    except RuntimeError:
+        version = "unavailable"
+    return [SCHEMA, tune.hardware_identity(), version]
 
 
 def compatible_identity(saved, current):
@@ -57,8 +52,9 @@ def compatible_identity(saved, current):
         return False
     old,new=saved[1],current[1]
     if isinstance(old,list) and isinstance(new,list) and len(old)==len(new)==6:
-        return all(old[i]==new[i] for i in (0,2,3,4))
-    return old==new
+        same_engine = (saved[2:]==current[2:] if len(saved)>2 and isinstance(saved[2], str) else True)
+        return all(old[i]==new[i] for i in (0,2,3,4)) and same_engine
+    return old==new and saved[2:]==current[2:]
 
 
 def load(backend):
@@ -72,7 +68,7 @@ def load(backend):
                 or not (root() / generation).is_dir()):
             return None
         return data
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
         return None
 
 
@@ -110,7 +106,15 @@ def env(values):
 @contextmanager
 def training_profile(preferences, deterministic=False):
     """No measurement and no profile on cloud or deterministic training."""
+    # cpugrad uses the explicit tuning choices below. Legacy Vulkan cache
+    # files are never applied to the new engine.
     local = preferences.get("device") not in ("kaggle", "colab", "colab_auto")
+    current = load("vulkan") if local and not deterministic else None
+    if not current or current.get("engine") == "cpugrad":
+        with env({"PARANAM_CPUGRAD_TUNING": "1" if local and not deterministic else "0",
+                  ENV_CACHE: None, ENV_READONLY: None}):
+            yield
+        return
     from .fast_cpu_options import canonical_device
     # Legacy GPU aliases (vulkan/kosmickrisp/moltenvk/cuda/mps) are the GPU
     # device now; VULKAN_TRAINING_DEVICES no longer contains them, so a
@@ -146,6 +150,15 @@ def cpu_choices(preferences, frames, batch, workers, backend, options, determini
         return workers, backend
     if not (profile := load("cpu")):
         return workers, backend
+    if profile.get("engine") == "cpugrad":
+        rows = [r for r in profile.get("results", [])
+                if r.get("frames") == frames and r.get("batch") == batch
+                and (channels is None or r.get("channels") in channels)]
+        if rows and not options.get("fast_cpu_threads") and not os.environ.get("PARANAM_FAST_CPU_THREADS"):
+            n = rows[0].get("threads")
+            if type(n) is int and 1 <= n <= min(batch, 32):
+                workers = n
+        return workers, backend
     # Exact shape: no extrapolation across different transform sizes.
     rows = [r for r in profile.get("results", []) if r.get("frames") == frames
             and r.get("batch") == batch]
@@ -162,7 +175,7 @@ def cpu_choices(preferences, frames, batch, workers, backend, options, determini
     return workers, backend
 
 
-def _publish(backend, results, directory=None):
+def _publish(backend, results, directory=None, *, engine=None):
     if not results:
         raise RuntimeError("No compatible benchmark cases completed")
     base = root()
@@ -172,6 +185,8 @@ def _publish(backend, results, directory=None):
         shutil.copytree(directory, base / generation)
     data = dict(identity=identity(backend), generation=generation,
                 results=results, completed=time.time())
+    if engine:
+        data["engine"] = engine
     write_profile(backend,data)
 
 
@@ -606,7 +621,7 @@ def without_kernel_overrides():
     return {k+suffix: None for k in VULKAN_KERNEL_KNOBS for suffix in ("", "_C3", "_C8", "_C16")}
 
 
-def run(backend):
+def _run_legacy(backend):
     if backend not in ("cpu", "vulkan"):
         raise ValueError("Invalid benchmark backend")
     from . import native_autotune as tune
@@ -636,8 +651,82 @@ def run(backend):
     return 0
 
 
+def run(backend):
+    if backend not in ("cpu", "vulkan"):
+        raise ValueError("Invalid benchmark backend")
+    from . import cpugrad_tuning
+    devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",")
+               if x.strip()] or None
+    rows = cpugrad_tuning.run(backend == "vulkan", devices)
+    if backend == "vulkan":
+        # A generation directory keeps profile publication and editing atomic.
+        with tempfile.TemporaryDirectory(prefix="paranam-cpugrad-") as directory:
+            _publish(backend, rows, directory, engine="cpugrad")
+    else:
+        _publish(backend, rows, engine="cpugrad")
+    print("cpugrad tuning completed.", flush=True)
+    return 0
+
+
+def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile=None):
+    """Only reuse a checked result for the exact GPU and training geometry."""
+    if os.environ.get("PARANAM_CPUGRAD_TUNING") == "0":
+        return None
+    if profile is None:
+        profile = load("vulkan")
+    if not profile or profile.get("engine") != "cpugrad":
+        return None
+    for r in profile.get("results", []):
+        if (r.get("gpu_status") == "measured" and r.get("frames") == frames
+                and r.get("batch") == batch and r.get("channels") == channels
+                and r.get("half") == bool(half) and r.get("device") == device_name
+                and r.get("device_index") == device_index
+                and type(r.get("max_sums")) is int and r["max_sums"] in (0, 32, 64, 128)
+                and type(r.get("uniform")) is bool):
+            return r["uniform"], r["max_sums"]
+    return None
+
+
+def benchmark_device(preferences=None, device_name=None):
+    """Return a measured local recommendation, or None without a complete match."""
+    preferences = preferences or {}
+    if not device_name:
+        return None
+    profile = load("vulkan")
+    if not profile or profile.get("engine") != "cpugrad":
+        return None
+    options = preferences.get("advanced_training") or {}
+    frames = options.get("ny", 8192)
+    batch = preferences.get("batch_size", 16)
+    half = options.get("fast_cpu_vulkan_16bit", True) is True
+    flavor = options.get("a2_flavor", "packed")
+    widths = (3,) if flavor == "lite" else (8,) if flavor == "full" else (3, 8)
+    selected = []
+    for width in widths:
+        row = next((r for r in profile.get("results", [])
+                    if r.get("channels") == width and r.get("frames") == frames
+                    and r.get("batch") == batch and r.get("half") == half
+                    and r.get("device") == device_name and r.get("device_index") is None), None)
+        if not row:
+            return None
+        if row.get("gpu_status") == "numerical_mismatch":
+            return "cpu"
+        if row.get("gpu_status") != "measured":
+            return None
+        cpu, gpu = row.get("cpu_epoch_s"), row.get("gpu_epoch_s")
+        if not all(type(v) in (float, int) and 0 < v < float("inf") for v in (cpu, gpu)):
+            return None
+        selected.append((cpu, gpu))
+    return "gpu" if sum(g for _, g in selected) < sum(c for c, _ in selected) else "cpu"
+
+
 def benchmark_gains(backend, row):
     """Throughput gain, not time saved; missing measurements are unavailable."""
+    if "cpu_step_ms" in row:
+        def speed(a, b):
+            return (a / b - 1) * 100 if a and b else None
+        return {"GPU vs CPU": speed(row.get("cpu_epoch_s"), row.get("gpu_epoch_s")),
+                "Uniform weights": speed(row.get("gpu_plain_ms"), row.get("gpu_uniform_ms"))}
     import math
     def gain(times, default, chosen):
         try:

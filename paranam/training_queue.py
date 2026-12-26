@@ -1141,14 +1141,14 @@ class TrainingQueue:
         # PyTorch checkpoint, and the worker refuses both.
         if batch_size is not None and not 1 <= batch_size <= 128:
             raise ValueError("Batch size must be between 1 and 128")
-        if device is not None and device not in ("gpu", "cpu"):
-            raise ValueError("Choose GPU or CPU for this instance")
+        if device is not None and device not in ("auto", "gpu", "cpu"):
+            raise ValueError("Choose Auto, GPU or CPU for this instance")
         from .device_transfer import _canonical_target
 
         target_device = device or _canonical_target(
             spec["preferences"].get("device", "gpu"))
-        if target_device not in ("gpu", "cpu"):
-            raise ValueError("Choose GPU or CPU for this instance")
+        if target_device not in ("auto", "gpu", "cpu"):
+            raise ValueError("Choose Auto, GPU or CPU for this instance")
         from .recovery import ensure_resume_checkpoint
 
         ensure_resume_checkpoint(job)

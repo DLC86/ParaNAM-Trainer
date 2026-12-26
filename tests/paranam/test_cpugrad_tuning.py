@@ -1,0 +1,80 @@
+import json
+
+import numpy as np
+import pytest
+
+from paranam import cpugrad_tuning as tuning
+from paranam import hardware_optimization as opt
+from paranam import fast_cpu_options as devices
+
+
+def test_tuning_decisions_and_epoch_estimate():
+    assert tuning.choose_uniform(100, 97) is True
+    assert tuning.choose_uniform(100, 99) is False
+    assert tuning.choose_limit({0: 100, 32: 89}) == 32
+    assert tuning.choose_limit({0: 100, 32: 95}) == 0
+    assert tuning.choose_limit({0: None, 32: 1}) == 0
+    assert tuning.epoch_seconds(10, 100, 1, True) > tuning.epoch_seconds(10, 100, 2, True)
+
+
+def test_signal_and_window_alignment():
+    n = 2048
+    data = tuning.signal(5*n + tuning.gpu.RECEPTIVE_FIELD)
+    np.testing.assert_array_equal(data, tuning.signal(len(data)))
+    x, y = tuning.batches(data, n, 2, 4)[0]
+    np.testing.assert_array_equal(y, x[:, tuning.gpu.RECEPTIVE_FIELD:])
+
+
+def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
+    monkeypatch.setattr(devices, "_automatic_gpu_name", lambda: "Test GPU")
+    prefs = {"device": "auto", "batch_size": 16, "advanced_training": {"ny": 8192}}
+    assert devices.resolve_automatic_device(prefs) == "gpu"
+    rows = [dict(channels=c, frames=8192, batch=16, half=True, device="Test GPU",
+                 device_index=None, gpu_status="measured", cpu_epoch_s=2., gpu_epoch_s=3.,
+                 uniform=False, max_sums=0) for c in (3, 8)]
+    with __import__("tempfile").TemporaryDirectory() as folder:
+        opt._publish("vulkan", rows, folder, engine="cpugrad")
+    assert devices.resolve_automatic_device(prefs) == "cpu"
+    assert opt.gpu_tuning(8192, 16, 3, True, "Test GPU", None) == (False, 0)
+    assert opt.gpu_tuning(4096, 16, 3, True, "Test GPU", None) is None
+    assert devices.resolve_automatic_device(dict(prefs, batch_size=8)) == "gpu"
+    rows[1]["gpu_epoch_s"] = .1
+    rows[0]["gpu_epoch_s"] = .1
+    with __import__("tempfile").TemporaryDirectory() as folder:
+        opt._publish("vulkan", rows, folder, engine="cpugrad")
+    assert devices.resolve_automatic_device(prefs) == "gpu"
+    monkeypatch.setattr(devices, "_automatic_gpu_name", lambda: None)
+    assert devices.resolve_automatic_device(prefs) == "cpu"
+
+
+def test_auto_preserved_when_loading_and_cloud_ignores_tuning(monkeypatch):
+    prefs = {"device": "auto"}
+    assert devices.migrate_preferences(prefs, resolve_auto=False) == []
+    assert prefs["device"] == "auto"
+    monkeypatch.setenv("PARANAM_CPUGRAD_TUNING", "1")
+    with opt.training_profile({"device": "colab_auto"}):
+        assert __import__("os").environ["PARANAM_CPUGRAD_TUNING"] == "0"
+    assert __import__("os").environ["PARANAM_CPUGRAD_TUNING"] == "1"
+
+
+def test_cpugrad_profile_editor_and_portable_roundtrip(monkeypatch, tmp_path):
+    from paranam import hardware_profile_editor as editor, hardware_profile_io as portable
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
+    row = dict(channels=8, frames=8192, batch=16, threads=8, half=True,
+               device="Test GPU", device_index=None, gpu_status="measured",
+               cpu_step_ms=10., cpu_epoch_s=2., gpu_epoch_s=1., uniform=False, max_sums=0)
+    with __import__("tempfile").TemporaryDirectory() as folder:
+        opt._publish("vulkan", [row], folder, engine="cpugrad")
+    profile = opt.load("vulkan")
+    rec = editor.records("vulkan", profile)[0]
+    assert editor.save("vulkan", profile, {(rec["kind"], rec["key"]): [1, 32]})
+    assert opt.gpu_tuning(8192, 16, 8, True, "Test GPU", None) == (True, 32)
+    path = tmp_path / "profile.json"
+    portable.export_profile("vulkan", path)
+    assert json.loads(path.read_text())["native"] == []
+    opt.reset()
+    assert portable.import_profile(path) == "vulkan"
+    assert opt.gpu_tuning(8192, 16, 8, True, "Test GPU", None) == (True, 32)
