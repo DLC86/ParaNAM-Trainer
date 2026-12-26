@@ -2,3 +2,7 @@
 	path = external/playback-runtime
 	url = https://github.com/DLC86/PNAM-Player.git
 	branch = main
+[submodule "external/cpugrad"]
+	path = external/cpugrad
+	url = https://github.com/DLC86/cpugrad-PNAM
+	branch = pnam
