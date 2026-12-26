@@ -17,6 +17,7 @@ on:
         default: ''
   push:
     tags: ['paranam-v*']
+    branches: [dev/0.10.3-cpugrad]
 permissions:
   contents: read
 jobs:
@@ -28,7 +29,8 @@ jobs:
       - uses: actions/checkout@v4
       - id: select
         env:
-          TARGET: ${{ inputs.target || 'all' }}
+          # Development pushes validate the Windows installer without publishing a release.
+          TARGET: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev/0.10.3-cpugrad' && 'windows' || inputs.target || 'all' }}
         run: |
           python3 - <<'PY'
           import json, os
