@@ -1830,13 +1830,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     def interrupted():
         request = read(job / "export-request.json", {})
         if request and request["id"] != read(job / "export-result.json", {}).get("id"):
-            member = progress.get("member", 0)
-            path = job / f"member-{member}" / ("model.nam" if spec.get("static_captures") else "model_parametric.pnam")
+            export_member = progress.get("member", 0)
+            path = job / f"member-{export_member}" / ("model.nam" if spec.get("static_captures") else "model_parametric.pnam")
             if path.exists():
                 try:
                     from .export_metadata import finalize_native_export
                     save(Path(request["path"]), finalize_native_export(
-                        read(path), read(job / "spec.json", spec), member, intermediate=True))
+                        read(path), read(job / "spec.json", spec), export_member, intermediate=True))
                     result = dict(id=request["id"], ok=True, path=request["path"])
                 except (OSError, ValueError) as error:
                     result = dict(id=request["id"], ok=False, error=str(error))
