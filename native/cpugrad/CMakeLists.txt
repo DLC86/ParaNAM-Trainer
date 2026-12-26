@@ -39,6 +39,19 @@ add_subdirectory("${CPUGRAD_DIR}" cpugrad-pnam)
 find_package(Threads REQUIRED)
 add_library(paranam_cpugrad SHARED engine.cpp)
 target_compile_features(paranam_cpugrad PRIVATE cxx_std_20)
+# cpugrad includes C++20 <format>; Ubuntu 22.04 toolchains (GCC 11/12,
+# Clang 14) do not ship it. Probe the real header and fall back to the
+# minimal compat shim only when it is missing.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+check_cxx_source_compiles("#include <format>
+int main(){return (int)std::format(\"{}\",1).size()-1;}" PARANAM_HAS_STD_FORMAT)
+unset(CMAKE_REQUIRED_FLAGS)
+if(NOT PARANAM_HAS_STD_FORMAT)
+  message(STATUS "std::format unavailable: using native/cpugrad/compat shim")
+  target_include_directories(paranam_cpugrad BEFORE PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/compat")
+endif()
 # engine.cpp includes cpugrad/gpugrad headers by bare name (GraphCpu.h,
 # GpuGraph.h, LossSpec.h, ...) and NeuralAudio/Eigen headers below them.
 # The upstream INTERFACE targets already export those include directories

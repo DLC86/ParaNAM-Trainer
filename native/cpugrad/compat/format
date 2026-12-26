@@ -1,0 +1,138 @@
+// Minimal std::format shim for toolchains without C++20 <format>
+// (Ubuntu 22.04 CI: GCC 11/12, Clang 14). Only used when the real header
+// is unavailable; CMake probes and adds this directory to the include
+// path solely in that case. Covers exactly the format specs cpugrad
+// uses: {}, {:3d}, {:.Nf}, {:.Ne}, {:.Ng}, {:.{}g} with nested precision,
+// for integral, floating-point and string arguments. Formatting is for
+// log/error messages only, never for model data.
+#pragma once
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace std {
+namespace paranam_format_detail {
+
+inline std::string render(const std::string& spec, const std::string& value) {
+    (void)spec;
+    return value;
+}
+inline std::string render(const std::string& spec, const char* value) {
+    return render(spec, std::string(value ? value : ""));
+}
+template <typename T>
+std::enable_if_t<std::is_integral_v<std::decay_t<T>>, std::string>
+render(const std::string& spec, T value) {
+    char buf[128];
+    if (spec.empty() || spec == "d") {
+        std::snprintf(buf, sizeof buf, "%lld", (long long)value);
+    } else {
+        // e.g. "3d" -> "%3lld"
+        std::string fmt = "%" + spec.substr(0, spec.size() - 1) + "lld";
+        std::snprintf(buf, sizeof buf, fmt.c_str(), (long long)value);
+    }
+    return buf;
+}
+template <typename T>
+std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, std::string>
+render(const std::string& spec, T value) {
+    char buf[256];
+    std::string fmt = spec.empty() ? "%g" : "%" + spec;
+    std::snprintf(buf, sizeof buf, fmt.c_str(), (double)value);
+    return buf;
+}
+
+inline std::string apply(const std::string& fmt,
+                         const std::vector<std::string>& plain,
+                         const std::vector<std::pair<std::string, int>>& specs) {
+    // specs[i] = (spec text with nested {} already resolved, arg index)
+    std::string out;
+    size_t arg = 0;
+    for (size_t i = 0; i < fmt.size();) {
+        if (fmt[i] == '{' && i + 1 < fmt.size() && fmt[i + 1] == '{') {
+            out += '{'; i += 2; continue;
+        }
+        if (fmt[i] == '}' && i + 1 < fmt.size() && fmt[i + 1] == '}') {
+            out += '}'; i += 2; continue;
+        }
+        if (fmt[i] == '{') {
+            size_t close = fmt.find('}', i);
+            // Nested precision "{:.{}g}": first '}' closes the inner {}.
+            if (close != std::string::npos && close + 1 < fmt.size() &&
+                fmt.find('{', i + 1) < close) {
+                close = fmt.find('}', close + 1);
+            }
+            if (close == std::string::npos || arg >= specs.size())
+                throw std::invalid_argument("format shim: bad format string");
+            out += specs[arg].first;
+            ++arg;
+            i = close + 1;
+            continue;
+        }
+        out += fmt[i++];
+    }
+    (void)plain;
+    return out;
+}
+
+}  // namespace paranam_format_detail
+
+template <typename... Args>
+std::string format(const std::string& fmt, Args&&... args) {
+    // First pass: split specs in order, resolving nested precision by
+    // consuming the following argument as the precision value.
+    std::vector<std::pair<std::string, int>> specs;
+    // Collect raw argument renderings for plain {} and precisions.
+    std::vector<std::string> plain;
+    (plain.push_back(paranam_format_detail::render("", args)), ...);
+    std::vector<std::string> rawSpecs;
+    for (size_t i = 0; i < fmt.size();) {
+        if (fmt[i] == '{' && i + 1 < fmt.size() && fmt[i + 1] == '{') { i += 2; continue; }
+        if (fmt[i] == '{') {
+            size_t close = fmt.find('}', i);
+            if (close != std::string::npos && close + 1 < fmt.size() &&
+                fmt.find('{', i + 1) < close) {
+                close = fmt.find('}', close + 1);
+            }
+            if (close == std::string::npos)
+                throw std::invalid_argument("format shim: bad format string");
+            std::string spec = fmt.substr(i + 1, close - i - 1);
+            if (!spec.empty() && spec[0] == ':') spec = spec.substr(1);
+            rawSpecs.push_back(spec);
+            i = close + 1;
+            continue;
+        }
+        ++i;
+    }
+    // Render each spec against its argument; nested {} consumes next arg.
+    size_t argIndex = 0;
+    std::vector<std::string> values = plain;
+    auto renderAt = [&](size_t index, const std::string& spec) {
+        size_t n = 0;
+        std::string result;
+        ((result = (n++ == index)
+                       ? paranam_format_detail::render(spec, args)
+                       : result),
+         ...);
+        return result;
+    };
+    for (std::string spec : rawSpecs) {
+        size_t nested = spec.find("{}");
+        if (nested != std::string::npos) {
+            // Precision comes from the argument after the value.
+            std::string precision = plain.at(argIndex + 1);
+            spec.replace(nested, 2, precision);
+            specs.push_back({renderAt(argIndex, spec), (int)argIndex});
+            argIndex += 2;
+        } else {
+            specs.push_back({renderAt(argIndex, spec), (int)argIndex});
+            ++argIndex;
+        }
+    }
+    return paranam_format_detail::apply(fmt, values, specs);
+}
+
+}  // namespace std
