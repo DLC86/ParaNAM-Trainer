@@ -43,7 +43,11 @@ target_compile_features(paranam_cpugrad PRIVATE cxx_std_20)
 # Clang 14) do not ship it. Probe the real header and fall back to the
 # minimal compat shim only when it is missing.
 include(CheckCXXSourceCompiles)
-set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set(CMAKE_REQUIRED_FLAGS "/std:c++20")
+else()
+  set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+endif()
 check_cxx_source_compiles("#include <format>
 int main(){return (int)std::format(\"{}\",1).size()-1;}" PARANAM_HAS_STD_FORMAT)
 unset(CMAKE_REQUIRED_FLAGS)

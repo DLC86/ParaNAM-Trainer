@@ -514,7 +514,9 @@ def test_mrstft_switch_and_old_library_fallback(monkeypatch, capsys):
     with pytest.raises(ValueError):
         training.Audio.spectral_states(audio, 4)
     # A library built before mrstft_* existed falls back to NumPy, warning once.
+    # (cpugrad is the engine now: simulate its absence for the legacy path.)
     monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT")
+    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: False)
     monkeypatch.setattr(training, "has_native_mrstft", lambda: False)
     assert training.Audio.spectral_states(audio, 4) is None
     assert training.Audio.spectral_states(audio, 4) is None
@@ -610,6 +612,8 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "native-audiofft")
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT_RESIDUAL", "1" if residual else "0")
     monkeypatch.setattr(native, "has_native_mrstft", lambda: True)
+    # Legacy Spectral contract: cpugrad states are covered in test_gpugrad_model.
+    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: False)
     cache = object()
     budgets = []
     calls = []

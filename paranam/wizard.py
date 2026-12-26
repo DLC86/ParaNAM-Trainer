@@ -2288,9 +2288,9 @@ class WizardWindow(
         self.resume_batch_size = QSpinBox()
         self.resume_batch_size.setRange(1, 128)
         self.resume_device = QComboBox()
-        for label, device in (("GPU", "gpu"), ("CPU", "cpu"),
+        for device_label, device in (("GPU", "gpu"), ("CPU", "cpu"),
                               ("Kaggle", "kaggle"), ("Colab", "colab_auto")):
-            self.resume_device.addItem(label, device)
+            self.resume_device.addItem(device_label, device)
         resume_options.addWidget(label("Resume batch size"))
         resume_options.addWidget(self.resume_batch_size)
         resume_options.addWidget(label("Device"))

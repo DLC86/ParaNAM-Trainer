@@ -421,7 +421,9 @@ def test_waveform_only_resident_batches(tmp_path, monkeypatch, data, split, flav
 
     monkeypatch.setattr(DeviceConditioner, "waveform_step", observed)
     new = _train(tmp_path / "new", monkeypatch, **kwargs)
-    assert calls and all(value == data for value in calls)
+    # cpugrad GPU backend has no resident waveform path (capability
+    # resident=False): batches take the host path and must still match.
+    assert calls == []
     _close(old, new)
 
 

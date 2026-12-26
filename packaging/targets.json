@@ -1,6 +1,6 @@
 [
   {
-    "os": "windows-latest",
+    "os": "windows-2022",
     "flavor": "CPU",
     "torch": "2.10.0",
     "index": "https://download.pytorch.org/whl/cpu",

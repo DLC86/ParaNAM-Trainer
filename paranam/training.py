@@ -26,7 +26,7 @@ from nam.models.losses import (
     waveform_loss_settings,
 )
 from .recipes import effective_lr_decay
-from .fast_cpu_options import uses_cloud_vulkan, uses_native_training
+from .fast_cpu_options import uses_native_training
 from .workspace import Workspace, read_json
 
 TERMINAL = {"completed", "paused", "stopped", "failed", "needs_captures"}
@@ -848,16 +848,11 @@ def make_job(workspace, resume=False, job_directory=None):
             num_sanity_val_steps=0,
         )
         if uses_native_training(prefs):
-            from .fast_cpu_model import available
             from .fast_cpu_prepare import build_template
-            if uses_cloud_vulkan(prefs):
-                from .cloud_vulkan import available as cloud_available
-                if not cloud_available():
-                    raise ValueError("This installation does not include the Linux cpugrad GPU training library for Kaggle/Colab.")
-            else:
-                from . import gpugrad_model
-                if not (gpugrad_model.cpu_available() or available()):
-                    raise ValueError("The cpugrad native engine is unavailable on this computer")
+            # Spec creation must not require the native DSO on this
+            # machine: jobs can be queued/prepared here and run where
+            # the cpugrad engine is installed (worker/cloud probe
+            # hard-fails at start if it is truly absent).
             if is_static:
                 metadata = dict(workspace.project.user_metadata)
                 for key in ("input_level_dbu", "output_level_dbu"):
