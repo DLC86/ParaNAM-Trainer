@@ -220,3 +220,15 @@ def test_cloud_bundle_requires_cpugrad_library(script, tmp_path, monkeypatch):
     with zipfile.ZipFile(bundle, "w") as archive:
         archive.writestr("paranam/libparanam_vulkan_a2.so", b"lib")
     assert not cloud.bundle_has_libraries(bundle)
+
+
+def test_linux_compiler_probes_format_support(script):
+    # CI clang++ is Clang 14 without <format>; it must be skipped for a
+    # compiler that can actually compile the header cpugrad includes.
+    paths = {"clang++": "/usr/bin/clang++", "g++-13": "/usr/bin/g++-13"}
+    chosen = script.linux_compiler(
+        which=lambda name: paths.get(name),
+        probe=lambda path: path.endswith("g++-13"))
+    assert chosen == "/usr/bin/g++-13"
+    assert script.linux_compiler(
+        which=lambda name: paths.get(name), probe=lambda path: False) is None

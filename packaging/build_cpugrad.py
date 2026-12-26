@@ -223,6 +223,40 @@ def cmake_options(source, gpu, environ=None, platform=None):
     return options
 
 
+def linux_compiler(which=shutil.which, probe=None):
+    """Newest Linux C++ compiler that can actually compile <format>.
+
+    cpugrad includes <format> (C++20); the clang++ on the CI image is
+    Clang 14, whose standard library has no <format> header, so forcing
+    clang++ breaks the build. Probe candidates by compiling a snippet
+    instead of trusting names/versions, preferring newer clang, then
+    newer gcc, then the unversioned names.
+    """
+    candidates = []
+    for name in ("clang++-19", "clang++-18", "clang++-17",
+                 "g++-14", "g++-13", "clang++", "g++", "c++"):
+        path = which(name)
+        if path and path not in candidates:
+            candidates.append(path)
+    for path in candidates:
+        if (probe or _compiles_format)(path):
+            return path
+    return None
+
+
+def _compiles_format(compiler):
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "probe.cpp"
+        src.write_text('#include <format>\nint main(){return (int)std::format("{}",1).size()-1;}\n')
+        try:
+            return subprocess.run(
+                [compiler, "-std=c++20", str(src), "-o", str(Path(tmp) / "probe")],
+                capture_output=True, timeout=120).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+
 def build(required=False, gpu=None, force=False):
     """Fetch the pinned source and install paranam_cpugrad into paranam/.
 
@@ -251,10 +285,10 @@ def build(required=False, gpu=None, force=False):
         folder = fast_folder.replace("fast-cpu", "cpugrad", 1)
     else:
         options = ["-DCMAKE_BUILD_TYPE=Release"]
-        if sys.platform == "linux" and shutil.which("clang++"):
-            # Same compiler family the Fast CPU kernels are tuned with;
-            # fall back to the default compiler where clang is absent.
-            options.append("-DCMAKE_CXX_COMPILER=clang++")
+        if sys.platform == "linux":
+            compiler = linux_compiler()
+            if compiler:
+                options.append(f"-DCMAKE_CXX_COMPILER={compiler}")
     output = ROOT / "build" / folder
     _run("cmake", "-S", ROOT / "native/cpugrad", "-B", output,
          *cmake_options(source, enabled), *options, env=env)
