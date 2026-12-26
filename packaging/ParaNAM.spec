@@ -34,7 +34,7 @@ binaries = []
 binaries += collect_dynamic_libs("paranam")
 for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
     data.append((str(path), "licenses/fast-cpu"))
-# cpugrad (DLC86/cpugrad-PNAM pnam) licenses harvested by packaging/build_cpugrad.py;
+# cpugrad (IllusionFpv/cpugrad pnam) licenses harvested by packaging/build_cpugrad.py;
 # the build folder is build/cpugrad or build/cpugrad-clang (Windows clang-cl).
 for folder in ("build/cpugrad", "build/cpugrad-clang"):
     for path in (root / folder).glob("LICENSE-*.txt"):

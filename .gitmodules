@@ -4,5 +4,5 @@
 	branch = main
 [submodule "external/cpugrad"]
 	path = external/cpugrad
-	url = https://github.com/DLC86/cpugrad-PNAM
+	url = https://github.com/IllusionFpv/cpugrad.git
 	branch = pnam

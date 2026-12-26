@@ -1,4 +1,4 @@
-"""Build the cpugrad engine (DLC86/cpugrad-PNAM ``pnam``) from pinned source.
+"""Build the cpugrad engine (IllusionFpv/cpugrad ``pnam``) from pinned source.
 
 The engine replaces the separate Fast CPU and Vulkan A2 libraries: one DSO
 (``paranam_cpugrad``) built from ``native/cpugrad`` against the cpugrad /
@@ -34,8 +34,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "7eaf505b7e9fcf8700284c2370187f798a5401bd"
-URL = "https://github.com/DLC86/cpugrad-PNAM.git"
+PIN = "bc882621113ced0d172e6a377e7044c5975833f1"
+URL = "https://github.com/IllusionFpv/cpugrad.git"
 BRANCH = "pnam"  # the branch PIN was taken from; the pin, not the tip, is fetched
 SOURCE = ROOT / "build" / "cpugrad-pnam"
 SUBMODULE = ROOT / "external" / "cpugrad"
@@ -129,7 +129,7 @@ def submodule_source(submodule=SUBMODULE, head=_head):
 
 
 def fetch_pinned(source=SOURCE, run=_run, head=_head):
-    """Fetch DLC86/cpugrad-PNAM at PIN into ``source``, submodules included.
+    """Fetch IllusionFpv/cpugrad at PIN into ``source``, submodules included.
 
     An existing checkout at the pin is reused (only its submodules are
     refreshed); one at any other revision is an error, never silently
@@ -321,7 +321,7 @@ def build(required=False, gpu=None, force=False):
         stage_cloud_library(licenses)
     _BUILT = True
     print(f"cpugrad engine built ({'GPU+CPU' if enabled else 'CPU-only'}, "
-          f"DLC86/cpugrad-PNAM@{PIN[:7]})", flush=True)
+          f"IllusionFpv/cpugrad@{PIN[:7]})", flush=True)
     return True
 
 

@@ -26,8 +26,8 @@ def script():
 
 def test_pin_is_the_pnam_revision(script):
     assert re.fullmatch(r"[0-9a-f]{40}", script.PIN)
-    assert script.PIN == "7eaf505b7e9fcf8700284c2370187f798a5401bd"
-    assert script.URL == "https://github.com/DLC86/cpugrad-PNAM.git"
+    assert script.PIN == "bc882621113ced0d172e6a377e7044c5975833f1"
+    assert script.URL == "https://github.com/IllusionFpv/cpugrad.git"
     assert script.BRANCH == "pnam"
     assert script.SOURCE == ROOT / "build" / "cpugrad-pnam"
     # The CMake placeholder/engine contract and the cloud bundle agree on names.
@@ -77,12 +77,12 @@ def test_fetch_pinned_fresh_checkout(script, tmp_path):
     result = script.fetch_pinned(source, run=lambda *cmd: calls.append(cmd),
                                  head=lambda path: script.PIN)
     assert result == source
-    flat = [" ".join(map(str, cmd)) for cmd in calls]
-    assert flat[0] == f"git init {source}"
-    assert flat[1] == f"git -C {source} remote add origin {script.URL}"
+    flat = [" ".join(map(str, cmd)).replace("\\", "/") for cmd in calls]
+    assert flat[0] == f"git init {source.as_posix()}"
+    assert flat[1] == f"git -C {source.as_posix()} remote add origin {script.URL}"
     # Pinned fetch (never the branch tip), detached checkout, recursive submodules.
     assert any(f"fetch --depth 1 origin {script.PIN}" in cmd for cmd in flat)
-    assert f"git -C {source} checkout --detach {script.PIN}" in flat
+    assert f"git -C {source.as_posix()} checkout --detach {script.PIN}" in flat
     assert any("submodule update --init --recursive" in cmd for cmd in flat)
     assert not any(script.BRANCH in cmd.split() for cmd in flat)
 
@@ -151,7 +151,7 @@ def test_cmake_options(script, tmp_path):
     (sdk / "lib" / "libvulkan.1.dylib").write_bytes(b"loader")
     options = script.cmake_options(source, True, environ={"VULKAN_SDK": str(sdk)},
                                    platform="darwin")
-    assert f"-DVulkan_LIBRARY={sdk}/lib/libvulkan.1.dylib" in options
+    assert f"-DVulkan_LIBRARY={sdk / 'lib' / 'libvulkan.1.dylib'}" in options
 
 
 def test_build_skips_optional_gpu_without_sdk(script, monkeypatch, capsys):
@@ -167,6 +167,9 @@ def test_build_skips_optional_gpu_without_sdk(script, monkeypatch, capsys):
 def test_build_cpu_only_and_in_process_guard(script, monkeypatch, tmp_path):
     calls, staged = [], []
     monkeypatch.setattr(script, "sdk_available", lambda: False)
+    monkeypatch.setattr(script, "windows_toolchain",
+                        lambda: (["-DCMAKE_BUILD_TYPE=Release"], None, "fast-cpu"))
+    monkeypatch.setattr(script, "linux_compiler", lambda: None)
     monkeypatch.setattr(script, "fetch_pinned", lambda: tmp_path / "cpugrad-pnam")
     monkeypatch.setattr(script, "_run", lambda *cmd, env=None: calls.append(cmd))
     monkeypatch.setattr(script, "harvest_licenses",
@@ -174,7 +177,7 @@ def test_build_cpu_only_and_in_process_guard(script, monkeypatch, tmp_path):
     monkeypatch.setattr(script, "stage_cloud_library",
                         lambda licenses: staged.append(licenses))
     assert script.build() is True  # AUTO without SDK: CPU-only, not skipped
-    flat = [" ".join(map(str, cmd)) for cmd in calls]
+    flat = [" ".join(map(str, cmd)).replace("\\", "/") for cmd in calls]
     assert any("native/cpugrad" in cmd and "-DCPUGRAD_GPU=OFF" in cmd for cmd in flat)
     assert any(cmd.startswith("cmake --build") for cmd in flat)
     assert any(cmd.startswith("cmake --install") and cmd.endswith("paranam")

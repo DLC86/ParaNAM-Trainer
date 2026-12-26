@@ -90,9 +90,9 @@ the actual source revisions, not the latest upstream release:
   (BSD-style notices, Julien Pommier and upstream contributors): the native
   double-precision and SIMD single-precision MRSTFT backends. Original notices
   are retained from the source files and dependency directories.
-- [cpugrad (pnam fork)](https://github.com/IllusionFpv/cpugrad/tree/7eaf505b7e9fcf8700284c2370187f798a5401bd),
+- [cpugrad (pnam fork)](https://github.com/IllusionFpv/cpugrad/tree/bc882621113ced0d172e6a377e7044c5975833f1),
   IllusionFpv's fork of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
-  Mike Oliphant), pinned at `7eaf505b7e9fcf8700284c2370187f798a5401bd` on
+  Mike Oliphant), pinned at `bc882621113ced0d172e6a377e7044c5975833f1` on
   branch `pnam`. Its CPU kernels and gpugrad Vulkan backend -- including
   IllusionFpv's spectral-convergence MR-STFT loss and 16-bit support --
   are compiled into ParaNAM's `paranam_cpugrad` library
