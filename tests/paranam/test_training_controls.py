@@ -685,17 +685,18 @@ def test_cpu_advanced_options_visibility_persistence_and_reset(window, workspace
 
 @pytest.mark.parametrize("device", ["gpu", "cpu", "kaggle", "colab_auto"])
 def test_four_device_menu_persists_and_uses_correct_options(window, workspace, monkeypatch, device):
-    from paranam import fast_cpu_model, vulkan_model
+    from paranam import fast_cpu_model, vulkan_model, fast_cpu_options
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     workspace.preferences["device"] = device
     workspace.save()
     window._attach(workspace)
     engine = window.accelerator
-    assert [engine.itemData(i) for i in range(engine.count())] == ["gpu", "cpu", "kaggle", "colab_auto"]
-    assert [engine.itemText(i) for i in range(engine.count())] == ["GPU", "CPU", "Kaggle", "Colab"]
+    assert [engine.itemData(i) for i in range(engine.count())] == ["auto", "gpu", "cpu", "kaggle", "colab_auto"]
+    assert [engine.itemText(i) for i in range(engine.count())] == ["Auto", "GPU", "CPU", "Kaggle", "Colab"]
     assert engine.currentData() == device
     assert engine.model().item(engine.findData(device)).isEnabled()
     window.advanced_toggle.setChecked(True)
@@ -709,17 +710,19 @@ def test_four_device_menu_persists_and_uses_correct_options(window, workspace, m
 
 
 def test_unavailable_gpu_device_is_disabled_and_auto_resolves(window, workspace, monkeypatch):
-    from paranam import gpugrad_model, vulkan_model
+    from paranam import gpugrad_model, vulkan_model, fast_cpu_options
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(vulkan_model, "training_device_available", lambda: False)
     monkeypatch.setattr(gpugrad_model, "available", lambda: False)
     monkeypatch.setattr(gpugrad_model, "cpu_available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: False))
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: None)
     workspace.preferences["device"] = "auto"
     window._attach(workspace)
     engine = window.accelerator
-    # Automatic is not a fifth choice: it resolves to CPU without a GPU.
-    assert engine.currentData() == "cpu"
+    # Keep Auto selected while resolving its execution device to CPU.
+    assert engine.currentData() == "auto"
+    assert fast_cpu_options.resolve_automatic_device(workspace.preferences) == "cpu"
     assert not engine.model().item(engine.findData("gpu")).isEnabled()
     assert engine.model().item(engine.findData("cpu")).isEnabled()
 
@@ -767,12 +770,13 @@ def test_decay_factor_selectors_fit_longest_current_value(window):
 @pytest.mark.parametrize("key", ["fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                                    "fast_cpu_vulkan_async_validation"])
 def test_gpu_option_default_and_visible_for_gpu(window, workspace, monkeypatch, key):
-    from paranam import fast_cpu_model, vulkan_model, cloud_vulkan
+    from paranam import fast_cpu_model, vulkan_model, cloud_vulkan, fast_cpu_options
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
     monkeypatch.setattr(cloud_vulkan, "available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     workspace.preferences["device"] = "auto"
     window._attach(workspace)
     window.advanced_toggle.setChecked(True)

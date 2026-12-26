@@ -963,7 +963,7 @@ def effective_native_options(options, batch, deterministic, *, vulkan=False):
     return backend, workers, profile
 
 
-def effective_engine(options, device=None):
+def effective_engine(options, device=None, preferences=None):
     """Select the native engine for the four-device model.
 
     GPU/Kaggle/Colab run the cpugrad GPU engine, CPU the cpugrad CPU
@@ -973,7 +973,7 @@ def effective_engine(options, device=None):
     still wins.
     """
     if device == "auto":
-        device = resolve_automatic_device()
+        device = resolve_automatic_device(preferences)
     elif device is not None:
         device, _ = canonical_device(device)
     requested = device == "gpu" or device in CLOUD_TRAINING_DEVICES \
@@ -2042,7 +2042,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
     from .fast_cpu_options import uses_cloud_vulkan
     cloud_vulkan = uses_cloud_vulkan(prefs)
-    engine = "vulkan" if cloud_vulkan or require_vulkan else effective_engine(options, prefs.get("device"))
+    engine = "vulkan" if cloud_vulkan or require_vulkan else effective_engine(options, prefs.get("device"), prefs)
     backend, workers, profile = effective_native_options(options, batch, deterministic, vulkan=engine == "vulkan")
     gpu_mrstft = os.environ.get("PARANAM_VULKAN_MRSTFT", "gpu").lower()
     if gpu_mrstft not in ("gpu", "cpu"):

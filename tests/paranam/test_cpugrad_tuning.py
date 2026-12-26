@@ -26,6 +26,7 @@ def test_signal_and_window_alignment():
 
 
 def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
+    from paranam.fast_cpu_training import effective_engine
     monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
     monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
     monkeypatch.setattr(devices, "_automatic_gpu_name", lambda: "Test GPU")
@@ -37,6 +38,7 @@ def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
     with __import__("tempfile").TemporaryDirectory() as folder:
         opt._publish("vulkan", rows, folder, engine="cpugrad")
     assert devices.resolve_automatic_device(prefs) == "cpu"
+    assert effective_engine(prefs["advanced_training"], "auto", prefs) == "cpu"
     assert opt.gpu_tuning(8192, 16, 3, True, "Test GPU", None) == (False, 0)
     assert opt.gpu_tuning(4096, 16, 3, True, "Test GPU", None) is None
     assert devices.resolve_automatic_device(dict(prefs, batch_size=8)) == "gpu"
@@ -45,6 +47,7 @@ def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
     with __import__("tempfile").TemporaryDirectory() as folder:
         opt._publish("vulkan", rows, folder, engine="cpugrad")
     assert devices.resolve_automatic_device(prefs) == "gpu"
+    assert effective_engine(prefs["advanced_training"], "auto", prefs) == "vulkan"
     monkeypatch.setattr(devices, "_automatic_gpu_name", lambda: None)
     assert devices.resolve_automatic_device(prefs) == "cpu"
 

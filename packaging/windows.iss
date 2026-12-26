@@ -42,5 +42,6 @@ Name: "{autodesktop}\ParaNAM Trainer"; Filename: "{app}\ParaNAM Trainer.exe"; Ap
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
 [Run]
+Filename: "{app}\ParaNAM Trainer Core.exe"; Parameters: "--configure-installation"; Flags: runhidden waituntilterminated; StatusMsg: "Removing obsolete GPU support..."
 Filename: "{app}\ParaNAM Trainer.exe"; Description: "Launch ParaNAM Trainer"; Flags: nowait postinstall skipifsilent
 

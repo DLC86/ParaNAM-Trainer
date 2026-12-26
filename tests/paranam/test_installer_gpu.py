@@ -1,18 +1,17 @@
 import pytest
 
-from paranam import gpu_runtime
+from paranam import gpu_runtime, legacy_gpu_cleanup
 from paranam.installer_gpu import configure
 
 
 # GPU support is the bundled cpugrad backend: there is no downloadable
 # torch/CUDA runtime to reuse, fetch, cancel or fail on, and no setup
 # choice to remember (nothing reads gpu_runtime.choice_made() any more;
-# the training device is chosen per project). The installer hook only
-# has to answer the PNGPU progress protocol with "ready", whatever the
-# legacy --with-nvidia selection or cancel file says, without touching
-# the legacy runtime machinery at all.
+# the training device is chosen per project). The installer cleans up
+# obsolete runtimes and reports ready without downloading a replacement.
 @pytest.fixture(autouse=True)
 def legacy_runtime_must_not_be_touched(monkeypatch):
+    monkeypatch.setattr(legacy_gpu_cleanup, "remove_legacy_gpu_runtime", lambda: None)
     for name in ("ready", "install", "remember_choice", "cleanup_obsolete"):
         monkeypatch.setattr(
             gpu_runtime,

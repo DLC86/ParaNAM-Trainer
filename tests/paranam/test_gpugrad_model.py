@@ -723,7 +723,9 @@ def test_four_device_model_and_legacy_mapping(monkeypatch):
 
 
 def test_effective_engine_device_mapping(fake_lib, monkeypatch):
+    from paranam import fast_cpu_options
     from paranam.fast_cpu_training import effective_engine
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
     assert effective_engine({}, "gpu") == "vulkan"
     assert effective_engine({}, "cpu") == "cpu"

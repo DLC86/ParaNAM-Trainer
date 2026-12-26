@@ -22,12 +22,11 @@ def _output():
 
 
 def configure(selected, cancel_path=None):
-    """Installer hook: CUDA/ROCm runtime installation is removed.
+    """Remove the former managed NVIDIA runtime when it is safe to do so."""
+    from .legacy_gpu_cleanup import remove_legacy_gpu_runtime
 
-    Training uses the bundled cpugrad GPU/CPU backend, so there is
-    nothing to download; report ready through the installer protocol.
-    """
     stream = _output()
+    remove_legacy_gpu_runtime()
     if stream:
         print("PNGPU|1000|cpugrad GPU/CPU training support is ready",
               file=stream, flush=True)

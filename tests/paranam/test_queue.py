@@ -1216,6 +1216,7 @@ def test_resume_legacy_retrained_job(workspace, tmp_path, state):
 
 
 def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
+    from paranam import fast_cpu_options
     from paranam.queue_controller import QueueController
     from paranam.workspace import read_json
 
@@ -1228,6 +1229,7 @@ def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(controller.store, "entries", lambda: entries)
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     started = []
 
     def launch(slot, entry):
@@ -1258,14 +1260,17 @@ def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
 
 
 def test_automatic_without_gpu_uses_cpu_slot(tmp_path, monkeypatch):
+    from paranam import fast_cpu_options
     from paranam.queue_controller import QueueController
 
     controller = QueueController(tmp_path / "queue")
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: None)
     monkeypatch.setattr(controller, "_auto_can_try_vulkan", lambda entry: False)
     assert controller._local_slot({"device": "auto"}) == "cpu"
     assert controller._local_slot({"device": "fast_cpu"}) == "cpu"
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     assert controller._local_slot({"device": "auto"}) == "gpu"
 
 

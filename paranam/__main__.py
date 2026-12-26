@@ -318,6 +318,12 @@ def main():
             encoding="utf-8",
         )
         return 0
+    # Retry legacy runtime removal at launch if the installer found it in use.
+    # This also covers installations copied from a DMG or portable archive.
+    if getattr(sys, "frozen", False):
+        from .legacy_gpu_cleanup import remove_legacy_gpu_runtime
+        remove_legacy_gpu_runtime()
+
     # Always acquire before importing Qt, Torch or the training UI. The OS
     # releases the guard automatically after a crash; worker/CLI paths above
     # are intentionally exempt from the single-GUI restriction.

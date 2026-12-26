@@ -1169,7 +1169,7 @@ class QueueActions:
         # GPU/CPU are the cpugrad devices now, not a reason to disable the
         # resume batch/device choices (NATIVE_TRAINING_DEVICES used to mean
         # only fast_cpu/vulkan).  Cloud jobs resume on their provider.
-            local = self.resume_device.currentData() in ("auto", "gpu", "cpu")
+        local = self.resume_device.currentData() in ("auto", "gpu", "cpu")
         self.resume_batch_size.setEnabled(not multiple and resumable and local)
         self.resume_device.setEnabled(not multiple and resumable and local)
         self.resume_options_widget.hide()

@@ -2397,8 +2397,13 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
-        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], device == "cpu")
-        vulkan = device == "gpu" or cloud
+        local_device = device
+        if device == "auto":
+            from .fast_cpu_options import resolve_automatic_device
+            preferences = self.workspace.preferences if self.workspace is not None else None
+            local_device = resolve_automatic_device(preferences)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], local_device == "cpu")
+        vulkan = local_device == "gpu" or cloud
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                     "fast_cpu_vulkan_async_validation"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
