@@ -1954,7 +1954,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                               adam_step=0, best_esr=None))
             except NameError:
                 pass  # paused before the member/model exist: nothing to save
-            progress_write(status="paused" if action == "pause" else "stopped", eta=None, batch_fraction=0)
+            try:
+                done_epoch = int(progress.get("completed_epoch") or
+                                 read(job / f"resume-{member}.json", {}).get("completed_epoch") or 0)
+            except NameError:
+                done_epoch = int(progress.get("completed_epoch") or 0)
+            progress_write(status="paused" if action == "pause" else "stopped", eta=None,
+                           batch_fraction=0, completed_epoch=done_epoch)
             return True
         return False
     prefs = spec["preferences"]

@@ -11,6 +11,10 @@ class ProgressReporter:
     def __init__(self, job, reader, writer, warn):
         self.path = Path(job) / "progress.json"
         self.data = reader(self.path) if self.path.is_file() else {}
+        # progress.json schema invariant: consumers (validator, queue UI,
+        # device transfer) read completed_epoch unconditionally; a fresh
+        # or pre-epoch paused job has completed zero epochs.
+        self.data.setdefault("completed_epoch", 0)
         self.writer = writer
         self.warn = warn
         self.start = time.monotonic() - float(self.data.get("elapsed") or 0)
