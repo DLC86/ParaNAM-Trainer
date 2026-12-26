@@ -1548,11 +1548,13 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
           f"library {gpugrad_model.version()})"
           f"{'; MRSTFT spectral gradient on cpugrad CPU states' if audio.gpu_spectral is not None else ''}",
           flush=True)
+    # Always state the residual contract, even at MRSTFT weight 0: the
+    # checkbox is authoritative and the log is the user's guarantee.
+    active = bool(spectral) and all(state.residual_enabled for state in audio.gpu.spectral
+                                    if state is not None)
+    print(f"MRSTFT residual FFT: {'requested and active' if residual and active else 'off'}",
+          flush=True)
     if spectral:
-        active = all(state.residual_enabled for state in audio.gpu.spectral
-                     if state is not None)
-        print(f"MRSTFT residual FFT: {'requested and active' if residual and active else 'off'}",
-              flush=True)
         print("MRSTFT spectral convergence: "
               f"{'on' if getattr(audio, 'mrstft_spectral_convergence', True) else 'off (log-magnitude only)'}",
               flush=True)
