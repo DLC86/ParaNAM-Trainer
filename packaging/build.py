@@ -90,6 +90,10 @@ def main():
 
         # Optional Vulkan engine; SDK-enabled builds can require it on all platforms.
         build_vulkan_engine(required=os.environ.get("PARANAM_REQUIRE_VULKAN") == "1")
+        from build_bolt import build as build_bolt
+
+        # Optional too, but only for Windows and Linux.
+        build_bolt(required=os.environ.get("PARANAM_REQUIRE_VULKAN") == "1")
         if sys.platform in ("win32", "linux"):
             import torch
 
@@ -165,6 +169,12 @@ def main():
             sys.platform, "libparanam_vulkan_a2.so")
         if not any(bundle.rglob(name)):
             raise RuntimeError(f"The Vulkan engine ({name}) is missing from the frozen bundle")
+        if sys.platform in ("win32", "linux"):
+            # Run it from the bundle: the file must be there, executable, and with its loudness input next to it.
+            bolt = next(bundle.rglob("bolt.exe" if sys.platform == "win32" else "bolt/bolt"), None)
+            if bolt is None or not bolt.with_name("loudness_input.wav").is_file():
+                raise RuntimeError("Bolt is missing from the frozen bundle")
+            run(bolt, "--version")
     # Test the frozen bundle, not the developer's Python environment.
     smoke = ROOT / "build" / "bundle-smoke.json"
     from validate_bundle import (

@@ -34,6 +34,8 @@ binaries = []
 binaries += collect_dynamic_libs("paranam")
 for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
     data.append((str(path), "licenses/fast-cpu"))
+if (root / "paranam" / "bolt").is_dir():
+    data.append((str(root / "build/bolt/licenses"), "licenses/bolt"))
 runtime = root / "external" / "playback-runtime"
 for path, target in (
     (runtime / "LICENSE", "licenses/playback-plugin"),

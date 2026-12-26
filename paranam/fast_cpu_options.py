@@ -6,7 +6,7 @@
 # automatically attempts device residency, regardless of the stored value.
 MAC_VULKAN_DEVICES = {"kosmickrisp": "KosmicKrisp GPU", "moltenvk": "MoltenVK GPU"}
 VULKAN_TRAINING_DEVICES = ("vulkan", *MAC_VULKAN_DEVICES)
-# An external program that trains from the same frozen job as the native engines (see bolt_training.py).
+# A separate program that trains from the same frozen job as the native engines (see bolt_training.py).
 BOLT_DEVICE = "bolt"
 NATIVE_TRAINING_DEVICES = ("fast_cpu", *VULKAN_TRAINING_DEVICES, BOLT_DEVICE)
 

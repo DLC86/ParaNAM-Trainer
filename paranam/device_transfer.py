@@ -25,7 +25,7 @@ def _has_training_state(job, spec):
         or any(job.glob("resume-*.ckpt")) or any(job.glob("resume-*.ckpt.bak"))
         or any(job.glob("member-*/*.ckpt"))
         or spec.get("restore_colab_checkpoint")
-        or (job / "pnam-resume.bin").exists()  # Bolt
+        or (job / "pnam-resume.bin").exists() or any(job.glob("bolt-*/pnam-resume.bin"))  # Bolt
     )
 
 
@@ -50,10 +50,10 @@ def switch_options(entry):
     if not training_device_available():
         options.remove("vulkan")
     # Bolt keeps its own checkpoint: an instance can move to or from it only before training starts.
-    from .bolt_training import available as bolt_available
+    from .bolt_training import available as bolt_available, unsupported
     if old == BOLT_DEVICE and (trained or active):
         return []
-    if trained or active or spec.get("static_captures") or not bolt_available():
+    if trained or active or not bolt_available() or unsupported(spec):
         options = [d for d in options if d != BOLT_DEVICE]
     options = [d for d in options if d not in MAC_VULKAN_DEVICES or mac_driver_available(d)]
     if old == "colab_auto":

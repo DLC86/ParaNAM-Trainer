@@ -1648,7 +1648,7 @@ class WizardWindow(
         self.accelerator.addItem("PyTorch GPU", "gpu")
         self.accelerator.addItem("Fast CPU (Mike Oliphant)", "fast_cpu")
         self.accelerator.addItem("CPU — works on every supported computer", "cpu")
-        self.accelerator.addItem("Bolt — separate program (experimental)", BOLT_DEVICE)
+        self.accelerator.addItem("Bolt (experimental)", BOLT_DEVICE)
         self._refresh_local_training_devices()
         self.accelerator.addItem("Kaggle — remote GPU", "kaggle")
         self.accelerator.setItemData(
@@ -2384,7 +2384,7 @@ class WizardWindow(
              "No compatible PyTorch GPU runtime is available."),
             ("fast_cpu", native_available(), "Use the native Fast CPU training engine.",
              "Native Fast CPU engine unavailable on this installation or processor."),
-            (BOLT_DEVICE, bolt_available(), "Train parametric models with Bolt, a separate Vulkan program.",
+            (BOLT_DEVICE, bolt_available(), "Train with Bolt, a separate C++ and Vulkan engine.",
              BOLT_UNAVAILABLE),
         )
         for device, available, tooltip, unavailable in choices:

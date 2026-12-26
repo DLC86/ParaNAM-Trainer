@@ -121,6 +121,17 @@ jobs:
           # The hosted runner uses llvmpipe and does not expose Cooperative
           # Matrix. All other Vulkan skips still fail the job.
           ! grep -E "test_vulkan_(a2|hyper).py::.* SKIPPED" pytest.txt | grep -v -E 'test_vulkan_a2\.py::test_cooperative_backward_(against_storage16|cached_weights)\[(8|16)\] SKIPPED'
+      - name: GCC 13 for Bolt (Ubuntu 22.04 has 11)
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get -o Acquire::Retries=3 install -y g++-13
+      - name: Build Bolt from its submodule
+        run: python packaging/build_bolt.py
+      - name: Train, resume and export with the built Bolt (the queue test needs a real GPU)
+        timeout-minutes: 20
+        run: |
+          export PARANAM_TEST_BOLT="$PWD/paranam/bolt/bolt"
+          python -m pytest tests/paranam/test_bolt_training.py -k 'not from_the_queue' -v --durations=5 -o addopts= --basetemp .test-temp-bolt
       - name: Verify single-width native exports with the built library
         run: python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-single-width
 

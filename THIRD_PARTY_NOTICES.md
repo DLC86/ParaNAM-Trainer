@@ -102,6 +102,13 @@ the actual source revisions, not the latest upstream release:
   benchmark integration. The native engine and associated shaders are
   distributed under GPL-3.0-only.
 
+- [Bolt](https://github.com/IllusionFpv/bolt-trainer), GPL-3.0-only: a separate
+  program, shipped with the Windows and Linux installers and started by the app.
+  It is built by `packaging/build_bolt.py` from the pinned submodule
+  `external/bolt-trainer`, which includes its own fork of cpugrad (MIT) and
+  NeuralAudio with its dependencies. The notices of everything compiled into it
+  are in `licenses/bolt` in the installed application.
+
 Build instructions and pinned source retrieval are in
 `packaging/build_fast_cpu.py`, `packaging/build_vulkan_a2.py`,
 `native/fast_cpu/CMakeLists.txt` and `native/vulkan_a2/CMakeLists.txt`.

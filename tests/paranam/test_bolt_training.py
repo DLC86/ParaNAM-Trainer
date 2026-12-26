@@ -1,4 +1,4 @@
-"""Bolt is an external program: most tests use a small stand-in, the last one the real one when it is installed."""
+"""Bolt is a separate program: most tests use a small stand-in, the last ones the real one (PARANAM_TEST_BOLT)."""
 import json
 import os
 import sys
@@ -15,21 +15,24 @@ STAND_IN = '''
 import json, sys
 from pathlib import Path
 command, job = sys.argv[1], Path(sys.argv[2])
-plan = json.loads((job / "plan.json").read_text())
+plan = json.loads(next(p for p in (job / "plan.json", job.parent / "plan.json") if p.exists()).read_text())
 if command == "check":
     print(json.dumps(dict(ok=not plan["problems"], problems=plan["problems"])))
     sys.exit(3 if plan["problems"] else 0)
 (job / "arguments.json").write_text(json.dumps(sys.argv[1:]))
 print("epoch 1: trained", flush=True)
-progress = json.loads((job / "progress.json").read_text())
-progress.update(status=plan["status"], completed_epoch=1, best_esr=.02, esr_history=[dict(epoch=1, full=.02, lite=.03)])
+saved = job / "progress.json"
+progress = json.loads(saved.read_text()) if saved.exists() else {}
+progress.update(status=plan["status"], completed_epoch=int(sys.argv[-1]), best_esr=.02, esr_history=[dict(epoch=1, full=.02, lite=.03)])
 if plan["status"] == "failed":
     progress["error"] = "out of memory"
 else:
     model = json.loads((job / "fast-cpu-template.json").read_text())["model"]
-    model["metadata"] = dict(name="Fuzz", training=dict(epoch=1, validation_esr_full=.02, validation_esr_lite=.03))
+    model["metadata"].update(name="Fuzz", training=dict(epoch=1, validation_esr_full=.02, validation_esr_lite=.03))
     (job / "member-0").mkdir(exist_ok=True)
-    (job / "member-0" / "model_parametric.pnam").write_text(json.dumps(model))
+    static = model["architecture"] == "SlimmableContainer"
+    (job / "member-0" / ("model.nam" if static else "model_parametric.pnam")).write_text(json.dumps(model))
+    (job / "resume-0.json").write_text(json.dumps(dict(completed_epoch=int(sys.argv[-1]))))
 (job / "progress.json").write_text(json.dumps(progress))
 sys.exit(1 if plan["status"] == "failed" else 0)
 '''
@@ -59,6 +62,30 @@ def make_job(root, **learning):
     return job
 
 
+def make_static_job(root, names=("Clean", "Crunch"), ny=8192, epochs=2):
+    import soundfile as sf
+    from nam.train.core import _get_packed_model_config
+
+    x = np.random.default_rng(1).normal(0, .1, 6346 + 4 * ny).astype("float32")
+    sf.write(root / "x.wav", x, 48000, subtype="FLOAT")
+    captures, rows = [], []
+    for i, name in enumerate(names):
+        sf.write(root / f"y{i}.wav", np.tanh((2 + 3 * i) * x) * (.2 + .3 * i), 48000, subtype="FLOAT")
+        captures.append(dict(id=f"c{i}", name=name, metadata=dict(gear_model=f"Amp {i}")))
+        rows.append(dict(x_path="x.wav", y_path=f"y{i}.wav"))
+    model = _get_packed_model_config()
+    model["net"]["config"]["sample_rate"] = 48000
+    template = build_template(model, dict(modeled_by="me"), 48000, seed=0)
+    template.update(native_recipe_version=2, capture_paths={f"c{i}": [f"y{i}.wav"] for i in range(len(names))})
+    job = root / "job"
+    save(job / "spec.json", dict(
+        project=str(root), model=model, static_captures=captures, data=dict(train=rows, validation=rows),
+        learning=dict(seed=0, trainer={}, waveform_loss="segment_esr"),
+        preferences=dict(device="bolt", batch_size=2, epochs=epochs, advanced_training=dict(ny=ny, learning_rate=.004))))
+    save(job / "fast-cpu-template.json", template)
+    return job
+
+
 @pytest.fixture
 def stand_in(tmp_path, monkeypatch):
     script = tmp_path / "bolt.py"
@@ -72,8 +99,8 @@ def stand_in(tmp_path, monkeypatch):
         program.chmod(0o755)
     monkeypatch.setenv("PARANAM_BOLT", str(program))
 
-    def prepare(status="completed", problems=()):
-        job = make_job(tmp_path)
+    def prepare(status="completed", problems=(), make=make_job):
+        job = make(tmp_path)
         save(job / "plan.json", dict(status=status, problems=list(problems)))
         return job
     return prepare
@@ -122,14 +149,66 @@ def test_settings_bolt_would_ignore_are_refused(stand_in):
     assert not (job / "arguments.json").exists()
 
 
-def test_static_models_are_refused_when_queued(workspace, stand_in, tmp_path):
-    from paranam.queue_controller import QueueController
-    from tests.paranam.test_queue import small_ready
-    small_ready(workspace, "static")
-    workspace.preferences["device"] = "bolt"
-    workspace.save()
-    with pytest.raises(ValueError, match="does not support static models"):
-        QueueController(tmp_path / "queue").store.add(workspace)
+def test_static_batch_trains_one_model_for_each_capture(stand_in):
+    job = stand_in(make=lambda root: make_static_job(root, ("Clean", "Clean", "Crunch")))
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed" and progress["completed_members"] == [0, 1, 2]
+    exports = [Path(path) for path in progress["exports"]]
+    assert [path.name for path in exports] == ["Clean.nam", "Clean.nam", "Crunch.nam"] and len(set(exports)) == 3
+    for i, path in enumerate(exports):
+        metadata = read(path)["metadata"]
+        assert metadata["gear_model"] == f"Amp {i}" and metadata["modeled_by"] == "me"
+        assert metadata["training"]["backend"] == "Bolt" and {"loudness", "gain"} <= metadata.keys()
+        part = read(job / f"bolt-{i}" / "spec.json")
+        assert [row["y_path"] for row in part["data"]["train"]] == [f"y{i}.wav"]
+        assert part["learning"]["waveform_loss"] == "mse"
+        assert progress["member_results"][str(i)]["completed_epoch"] == 2
+
+    save(job / "bolt-0" / "arguments.json", [])
+    bolt_training.run(job)  # nothing left to do
+    assert read(job / "bolt-0" / "arguments.json") == []
+    save(job / "epoch-target.json", dict(epochs=5))
+    bolt_training.run(job)
+    assert read(job / "bolt-0" / "arguments.json")[-1] == "5"
+    assert read(job / "progress.json")["status"] == "completed"
+
+
+def test_static_batch_pauses_as_a_whole_or_one_capture(stand_in):
+    from paranam import member_control
+    job = stand_in("paused", make=make_static_job)
+    save(job / "command.json", dict(action="pause"))
+    bolt_training.run(job)
+    assert read(job / "progress.json")["status"] == "paused"
+    assert not (job / "bolt-1").exists()  # the next one does not start
+
+    save(job / "command.json", {})
+    save(job / "plan.json", dict(status="completed", problems=[]))
+    member_control.write_holds(job, {"0": "paused"})
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "paused" and progress["member"] == 0 and progress["completed_members"] == [1]
+    member_control.write_holds(job, {})
+    bolt_training.run(job)
+    assert read(job / "progress.json")["status"] == "completed"
+
+
+def test_static_settings_bolt_does_not_have_are_refused(tmp_path):
+    spec = read(make_static_job(tmp_path) / "spec.json")
+    assert bolt_training.unsupported(spec) == []
+    spec["model"]["net"]["config"]["trainable_ir_taps"] = 16
+    spec["preferences"]["advanced_training"]["a2_flavor"] = "full"
+    assert bolt_training.unsupported(spec) == ["static models with only Full or Lite", "the trainable IR"]
+
+
+def test_bundled_program_is_used_unless_another_is_chosen(tmp_path, monkeypatch):
+    bundled, other = tmp_path / "bolt.exe", tmp_path / "other.exe"
+    bundled.touch(), other.touch()
+    monkeypatch.delenv("PARANAM_BOLT", raising=False)
+    monkeypatch.setattr(bolt_training, "BUNDLED", bundled)
+    assert bolt_training.program() == bundled
+    monkeypatch.setenv("PARANAM_BOLT", str(other))
+    assert bolt_training.program() == other.resolve()
 
 
 def test_missing_program(tmp_path, monkeypatch):
@@ -180,7 +259,33 @@ def test_real_program_trains_resumes_and_exports(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
-def test_real_program_from_the_queue_pauses_and_resumes(workspace, tmp_path, qapp, monkeypatch):
+def test_real_program_trains_a_static_batch(tmp_path, monkeypatch):
+    import soundfile as sf
+    import torch
+    from nam.models._from_nam import init_from_nam
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = make_static_job(tmp_path, ny=2048, epochs=4)
+    bolt_training.run(job)
+    save(job / "epoch-target.json", dict(epochs=6))
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed" and progress["completed_members"] == [0, 1]
+    x = torch.from_numpy(sf.read(tmp_path / "x.wav", dtype="float32")[0])
+    for i, path in enumerate(progress["exports"]):
+        result = progress["member_results"][str(i)]
+        assert len(result["esr_history"]) == 6
+        # The published file, at the level of the capture, must give the ESR that Bolt declared.
+        full = read(Path(path))["config"]["submodels"][1]["model"]
+        net = init_from_nam(full).eval()
+        with torch.no_grad():
+            y = net(x, pad_start=False).numpy()
+        target = sf.read(tmp_path / f"y{i}.wav", dtype="float32")[0][-len(y):]
+        assert np.sum((y - target) ** 2) / np.sum(target ** 2) == pytest.approx(result["best_esr"], rel=.01)
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("kind", ["parametric", "static"])
+def test_real_program_from_the_queue_pauses_and_resumes(workspace, tmp_path, qapp, monkeypatch, kind):
     """The whole path: queued instance, separate worker process, pause from the queue, resume, export."""
     import time
     from paranam.queue_controller import QueueController
@@ -191,7 +296,7 @@ def test_real_program_from_the_queue_pauses_and_resumes(workspace, tmp_path, qap
     from tests.paranam.test_queue import small_ready
 
     monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
-    small_ready(workspace)
+    small_ready(workspace, kind)
     x = np.random.default_rng(1).normal(0, .1, 48000 * 60).astype("float32")
     np_to_wav(x, workspace.directory / workspace.project.train_input, rate=48000)
     for capture in workspace.project.entries:  # validations have their own input signal, already written with the plan
@@ -199,8 +304,8 @@ def test_real_program_from_the_queue_pauses_and_resumes(workspace, tmp_path, qap
         np_to_wav(np.tanh(3 * signal), workspace.directory / capture.y_path, rate=48000)
     for window in (workspace.project.train_window, workspace.project.validation_window):
         window.start_seconds, window.stop_seconds, window.ny = 0, None, 8192
-    workspace.preferences.update(device="bolt", epochs=400, batch_size=2,
-                                 advanced_parametric=new_project_training_defaults("parametric")[1])
+    workspace.preferences.update(device="bolt", epochs=400, batch_size=2, static_batch_size=2, static_epochs=400,
+                                 **{"advanced_" + kind: new_project_training_defaults(kind)[1]})
     workspace.save()
     controller = QueueController(tmp_path / "queue")
     entry = controller.store.add(workspace)

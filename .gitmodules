@@ -2,3 +2,6 @@
 	path = external/playback-runtime
 	url = https://github.com/DLC86/PNAM-Player.git
 	branch = main
+[submodule "external/bolt-trainer"]
+	path = external/bolt-trainer
+	url = https://github.com/IllusionFpv/bolt-trainer.git
