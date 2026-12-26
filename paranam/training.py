@@ -130,7 +130,7 @@ def legacy_checkpoint(job, member):
     return result
 
 
-def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
+def _matches_legacy_fingerprint(workspace, spec, batch_size=None, job=None):
     from .cadences import legacy_cadence_fingerprint
 
     saved = spec.get("fingerprint")
@@ -147,12 +147,16 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
     # precisely that old hash without weakening any other resume checks.
     old_options = spec.get("preferences", {}).get("advanced_training") or {}
     from .fast_cpu_options import uses_native_training
+    try:
+        native = uses_native_training(workspace.preferences)
+    except ValueError:
+        native = False
     legacy_flags = {key: True for key in ("fast_cpu_vulkan_on_device", "fast_cpu_vulkan_defer_wgrad")
-                    if old_options.get(key) is True and uses_native_training(workspace.preferences)}
+                    if old_options.get(key) is True and native}
     # Recreate old hashes using the saved runtime values, not the current
     # toggles. Keep capture, architecture, loss and every other setting strict.
     runtime = ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation")
-    if uses_native_training(workspace.preferences):
+    if native:
         import copy
         legacy = copy.copy(workspace)
         saved_runtime = {key: old_options.get(key) is True for key in runtime}
@@ -166,6 +170,22 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
                 return True
             if saved == legacy.fingerprint(batch_size=batch_size):
                 return True
+    # Pre-cpugrad PyTorch jobs (gpu/cpu/cuda/mps/auto, no native template)
+    # excluded every fast_cpu_* option from the fingerprint, because the
+    # native controls were unused there.  uses_native_training is true for
+    # every device now, so non-default values are hashed and such a job
+    # could never resume.  Recreate the old hash by resetting those options
+    # to their defaults (which the fingerprint then omits).  The missing
+    # template is the discriminator: a cpugrad job always has one, so a
+    # later residual/16-bit toggle still blocks its resume.
+    if job is not None and not (Path(job) / "fast-cpu-template.json").is_file():
+        from .fast_cpu_options import FAST_CPU_DEFAULTS
+        import copy
+        legacy = copy.copy(workspace)
+        legacy.training_options = lambda kind=None: dict(
+            workspace.training_options(kind), **FAST_CPU_DEFAULTS)
+        if saved == legacy.fingerprint(batch_size=batch_size):
+            return True
     if old_recipe and old_recipe != normalize_training_architecture({"hypernetwork_recipe": old_recipe})["hypernetwork_recipe"] and current["hypernetwork_recipe"] == "HyperA2":
         import copy
         legacy = copy.copy(workspace)
@@ -271,9 +291,13 @@ def job_can_resume(workspace, job):
     # cuDNN benchmark is a retired PyTorch/CUDA setting: cpugrad jobs freeze
     # it to False (make_job/device_transfer), so it must not block resume.
     # The fingerprint still covers the saved advanced options themselves.
+    try:
+        native = uses_native_training(spec.get("preferences", {}))
+    except ValueError:
+        return False  # unknown saved device: not resumable, never crash
     if bool(saved_trainer.get("benchmark", True)) and (
         options["cudnn_benchmark"] and not options["deterministic_training"]
-    ) is False and not uses_native_training(spec.get("preferences", {})):
+    ) is False and not native:
         return False
     if (
         bool(saved_trainer.get("deterministic", False))
@@ -352,7 +376,7 @@ def job_can_resume(workspace, job):
             )
         )
     if spec.get("fingerprint") not in fingerprints and not _matches_legacy_fingerprint(
-        workspace, spec, spec.get("preferences", {}).get("batch_size")
+        workspace, spec, spec.get("preferences", {}).get("batch_size"), job=job
     ):
         # Older jobs did not fingerprint these controls. Resume only if their
         # actual recipe matches the options currently shown in the application.
@@ -886,7 +910,7 @@ def make_job(workspace, resume=False, job_directory=None):
             else:
                 from nam.capture.export import apply_model_display_indices
                 if prefs["mode"] == "active_learning":
-                    raise ValueError("Fast CPU requires Normal capture planning")
+                    raise ValueError("cpugrad requires Normal capture planning")
                 template["parametric_recipe_version"] = 1
                 apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
                                             output_gain=model.get("output_gain"))
@@ -1981,7 +2005,7 @@ def run_job(job):
         resume_settings = _resume_workspace(workspace, spec)
         if (
             resume_settings.fingerprint() != spec["fingerprint"]
-            and not _matches_legacy_fingerprint(resume_settings, spec)
+            and not _matches_legacy_fingerprint(resume_settings, spec, job=job)
         ):
             raise ValueError("Project changed since this training job was prepared")
         os.chdir(workspace.directory)

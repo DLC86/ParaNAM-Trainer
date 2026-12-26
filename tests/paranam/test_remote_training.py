@@ -108,7 +108,7 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
     assert imported["weights"] == original["weights"]
     assert imported["metadata"]["training"] == original["metadata"]["training"]
     summary = imported["metadata"]["training"]
-    assert summary["backend"] == ("PyTorch (Kaggle)" if provider == "kaggle" else "PyTorch (Colab)")
+    assert summary["backend"] == ("cpugrad (Kaggle)" if provider == "kaggle" else "cpugrad (Colab)")
     assert {"waveform_loss", "mrstft_weight"} <= summary.keys()
 
 

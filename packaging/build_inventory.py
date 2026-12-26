@@ -65,8 +65,12 @@ def main():
         {"name": "paranam:build:python", "value": platform.python_version()},
         {"name": "paranam:build:source", "value": git("rev-parse", "HEAD")},
     ]
-    for prefix in ("", "build/nam-cpu-trainer", "build/cpugrad-optimized", "build/cpugrad-pnam"):
-        if prefix and not Path(prefix).is_dir():
+    # external/cpugrad is the pinned submodule when checked out; in CI
+    # (no submodule checkout) build_cpugrad.py fetches the same pin into
+    # build/cpugrad-pnam. An empty submodule directory must not be read
+    # as a checkout: git -C would report the parent repository instead.
+    for prefix in ("", "external/cpugrad", "build/cpugrad-pnam"):
+        if prefix and not (Path(prefix) / ".git").exists():
             continue
         args = ["-C", prefix] if prefix else []
         if prefix:

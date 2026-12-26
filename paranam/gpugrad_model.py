@@ -919,12 +919,16 @@ class GpugradPair:
             for start in range(0, n, self.batch):
                 stop = min(n, start + self.batch)
                 chunk_w = {side: np.asarray(weights[side][start:stop], np.float32)}
-                if not self.ir_taps and stop - start == self.batch:
+                if (not self.ir_taps and stop - start == self.batch
+                        and all(len(t) == self.frames
+                                for t in targets[start:stop])):
                     # Native per-window forward with (batch, 2) MSE/power
-                    # errors; squared sum = MSE * frames.
+                    # errors; squared sum = MSE * frames.  A short final
+                    # window must take the host path below: padding its
+                    # target with zeros would add prediction energy past
+                    # the end of the capture to the ESR numerator.
                     y = np.ascontiguousarray(
-                        np.stack([np.pad(t, (0, self.frames - len(t)))
-                                  if len(t) < self.frames else t[:self.frames]
+                        np.stack([t[:self.frames]
                                   for t in targets[start:stop]]), np.float32)
                     _, errors = self._forward_side(
                         side, chunk_w, self.batch,

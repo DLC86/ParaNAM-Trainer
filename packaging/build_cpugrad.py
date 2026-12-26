@@ -1,12 +1,13 @@
-"""Build the cpugrad engine (IllusionFpv's ``pnam`` fork) from pinned source.
+"""Build the cpugrad engine (DLC86/cpugrad-PNAM ``pnam``) from pinned source.
 
 The engine replaces the separate Fast CPU and Vulkan A2 libraries: one DSO
 (``paranam_cpugrad``) built from ``native/cpugrad`` against the cpugrad /
-gpugrad header-only INTERFACE libraries of the pinned tree. Like
-``build_fast_cpu.py`` the source is fetched at build time into ``build/``
-instead of living in a Git submodule, at exactly ``PIN`` -- never a branch
-tip -- with its submodules (NeuralAudio, and Eigen/AudioDSP below it)
-checked out recursively.
+gpugrad header-only INTERFACE libraries of the pinned tree. The source
+lives in the ``external/cpugrad`` submodule; when it is checked out at
+exactly ``PIN`` it is used as-is. CI checkouts do not fetch submodules,
+so there the pinned tree is fetched at build time into ``build/`` from
+the same fork -- never a branch tip -- with its submodules (NeuralAudio,
+and Eigen/AudioDSP below it) checked out recursively.
 
 GPU support is the gpugrad Vulkan backend. ``PARANAM_CPUGRAD_GPU`` (or the
 ``gpu`` argument / ``--gpu`` flag) selects it, mirroring upstream's
@@ -34,9 +35,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "7eaf505b7e9fcf8700284c2370187f798a5401bd"
-URL = "https://github.com/IllusionFpv/cpugrad.git"
+URL = "https://github.com/DLC86/cpugrad-PNAM.git"
 BRANCH = "pnam"  # the branch PIN was taken from; the pin, not the tip, is fetched
 SOURCE = ROOT / "build" / "cpugrad-pnam"
+SUBMODULE = ROOT / "external" / "cpugrad"
 GPU_ENV = "PARANAM_CPUGRAD_GPU"  # AUTO, ON or OFF (see module docstring)
 GPU_MODES = ("AUTO", "ON", "OFF")
 
@@ -107,8 +109,27 @@ def _head(source):
         ["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
 
 
+def submodule_source(submodule=SUBMODULE, head=_head):
+    """The checked-out external/cpugrad submodule, or None.
+
+    Used only when present at exactly PIN; a submodule at any other
+    revision is an error, never silently built, so a stale checkout
+    cannot leak into a release. An absent/empty submodule (CI checkout
+    without submodules) returns None and the caller fetches the pin.
+    """
+    submodule = Path(submodule)
+    if not (submodule / "cpugrad" / "OuterProduct.h").exists():
+        return None
+    actual = head(submodule)
+    if actual != PIN:
+        raise RuntimeError(
+            f"external/cpugrad submodule must be {PIN} ({BRANCH}), found "
+            f"{actual}; run git submodule update --init external/cpugrad")
+    return submodule
+
+
 def fetch_pinned(source=SOURCE, run=_run, head=_head):
-    """Fetch IllusionFpv/cpugrad at PIN into ``source``, submodules included.
+    """Fetch DLC86/cpugrad-PNAM at PIN into ``source``, submodules included.
 
     An existing checkout at the pin is reused (only its submodules are
     refreshed); one at any other revision is an error, never silently
@@ -275,7 +296,7 @@ def build(required=False, gpu=None, force=False):
         print("Vulkan SDK not found: skipping the cpugrad engine "
               f"({GPU_ENV}=ON in an optional build)", flush=True)
         return False
-    source = fetch_pinned()
+    source = submodule_source() or fetch_pinned()
     env, folder = None, "cpugrad"
     if sys.platform == "win32":
         # Same clang-cl/MSVC selection as Fast CPU; its folder names are
@@ -300,7 +321,7 @@ def build(required=False, gpu=None, force=False):
         stage_cloud_library(licenses)
     _BUILT = True
     print(f"cpugrad engine built ({'GPU+CPU' if enabled else 'CPU-only'}, "
-          f"IllusionFpv/cpugrad@{PIN[:7]})", flush=True)
+          f"DLC86/cpugrad-PNAM@{PIN[:7]})", flush=True)
     return True
 
 

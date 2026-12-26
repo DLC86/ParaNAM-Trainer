@@ -27,7 +27,7 @@ def script():
 def test_pin_is_the_pnam_revision(script):
     assert re.fullmatch(r"[0-9a-f]{40}", script.PIN)
     assert script.PIN == "7eaf505b7e9fcf8700284c2370187f798a5401bd"
-    assert script.URL == "https://github.com/IllusionFpv/cpugrad.git"
+    assert script.URL == "https://github.com/DLC86/cpugrad-PNAM.git"
     assert script.BRANCH == "pnam"
     assert script.SOURCE == ROOT / "build" / "cpugrad-pnam"
     # The CMake placeholder/engine contract and the cloud bundle agree on names.
@@ -232,3 +232,13 @@ def test_linux_compiler_probes_format_support(script):
     assert chosen == "/usr/bin/g++-13"
     assert script.linux_compiler(
         which=lambda name: paths.get(name), probe=lambda path: False) is None
+
+
+def test_submodule_source_requires_pin(script, tmp_path):
+    sub = tmp_path / "external" / "cpugrad"
+    assert script.submodule_source(sub) is None  # CI: not checked out
+    (sub / "cpugrad").mkdir(parents=True)
+    (sub / "cpugrad" / "OuterProduct.h").write_text("// pin\n")
+    assert script.submodule_source(sub, head=lambda _: script.PIN) == sub
+    with pytest.raises(RuntimeError, match="submodule must be"):
+        script.submodule_source(sub, head=lambda _: "0" * 40)

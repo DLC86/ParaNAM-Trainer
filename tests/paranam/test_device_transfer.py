@@ -307,7 +307,7 @@ def test_automatic_selects_native_for_fresh_job(workspace, tmp_path, monkeypatch
     store = QueueController(tmp_path / "queue").store
     entry = store.add(workspace)
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args, **kwargs: None)
     selected = automatic_cpu_fallback(store, entry)
     assert selected["device"] == "cpu"
     assert selected["state"] == "queued"
@@ -327,7 +327,7 @@ def test_automatic_preserves_existing_torch_checkpoint(workspace, tmp_path, monk
     save_checkpoint({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
     before = (job / "resume-0.ckpt").read_bytes()
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args, **kwargs: None)
     assert automatic_cpu_fallback(store, entry)["device"] == "auto"
     assert (job / "resume-0.ckpt").read_bytes() == before
 
@@ -370,7 +370,7 @@ def test_automatic_gpu_is_first_and_falls_back_to_cpu(workspace, tmp_path, monke
     identifier = entry["id"]
     monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args: None)
+    monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args, **kwargs: None)
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
     assert controller._local_slot(entry) == "gpu"
     selected = automatic_vulkan_fallback(controller.store, entry)
@@ -399,8 +399,11 @@ def test_automatic_vulkan_skips_incompatible_checkpoint(workspace, tmp_path, mon
     entry = controller.store.add(workspace)
     monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    def incompatible(*args):
+    def incompatible(*args, **kwargs):
         raise ValueError("Incompatible checkpoint")
     monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", incompatible)
+    # A queued cpugrad job already carries its template, so preparation is
+    # only attempted for a legacy job without one; simulate that job.
+    (Path(entry["job"]) / "fast-cpu-template.json").unlink()
     selected = automatic_vulkan_fallback(controller.store, entry)
     assert selected["device"] == "auto" and selected["automatic_vulkan_unavailable"]

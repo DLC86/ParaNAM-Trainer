@@ -2347,7 +2347,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     for m in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:
                         m["metadata"].update(export_capture.get("metadata", {}), name=export_capture["name"])
                 backend_name = ("Fast CPU (Mike Oliphant)" if audio.gpu is None
-                                else f"Fast CPU with Vulkan A2 ({audio.gpu.device})")
+                                else f"cpugrad GPU (gpugrad/Vulkan, {audio.gpu.device})")
                 training = dict(backend=backend_name, optimizer=optimizer.get("class", "Adam"),
                     waveform_loss=waveform, mrstft_weight=spectral_weight, validation_reference="full",
                     validation_esr=full, validation_esr_full=full, validation_esr_lite=lite,

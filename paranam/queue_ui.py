@@ -7,7 +7,6 @@ from PySide6.QtCore import QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QColor
 from PySide6.QtWidgets import QFileDialog, QTableWidgetItem, QInputDialog, QMenu, QMessageBox
 
-from .fast_cpu_options import NATIVE_TRAINING_DEVICES, MAC_VULKAN_DEVICES
 from . import training
 from .remote_training import COLAB_URL, REMOTE_DEVICES, device_label, preferred_device
 from .training_queue import ACTIVE, FINISHED
@@ -1167,9 +1166,12 @@ class QueueActions:
             self.stop_button.setEnabled(any(v in ("queued", "starting", "running", "paused") for v in states))
             self.resume_button.setEnabled(any(v in ("paused", "stopped", "failed", "interrupted") for v in states) and not exporting)
             self.retrain_button.setEnabled(len(child_rows) == 1 and not preparing and not self.busy())
-        fast = self.resume_device.currentData() in NATIVE_TRAINING_DEVICES
-        self.resume_batch_size.setEnabled(not multiple and resumable and not fast)
-        self.resume_device.setEnabled(not multiple and resumable and not fast)
+        # GPU/CPU are the cpugrad devices now, not a reason to disable the
+        # resume batch/device choices (NATIVE_TRAINING_DEVICES used to mean
+        # only fast_cpu/vulkan).  Cloud jobs resume on their provider.
+        local = self.resume_device.currentData() in ("gpu", "cpu")
+        self.resume_batch_size.setEnabled(not multiple and resumable and local)
+        self.resume_device.setEnabled(not multiple and resumable and local)
         self.resume_options_widget.hide()
         self.remove_job_button.setEnabled(
             not preparing and any(e["state"] not in ACTIVE for e in selected)

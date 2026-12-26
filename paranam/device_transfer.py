@@ -28,6 +28,19 @@ def _has_training_state(job, spec):
     )
 
 
+def _has_legacy_checkpoint(job):
+    """A resume checkpoint that still needs PyTorch->native conversion."""
+    from .native_transfer import _native_file
+
+    for path in sorted(Path(job).glob("resume-*.ckpt")):
+        try:
+            if not _native_file(path):
+                return True
+        except Exception:
+            return True
+    return False
+
+
 def _destination_preferences(preferences, device):
     # Cloud always runs the cpugrad GPU backend.
     return {**preferences, "device": device, "cloud_training_engine": "vulkan"}
@@ -80,17 +93,21 @@ def switch_options(entry):
         # is safe to change; an awaiting result may still be running.
         if active or entry["state"] == "awaiting_colab" or trained:
             return []
-    # Native migration supports the packed training architecture. Keep
-    # single-width jobs on their original backend after training has begun.
+    # Native migration supports the packed training architecture.  Every
+    # destination is cpugrad now, so a trained single-width job whose
+    # checkpoint is not already native cannot switch at all (convert_job
+    # would refuse after the switch was offered); an already-native
+    # single-width checkpoint switches freely.
     prefs = spec["preferences"]
     if (trained or active) and prefs.get("advanced_training", {}).get("a2_flavor", "packed") != "packed":
-        native = uses_native_training(prefs)
-        options = [d for d in options
-                   if uses_native_training(_destination_preferences(prefs, d)) == native]
-    if any(uses_cloud_vulkan(_destination_preferences(prefs, d)) for d in options):
-        from .cloud_vulkan import available
-        if not available():
-            options = [d for d in options if not uses_cloud_vulkan(_destination_preferences(prefs, d))]
+        if _has_legacy_checkpoint(job):
+            options = []
+    # Kaggle/Colab are always offered, exactly as in the device menu:
+    # cloud jobs always run cpugrad now, so gating the switch on the
+    # bundled Linux library being present in this checkout made them
+    # unswitchable in source/dev builds while directly queueing a cloud
+    # job stayed allowed.  Preparing the cloud bundle hard-fails with a
+    # clear message if the library is truly missing.
     if spec["preferences"].get("mode") == "active_learning":
         options = []
     from .fast_cpu_options import canonical_device
@@ -121,7 +138,14 @@ def validate_switch(entry, device):
     if not same and device not in switch_options(entry):
         raise ValueError("This device switch cannot safely preserve the current training. "
                          "The previous backend must provide a compatible durable checkpoint.")
-    spec = read_json(Path(entry["job"]) / "spec.json", {})
+    spec = read_json(Path(entry["job"]) / "spec.json", {}) if entry else {}
+    if (spec.get("preferences", {}).get("advanced_training", {})
+            .get("a2_flavor", "packed") != "packed"
+            and _has_legacy_checkpoint(entry["job"])):
+        raise ValueError(
+            "Native migration currently requires the Full + Lite training "
+            "architecture; this single-width checkpoint cannot be converted "
+            "to the cpugrad backend.")
     from .evaluation import PROTOCOL
     if not spec.get("queue_snapshot") or spec.get("evaluation_protocol") != PROTOCOL:
         raise ValueError("Only current frozen training instances can change device.")

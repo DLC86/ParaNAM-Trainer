@@ -16,7 +16,6 @@ from contextlib import contextmanager
 from filelock import FileLock, Timeout
 
 from nam.capture.project import atomic_write_json, load_project, save_project
-from .fast_cpu_options import NATIVE_TRAINING_DEVICES
 from .workspace import Workspace, read_json
 from . import training
 
@@ -1059,7 +1058,7 @@ class TrainingQueue:
 
     def switch_device(self, identifier, device, *, resume=False, colab_accelerator=None,
                       kaggle_username=None):
-        """Change only the device of a stopped/queued frozen PyTorch instance."""
+        """Change only the device of a stopped/queued frozen training instance."""
         from .device_transfer import change_device
         return change_device(self, identifier, device, resume=resume,
                              colab_accelerator=colab_accelerator, kaggle_username=kaggle_username)
@@ -1134,27 +1133,30 @@ class TrainingQueue:
                 queue_snapshot=True,
             )
             atomic_write_json(job / "spec.json", spec)
-        if spec["preferences"].get("device") in NATIVE_TRAINING_DEVICES:
-            atomic_write_json(job / "command.json", {})
-            self.update(identifier, state="queued", pid=None, pid_started=None, error=None)
-            progress = training.job_progress(job)
-            progress.update(status="queued", message="Waiting to resume Fast CPU training")
-            atomic_write_json(job / "progress.json", progress)
-            return self.get(identifier)
-        if batch_size is not None:
-            if not 1 <= batch_size <= 128:
-                raise ValueError("Batch size must be between 1 and 128")
-            workspace.preferences[
-                (
-                    "static_batch_size"
-                    if workspace.project.capture_type == "static"
-                    else "batch_size"
-                )
-            ] = batch_size
-        if device is not None:
-            if device not in ("gpu", "cpu"):
-                raise ValueError("Choose GPU or CPU for this instance")
-            workspace.preferences["device"] = device
+        # Every local device (GPU/CPU, and every legacy alias of them) now
+        # resumes on the cpugrad backend.  NATIVE_TRAINING_DEVICES used to
+        # mean only fast_cpu/vulkan, so this branch must not short-circuit
+        # past the batch/device overrides or the legacy-job conversion:
+        # a pre-cpugrad job has no fast-cpu-template.json and may hold a
+        # PyTorch checkpoint, and the worker refuses both.
+        if batch_size is not None and not 1 <= batch_size <= 128:
+            raise ValueError("Batch size must be between 1 and 128")
+        if device is not None and device not in ("gpu", "cpu"):
+            raise ValueError("Choose GPU or CPU for this instance")
+        from .device_transfer import _canonical_target
+
+        target_device = device or _canonical_target(
+            spec["preferences"].get("device", "gpu"))
+        if target_device not in ("gpu", "cpu"):
+            raise ValueError("Choose GPU or CPU for this instance")
+        batch_key = ("static_batch_size"
+                     if workspace.project.capture_type == "static"
+                     else "batch_size")
+        workspace.preferences[batch_key] = (
+            batch_size if batch_size is not None
+            else spec["preferences"].get("batch_size",
+                                         workspace.training_batch_size()))
+        workspace.preferences["device"] = target_device
         # The job belongs to its own snapshot, never the currently open UI project.
         (workspace.directory / "training").mkdir(exist_ok=True)
         atomic_write_json(
@@ -1163,41 +1165,51 @@ class TrainingQueue:
         from .recovery import ensure_resume_checkpoint
 
         ensure_resume_checkpoint(job)
-        checkpoint = job / f"resume-{training.job_progress(job).get('member', 0)}.ckpt"
-        if checkpoint.exists() or training.legacy_checkpoint(
-            job, training.job_progress(job).get("member", 0)
-        ):
-            training.make_job(workspace, resume=True)
-        else:
-            saved_progress = training.job_progress(job)
-            if (
-                saved_progress.get("completed_epoch", saved_progress.get("epoch", 0))
-                > 0
-            ):
-                raise ValueError(
-                    "No resumable checkpoint is available. The instance and recordings have been kept; restore a checkpoint backup or use Retrain explicitly."
-                )
-            # Pausing before the first complete epoch can safely restart this same instance.
-            atomic_write_json(job / "command.json", {})
-            spec["learning"]["train_dataloader"][
-                "batch_size"
-            ] = workspace.training_batch_size()
-            spec["learning"]["val_dataloader"]["batch_size"] = 1
-            spec["learning"]["trainer"]["accelerator"] = workspace.preferences["device"]
-            spec["preferences"]["batch_size"] = workspace.training_batch_size()
-            spec["preferences"]["device"] = workspace.preferences["device"]
-            spec["fingerprint"] = training.job_fingerprint(workspace, spec)
-            atomic_write_json(job / "spec.json", spec)
+        saved_progress = training.job_progress(job)
+        checkpoint = job / f"resume-{saved_progress.get('member', 0)}.ckpt"
+        if not checkpoint.exists() and (
+                saved_progress.get("completed_epoch",
+                                   saved_progress.get("epoch", 0)) > 0):
+            raise ValueError(
+                "No resumable checkpoint is available. The instance and recordings have been kept; restore a checkpoint backup or use Retrain explicitly."
+            )
+        # Convert a legacy job in place, exactly as a device switch does:
+        # freeze the cpugrad template and rewrite a PyTorch checkpoint in
+        # native format (both no-ops for an already-native job).  Building
+        # the template needs no native library; the worker reports a
+        # missing engine itself, so queueing must not fail here.
+        if not (job / "fast-cpu-template.json").is_file():
+            from .fast_cpu_prepare import prepare_switch_template
+
+            prepare_switch_template(job, spec, workspace,
+                                    require_local_engine=False)
+        from .native_transfer import convert_job
+
+        convert_job(job, spec, native=True)
+        spec["learning"]["train_dataloader"]["batch_size"] = (
+            workspace.training_batch_size())
+        spec["learning"]["val_dataloader"]["batch_size"] = 1
+        spec["learning"]["trainer"]["accelerator"] = target_device
+        # cuDNN benchmark is retired: cpugrad jobs freeze it off.
+        spec["learning"]["trainer"]["benchmark"] = False
+        spec["preferences"]["batch_size"] = workspace.training_batch_size()
+        spec["preferences"]["device"] = target_device
+        spec["preferences"]["cloud_training_engine"] = "vulkan"
+        spec["fingerprint"] = training.job_fingerprint(workspace, spec)
+        atomic_write_json(job / "spec.json", spec)
+        atomic_write_json(job / "command.json", {})
         # A rejected Resume must not persist edits to the frozen capture plan.
         workspace.save()
         self.update(identifier, state="queued", pid=None, pid_started=None, error=None,
-                    device=workspace.preferences["device"], automatic_gpu_unavailable=False)
+                    device=target_device, automatic_gpu_unavailable=False,
+                    automatic_vulkan_unavailable=False)
         progress = training.job_progress(job)
         progress.pop("completed_at", None)
         progress.update(
             status="queued", message="Queued to resume from the last complete epoch"
         )
         atomic_write_json(job / "progress.json", progress)
+        return self.get(identifier)
 
 
 def process_alive(entry):

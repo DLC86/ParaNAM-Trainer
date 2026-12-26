@@ -45,7 +45,12 @@ def test_backend_options_reach_jobs_and_guard_resume(
     ready(workspace)
     job = training.make_job(workspace)
     spec = read_json(job / "spec.json")
-    assert spec["learning"]["trainer"]["benchmark"] is (benchmark and not deterministic)
+    # cuDNN benchmark is retired with PyTorch training: cpugrad jobs freeze
+    # it off whatever the saved option says (the option itself is retained
+    # in advanced_training for fingerprint compatibility).
+    assert spec["learning"]["trainer"]["benchmark"] is False
+    assert spec["preferences"]["advanced_training"]["cudnn_benchmark"] is (
+        benchmark and not deterministic)
     assert spec["learning"]["trainer"]["deterministic"] is deterministic
     (job / "resume-0.ckpt").touch()
     assert training.job_can_resume(workspace, job)

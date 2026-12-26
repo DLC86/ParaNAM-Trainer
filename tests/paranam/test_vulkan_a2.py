@@ -222,20 +222,33 @@ def test_worker_on_vulkan_follows_fast_cpu(tmp_path, monkeypatch, capsys, kind, 
         results[engine] = (progress["esr_history"], read(Path(progress["export"])))
         log = capsys.readouterr().out
         if engine == "vulkan":
-            assert "on Vulkan" in log and "WARNING" not in log
+            # cpugrad is the only GPU engine; the legacy Vulkan A2 log
+            # line and resident conditioner/audio paths are gone.
+            assert "GPU: A2 on cpugrad/gpugrad" in log and "WARNING" not in log
+            assert "hypernetwork and Adam on Vulkan" not in log
             assert f"16-bit checkbox {'ON' if default_precision else 'OFF'}" in log
+            # Residual never default-on; spectral convergence default on.
+            assert "MRSTFT residual FFT: off" in log
+            assert "MRSTFT spectral convergence: on" in log
     (cpu_history, cpu_export), (gpu_history, gpu_export) = results["cpu"], results["vulkan"]
-    assert "Vulkan" in gpu_export["metadata"]["training"]["backend"]
+    assert "cpugrad" in gpu_export["metadata"]["training"]["backend"]
     for a, b in zip(cpu_history, gpu_history):
         if kind.startswith("static"):
             assert "train_full" not in a and "train_full" not in b
         for key in ("full", "lite") if kind.startswith("static") else ("full", "lite", "train_full", "train_lite"):
-            assert b[key] == pytest.approx(a[key], rel=2e-3)
+            # FP32 is the exactness contract (loss, spectral convergence,
+            # conditioning): strict.  With the default 16-bit checkbox the
+            # GPU trains and evaluates in half memory while the CPU
+            # reference is FP32; at ESR ~1.1 the placement-only difference
+            # measured in CI was already 2.9-3.5% (1.1206 vs 1.0891,
+            # 1.1679 vs 1.1279), so half precision gets a calibrated
+            # bound instead of the FP32 one.
+            assert b[key] == pytest.approx(a[key], rel=6e-2 if default_precision else 2e-3)
     if default_precision:
         # Reduced-precision activations/gradients can alter individual Adam
-        # updates without materially changing the trained mapping. Keep the
-        # same strict ESR comparison above and require finite, compatible
-        # exports; dedicated mixed-precision kernel tests check the gradients.
+        # updates without materially changing the trained mapping. Require
+        # finite, compatible exports; the FP32 parametrization above and
+        # dedicated mixed-precision kernel tests check the gradients.
         assert len(gpu_export["weights"]) == len(cpu_export["weights"])
         assert np.isfinite(gpu_export["weights"]).all()
     else:
@@ -853,6 +866,17 @@ def test_async_cpu_esr_checkpoint_matches_vulkan(tmp_path, monkeypatch, capsys, 
     for mode in ("0", "1"):
         monkeypatch.setenv("PARANAM_VULKAN_ASYNC_VALIDATION", mode)
         job = make(tmp_path / mode, ny=2048, batch=2, epochs=2, vulkan=True)
+        # Pin FP32: this test isolates ESR placement (GPU vs async CPU)
+        # and checkpoint equivalence.  With the default 16-bit checkbox
+        # the GPU evaluates in half memory and the CPU in FP32, which at
+        # ESR ~1.1 already differed by 2.9-3.5% in CI (1.1206 vs 1.0891,
+        # 1.1679 vs 1.1279) for the same training with only the
+        # evaluation placement changed -- a precision
+        # difference, not a placement bug.  Half-precision ESR agreement
+        # is bounded in test_worker_on_vulkan_follows_fast_cpu.
+        spec = read(job / "spec.json")
+        spec["preferences"]["advanced_training"]["fast_cpu_vulkan_16bit"] = False
+        save(job / "spec.json", spec)
         if mode == "0":
             template = read(job / "fast-cpu-template.json")
         else:

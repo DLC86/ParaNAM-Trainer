@@ -9,18 +9,24 @@ from copy import deepcopy
 
 
 def training_provenance(spec, device=None):
-    """Describe the frozen effective PyTorch recipe, not current UI settings."""
+    """Describe the frozen effective cpugrad recipe, not current UI settings.
+
+    Every training device (GPU/CPU/Kaggle/Colab, and every legacy alias)
+    runs the cpugrad backend; PyTorch remains only for export/ESR.
+    """
     prefs = spec.get("preferences", {})
     requested = prefs.get("device", "auto")
     actual = str(device or "").split(":")[0]
     if requested == "kaggle":
-        backend = "PyTorch (Kaggle)"
+        backend = "cpugrad (Kaggle)"
     elif requested in ("colab", "colab_auto"):
-        backend = "PyTorch (Colab)"
+        backend = "cpugrad (Colab)"
     else:
-        label = {"cpu": "CPU", "cuda": "CUDA", "mps": "MPS", "xpu": "XPU",
-                 "gpu": "GPU"}.get(actual or requested)
-        backend = f"PyTorch ({label})" if label else "PyTorch"
+        label = {"cpu": "CPU", "fast_cpu": "CPU", "cuda": "GPU", "mps": "GPU",
+                 "xpu": "GPU", "gpu": "GPU", "vulkan": "GPU",
+                 "kosmickrisp": "GPU", "moltenvk": "GPU"}.get(
+                     actual or requested)
+        backend = f"cpugrad ({label})" if label else "cpugrad"
     return dict(backend=backend,
                 waveform_loss="mse" if spec.get("static_captures") else
                     spec.get("learning", {}).get("waveform_loss", "mse"),

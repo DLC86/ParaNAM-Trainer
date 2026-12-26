@@ -86,7 +86,7 @@ def reset():
 def status():
     return "\n".join(f"{name}: " + (f"{len(p.get('results', []))} measured cases"+(" · imported profile" if p.get("imported") else " · manually edited" if p.get("manual") else "")
         if (p := load(key)) else "Hardware defaults (no compatible benchmark)")
-        for key, name in (("cpu", "Fast CPU"), ("vulkan", "Vulkan")))
+        for key, name in (("cpu", "CPU (cpugrad)"), ("vulkan", "GPU (cpugrad)")))
 
 
 @contextmanager
@@ -111,8 +111,16 @@ def env(values):
 def training_profile(preferences, deterministic=False):
     """No measurement and no profile on cloud or deterministic training."""
     local = preferences.get("device") not in ("kaggle", "colab", "colab_auto")
-    from .fast_cpu_options import VULKAN_TRAINING_DEVICES
-    native_gpu = preferences.get("device") in VULKAN_TRAINING_DEVICES or bool(
+    from .fast_cpu_options import canonical_device
+    # Legacy GPU aliases (vulkan/kosmickrisp/moltenvk/cuda/mps) are the GPU
+    # device now; VULKAN_TRAINING_DEVICES no longer contains them, so a
+    # frozen legacy spec must be canonicalized or its profile env
+    # (PARANAM_VULKAN_TUNE_*) silently disappears.
+    try:
+        device = canonical_device(preferences.get("device", "gpu"))[0]
+    except ValueError:
+        device = preferences.get("device")
+    native_gpu = device == "gpu" or bool(
         preferences.get("advanced_training", {}).get("fast_cpu_vulkan"))
     profile = load("vulkan") if local and native_gpu and not deterministic else None
     path = str(root() / profile["generation"]) if profile else None

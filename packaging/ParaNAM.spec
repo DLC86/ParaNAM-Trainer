@@ -34,7 +34,7 @@ binaries = []
 binaries += collect_dynamic_libs("paranam")
 for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
     data.append((str(path), "licenses/fast-cpu"))
-# cpugrad (IllusionFpv pnam) licenses harvested by packaging/build_cpugrad.py;
+# cpugrad (DLC86/cpugrad-PNAM pnam) licenses harvested by packaging/build_cpugrad.py;
 # the build folder is build/cpugrad or build/cpugrad-clang (Windows clang-cl).
 for folder in ("build/cpugrad", "build/cpugrad-clang"):
     for path in (root / folder).glob("LICENSE-*.txt"):
@@ -103,10 +103,22 @@ for distribution in ("google-colab-cli", "jupyter-kernel-client", "keyring", "ka
     data += copy_metadata(distribution, recursive=True)
 hidden += ["nam.train.parametric", "sounddevice", "wavio", "filelock", "six", "threadpoolctl",
            "scipy.special._ufuncs_cxx", "pydantic.deprecated.decorator"]
+# Bundled components must not drag their own test suites (or a foreign
+# nam_trainer package, which is not part of this application) into the
+# installer: collect_submodules/collect_data_files above would otherwise
+# import them during analysis and ship them for unittest discovery to find.
+hidden = [name for name in hidden
+          if not name.startswith("nam_trainer")
+          and ".tests" not in name
+          and not name.rsplit(".", 1)[-1].startswith("test_")]
+data = [(source, target) for source, target in data
+        if "nam_trainer" not in Path(source).parts
+        and "tests" not in Path(source).parts]
 analysis = Analysis([str(root / "packaging" / "launcher.py")], pathex=[str(root)],
                     binaries=binaries, datas=data, hiddenimports=hidden,
                     excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "IPython", "notebook",
-                              "pytest", "tensorboard", "transformers", "triton"],
+                              "pytest", "tensorboard", "transformers", "triton",
+                              "nam_trainer"],
                     runtime_hooks=[str(root / "packaging" / "runtime.py")], noarchive=False)
 pyz = PYZ(analysis.pure)
 # The Windows Start-menu entry is a tiny Win32 executable so the shell never

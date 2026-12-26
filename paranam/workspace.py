@@ -177,7 +177,8 @@ class Workspace:
         # Four-device model: legacy saved devices point at the matching
         # cpugrad backend (GPU/CPU/Kaggle/Colab); notes surface in the UI.
         from .fast_cpu_options import migrate_preferences
-        self.device_migration_notes = migrate_preferences(self.preferences)
+        self.device_migration_notes = migrate_preferences(
+            self.preferences, resolve_auto=False)
         # Only the selected training input is used for new anchor/chunk plans.
         # Existing dry WAVs and queued snapshots are never modified in place.
         self.preferences.pop("chunk_anchor", None)

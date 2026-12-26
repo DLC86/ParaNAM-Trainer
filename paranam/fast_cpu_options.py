@@ -80,11 +80,20 @@ def resolve_automatic_device(preferences=None):
     return "gpu" if gpugrad_model.available() or training_device_available() else "cpu"
 
 
-def migrate_preferences(preferences):
-    """Canonicalize a preferences dict in place; return migration notes."""
+def migrate_preferences(preferences, *, resolve_auto=True):
+    """Canonicalize a preferences dict in place; return migration notes.
+
+    ``resolve_auto=False`` keeps a legacy Automatic value untouched: the
+    queue controller resolves it at start (GPU first, CPU fallback on
+    failure), so merely loading a workspace/snapshot must not silently
+    pin it to whichever backend happens to be present on this machine.
+    The GUI attach and the worker resolve it explicitly, with a note.
+    """
     notes = []
     device = preferences.get("device", "gpu")
-    if device == "auto":
+    if device == "auto" and not resolve_auto:
+        pass
+    elif device == "auto":
         resolved = resolve_automatic_device(preferences)
         preferences["device"] = resolved
         notes.append(f"Automatic device resolved to {DEVICE_LABELS[resolved]} "

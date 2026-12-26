@@ -385,7 +385,7 @@ def test_single_width_export_plays_in_native_engine(tmp_path, conditioning, flav
         native.close()
 
 
-@pytest.mark.parametrize("backend", ["cpu", "fast_cpu"])
+@pytest.mark.parametrize("backend", ["cpu"])
 @pytest.mark.parametrize("recipe", ["static", "HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"])
 @pytest.mark.parametrize("flavor", ["full", "lite"])
 def test_real_single_width_training_exports_only_trained_model(workspace, monkeypatch, backend, recipe, flavor):
@@ -393,10 +393,12 @@ def test_real_single_width_training_exports_only_trained_model(workspace, monkey
     from nam.capture.project import atomic_write_json
     from paranam import training
     from paranam.workspace import read_json
-    if backend == "fast_cpu":
-        from paranam.fast_cpu_model import available
-        if not available():
-            pytest.skip("Build the Fast CPU engine first")
+    # CPU is a cpugrad device now; the legacy Fast CPU library is only a
+    # transitional fallback until the cpugrad DSO is packaged everywhere.
+    from paranam import gpugrad_model
+    from paranam.fast_cpu_model import available as legacy_cpu_available
+    if not (gpugrad_model.cpu_available() or legacy_cpu_available()):
+        pytest.skip("Build the cpugrad CPU engine first")
     kind = "static" if recipe == "static" else "parametric"
     workspace.preferences.update(capture_type=kind, epochs=1, batch_size=1, static_batch_size=1, device=backend)
     workspace.preferences["advanced_" + kind] = dict(a2_flavor=flavor, hypernetwork_recipe="HyperA2" if kind == "static" else recipe,
@@ -426,11 +428,8 @@ def test_real_single_width_training_exports_only_trained_model(workspace, monkey
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness", lambda *a, **k: -20.)
     monkeypatch.setattr("nam.models.base._Base._metadata_gain", lambda *a, **k: .5)
     monkeypatch.chdir(workspace.directory)
-    if backend == "fast_cpu":
-        from paranam.fast_cpu_training import run
-        run(job)
-    else:
-        training.run_job(job)
+    from paranam.fast_cpu_training import run
+    run(job)
     progress = training.job_progress(job)
     assert progress["status"] == "completed", progress
     payload = read_json(Path(progress["export"]))

@@ -589,9 +589,9 @@ def test_active_learning_excludes_validation_and_all_existing_settings(
 
 
 @pytest.mark.parametrize("device,actual,expected", [
-    ("auto", "cuda:0", "PyTorch (CUDA)"), ("auto", "cpu", "PyTorch (CPU)"),
-    ("gpu", "mps", "PyTorch (MPS)"), ("colab_auto", "cuda:0", "PyTorch (Colab)"),
-    ("kaggle", "cuda:0", "PyTorch (Kaggle)")])
+    ("auto", "cuda:0", "cpugrad (GPU)"), ("auto", "cpu", "cpugrad (CPU)"),
+    ("gpu", "mps", "cpugrad (GPU)"), ("colab_auto", "cuda:0", "cpugrad (Colab)"),
+    ("kaggle", "cuda:0", "cpugrad (Kaggle)")])
 def test_export_provenance_uses_frozen_effective_recipe(device, actual, expected):
     from paranam.export_metadata import training_provenance
     spec = dict(preferences=dict(device=device),

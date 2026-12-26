@@ -70,12 +70,18 @@ def prepare_switch_template(job, spec, workspace, *, require_local_engine=True):
     from nam.capture.project import atomic_write_json
     from nam.capture.export import apply_model_display_indices
     if require_local_engine and not available():
-        raise ValueError("The Fast CPU native engine is unavailable on this computer")
+        # The cpugrad engine is the local backend now; the legacy Fast CPU
+        # library alone no longer decides whether a switch can be prepared.
+        from . import gpugrad_model
+
+        if not (gpugrad_model.available() or gpugrad_model.cpu_available()):
+            raise ValueError(
+                "The cpugrad training engine is unavailable on this computer")
     options = spec["preferences"]["advanced_training"]
     if spec["model"]["loss"].get("mrstft_weight") and options["ny"] <= 1024:
-        raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
+        raise ValueError("cpugrad with MRSTFT requires NY greater than 1024 samples")
     if spec["preferences"].get("mode") == "active_learning":
-        raise ValueError("Fast CPU requires Normal capture planning")
+        raise ValueError("cpugrad requires Normal capture planning")
     if spec.get("static_captures") is not None:
         metadata = dict(workspace.project.user_metadata)
         for key in ("input_level_dbu", "output_level_dbu"):
