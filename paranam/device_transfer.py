@@ -110,7 +110,15 @@ def _canonical_target(device):
 
 def validate_switch(entry, device):
     device = _canonical_target(device)
-    if device not in switch_options(entry):
+    # A legacy alias of the current device (fast_cpu -> cpu, vulkan -> gpu)
+    # is a migration to the cpugrad backend, not a switch: change_device
+    # converts a legacy checkpoint to the native format and re-freezes.
+    old = entry.get("device", "auto") if entry else None
+    try:
+        same = old not in (None, "auto") and _canonical_target(old) == device
+    except ValueError:
+        same = False
+    if not same and device not in switch_options(entry):
         raise ValueError("This device switch cannot safely preserve the current training. "
                          "The previous backend must provide a compatible durable checkpoint.")
     spec = read_json(Path(entry["job"]) / "spec.json", {})
@@ -229,17 +237,16 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             atomic_write_json(job / "instance.json", instance)
             workspace.preferences["kaggle_username"] = kaggle_username
             spec["preferences"]["kaggle_username"] = kaggle_username
-        if native and not was_native:
+        # Every destination (GPU/CPU/Kaggle/Colab) runs cpugrad, so the
+        # checkpoint must be in native format. convert_job is a no-op when
+        # it already is; a legacy PyTorch checkpoint converts here, also
+        # on a same-device legacy-alias migration (fast_cpu -> cpu).
+        from .native_transfer import convert_job
+        if not (job / "fast-cpu-template.json").is_file():
             from .fast_cpu_prepare import prepare_switch_template
-            from .native_transfer import convert_job
-            if device in CLOUD:
-                prepare_switch_template(job, spec, workspace, require_local_engine=False)
-            else:
-                prepare_switch_template(job, spec, workspace)
-            convert_job(job, spec, native=True)
-        elif was_native and not native:
-            from .native_transfer import convert_job
-            convert_job(job, spec, native=False)
+            prepare_switch_template(job, spec, workspace,
+                                    require_local_engine=device not in CLOUD)
+        convert_job(job, spec, native=True)
         if device == "cpu":
             spec["preferences"].get("advanced_training", {}).pop("fast_cpu_vulkan", None)
         workspace.save()

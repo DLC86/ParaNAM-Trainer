@@ -1843,6 +1843,31 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 save(job / "export-result.json", result)
         action = member_action()
         if action in ("stop", "pause"):
+            # Pausing before the first epoch completes (e.g. during capture
+            # loading) must still leave a resumable checkpoint, as the
+            # PyTorch worker did; otherwise resume/validation see a paused
+            # job with no resume-*.ckpt. Initial weights, zero moments.
+            try:
+                checkpoint = job / f"resume-{member}.ckpt"
+                if not checkpoint.exists():
+                    # No normalization key: static resume recomputes it from
+                    # the capture when the saved checkpoint predates it.
+                    state = dict(epoch=0, step=0, schedule_step=0,
+                                 best=float("inf"), lite_best=float("inf"),
+                                 history=json.dumps([]),
+                                 frontier=json.dumps({"full": [], "lite": []}))
+                    if member_template.get("inactive_adam_count"):
+                        state["inactive_adam_steps"] = np.full(
+                            member_template["inactive_adam_count"], -1, dtype=np.int64)
+                    for i, p in enumerate(model.params):
+                        state.update({f"w{i}": p, f"m{i}": np.zeros_like(p),
+                                      f"v{i}": np.zeros_like(p)})
+                    atomic(checkpoint, lambda stream: np.savez(stream, **state))
+                    save(job / f"resume-{member}.json",
+                         dict(completed_epoch=0, restart_epoch=1, global_step=0,
+                              adam_step=0, best_esr=None))
+            except NameError:
+                pass  # paused before the member/model exist: nothing to save
             progress_write(status="paused" if action == "pause" else "stopped", eta=None, batch_fraction=0)
             return True
         return False

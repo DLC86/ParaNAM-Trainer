@@ -268,9 +268,12 @@ def job_can_resume(workspace, job):
         )):
             return False
     saved_trainer = spec.get("learning", {}).get("trainer", {})
-    if bool(saved_trainer.get("benchmark", True)) != (
+    # cuDNN benchmark is a retired PyTorch/CUDA setting: cpugrad jobs freeze
+    # it to False (make_job/device_transfer), so it must not block resume.
+    # The fingerprint still covers the saved advanced options themselves.
+    if bool(saved_trainer.get("benchmark", True)) and (
         options["cudnn_benchmark"] and not options["deterministic_training"]
-    ):
+    ) is False and not uses_native_training(spec.get("preferences", {})):
         return False
     if (
         bool(saved_trainer.get("deterministic", False))

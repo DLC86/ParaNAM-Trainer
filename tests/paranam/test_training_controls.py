@@ -713,6 +713,7 @@ def test_unavailable_gpu_device_is_disabled_and_auto_resolves(window, workspace,
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(vulkan_model, "training_device_available", lambda: False)
     monkeypatch.setattr(gpugrad_model, "available", lambda: False)
+    monkeypatch.setattr(gpugrad_model, "cpu_available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: False))
     workspace.preferences["device"] = "auto"
     window._attach(workspace)

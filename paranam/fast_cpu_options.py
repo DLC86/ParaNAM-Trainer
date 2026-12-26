@@ -74,7 +74,10 @@ def canonical_device(device, preferences=None):
 def resolve_automatic_device(preferences=None):
     """Automatic resolves into the four devices; it is not a fifth choice."""
     from . import gpugrad_model
-    return "gpu" if gpugrad_model.available() else "cpu"
+    from .vulkan_model import training_device_available
+    # Same GPU availability the device menu and queue use, so Automatic
+    # never resolves to CPU while the GPU choice is enabled (or vice versa).
+    return "gpu" if gpugrad_model.available() or training_device_available() else "cpu"
 
 
 def migrate_preferences(preferences):
