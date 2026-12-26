@@ -120,6 +120,7 @@ def training_preset(name):
         segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         snr_weighted_loss_normalization=False,
         mrstft_weight=0.0005,
+        mrstft_spectral_convergence=True,
         mrstft_floor_dbfs=MRSTFT_FLOOR_OFF_DBFS,
         weight_decay=default_parametric_weight_decay("dual_file_esr"),
         gradient_clipping=True,

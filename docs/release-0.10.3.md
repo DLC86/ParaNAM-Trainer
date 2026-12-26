@@ -13,6 +13,10 @@
   and installer task. No CUDA or ROCm libraries are bundled or downloaded;
   GPU training uses the system Vulkan driver. PyTorch remains only for
   checkpoint evaluation, export and playback/compare model handling.
+- Advanced training settings gain an explicit **MRSTFT spectral
+  convergence** checkbox, on by default (the historical ParaNAM loss).
+  Unchecking it trains with log-magnitude MRSTFT only, on GPU, CPU,
+  Kaggle and Colab; it is independent of the opt-in MRSTFT residual FFT.
 
 The Vulkan A2 optimization notes below describe the engine this replaces and
 are retained as development history.

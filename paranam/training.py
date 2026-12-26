@@ -378,6 +378,9 @@ def job_can_resume(workspace, job):
             == (options["mrstft_floor_dbfs"] if options["fit_mrstft"] else -300.0)
             and model.get("loss", {}).get("mrstft_weight")
             == (options["mrstft_weight"] if options["fit_mrstft"] else None)
+            and model.get("loss", {}).get("mrstft_spectral_convergence", True)
+            == (options.get("mrstft_spectral_convergence", True)
+                if options["fit_mrstft"] else True)
             and all(
                 item.get("ny", spec.get("data", {}).get("common", {}).get("ny"))
                 == options["ny"]
@@ -682,6 +685,11 @@ def make_job(workspace, resume=False, job_directory=None):
         model["loss"]["mrstft_weight"] = (
             options["mrstft_weight"] if options["fit_mrstft"] else None
         )
+        # Recorded only when off: absent means the historical loss
+        # (spectral convergence on), so old specs/jobs are unchanged.
+        model["loss"].pop("mrstft_spectral_convergence", None)
+        if options["fit_mrstft"] and not options.get("mrstft_spectral_convergence", True):
+            model["loss"]["mrstft_spectral_convergence"] = False
         from nam._training_defaults import mrstft_floor_dbfs
         floor_dbfs = mrstft_floor_dbfs(options)
         if options["fit_mrstft"] and floor_dbfs > -300.0:

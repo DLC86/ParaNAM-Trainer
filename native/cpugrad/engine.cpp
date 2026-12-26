@@ -25,6 +25,7 @@
 #include <tuple>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -1407,6 +1408,7 @@ PNAM_PUBLIC int pnam_a2_step_batch(PnamA2Kernel* k, const float* weights, int sh
                                    const float* inputs, const float* targets,
                                    const float* coeffs, int batch,
                                    float mrstft_floor_dbfs, int mrstft_residual,
+                                   int mrstft_spectral_convergence,
                                    int check_nonfinite,
                                    float* gradient_summed, float* gradient_per_window,
                                    double* stats) {
@@ -1462,6 +1464,8 @@ PNAM_PUBLIC int pnam_a2_step_batch(PnamA2Kernel* k, const float* weights, int sh
                     for (int i = 0; i < 6; i++) totals[i] += sums[w][i];
             double norms[6], sizes[3];
             for (int i = 0; i < 6; i++) norms[i] = std::sqrt(totals[i]);
+            if (!mrstft_spectral_convergence)
+                norms[0] = norms[2] = norms[4] = 0;  // log-magnitude only
             // Element counts from any live spectral state.
             PnamSpectral* any = nullptr;
             for (auto& s : spectral) if (s) { any = s.get(); break; }
@@ -1476,7 +1480,8 @@ PNAM_PUBLIC int pnam_a2_step_batch(PnamA2Kernel* k, const float* weights, int sh
                 for (int i = 0; i < k->frames; i++) dOut[w][i] += scale * grad[i];
                 double sc = 0, logMag = 0;
                 for (int r = 0; r < 3; r++) {
-                    sc += norms[2 * r + 1] > 0 ? norms[2 * r] / norms[2 * r + 1] : 0;
+                    sc += mrstft_spectral_convergence && norms[2 * r + 1] > 0
+                              ? norms[2 * r] / norms[2 * r + 1] : 0;
                     logMag += spectral[w]->resolutions[r]->logMagSum() / sizes[r] * batch;
                 }
                 mrstftLoss += (sc + logMag) / 3.0 / batch;
@@ -1506,6 +1511,7 @@ PNAM_PUBLIC int pnam_a2_step_batch(PnamA2Kernel* k, const float* weights, int sh
         return PNAM_OK;
 #else
         (void)shared; (void)mrstft_floor_dbfs; (void)mrstft_residual;
+        (void)mrstft_spectral_convergence;
         (void)check_nonfinite; (void)gradient_summed; (void)gradient_per_window; (void)stats;
         return fail("built without the cpugrad graph (PNAM_CPUGRAD_NO_GRAPH)");
 #endif
@@ -1542,8 +1548,8 @@ void level_gradient(const float* pred, size_t frames, const float* coeffs, float
 
 // stats[0..1] from host predictions; stats[2..3] from the summed gradient.
 void fill_stats(const float* preds, const float* targets, int batch, int frames,
-                float floorDbfs, int residual, const float* gradient, size_t count,
-                double* stats) {
+                float floorDbfs, int residual, int spectralConvergence,
+                const float* gradient, size_t count, double* stats) {
     double mse = 0;
     for (size_t i = 0; i < size_t(batch) * frames; i++) {
         const double e = double(preds[i]) - targets[i];
@@ -1571,7 +1577,8 @@ void fill_stats(const float* preds, const float* targets, int batch, int frames,
             for (int w = 0; w < batch; w++)
                 logMag += spectral[w]->resolutions[r]->logMagSum();
             const double size = double(batch) * mrstft_count(spectral[0].get(), r);
-            loss += (goalNorm > 0 ? norm / goalNorm : 0) + logMag / size;
+            loss += (spectralConvergence && goalNorm > 0 ? norm / goalNorm : 0)
+                    + logMag / size;
         }
         stats[1] = loss / 3.0;
     }
@@ -1661,7 +1668,7 @@ struct GpuSide : GpuSideBase {
         for (int w = 0; w < batch; w++) offsets[w] = uint32_t(size_t(w) * (inLen + frames));
         context.UploadNow(offsetsTable, offsets.data(), offsets.size());
         mrStft = std::make_unique<gpugrad::GpuMrStftLoss>(context, frames);
-        mrStft->EnableConvergence();
+        if (options.mrstft_spectral_convergence) mrStft->EnableConvergence();
         context.CreateData(size_t(batch) * (inLen + frames));
         buildWeightMap();
         hostA.assign(size_t(batch) * std::max(rawFrames, size_t(frames)), 0.f);
@@ -1752,7 +1759,8 @@ struct GpuSide : GpuSideBase {
         }
     }
     void setMrStftTerm(const float* coeffs) {
-        cpugrad::LossTerm term = cpugrad::ParseLossSpec("mrstft:1:sc=1").front();
+        cpugrad::LossTerm term = cpugrad::ParseLossSpec(
+            options.mrstft_spectral_convergence ? "mrstft:1:sc=1" : "mrstft:1:sc=0").front();
         term.Weight = double(coeffs[3]) * coeffs[6];
         term.Params["floor"] = options.mrstft_floor_dbfs;
         mrStft->SetTerm(term);
@@ -1967,6 +1975,7 @@ int finishStepStatus(PnamGpuEngine* e, const float* gradient, size_t count, doub
     if (stats && preds && targets)
         fill_stats(preds, targets, e->options.batch, e->options.frames,
                    e->options.mrstft_floor_dbfs, e->options.mrstft_residual,
+                   e->options.mrstft_spectral_convergence,
                    gradient, count, stats);
     size_t bad = 0;
     pnam_grad_norm_sq(gradient, count, &bad);
@@ -1989,7 +1998,8 @@ extern "C" {
 PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create_ex(const PnamGpuOptions* options) {
     try {
         g_error.clear();
-        require(options && options->struct_size >= sizeof(PnamGpuOptions),
+        require(options && options->struct_size >=
+                    offsetof(PnamGpuOptions, mrstft_spectral_convergence),
                 "pnam_gpu_create_ex: options missing or too small");
         require(options->batch > 0 && options->frames > 0, "GPU batch/frames must be positive");
         require(isFinite(options->mrstft_floor_dbfs) &&
@@ -1997,6 +2007,8 @@ PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create_ex(const PnamGpuOptions* options) {
                 "MR-STFT floor must be in [-300, 0] dBFS");
         auto e = std::make_unique<PnamGpuEngine>();
         e->options = *options;
+        if (options->struct_size < sizeof(PnamGpuOptions))
+            e->options.mrstft_spectral_convergence = 1;  // historical loss
 #ifndef PNAM_CPUGRAD_NO_GPU
         e->device = std::make_unique<gpugrad::GpuDevice>(false, false, options->device_index);
         e->deviceName = e->device->GetName();
@@ -2017,6 +2029,7 @@ PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create(int batch, int frames, int half, int 
     options.half = half;
     options.device_index = device_index;
     options.mrstft_floor_dbfs = -300.f;
+    options.mrstft_spectral_convergence = 1;
     return pnam_gpu_create_ex(&options);
 }
 PNAM_PUBLIC void pnam_gpu_destroy(PnamGpuEngine* e) { delete e; }

@@ -1362,6 +1362,7 @@ class Workspace:
             segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
+            mrstft_spectral_convergence=True,
             mrstft_floor_dbfs=-300.0,
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
@@ -1389,6 +1390,10 @@ class Workspace:
         ))
         if options["fast_cpu_mrstft"] not in FAST_CPU_MRSTFT_CHOICES:
             options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
+        if type(options.get("mrstft_spectral_convergence")) is not bool:
+            # Missing/invalid (older projects) keeps the historical loss:
+            # spectral convergence on. Explicit False is authoritative.
+            options["mrstft_spectral_convergence"] = True
         if type(options["fast_cpu_mrstft_residual"]) is not bool:
             options["fast_cpu_mrstft_residual"] = False
         if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
@@ -1545,6 +1550,11 @@ class Workspace:
             options = self.training_options()
             if not options["fit_mrstft"] or options.get("mrstft_floor_dbfs") == -300.0:
                 options.pop("mrstft_floor_dbfs", None)
+            # Default (on) is the historical loss: keep old fingerprints.
+            # Explicit off changes the loss, so it stays in the fingerprint
+            # and a resume across the change is refused like other losses.
+            if not options["fit_mrstft"] or options.get("mrstft_spectral_convergence", True):
+                options.pop("mrstft_spectral_convergence", None)
             if not options.get("trainable_ir_taps"):
                 options.pop("trainable_ir_taps", None)
             if options.get("a2_activation") == "LeakyReLU":

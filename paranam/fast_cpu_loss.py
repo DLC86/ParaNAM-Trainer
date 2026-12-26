@@ -190,7 +190,8 @@ class _Resolution:
 _workspaces = {}
 
 
-def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
+def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0,
+                      spectral_convergence=True):
     """Gradient of the mean MRSTFT loss over a batch of windows.
 
     Spectral convergence uses norms over the whole batch, so each window
@@ -203,7 +204,8 @@ def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
     if samples <= RESOLUTIONS[1][0]//2:
         raise ValueError("MRSTFT requires NY greater than 1024 samples")
     if native is not None:
-        return _native_spectral_gradient(pred, target, map, native[:batch])
+        return _native_spectral_gradient(pred, target, map, native[:batch],
+                                         spectral_convergence)
     if samples not in _workspaces:
         _workspaces.clear()  # Keep only the current window length.
         _workspaces[samples] = []
@@ -214,7 +216,10 @@ def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
     target = np.ascontiguousarray(target, np.float32)
     rows = range(batch)
     sums = list(map(lambda i: [r.forward(pred[i], target[i]) for r in spaces[i]], rows))
-    norms = [(math.sqrt(sum(s[r][0] for s in sums)), math.sqrt(sum(s[r][1] for s in sums)))
+    # Spectral convergence off: zero error norms remove exactly that
+    # term in _Resolution.backward, leaving log-magnitude only.
+    norms = [((math.sqrt(sum(s[r][0] for s in sums)) if spectral_convergence else 0.0),
+              math.sqrt(sum(s[r][1] for s in sums)))
              for r in range(len(RESOLUTIONS))]
     result = np.zeros((batch, samples), np.float32)
 
@@ -227,7 +232,7 @@ def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
     return result
 
 
-def _native_spectral_gradient(pred, target, map, states):
+def _native_spectral_gradient(pred, target, map, states, spectral_convergence=True):
     """The same two passes in the Fast CPU library (one Spectral per window)."""
     batch, samples = pred.shape
     if any(s.samples != samples for s in states):
@@ -240,6 +245,9 @@ def _native_spectral_gradient(pred, target, map, states):
     for part in sums:  # Window order, so the result does not depend on the pool.
         totals += part
     norms = np.sqrt(totals)
+    if not spectral_convergence:
+        # Native backward adds the convergence term only for norm != 0.
+        norms[0::2] = 0.0
     sizes = batch*states[0].counts
     result = np.zeros((batch, samples), np.float32)
     list(map(lambda i: states[i].backward(norms, sizes, result[i]), rows))

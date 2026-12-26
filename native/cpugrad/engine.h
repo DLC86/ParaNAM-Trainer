@@ -111,7 +111,9 @@ PNAM_PUBLIC int a2_mse(PnamA2Kernel* k, const float* weights, const float* input
 // frames), coeffs (batch, 8). gradient_summed (count) and/or
 // gradient_per_window (batch, count); either may be NULL, not both.
 // mrstft_floor_dbfs -300 disables the floor; mrstft_residual selects the
-// residual-FFT formulation. check_nonfinite returns PNAM_ERR_NONFINITE.
+// residual-FFT formulation; mrstft_spectral_convergence=0 drops the
+// spectral-convergence term (log-magnitude MR-STFT only).
+// check_nonfinite returns PNAM_ERR_NONFINITE.
 // stats (nullable, 4 doubles): waveform MSE mean, MR-STFT loss mean
 // (SC + log magnitude, unweighted), gradient squared norm (summed vector),
 // non-finite count in the summed gradient.
@@ -119,6 +121,7 @@ PNAM_PUBLIC int pnam_a2_step_batch(PnamA2Kernel* k, const float* weights, int sh
                                    const float* inputs, const float* targets,
                                    const float* coeffs, int batch,
                                    float mrstft_floor_dbfs, int mrstft_residual,
+                                   int mrstft_spectral_convergence,
                                    int check_nonfinite,
                                    float* gradient_summed, float* gradient_per_window,
                                    double* stats);
@@ -277,6 +280,9 @@ typedef struct {
                             // the direct mrstft_* states instead, as
                             // paranam/gpugrad_model.py does. Never claim
                             // residual is off while coeffs[3] != 0 here.
+    int mrstft_spectral_convergence;  // 0 = log-magnitude only; older
+                            // struct_size without this field means 1
+                            // (the historical loss).
 } PnamGpuOptions;
 
 PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create(int batch, int frames, int half, int device_index);

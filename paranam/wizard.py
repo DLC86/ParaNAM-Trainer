@@ -1832,6 +1832,18 @@ class WizardWindow(
         floor.setToolTip("Experimental: soften the MRSTFT log-magnitude penalty in quiet bins, relative to a full-scale sine. Spectral convergence is unchanged. Off preserves the current loss.")
         self.advanced_fields["mrstft_floor_dbfs"] = floor
         advanced_form.addRow("MRSTFT log-magnitude soft floor", floor)
+        convergence = QCheckBox("MRSTFT spectral convergence")
+        convergence.setChecked(True)
+        convergence.setToolTip(
+            "Include the spectral convergence term in the MRSTFT loss, as "
+            "ParaNAM has always done. Uncheck to train with log-magnitude "
+            "MRSTFT only. Independent of MRSTFT residual FFT; has no effect "
+            "while Fit MRSTFT is off."
+        )
+        self.advanced_fields["mrstft_spectral_convergence"] = convergence
+        advanced_form.addRow(convergence)
+        convergence.toggled.connect(self.save_preferences)
+        fit.toggled.connect(convergence.setEnabled)
         # Numeric advanced fields are connected once below, avoiding a capture-plan refresh.
         fit.toggled.connect(floor.setEnabled)
         fit.toggled.connect(self.save_preferences)
@@ -2428,6 +2440,7 @@ class WizardWindow(
             self._update_decay_exponent(key)
         self.advanced_fields["mrstft_weight"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["mrstft_floor_dbfs"].setEnabled(options["fit_mrstft"])
+        self.advanced_fields["mrstft_spectral_convergence"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["fast_cpu_vulkan_mrstft_residual"].setEnabled(options["fit_mrstft"])
         self.advanced_fields["fast_cpu_mrstft_residual"].setEnabled(
             options["fit_mrstft"])

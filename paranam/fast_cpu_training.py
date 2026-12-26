@@ -230,6 +230,7 @@ class Audio:
         self.spectral = []
         self.spectral_cache = None
         self.mrstft_floor_dbfs = -300.0
+        self.mrstft_spectral_convergence = True
         self.active_sides = (0, 1)
         self.gpu = None  # VulkanPair when the A2 runs on a Vulkan GPU (PARANAM_FAST_CPU_ENGINE=vulkan)
         self.gpu_spectral = None  # VulkanSpectral for the training batches' MRSTFT on that GPU
@@ -520,6 +521,8 @@ class Audio:
         """Keep both waveform and spectral loss on GPU for short batches."""
         if not gpu_capability(self.gpu, "partial_step"):
             return None
+        if not getattr(self, "mrstft_spectral_convergence", True):
+            return None  # legacy GPU spectral always includes convergence
         count = len(samples)
         if getattr(self.model, "ir_taps", 0) or getattr(self, "_partial_gpu_unavailable", False):
             return None
@@ -787,7 +790,8 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                         raise
             if spectral is None:  # allocation/driver fallback for partial batches
                 with _cpu_spectral_lock:
-                    spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs)
+                    spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs,
+                                          spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True))
             gradient += spectral_weight*spectral_scale*spectral
         return gradient * reduction
     if (audio.gpu is not None and audio.gpu_spectral is not None and device_offsets is None
@@ -896,7 +900,8 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 if audio.gpu_spectral is not None and count == audio.gpu_spectral.batch:
                     spectral = audio.gpu_spectral.gradient(pred, targets)
                 else:
-                    spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs)
+                    spectral = spectral_gradient(pred, targets, pool.map, audio.spectral_states(count), floor_dbfs=audio.mrstft_floor_dbfs,
+                                          spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True))
                 gradient += spectral_weight*spectral_scale*spectral
         gradients[:, i] = gradient * reduction
 
@@ -1372,7 +1377,8 @@ def calibrate_cpu_batch(audio, batch, workers, backend, options, spectral_weight
                 residual=os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL")=="1") for _ in range(count)]
             with ThreadPoolExecutor(workers) as pool:
                 def call():
-                    return [spectral_gradient(p,targets,pool.map,states,floor_dbfs=audio.mrstft_floor_dbfs) for p in (pred,near)]
+                    return [spectral_gradient(p,targets,pool.map,states,floor_dbfs=audio.mrstft_floor_dbfs,
+                                              spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True)) for p in (pred,near)]
                 return autotune.measure(call)
         candidates=["native-audiofft","native-pffft"] if os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL")=="1" else ["native-audiofft","native-pffft","numpy"]
         candidates=[c for c in candidates if c!=selected_backend]
@@ -1524,7 +1530,8 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
             ir_taps=getattr(audio.model, "ir_taps", 0),
             channels=getattr(audio.model, "channels", (3, 8)),
             half=half, deterministic=bool(getattr(audio, "deterministic", False)),
-            floor_dbfs=audio.mrstft_floor_dbfs, residual=residual, spectral=spectral)
+            floor_dbfs=audio.mrstft_floor_dbfs, residual=residual, spectral=spectral,
+            spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True))
         if spectral:
             audio.gpu_spectral = audio.gpu.spectral
     except (OSError, RuntimeError, ValueError) as error:
@@ -1545,6 +1552,9 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
         active = all(state.residual_enabled for state in audio.gpu.spectral
                      if state is not None)
         print(f"MRSTFT residual FFT: {'requested and active' if residual and active else 'off'}",
+              flush=True)
+        print("MRSTFT spectral convergence: "
+              f"{'on' if getattr(audio, 'mrstft_spectral_convergence', True) else 'off (log-magnitude only)'}",
               flush=True)
     report = audio.gpu.precision_report()
     print(f"GPU precision: 16-bit checkbox {'ON' if half else 'OFF'}", flush=True)
@@ -1915,6 +1925,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         audio.mrstft_backend = backend
         from nam._training_defaults import mrstft_floor_dbfs
         audio.mrstft_floor_dbfs = mrstft_floor_dbfs(loss_config)
+        # Absent in old specs = historical loss (convergence on).
+        audio.mrstft_spectral_convergence = bool(
+            loss_config.get("mrstft_spectral_convergence", True))
         if engine == "vulkan":
             if attach_training_gpu(audio, frames, batch, spectral_weight, gpu_mrstft,
                                    required=cloud_vulkan or require_vulkan,

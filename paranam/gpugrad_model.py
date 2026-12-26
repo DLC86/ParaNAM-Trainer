@@ -39,7 +39,7 @@ engine.h``; there are no alias names and no optional query symbols:
 
   ``PnamGpuOptions`` is ``{uint32 struct_size; int batch, frames, half,
   device_index, deterministic, check_nonfinite; float mrstft_floor_dbfs;
-  int mrstft_residual;}``.  This module creates one engine per side per
+  int mrstft_residual; int mrstft_spectral_convergence;}``.  This module creates one engine per side per
   device share (side index 0), because the native backward refers to the
   most recent forward on the same handle: Lite and Full forwards would
   otherwise overwrite each other's backward state.
@@ -128,7 +128,8 @@ class _GpuOptions(ctypes.Structure):
                 ("deterministic", ctypes.c_int),
                 ("check_nonfinite", ctypes.c_int),
                 ("mrstft_floor_dbfs", ctypes.c_float),
-                ("mrstft_residual", ctypes.c_int)]
+                ("mrstft_residual", ctypes.c_int),
+                ("mrstft_spectral_convergence", ctypes.c_int)]
 
 
 # Every symbol this layer may call, by its exact engine.h name.
@@ -387,7 +388,7 @@ class _Engine:
 
     def __init__(self, lib, channels, frames, batch, scale, activation, device,
                  half=False, deterministic=False, floor_dbfs=-300.0,
-                 residual=False):
+                 residual=False, spectral_convergence=True):
         self.lib = lib
         self.channels, self.frames, self.batch = channels, frames, batch
         self.device_index = device
@@ -402,7 +403,8 @@ class _Engine:
             half=int(half), device_index=-1 if device is None else int(device),
             deterministic=int(deterministic), check_nonfinite=0,
             mrstft_floor_dbfs=float(floor_dbfs),
-            mrstft_residual=int(bool(residual)))
+            mrstft_residual=int(bool(residual)),
+            mrstft_spectral_convergence=int(bool(spectral_convergence)))
         self.handle = lib.symbols["pnam_gpu_create_ex"](ctypes.byref(options))
         if not self.handle:
             lib.fail(f"cpugrad GPU engine creation (batch={batch}, frames={frames}, "
@@ -533,11 +535,12 @@ class GpugradSpectral:
     """
 
     def __init__(self, lib, samples, batch, device=None, floor_dbfs=-300.0,
-                 residual=False, deterministic=False):
+                 residual=False, deterministic=False, spectral_convergence=True):
         self.lib = lib
         self.samples, self.batch = samples, batch
         self.floor_dbfs = floor_dbfs
         self.residual_requested = bool(residual)
+        self.spectral_convergence = bool(spectral_convergence)
         if not cpu_mrstft_available():
             lib.require(_CPU_MRSTFT_REQUIRED, "MRSTFT")
         self.states = [CpugradSpectralState(samples, False, floor_dbfs,
@@ -571,7 +574,8 @@ class GpugradSpectral:
             raise ValueError("cpugrad MRSTFT batch shape mismatch")
         from .fast_cpu_loss import spectral_gradient
         return spectral_gradient(pred, target, map, self.states,
-                                 floor_dbfs=self.floor_dbfs)
+                                 floor_dbfs=self.floor_dbfs,
+                                 spectral_convergence=self.spectral_convergence)
 
     def gpu_ms(self):
         return 0.0
@@ -604,7 +608,8 @@ class GpugradPair:
     def __init__(self, frames, batch, scales, active_sides=(0, 1), devices=None,
                  activation="LeakyReLU", ir_taps=0, channels=CHANNELS,
                  half=False, deterministic=False, floor_dbfs=-300.0,
-                 residual=False, spectral=False, library=None):
+                 residual=False, spectral=False, library=None,
+                 spectral_convergence=True):
         if activation not in ACTIVATIONS:
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
         self.channels = tuple(channels)
@@ -629,6 +634,7 @@ class GpugradPair:
         self.half, self.deterministic = bool(half), bool(deterministic)
         self.floor_dbfs = floor_dbfs
         self.residual_requested = bool(residual)
+        self.spectral_convergence = bool(spectral_convergence)
         devices = list(devices) if devices else [None]
         devices = devices[:batch]
         self.devices = devices if len(devices) > 1 else None
@@ -646,7 +652,8 @@ class GpugradPair:
                     _Engine(self.lib, self.channels[side], self.engine_frames, size,
                             self.scales[side], activation, device,
                             half=half, deterministic=deterministic,
-                            floor_dbfs=floor_dbfs, residual=residual)
+                            floor_dbfs=floor_dbfs, residual=residual,
+                            spectral_convergence=spectral_convergence)
                     for size, device in zip(self.sizes, devices)]
                 self.engines[side] = self.parts[side][0]
             names = [e.device for e in self.parts[self.active_sides[0]]]
@@ -654,7 +661,8 @@ class GpugradPair:
                 (f"{len(names)} x {names[0]}" if len(names) > 1 else names[0])
             self.driver = ""
             if spectral:
-                self.attach_spectral(floor_dbfs, residual=residual)
+                self.attach_spectral(floor_dbfs, residual=residual,
+                                     spectral_convergence=spectral_convergence)
         except Exception:
             self.close()
             raise
@@ -681,13 +689,16 @@ class GpugradPair:
         except Exception:
             pass
 
-    def attach_spectral(self, floor_dbfs=-300.0, residual=False):
+    def attach_spectral(self, floor_dbfs=-300.0, residual=False,
+                        spectral_convergence=True):
         self.floor_dbfs = floor_dbfs
         self.residual_requested = bool(residual)
+        self.spectral_convergence = bool(spectral_convergence)
         for side in self.active_sides:
             self.spectral[side] = GpugradSpectral(
                 self.lib, self.frames, self.batch, self.device_index,
-                floor_dbfs, residual=residual, deterministic=self.deterministic)
+                floor_dbfs, residual=residual, deterministic=self.deterministic,
+                spectral_convergence=spectral_convergence)
 
     # -- reporting -----------------------------------------------------
     def _side_engines(self, side):
