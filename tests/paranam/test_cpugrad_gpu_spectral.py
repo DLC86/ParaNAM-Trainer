@@ -1,10 +1,35 @@
 from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 import os
 
 import numpy as np
 import pytest
 
 from paranam import gpugrad_model as gm
+
+
+def test_cpu_spectral_window_pool_matches_serial():
+    class State:
+        samples = 2048
+        counts = np.array([3, 4, 5], np.float64)
+
+        def forward(self, pred, target):
+            self.value = float(pred[0] - target[0])
+            return np.array([self.value ** 2, 1.] * 3)
+
+        def backward(self, norms, sizes, grad):
+            grad[:] += self.value * (1 + norms[0]) / sizes[0]
+
+    spectral = gm.GpugradSpectral.__new__(gm.GpugradSpectral)
+    spectral.samples, spectral.batch = 2048, 4
+    spectral.floor_dbfs, spectral.spectral_convergence = -300., True
+    spectral.states = [State() for _ in range(4)]
+    pred = np.repeat(np.arange(4, dtype=np.float32)[:, None], 2048, axis=1)
+    target = np.zeros_like(pred)
+    expected = spectral.gradient(pred, target)
+    with ThreadPoolExecutor(4) as workers:
+        actual = spectral.gradient(pred, target, workers.map)
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_split_spectral_combines_device_norms():

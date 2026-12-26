@@ -614,7 +614,7 @@ class GpugradSpectral:
         except Exception:
             pass
 
-    def gradient(self, pred, target):
+    def gradient(self, pred, target, map=map):
         pred = np.ascontiguousarray(pred, np.float32)
         target = np.ascontiguousarray(target, np.float32)
         if pred.shape != (self.batch, self.samples) or target.shape != pred.shape:
@@ -693,6 +693,10 @@ class GpugradPair:
         self.spectral = [None, None]
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="cpugrad-side")
         self._spectra = ThreadPoolExecutor(2, thread_name_prefix="cpugrad-mrstft")
+        # Native CPU FFT calls release the GIL. Share window workers between
+        # sides so residual-FFT and other host fallbacks can run in parallel.
+        self._spectral_windows = ThreadPoolExecutor(
+            min(batch, os.cpu_count() or 1, 8), thread_name_prefix="cpugrad-fft")
         try:
             for side in self.active_sides:
                 self.parts[side] = [
@@ -724,6 +728,12 @@ class GpugradPair:
 
     # -- lifecycle -----------------------------------------------------
     def close(self):
+        # Finish spectral work before releasing its native states or workers.
+        for name in ("_spectra", "_spectral_windows"):
+            pool = getattr(self, name, None)
+            if pool is not None:
+                pool.shutdown(wait=True)
+                setattr(self, name, None)
         for side in (0, 1):
             for engine in (getattr(self, "parts", [None, None])[side] or []):
                 engine.close()
@@ -733,10 +743,10 @@ class GpugradPair:
         self.parts = [None, None]
         self.engines = [None, None]
         self.spectral = [None, None]
-        for pool in (getattr(self, "_chains", None), getattr(self, "_spectra", None)):
+        for pool in (getattr(self, "_chains", None),):
             if pool is not None:
                 pool.shutdown(wait=False)
-        self._chains = self._spectra = None
+        self._chains = None
 
     def __del__(self):
         try:
@@ -1064,7 +1074,9 @@ class GpugradPair:
                 def result(self):
                     return self._value
             return _Done(self.spectral[side].gradient(prediction, target))
-        return self._spectra.submit(self.spectral[side].gradient, prediction, target)
+        windows = getattr(self, "_spectral_windows", None)
+        return self._spectra.submit(self.spectral[side].gradient, prediction, target,
+                                    windows.map if windows is not None else map)
 
 
 # ----------------------------------------------------------------------

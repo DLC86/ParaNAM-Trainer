@@ -1553,12 +1553,11 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
         print(f"WARNING: cpugrad GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
     driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
-    # The A2 runs on the GPU (gpugrad); the MRSTFT spectral gradient runs
-    # on the mrstft_* states of the same DSO, because gpugrad's GPU
-    # spectral term is residual-only and the checkbox is authoritative.
+    # Direct MR-STFT uses the GPU when the batch and library support it.
+    # Residual FFT and unsupported batches use the native CPU states.
     print(f"GPU: A2 on cpugrad/gpugrad ({audio.gpu.device}{driver}; "
           f"library {gpugrad_model.version()})"
-          f"{'; MRSTFT spectral gradient on cpugrad CPU states' if audio.gpu_spectral is not None else ''}",
+          f"{'; MRSTFT GPU direct / CPU fallback' if audio.gpu_spectral is not None and not residual else '; MRSTFT on CPU' if audio.gpu_spectral is not None else ''}",
           flush=True)
     # Always state both MRSTFT contracts, even at MRSTFT weight 0 (where
     # no spectral state is attached): the checkboxes are authoritative
