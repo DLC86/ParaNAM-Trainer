@@ -238,8 +238,14 @@ class Kernel:
 
 
 def has_native_mrstft():
-    """False for a library built before the native MRSTFT was added."""
-    return hasattr(ctypes.CDLL(str(library_path().resolve())), "mrstft_create")
+    """False for a missing library or one built before the native MRSTFT."""
+    path = library_path()
+    if not path.is_file():
+        return False
+    try:
+        return hasattr(ctypes.CDLL(str(path.resolve())), "mrstft_create")
+    except OSError:
+        return False
 
 
 class SpectralCache:
