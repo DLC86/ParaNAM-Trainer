@@ -107,34 +107,51 @@ def test_backend_environment_and_strict_algorithms(tmp_path, monkeypatch):
     assert not torch.backends.cudnn.benchmark
 
 
-def test_worker_configures_cublas_before_gpu_probe(tmp_path, monkeypatch):
+@pytest.mark.parametrize("device", ["gpu", "cpu"])
+def test_worker_routes_deterministic_job_to_cpugrad_without_gpu_runtime(
+    tmp_path, monkeypatch, device
+):
+    # CUDA/cuBLAS training is removed: a deterministic job is a cpugrad job
+    # (fast_cpu_training reads trainer.deterministic from the spec and pins
+    # its own summation order/workers). The worker must therefore neither
+    # activate nor probe the legacy downloadable GPU runtime, nor set
+    # CUBLAS_WORKSPACE_CONFIG, and a stale --gpu-runtime flag left in an old
+    # launch command must not divert it to the removed PyTorch path.
     import sys
     from paranam import __main__, gpu_runtime
 
     monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
     atomic_write_json(
         tmp_path / "spec.json",
-        {"learning": {"trainer": {"deterministic": True}}},
+        {
+            "preferences": {"device": device},
+            "learning": {"trainer": {"deterministic": True}},
+        },
     )
+    (tmp_path / "fast-cpu-template.json").write_text("{}", encoding="utf-8")
     calls = []
 
-    def activate():
-        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
-        calls.append("activate")
+    def forbidden(name):
+        def fail(*args, **kwargs):
+            pytest.fail(f"cpugrad worker must not use legacy {name}")
 
-    def probe():
-        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
-        calls.append("probe")
-        return True, ""
+        return fail
 
-    monkeypatch.setattr(gpu_runtime, "activate", activate)
-    monkeypatch.setattr(gpu_runtime, "can_compute", probe)
-    monkeypatch.setattr(training, "run_job", lambda job: calls.append("train"))
+    monkeypatch.setattr(gpu_runtime, "activate", forbidden("gpu_runtime.activate"))
+    monkeypatch.setattr(
+        gpu_runtime, "can_compute", forbidden("gpu_runtime.can_compute")
+    )
+    monkeypatch.setattr(training, "run_job", forbidden("training.run_job"))
+    monkeypatch.setattr(
+        "paranam.fast_cpu_training.run",
+        lambda job, require_vulkan=False: calls.append((job, require_vulkan)),
+    )
     monkeypatch.setattr(
         sys, "argv", ["paranam", "--train-worker", str(tmp_path), "--gpu-runtime"]
     )
     assert __main__.main() == 0
-    assert calls == ["activate", "probe", "train"]
+    assert calls == [(tmp_path.resolve(), device == "gpu")]
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
 
 
 @pytest.mark.parametrize("grouped", [False, True])

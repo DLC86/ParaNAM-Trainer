@@ -167,8 +167,6 @@ def _relative_capture(project, value):
 def prepare(job, *, flat_source=False):
     job = Path(job)
     spec = _read(job / "spec.json")
-    if spec["preferences"].get("mode") == "active_learning":
-        raise ValueError("Remote training supports Normal capture planning")
     # The source package always refers to its own portable workspace.
     # A validated checkpoint is overlaid separately, never used to overwrite
     # the frozen spec or captured audio.
@@ -217,6 +215,12 @@ def prepare(job, *, flat_source=False):
             archive.writestr("instance-id.txt", instance["id"])
             if native:
                 archive.write(job / "fast-cpu-template.json", "fast-cpu-template.json")
+                # Active-learning ensemble inits frozen per member.
+                for member in range(1, spec.get("members", 1)):
+                    member_template = job / f"member-{member}" / "native-template.json"
+                    if member_template.is_file():
+                        archive.write(member_template,
+                                      f"member-{member}/native-template.json")
             archive.writestr("project/paranam.json", json.dumps(preferences))
             archive.write(project / "capture_project.json", "project/capture_project.json")
             for path in sorted(paths):

@@ -14,6 +14,22 @@ from paranam.workspace import Workspace, read_json
 from tests.paranam.test_queue import small_ready
 
 
+def native_checkpoint(path, epoch=1):
+    """A cpugrad resume checkpoint, as every device writes now."""
+    import json
+
+    import numpy as np
+
+    state = dict(epoch=epoch, step=10, schedule_step=10, best=0.1, lite_best=0.2,
+                 history=json.dumps([dict(epoch=epoch, full=0.1, lite=0.2,
+                                          train_full=0.05, train_lite=0.1)]),
+                 frontier=json.dumps({"full": [], "lite": []}), normalization=1.0,
+                 w0=np.ones(3, np.float32), m0=np.zeros(3, np.float32),
+                 v0=np.zeros(3, np.float32))
+    with open(path, "wb") as stream:
+        np.savez(stream, **state)
+
+
 def test_switch_running_job_waits_for_worker_exit(workspace, tmp_path, qapp, monkeypatch):
     small_ready(workspace)
     controller = QueueController(tmp_path / "queue")
@@ -48,7 +64,7 @@ def test_paused_switch_stays_paused_and_preserves_checkpoint(workspace, tmp_path
     entry = controller.store.add(workspace)
     job = Path(entry["job"])
     checkpoint = job / "resume-0.ckpt"
-    save_checkpoint({"epoch": 1, "state_dict": {"weight": torch.ones(3)}}, checkpoint)
+    native_checkpoint(checkpoint)
     old = checkpoint.read_bytes()
     controller.store.update(entry["id"], state="paused")
     controller.store.switch_device(entry["id"], "gpu")
@@ -257,7 +273,7 @@ def test_kaggle_bundle_contains_local_checkpoint(workspace, tmp_path):
     store = QueueController(tmp_path / "queue").store
     entry = store.add(workspace)
     job = Path(entry["job"])
-    save_checkpoint({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    native_checkpoint(job / "resume-0.ckpt")
     atomic_write_json(job / "resume-0.json", {"completed_epoch": 1})
     atomic_write_json(job / "progress.json", {"status": "paused", "epoch": 1,
                                              "member": 0, "completed_epoch": 1})
@@ -284,7 +300,7 @@ def test_kaggle_completed_checkpoint_switches_back_to_cpu(workspace, tmp_path):
     stamp = time.time() - 10
     atomic_write_json(job / "progress.json", {"status": "completed", "member": 0,
                       "epoch": 1, "completed_epoch": 1, "completed_at": stamp})
-    save_checkpoint({"epoch": 0, "state_dict": {"weight": torch.ones(3)}}, job / "resume-0.ckpt")
+    native_checkpoint(job / "resume-0.ckpt")
     atomic_write_json(job / "resume-0.json", {"completed_epoch": 1})
     write_local_checkpoint(job, spec, job / "remote" / KAGGLE_CHECKPOINT)
     atomic_write_json(job / "remote.json", {"submitted": True, "kernel_requested": True,

@@ -80,8 +80,6 @@ def prepare_switch_template(job, spec, workspace, *, require_local_engine=True):
     options = spec["preferences"]["advanced_training"]
     if spec["model"]["loss"].get("mrstft_weight") and options["ny"] <= 1024:
         raise ValueError("cpugrad with MRSTFT requires NY greater than 1024 samples")
-    if spec["preferences"].get("mode") == "active_learning":
-        raise ValueError("cpugrad requires Normal capture planning")
     if spec.get("static_captures") is not None:
         metadata = dict(workspace.project.user_metadata)
         for key in ("input_level_dbu", "output_level_dbu"):
@@ -91,8 +89,13 @@ def prepare_switch_template(job, spec, workspace, *, require_local_engine=True):
     else:
         # Keep the export metadata frozen when the parametric job was queued.
         metadata = dict(spec["model"].get("metadata", {}))
+    active = (spec.get("static_captures") is None
+              and spec["preferences"].get("mode") == "active_learning")
+    seed = spec["learning"].get("seed", 938)
+    if active:
+        seed += spec.get("round", 0) * 101
     template = build_template(spec["model"], metadata, workspace.project.sample_rate,
-                              seed=spec["learning"].get("seed", 938))
+                              seed=seed)
     template["native_recipe_version"] = 2
     if spec.get("static_captures") is not None:
         template["capture_paths"] = {
@@ -106,3 +109,16 @@ def prepare_switch_template(job, spec, workspace, *, require_local_engine=True):
         apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
                                     output_gain=spec["model"].get("output_gain"))
     atomic_write_json(job / "fast-cpu-template.json", template)
+    if active:
+        for member in range(1, spec.get("members", 1)):
+            member_template = build_template(
+                spec["model"], metadata, workspace.project.sample_rate,
+                seed=seed + member)
+            member_template["native_recipe_version"] = 2
+            member_template["parametric_recipe_version"] = 1
+            apply_model_display_indices(
+                member_template["model"],
+                [k.model_dump() for k in workspace.project.knobs],
+                output_gain=spec["model"].get("output_gain"))
+            atomic_write_json(job / f"member-{member}" / "native-template.json",
+                              member_template)

@@ -22,7 +22,7 @@ def _result(path, identifier, *, static=False):
         }))
 
 
-def test_colab_package_and_result_are_bound_to_queue_instance(workspace, tmp_path):
+def test_colab_package_and_result_are_bound_to_queue_instance(workspace, tmp_path, cloud_cpugrad_library):
     ready(workspace)
     workspace.preferences["device"] = "colab"
     entry = TrainingQueue(tmp_path / "queue").add(workspace)
@@ -52,11 +52,40 @@ def test_colab_package_and_result_are_bound_to_queue_instance(workspace, tmp_pat
     assert not progress.get("resume_available")
 
 
-@pytest.mark.parametrize("provider", ["kaggle", "colab_auto", "colab"])
-def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeypatch, provider):
-    import torch
+def test_prepare_refuses_cloud_bundle_without_cpugrad_library(workspace, tmp_path, monkeypatch):
+    # The cloud_cpugrad_library fixture is test-only staging: a real
+    # installation without the Linux cpugrad GPU library (no staged
+    # build/cloud-vulkan DSO and no bundled paranam-source.zip) must
+    # hard-fail in prepare(), before anything is uploaded to
+    # Kaggle/Colab, with no CPU/PyTorch fallback bundle produced.
+    from paranam import cloud_vulkan
 
-    from paranam import remote_worker, training
+    bundled = Path(remote.__file__).with_name("paranam-source.zip")
+    if bundled.is_file() and cloud_vulkan.bundle_has_cpugrad(bundled):
+        pytest.skip("bundled paranam-source.zip carries the real cloud library")
+    monkeypatch.setattr(cloud_vulkan, "library_files", lambda root: ())
+    ready(workspace)
+    workspace.preferences["device"] = "kaggle"
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    with pytest.raises(ValueError, match="does not include the Linux cpugrad GPU training library"):
+        remote.prepare(job, flat_source=True)
+    assert not (job / "remote" / remote.INPUT).exists()
+
+
+@pytest.mark.parametrize("provider", ["kaggle", "colab_auto", "colab"])
+def test_remote_worker_trains_from_relocated_bundle(
+        workspace, tmp_path, monkeypatch, provider, cloud_cpugrad_library):
+    # The tests job has no Linux cpugrad GPU DSO or GPU, so the engine
+    # itself is stubbed at the same seams remote_worker uses; real
+    # probe/training coverage lives in the gpugrad tests. What this
+    # test owns is the relocated bundle contract: prepare() ships the
+    # cloud library, the worker rebases the spec onto the relocated
+    # project, probes the GPU before training (never a CPU/PyTorch
+    # fallback), and the result zip imports back into the queue job.
+    from paranam import cloud_vulkan, fast_cpu_training, remote_worker
+    from paranam.a2_flavors import flavor_for
+    from paranam.export_metadata import training_provenance
     from tests.paranam.test_training import tiny_job
 
     job = tiny_job(workspace, monkeypatch)
@@ -70,21 +99,36 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
     cloud = tmp_path / "relocated"
     with zipfile.ZipFile(bundle) as archive:
         archive.extractall(cloud)
+        with zipfile.ZipFile(cloud / "source.zip") as source:
+            assert f"paranam/{cloud_vulkan.CPUGRAD_LIBRARY}" in source.namelist()
 
-    worker = training.run_job
-    actual_availability = torch.cuda.is_available
+    calls = []
 
-    def run_on_test_device(worker_job):
+    def probe():
+        calls.append("probe")
+
+    def run_engine(worker_job):
+        calls.append("train")
         bound_spec = remote._read(worker_job / "spec.json")
         assert Path(bound_spec["project"]) == cloud / "project"
-        assert bound_spec["learning"]["trainer"]["accelerator"] == "gpu"
-        bound_spec["learning"]["trainer"]["accelerator"] = "cpu"
-        remote._write(worker_job / "spec.json", bound_spec)
-        monkeypatch.setattr(torch.cuda, "is_available", actual_availability)
-        worker(worker_job)
+        assert Path(bound_spec["models_directory"]) == cloud / "models"
+        assert bound_spec["preferences"]["device"] == provider
+        model = {
+            "architecture": ("ParametricSlimmableContainer"
+                             if flavor_for(bound_spec) == "packed" else "HyperA2"),
+            "config": {}, "weights": [],
+            "metadata": {"name": "Remote rig",
+                         "training": training_provenance(bound_spec)},
+        }
+        export = cloud / "models" / "0.pnam"
+        export.parent.mkdir(parents=True, exist_ok=True)
+        remote._write(export, model)
+        remote._write(worker_job / "progress.json", {
+            "status": "completed", "epoch": 2, "exports": [str(export)],
+        })
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(training, "run_job", run_on_test_device)
+    monkeypatch.setattr(cloud_vulkan, "probe_compute", probe)
+    monkeypatch.setattr(fast_cpu_training, "run", run_engine)
     # Even if the desktop test environment has sounddevice installed, the
     # actual relocated training worker must not attempt to import it.
     import builtins
@@ -98,6 +142,7 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
     with monkeypatch.context() as patch:
         patch.setattr(builtins, "__import__", no_audio_driver)
         remote_worker.main(cloud)
+    assert calls == ["probe", "train"]
     remote.import_result(job, cloud / remote.RESULT)
     progress = remote._read(job / "progress.json")
     assert progress["status"] == "completed"
@@ -112,7 +157,7 @@ def test_remote_worker_trains_from_relocated_bundle(workspace, tmp_path, monkeyp
     assert {"waveform_loss", "mrstft_weight"} <= summary.keys()
 
 
-def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, tmp_path, monkeypatch):
+def test_kaggle_private_submit_and_reconnect_reuse_the_same_version(workspace, tmp_path, monkeypatch, cloud_cpugrad_library):
     monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
@@ -436,8 +481,16 @@ def test_kaggle_existing_private_notebook_recovery_checks_job_dataset(tmp_path, 
     assert remote._owned_kernel_metadata(tmp_path, reference, "user/other-data") is None
 
 
-@pytest.mark.parametrize("missing, engine", [(None, None), ("wavio", None), (None, "vulkan")])
+@pytest.mark.parametrize("missing, engine", [(None, None), ("scipy", None), (None, "pytorch")])
 def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing, engine):
+    # Current contract: Kaggle/Colab always run the cpugrad GPU backend
+    # through the single paranam.cloud_vulkan entry point, which probes
+    # the NVIDIA Vulkan driver and then execs remote_worker, whose
+    # probe_compute() hard-fails on a missing/CPU-only library before
+    # any training. There is no torch/CUDA probe, no wavio and no
+    # desktop audio dependency to install; a saved legacy
+    # cloud_training_engine="pytorch" migrates to the same entry point
+    # instead of selecting a PyTorch worker.
     import subprocess
     from types import SimpleNamespace
 
@@ -456,7 +509,7 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing, eng
         return None if name in ("sounddevice", missing) else object()
 
     def run(command, **kwargs):
-        calls.append(command)
+        calls.append((command, kwargs))
         if "pip" in command:
             raise subprocess.CalledProcessError(1, command)
 
@@ -465,29 +518,34 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing, eng
     namespace["subprocess"] = SimpleNamespace(
         run=run, CalledProcessError=subprocess.CalledProcessError
     )
-    if engine == "vulkan":
+    if missing is None:
         namespace["run_paranam"](tmp_path / "bundle", tmp_path)
         assert len(calls) == 1
-        assert calls[0][1:3] == ["-m", "paranam.cloud_vulkan"]
-    elif missing is None:
-        namespace["run_paranam"](tmp_path / "bundle", tmp_path)
-        assert len(calls) == 2
-        assert calls[0][1] == "-c"
-        assert "torch.cuda.is_available()" in calls[0][2]
-        assert "nvidia-smi" in calls[0][2]
-        compile(calls[0][2], "<cuda-probe>", "exec")
-        assert calls[1][1:3] == ["-m", "paranam.remote_worker"]
+        command, kwargs = calls[0]
+        assert command[1:3] == ["-m", "paranam.cloud_vulkan"]
+        assert command[3] == str(tmp_path.resolve())
+        assert kwargs["check"] is True
+        assert kwargs["cwd"] == str(source)
+        assert kwargs["env"]["PYTHONPATH"] == str(source)
     else:
-        with pytest.raises(RuntimeError, match="required training dependencies: wavio.*PyPI"):
+        with pytest.raises(RuntimeError, match="required training dependencies: scipy.*PyPI"):
             namespace["run_paranam"](tmp_path / "bundle", tmp_path)
         assert len(calls) == 1
-        assert calls[0][1:4] == ["-m", "pip", "install"]
-        assert calls[0][-1] == "wavio>=0.0.5"
-    assert "sounddevice" not in checked
-    assert all("sounddevice" not in command for command in calls)
+        command, kwargs = calls[0]
+        assert command[1:4] == ["-m", "pip", "install"]
+        assert command[-1] == "scipy"
+        assert kwargs["check"] is True
+    assert not {"sounddevice", "torch", "wavio"} & set(checked)
+    assert all(not {"sounddevice", "torch", "wavio"} & set(command)
+               for command, _ in calls)
 
 
-def test_cuda_probe_failure_prevents_cloud_training(tmp_path):
+def test_cloud_probe_failure_prevents_cloud_training(tmp_path):
+    # The cloud_vulkan entry point is the probe: it verifies the
+    # NVIDIA Vulkan runtime and remote_worker verifies the cpugrad
+    # GPU library/compute before training. check=True means a probe
+    # failure propagates and no training process is ever started as
+    # a fallback (no remote_worker, CPU or PyTorch retry).
     import subprocess
     from types import SimpleNamespace
 
@@ -499,17 +557,20 @@ def test_cuda_probe_failure_prevents_cloud_training(tmp_path):
     calls = []
 
     def run(command, **kwargs):
-        calls.append(command)
+        calls.append((command, kwargs))
         raise subprocess.CalledProcessError(1, command)
 
     namespace["subprocess"] = SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError)
     with pytest.raises(subprocess.CalledProcessError):
         namespace["run_paranam"](tmp_path / "bundle", tmp_path)
-    assert len(calls) == 1 and calls[0][1] == "-c"
+    assert len(calls) == 1
+    command, kwargs = calls[0]
+    assert command[1:3] == ["-m", "paranam.cloud_vulkan"]
+    assert kwargs["check"] is True
 
 
 @pytest.mark.parametrize("layout", ["legacy_zip", "flat_zip", "flat_mount", "legacy_mount", "legacy_nested_mount"])
-def test_remote_bootstrap_stages_real_package_layouts(workspace, tmp_path, layout):
+def test_remote_bootstrap_stages_real_package_layouts(workspace, tmp_path, layout, cloud_cpugrad_library):
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")
     entry = TrainingQueue(tmp_path / "queue").add(workspace)
@@ -537,7 +598,7 @@ def test_remote_bootstrap_stages_real_package_layouts(workspace, tmp_path, layou
         assert (work / "project" / row["y_path"]).is_file()
 
 
-def test_kaggle_failed_legacy_run_retry_updates_dataset_and_notebook(workspace, tmp_path, monkeypatch):
+def test_kaggle_failed_legacy_run_retry_updates_dataset_and_notebook(workspace, tmp_path, monkeypatch, cloud_cpugrad_library):
     monkeypatch.setenv("PARANAM_KAGGLE_BATCH", "1")
     ready(workspace)
     workspace.preferences.update(device="kaggle", kaggle_username="test-user")

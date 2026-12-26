@@ -261,7 +261,7 @@ def test_saved_presets_follow_capture_type_changes_immediately(window, workspace
         assert workspace.training_batch_size() == 3
 
 
-def test_remote_chunk_package_contains_each_exact_dry_input(workspace, tmp_path):
+def test_remote_chunk_package_contains_each_exact_dry_input(workspace, tmp_path, cloud_cpugrad_library):
     import json
     import zipfile
     from paranam import remote_training

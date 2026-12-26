@@ -30,7 +30,7 @@ def _has_training_state(job, spec):
 
 def _has_legacy_checkpoint(job):
     """A resume checkpoint that still needs PyTorch->native conversion."""
-    from .native_transfer import _native_file
+    from .checkpoint_format import native_file as _native_file
 
     for path in sorted(Path(job).glob("resume-*.ckpt")):
         try:
@@ -56,11 +56,13 @@ def switch_options(entry):
         return []
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
+    # GPU/CPU/Kaggle/Colab are always offered, exactly as in the device
+    # menu.  Gating the switch on the local cpugrad library being present
+    # in this checkout made GPU unswitchable in source/dev builds while
+    # queueing a GPU job stayed allowed; the worker (and the queue UI's
+    # availability check) hard-fails with a clear message if the engine
+    # is truly missing, and checkpoint conversion itself needs no engine.
     options = list(DEVICES)
-    from . import gpugrad_model
-    from .vulkan_model import training_device_available
-    if not (gpugrad_model.available() or training_device_available()):
-        options.remove("gpu")
     if old == "colab_auto":
         state = read_json(job / "colab.json", {})
         if active and state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):
@@ -240,13 +242,13 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
                 spec["kaggle_transfer_generation"] = uuid.uuid4().hex[:8]
                 (remote / "paranam-checkpoint.zip").unlink(missing_ok=True)
         destination = _destination_preferences(spec["preferences"], device)
-        was_native = uses_native_training(spec["preferences"])
-        native = uses_native_training(destination)
-        if spec.get("restore_colab_checkpoint") and (native != was_native or (native and device not in CLOUD)):
-            restore_colab_checkpoint(job, spec)
-            progress = training.job_progress(job, worker_lock_held=True)
-            if device in CLOUD:
-                spec["transfer_local_state"] = True
+        # A pending cloud checkpoint archive is imported by the worker that
+        # next runs the job (locally or in the destination notebook), which
+        # rebases its paths and converts a legacy PyTorch checkpoint then.
+        # The local resume-*.ckpt is stale until that import, so converting
+        # it here would either fail on a placeholder or, worse, bless the
+        # wrong optimizer state.  Keep the restore flag for the worker.
+        restore_pending = bool(spec.get("restore_colab_checkpoint"))
         workspace.preferences["device"] = device
         workspace.preferences["cloud_training_engine"] = destination["cloud_training_engine"]
         if colab_accelerator is not None:
@@ -268,9 +270,12 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         from .native_transfer import convert_job
         if not (job / "fast-cpu-template.json").is_file():
             from .fast_cpu_prepare import prepare_switch_template
+            # Template freezing and checkpoint conversion are
+            # platform-independent; the worker probes the engine itself.
             prepare_switch_template(job, spec, workspace,
-                                    require_local_engine=device not in CLOUD)
-        convert_job(job, spec, native=True)
+                                    require_local_engine=False)
+        if not restore_pending:
+            convert_job(job, spec, native=True)
         if device == "cpu":
             spec["preferences"].get("advanced_training", {}).pop("fast_cpu_vulkan", None)
         workspace.save()
@@ -278,11 +283,8 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
         spec["preferences"]["cloud_training_engine"] = destination["cloud_training_engine"]
         spec["fingerprint"] = training.job_fingerprint(workspace, spec)
         spec["learning"]["trainer"]["accelerator"] = "gpu" if device in ("colab_auto", "kaggle") else device
-        # Fast CPU ignores cuDNN; preserve the saved user option when leaving it.
-        options = spec["preferences"].get("advanced_training", {})
-        spec["learning"]["trainer"]["benchmark"] = (
-            not native and options.get("cudnn_benchmark", True)
-            and not options.get("deterministic_training", False))
+        # cuDNN benchmark is retired: every destination runs cpugrad.
+        spec["learning"]["trainer"]["benchmark"] = False
         atomic_write_json(job / "spec.json", spec)
         atomic_write_json(job / "command.json", {})
         state = "queued" if resume and entry["state"] == "paused" else entry["state"]
@@ -391,14 +393,31 @@ def _rebase_files(root, old, new, *, native=False):
         if not path.is_file():
             continue
         if path.suffix == ".ckpt":
-            if native and path.parent == root and path.name.startswith("resume-"):
+            # Format is a property of the file, not of the selected device:
+            # every device runs cpugrad now, but an archive restored from a
+            # pre-cpugrad cloud run still holds a PyTorch checkpoint whose
+            # embedded best-checkpoint paths must be rebased, while a
+            # cpugrad checkpoint must be left byte-for-byte unchanged.
+            from .checkpoint_format import native_file
+            try:
+                is_native = native_file(path)
+            except Exception as error:
+                raise ValueError(f"Checkpoint cannot be migrated safely: {path.name}. Resume on the original device.") from error
+            if is_native:
+                if path.parent != root or not path.name.startswith("resume-"):
+                    raise ValueError(f"Unexpected native checkpoint format: {path.name}")
                 # Native checkpoints are NumPy archives with no embedded file paths.
                 # Leave the optimizer arrays byte-for-byte unchanged on transfer.
                 with zipfile.ZipFile(path) as archive:
                     names = archive.namelist()
                     required = {"epoch.npy", "step.npy", "w0.npy", "m0.npy", "v0.npy"}
                     import re
+                    indices = {prefix: sorted(int(m.group(1)) for name in names
+                                               if (m := re.fullmatch(prefix + r"(\d+)\.npy", name)))
+                               for prefix in "wmv"}
                     if (not required.issubset(names) or len(set(names)) != len(names)
+                            or not (indices["w"] == indices["m"] == indices["v"]
+                                    == list(range(len(indices["w"]))))
                             or any(not re.fullmatch(
                                 r"(?:[wmv]\d+|epoch|step|best|lite_best|history|normalization|"
                                 r"frontier|schedule_step|inactive_adam_steps)\.npy", name) for name in names)):

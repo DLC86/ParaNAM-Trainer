@@ -339,7 +339,10 @@ class LightningModule(_pl.LightningModule, _InitializableFromConfig):
                 f"Checkpoint uses {saved}; selected optimizer is {selected}. Start a new training run to change optimizer."
             )
         # Resolves https://github.com/sdatkinson/neural-amp-modeler/issues/351
-        self.net.sample_rate = checkpoint["sample_rate"]
+        # Checkpoints written before sample_rate was recorded keep the rate
+        # the module was configured with instead of failing to load.
+        if checkpoint.get("sample_rate") is not None:
+            self.net.sample_rate = checkpoint["sample_rate"]
 
     def on_save_checkpoint(self, checkpoint: _Dict[str, _Any]) -> None:
         checkpoint["optimizer_class"] = self._optimizer_config.get(

@@ -172,6 +172,11 @@ def test_both_training_methods_only_build_nested_hyper_a2(workspace, mode, membe
     assert spec["model"]["net"]["config"]["size"] == "full"
     assert spec["learning"]["torch_compile"]["enabled"] is False
     assert spec["learning"]["trainer"]["enable_progress_bar"] is False
+    if mode == "active_learning":
+        # Each ensemble member gets its own frozen initial weights.
+        first = read_json(job / "fast-cpu-template.json")
+        second = read_json(job / "member-1" / "native-template.json")
+        assert second["model"]["weights"] != first["model"]["weights"]
 
 
 @pytest.mark.parametrize("epochs", [1, 2])

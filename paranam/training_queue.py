@@ -1149,6 +1149,25 @@ class TrainingQueue:
             spec["preferences"].get("device", "gpu"))
         if target_device not in ("gpu", "cpu"):
             raise ValueError("Choose GPU or CPU for this instance")
+        from .recovery import ensure_resume_checkpoint
+
+        ensure_resume_checkpoint(job)
+        saved_progress = training.job_progress(job)
+        checkpoint = job / f"resume-{saved_progress.get('member', 0)}.ckpt"
+        if not checkpoint.exists() and (
+                saved_progress.get("completed_epoch",
+                                   saved_progress.get("epoch", 0)) > 0):
+            raise ValueError(
+                "No resumable checkpoint is available. The instance and recordings have been kept; restore a checkpoint backup or use Retrain explicitly."
+            )
+        # A saved checkpoint only resumes against the captures/settings it
+        # was trained on.  Validate before mutating the snapshot, blessing
+        # a new fingerprint, or converting the checkpoint: a rejected
+        # Resume must leave spec, project and checkpoint bytes untouched.
+        if checkpoint.exists() and not training.job_can_resume(workspace, job):
+            raise ValueError(
+                "The saved checkpoint does not match this project's current captures/settings."
+            )
         batch_key = ("static_batch_size"
                      if workspace.project.capture_type == "static"
                      else "batch_size")
@@ -1162,30 +1181,21 @@ class TrainingQueue:
         atomic_write_json(
             workspace.directory / "training" / "current.json", {"directory": str(job)}
         )
-        from .recovery import ensure_resume_checkpoint
-
-        ensure_resume_checkpoint(job)
-        saved_progress = training.job_progress(job)
-        checkpoint = job / f"resume-{saved_progress.get('member', 0)}.ckpt"
-        if not checkpoint.exists() and (
-                saved_progress.get("completed_epoch",
-                                   saved_progress.get("epoch", 0)) > 0):
-            raise ValueError(
-                "No resumable checkpoint is available. The instance and recordings have been kept; restore a checkpoint backup or use Retrain explicitly."
-            )
         # Convert a legacy job in place, exactly as a device switch does:
         # freeze the cpugrad template and rewrite a PyTorch checkpoint in
-        # native format (both no-ops for an already-native job).  Building
-        # the template needs no native library; the worker reports a
-        # missing engine itself, so queueing must not fail here.
+        # native format.  Building the template needs no native library;
+        # the worker reports a missing engine itself, so queueing must not
+        # fail here.  A job that already has a template is a cpugrad job:
+        # its checkpoint is native (conversion would be a no-op) or, if a
+        # legacy archive was restored into it, the worker converts it
+        # after import -- either way queueing must not rewrite it here.
         if not (job / "fast-cpu-template.json").is_file():
             from .fast_cpu_prepare import prepare_switch_template
+            from .native_transfer import convert_job
 
             prepare_switch_template(job, spec, workspace,
                                     require_local_engine=False)
-        from .native_transfer import convert_job
-
-        convert_job(job, spec, native=True)
+            convert_job(job, spec, native=True)
         spec["learning"]["train_dataloader"]["batch_size"] = (
             workspace.training_batch_size())
         spec["learning"]["val_dataloader"]["batch_size"] = 1

@@ -1726,6 +1726,24 @@ def run(job, *, require_vulkan=False):
           FileLock(str(project / "training" / "worker.lock"), timeout=0)):
         from .training_log import member_marker
         print(member_marker(-1), end="", flush=True)
+        # Re-read under the lock: a device switch may have frozen a new
+        # spec (and a pending cloud checkpoint archive) since the first read.
+        spec = read(job / "spec.json")
+        if spec.get("restore_colab_checkpoint"):
+            # Import the verified cloud archive before training; its paths
+            # are rebased to this job and the restore flag is cleared.
+            from .device_transfer import restore_colab_checkpoint
+            restore_colab_checkpoint(job, spec)
+            spec = read(job / "spec.json")
+        # A checkpoint restored from a pre-cpugrad cloud run (or left by a
+        # legacy job) is still in PyTorch format.  Convert it now that the
+        # archive import has settled which checkpoint is authoritative;
+        # native checkpoints are a no-op and need no torch import.
+        from .checkpoint_format import native_file
+        if any(not native_file(path) for path in sorted(job.glob("resume-*.ckpt"))):
+            from .native_transfer import convert_job
+            convert_job(job, spec, native=True)
+        device = spec["preferences"].get("device")
         for note in migrate_preferences(spec["preferences"]):
             print(f"Device migration: {note}", flush=True)
         print("cpugrad: preparing training data", flush=True)
@@ -1818,6 +1836,67 @@ def _selected_payload(directory, frontier, method, alpha, shared):
     return payload
 
 
+def checkpoint_payload(job, spec, member):
+    """Export payload from a native resume checkpoint, or None.
+
+    None means there is no native checkpoint to export (absent, or a
+    legacy PyTorch checkpoint the caller handles in its own format).
+    This covers a job paused before its first validation epoch: the
+    initial checkpoint (epoch 0, initial or partially trained weights)
+    is the paused best, with no validation ESR to annotate. A committed
+    epoch whose best-model file is missing exports its checkpoint
+    weights with the recorded best/lite ESRs.
+    """
+    job = Path(job)
+    checkpoint = job / f"resume-{member}.ckpt"
+    if not checkpoint.is_file():
+        return None
+    try:
+        with np.load(checkpoint, allow_pickle=False) as state:
+            if "w0" not in state.files:
+                return None
+            saved = {key: state[key] for key in state.files}
+    except (OSError, ValueError):
+        return None  # not an .npz: legacy PyTorch checkpoint
+    template = read(job / f"member-{member}" / "native-template.json",
+                    read(job / "fast-cpu-template.json"))
+    if template is None:
+        raise ValueError("Native checkpoint has no frozen template to export from")
+    model = Model(template)
+    for i, param in enumerate(model.params):
+        weights = np.asarray(saved[f"w{i}"], np.float32)
+        if weights.shape != param.shape:
+            raise ValueError("Native checkpoint weights do not match the template")
+        param[:] = weights
+    payload = model.export()
+    payload["metadata"].update(spec.get("model", {}).get("metadata", {}))
+    epoch = int(saved.get("epoch", 0))
+    if spec.get("static_captures"):
+        capture = spec["static_captures"][member]
+        normalization = float(saved["normalization"]) if "normalization" in saved else None
+        if epoch > 0 and normalization:
+            # Committed static weights predict the -18 dBFS normalized
+            # target; publish in physical units as commit_epoch does.
+            # The epoch-0 initial checkpoint is still in template units.
+            for sub in payload["config"]["submodels"]:
+                from .trainable_ir import split_nam
+                wave, _ = split_nam(sub["model"])
+                wave["weights"][-1] /= normalization
+                wave["config"]["head_scale"] = wave["weights"][-1]
+        for meta in [payload, *[s["model"] for s in payload["config"]["submodels"]]]:
+            meta["metadata"].update(capture.get("metadata", {}), name=capture["name"])
+    best = float(saved.get("best", float("inf")))
+    lite_best = float(saved.get("lite_best", float("inf")))
+    training = dict(epoch=epoch, epoch_full=epoch, epoch_lite=epoch,
+                    intermediate=True)
+    if epoch > 0 and np.isfinite(best) and np.isfinite(lite_best):
+        training.update(validation_reference="full", validation_esr=best,
+                        validation_esr_full=best, validation_esr_lite=lite_best,
+                        train_esr_full=None, train_esr_lite=None)
+    payload["metadata"]["training"] = training
+    return payload
+
+
 def _run(job, spec, project, reporter, *, require_vulkan=False):
     template = read(job / "fast-cpu-template.json")
     progress = reporter.data
@@ -1834,11 +1913,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if request and request["id"] != read(job / "export-result.json", {}).get("id"):
             export_member = progress.get("member", 0)
             path = job / f"member-{export_member}" / ("model.nam" if spec.get("static_captures") else "model_parametric.pnam")
-            if path.exists():
+            try:
+                payload = read(path) if path.exists() else checkpoint_payload(
+                    job, read(job / "spec.json", spec), export_member)
+            except (OSError, ValueError):
+                payload = None
+            if payload is not None:
                 try:
                     from .export_metadata import finalize_native_export
                     save(Path(request["path"]), finalize_native_export(
-                        read(path), read(job / "spec.json", spec), export_member, intermediate=True))
+                        payload, read(job / "spec.json", spec), export_member, intermediate=True))
                     result = dict(id=request["id"], ok=True, path=request["path"])
                 except (OSError, ValueError) as error:
                     result = dict(id=request["id"], ok=False, error=str(error))
@@ -1897,7 +1981,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     flavor = options.get("a2_flavor", "packed")
     if flavor != "packed":
         reduction = 1.
-    members = spec.get("static_captures") or [None]
+    # Parametric jobs train spec["members"] ensemble members (active
+    # learning); each has its own checkpoint, best model and, when
+    # frozen at queue time, its own initial-weight template.
+    members = spec.get("static_captures") or [None] * max(1, spec.get("members", 1))
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
     train_esr_every = options.get("train_esr_every", 1)
@@ -1937,7 +2024,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if capture:
             from .training_log import member_marker
             print(member_marker(member), end="", flush=True)
-        label = f"A2 Full + Lite: {capture['name']}" if capture else template["model"]["architecture"]
+        label = (f"A2 Full + Lite: {capture['name']}" if capture else
+                 template["model"]["architecture"] +
+                 (f" member {member + 1}/{len(members)}" if len(members) > 1 else ""))
         progress_write(member=member, message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
         member_template = read(job / f"member-{member}" / "native-template.json", template)
@@ -2888,6 +2977,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         member_exports = dict(progress.get("member_exports", dict(zip(map(str, completed), exports))))
         if str(target) in member_exports.values() and member_exports.get(str(member)) != str(target) and capture:
             target = root / capture["id"] / target.name
+        elif len(members) > 1 and not capture:
+            # Ensemble members publish side by side, never over each other.
+            target = root / f"member-{member}" / target.name
         progress_write(message="Calculating export loudness and gain")
         print("Calculating export loudness and gain", flush=True)
         from .export_metadata import finalize_native_export
@@ -2910,6 +3002,34 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             return
     incomplete = member_control.pending(job, spec, progress) if spec.get("static_captures") else []
     state = member_control.terminal_status(job, incomplete)
+    if state == "completed" and not spec.get("static_captures") and len(members) > 1:
+        # Publish the best ensemble member as the job export (the
+        # PyTorch worker's chosen member), keeping every member's file.
+        results = progress.get("member_results", {})
+        member_exports = progress.get("member_exports", {})
+        scored = [(results[k].get("best_esr"), k) for k in member_exports
+                  if results.get(k, {}).get("best_esr") is not None]
+        if scored:
+            best_esr, chosen = min(scored)
+            progress_write(export=member_exports[chosen], best_esr=best_esr)
+    if (state == "completed" and prefs.get("mode") == "active_learning"
+            and spec.get("round", 0) + 1 < prefs.get("rounds", 1)):
+        # Uncertainty sampling over the trained ensemble, then back to
+        # capture: the same proposal the PyTorch worker made, scored
+        # from the cpugrad members' exported models.
+        from .training import TrainingPaused, TrainingStopped, _propose_captures
+        from .workspace import Workspace
+        try:
+            additions = _propose_captures(Workspace(project), job, spec, progress)
+        except (TrainingPaused, TrainingStopped) as error:
+            progress_write(status="paused" if isinstance(error, TrainingPaused) else "stopped",
+                           eta=None, message="Active learning capture proposal interrupted")
+            return
+        if additions:
+            progress_write(status="needs_captures", completed_at=None, eta=0,
+                           additions=len(additions),
+                           message=f"{len(additions)} new captures suggested")
+            return
     if state != "completed" and incomplete:
         next_member = incomplete[0]
         epoch = int(read(job / f"resume-{next_member}.json", {}).get("completed_epoch") or 0)

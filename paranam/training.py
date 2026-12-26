@@ -892,8 +892,16 @@ def make_job(workspace, resume=False, job_directory=None):
                 metadata = dict(model.get("metadata", {}))
             # New native recipes use the same frozen loss/optimizer/selection
             # settings as PyTorch. Old templates keep their original semantics.
+            active = not is_static and prefs["mode"] == "active_learning"
+            # Ensemble members are independently initialized (the PyTorch
+            # worker seeded 938 + round*101 + member); freeze each
+            # member's initial weights in its own native template so the
+            # cpugrad worker trains the same ensemble the spec declares.
+            seed = learning.get("seed", 938)
+            if active:
+                seed += round_index * 101
             template = build_template(model, metadata, workspace.project.sample_rate,
-                                      seed=learning.get("seed", 938))
+                                      seed=seed)
             template["native_recipe_version"] = 2
             if model["loss"]["mrstft_weight"] and options["ny"] <= 1024:
                 raise ValueError("MRSTFT training requires NY greater than 1024 samples")
@@ -909,12 +917,24 @@ def make_job(workspace, resume=False, job_directory=None):
                 }
             else:
                 from nam.capture.export import apply_model_display_indices
-                if prefs["mode"] == "active_learning":
-                    raise ValueError("cpugrad requires Normal capture planning")
                 template["parametric_recipe_version"] = 1
                 apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
                                             output_gain=model.get("output_gain"))
             atomic_write_json(job / "fast-cpu-template.json", template)
+            if active:
+                for member in range(1, prefs["ensemble_members"]):
+                    member_template = build_template(
+                        model, metadata, workspace.project.sample_rate,
+                        seed=seed + member)
+                    member_template["native_recipe_version"] = 2
+                    member_template["parametric_recipe_version"] = 1
+                    apply_model_display_indices(
+                        member_template["model"],
+                        [k.model_dump() for k in workspace.project.knobs],
+                        output_gain=model.get("output_gain"))
+                    atomic_write_json(
+                        job / f"member-{member}" / "native-template.json",
+                        member_template)
         members = prefs["ensemble_members"] if prefs["mode"] == "active_learning" else 1
         if is_static:
             members = len(workspace.static_groups())
@@ -1227,11 +1247,22 @@ def export_saved_best(job, target, *, measure_train_esr=True):
     if uses_native_training(spec["preferences"]):
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
-        if not source.exists():
+        payload = read_json(source) if source.exists() else None
+        if payload is None:
+            # Paused before the first validation epoch committed a best
+            # model: export the durable checkpoint itself (the initial
+            # checkpoint written on pause, or a later epoch whose best
+            # file is missing) instead of refusing. A legacy PyTorch
+            # checkpoint falls through to the checkpoint export below,
+            # which is the format that actually trained this job.
+            from .fast_cpu_training import checkpoint_payload
+            payload = checkpoint_payload(job, spec, member)
+        if payload is not None:
+            from .export_metadata import finalize_native_export
+            atomic_write_json(Path(target), finalize_native_export(payload, spec, member, intermediate=True))
+            return str(target)
+        if not (job / f"resume-{member}.ckpt").is_file():
             raise ValueError("No complete native validation epoch is available yet")
-        from .export_metadata import finalize_native_export
-        atomic_write_json(Path(target), finalize_native_export(read_json(source), spec, member, intermediate=True))
-        return str(target)
     if spec.get("static_captures"):
         entries = read_json(
             job / f"member-{member}" / "size-checkpoints" / "packed_best.json", {}
@@ -1865,6 +1896,44 @@ def epoch_checkpoint(progress, job):
     )
 
 
+def _is_native_checkpoint(path):
+    """A cpugrad resume checkpoint is an .npz (w0.npy, ...); a PyTorch
+    Lightning checkpoint is a zip of pickles or a raw pickle."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return "w0.npy" in archive.namelist()
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _native_member_net(job, spec, member):
+    """Rebuild a cpugrad member's net from its exported best model."""
+    from copy import deepcopy
+    from nam.models.parametric import FiLMA2, HyperA2
+    source = job / f"member-{member}" / "model_parametric.pnam"
+    if not source.exists():
+        from .fast_cpu_training import checkpoint_payload
+        payload = checkpoint_payload(job, spec, member)
+        if payload is None:
+            raise ValueError(f"No trained model for ensemble member {member}")
+    else:
+        payload = read_json(source)
+    config = deepcopy(spec["model"]["net"]["config"])
+    config["sample_rate"] = payload["sample_rate"]
+    from .a2_flavors import flavor_for, select_export
+    flavor = flavor_for(spec)
+    if flavor != "packed":
+        # Best-model payloads keep both widths; score the trained one.
+        payload = select_export(payload, flavor, finalize=False)
+        config.update(sizes=[flavor], size=flavor)
+        config.pop("submodels", None)
+    cls = FiLMA2 if "conditioning" in config else HyperA2
+    net = cls.init_from_config(config).cpu().eval()
+    net.import_weights(payload["weights"])
+    return net
+
+
 def _propose_captures(workspace, job, spec, shared):
     """Uncertainty sampling from independently trained HyperA2 members.
 
@@ -1904,8 +1973,14 @@ def _propose_captures(workspace, job, spec, shared):
     )
     models = []
     for member in range(spec["members"]):
-        model = load_model(_ParametricLightningModule, job / f"resume-{member}.ckpt", spec["model"])
-        models.append(_get_parametric_net(model).eval())
+        checkpoint = job / f"resume-{member}.ckpt"
+        if _is_native_checkpoint(checkpoint):
+            # cpugrad members: score the exported best model, the same
+            # weights a completed job publishes.
+            models.append(_native_member_net(job, spec, member))
+        else:
+            model = load_model(_ParametricLightningModule, checkpoint, spec["model"])
+            models.append(_get_parametric_net(model).eval())
     x, _ = wav_to_np(workspace.directory / workspace.project.train_input, info=True)
     x = np.asarray(x).squeeze()
     start = min(24000, max(0, len(x) - 4096))
@@ -1994,6 +2069,13 @@ def run_job(job):
             from .device_transfer import restore_colab_checkpoint
             restore_colab_checkpoint(job, spec)
             spec = read_json(job / "spec.json")
+        # This is the legacy PyTorch worker entry point: a cpugrad/native
+        # checkpoint (e.g. restored from a cloud archive after a device
+        # switch) is converted back before Lightning tries to load it.
+        from .checkpoint_format import native_file
+        if any(native_file(path) for path in sorted(job.glob("resume-*.ckpt"))):
+            from .native_transfer import convert_job
+            convert_job(job, spec, native=False)
         shared = job_progress(job, worker_lock_held=True)
         from .recovery import RecoveryRequired, require_resolved
         if shared.get("recovery_required"):

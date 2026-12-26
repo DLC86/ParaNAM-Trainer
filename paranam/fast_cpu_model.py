@@ -46,11 +46,36 @@ def _isa_path(isa):
     return None
 
 
+def _cpugrad_path():
+    """The cpugrad DSO, which exports the same a2_*/mrstft_*/adam_update
+    CPU symbols as the legacy Fast CPU library (see gpugrad_model)."""
+    override = os.environ.get("PARANAM_CPUGRAD_LIBRARY")
+    if override:
+        return Path(override)
+    filename = {"win32": "paranam_cpugrad.dll",
+                "darwin": "libparanam_cpugrad.dylib"}.get(
+                    sys.platform, "libparanam_cpugrad.so")
+    return Path(__file__).with_name(filename)
+
+
 def library_path():
+    """Resolve the CPU training DSO.
+
+    Order: explicit legacy override, an installed legacy ISA variant or
+    baseline, then the cpugrad DSO. The cpugrad engine is the shipped
+    CPU backend, so a bundle without the legacy library must still find
+    it here -- every legacy-class caller (Kernel/Spectral/Adam/hardware
+    calibration) works against its compatible CPU symbols. When neither
+    is installed the cpugrad path is returned so the load error names
+    the engine that is actually required, not the retired library.
+    """
     override = os.environ.get("PARANAM_FAST_CPU_LIBRARY")
     if override:
         return Path(override)
-    return _isa_path(os.environ.get("PARANAM_FAST_CPU_ISA", "baseline").lower()) or _baseline_path()
+    legacy = _isa_path(os.environ.get("PARANAM_FAST_CPU_ISA", "baseline").lower())
+    if legacy is not None and legacy.is_file():
+        return legacy
+    return _cpugrad_path()
 
 
 def calibrate_native_isa(channels, frames, scales, activation, deterministic=False):

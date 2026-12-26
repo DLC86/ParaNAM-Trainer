@@ -48,6 +48,11 @@ def requested_settings():
         "hypernetwork_hidden_layers": 1,
         "branch_loss_reduction": "sum",
         "snr_weighted_loss_normalization": False,
+        # Explicit advanced-settings option, ON by default: it is
+        # the historical MR-STFT loss (log-magnitude + spectral
+        # convergence). Old projects without the key keep ON;
+        # only an explicit saved False turns it off.
+        "mrstft_spectral_convergence": True,
         "gradient_clipping": True,
         "rms_loss_normalization": True,
         "rms_loss_normalization_exponent": 2.0,
@@ -108,6 +113,10 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
         legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
         a2_flavor="packed", waveform_loss_scale=1.0,
         a2_activation="LeakyReLU", trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,
+        # No spectral-convergence key in the legacy save: the
+        # historical loss had it on, so it resolves to True
+        # (and stays out of the fingerprint at that default).
+        mrstft_spectral_convergence=True,
         train_esr_every=1,
         fast_cpu_mrstft="auto", fast_cpu_mrstft_residual=False, fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_autotune=True, fast_cpu_vulkan=False,
         fast_cpu_vulkan_16bit=True, fast_cpu_vulkan_mrstft_residual=False, fast_cpu_vulkan_on_device=False,
@@ -157,6 +166,16 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
         assert clock["step_size"] == pytest.approx(math.sqrt(62 * schedule["steps_per_epoch"]))
         assert clock["gamma"] == 0.994
     assert spec["learning"]["trainer"]["gradient_clip_val"] == 1.0
-    assert spec["learning"]["trainer"]["benchmark"] is True
+    # cuDNN benchmark is a retired PyTorch/CUDA flag: the preset still
+    # saves cudnn_benchmark=True in advanced_training (fingerprint /
+    # editor compatibility), but a cpugrad job freezes the trainer
+    # benchmark flag off and the resume guard ignores it for native
+    # jobs, so it neither enables anything nor blocks resume.
+    assert spec["preferences"]["advanced_training"]["cudnn_benchmark"] is True
+    assert spec["learning"]["trainer"]["benchmark"] is False
+    assert (
+        spec["preferences"]["advanced_training"]["mrstft_spectral_convergence"]
+        is True
+    )
     assert spec["learning"]["trainer"]["deterministic"] is False
     assert spec["model"]["check_nonfinite_gradients"] is False

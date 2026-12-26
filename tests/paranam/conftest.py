@@ -32,6 +32,55 @@ def workspace(tmp_path):
     return ws
 
 
+@pytest.fixture
+def cloud_cpugrad_library(tmp_path, monkeypatch):
+    """Placeholder Linux cpugrad DSO for cloud bundle-preparation tests.
+
+    The tests job builds no Linux GPU DSO: only the cloud-runtime /
+    installer builds stage build/cloud-vulkan/libparanam_cpugrad.so
+    (packaging/build_cpugrad.stage_cloud_library, chained from
+    build_vulkan_a2) for source_bundle() to ship to Kaggle/Colab.
+    prepare() must keep hard-failing without that library, so a cloud
+    job is never uploaded only to die in the notebook; tests that
+    exercise packaging, layout or submission therefore stage a
+    non-empty placeholder through the library_files() seam
+    source_bundle() already uses. The placeholder is never loaded:
+    tests that run the worker stub the GPU probe/engine separately.
+    """
+    from paranam import cloud_vulkan
+
+    library = tmp_path / cloud_vulkan.CPUGRAD_LIBRARY
+    library.write_bytes(b"test placeholder: not a loadable cpugrad DSO")
+    monkeypatch.setattr(cloud_vulkan, "library_files", lambda root: (library,))
+    return library
+
+
+@pytest.fixture(scope="session", autouse=True)
+def cpugrad_cpu_engine_in_ci():
+    """Build the cpugrad CPU DSO in CI when the job did not stage one.
+
+    Queue-worker tests train on the real CPU backend, which is cpugrad;
+    the tests job builds no DSO, so build CPU-only once per session
+    (compat <format> shim covers older runner compilers). Local runs
+    are untouched: developers use their installed bundle library.
+    """
+    if os.environ.get("CI") != "true":
+        return
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    if any((root / "paranam").glob("libparanam_cpugrad.*")):
+        return
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [sys.executable, "packaging/build_cpugrad.py", "--gpu", "OFF"],
+        cwd=root,
+        check=True,
+    )
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

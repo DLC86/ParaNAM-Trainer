@@ -1277,6 +1277,52 @@ def test_amx_outer_product_gate_and_numerics(monkeypatch):
     np.testing.assert_array_equal(out,saved)
 
 
+def test_cpu_library_resolution_falls_back_to_cpugrad(tmp_path, monkeypatch):
+    from paranam import fast_cpu_model
+    legacy = tmp_path / "libparanam_fast_cpu.so"
+    cpugrad = tmp_path / "libparanam_cpugrad.so"
+    cpugrad.write_bytes(b"cpugrad")
+    monkeypatch.delenv("PARANAM_FAST_CPU_LIBRARY", raising=False)
+    monkeypatch.delenv("PARANAM_FAST_CPU_ISA", raising=False)
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(cpugrad))
+    monkeypatch.setattr(fast_cpu_model, "_baseline_path", lambda: legacy)
+    # No legacy library installed: the cpugrad DSO is the CPU backend.
+    assert fast_cpu_model.library_path() == cpugrad
+    legacy.write_bytes(b"legacy")
+    assert fast_cpu_model.library_path() == legacy
+    legacy.unlink()
+    cpugrad.unlink()
+    # Neither installed: the error must name the required engine.
+    assert fast_cpu_model.library_path() == cpugrad
+
+
+def test_checkpoint_payload_exports_initial_pause_checkpoint(tmp_path):
+    from nam.train.core import _get_packed_model_config
+    from paranam.fast_cpu_training import checkpoint_payload
+    template = build_template(_get_packed_model_config(), {}, 48000)
+    model = Model(template)
+    job = tmp_path / "job"
+    job.mkdir()
+    save(job / "fast-cpu-template.json", template)
+    state = dict(epoch=0, step=0, best=float("inf"), lite_best=float("inf"))
+    for i, param in enumerate(model.params):
+        state[f"w{i}"] = param
+    np.savez(job / "resume-0.ckpt", **state)
+    spec = dict(model=dict(metadata={}),
+                static_captures=[dict(id="a", name="Capture 1", metadata={})])
+    payload = checkpoint_payload(job, spec, 0)
+    assert payload["architecture"] == "SlimmableContainer"
+    assert payload["metadata"]["name"] == "Capture 1"
+    assert payload["metadata"]["training"]["epoch"] == 0
+    assert "validation_esr_full" not in payload["metadata"]["training"]
+    for child, original in zip(payload["config"]["submodels"],
+                               template["model"]["config"]["submodels"]):
+        assert child["model"]["weights"] == original["model"]["weights"]
+    # A legacy PyTorch checkpoint is not a native payload.
+    (job / "resume-0.ckpt").write_bytes(b"torch checkpoint")
+    assert checkpoint_payload(job, spec, 0) is None
+
+
 def test_auto_isa_selection_uses_measured_speed_and_gradient_gate(monkeypatch):
     from paranam import fast_cpu_model as module
     from pathlib import Path
