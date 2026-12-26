@@ -2544,6 +2544,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
             progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
                            best_esr=best,
+                           train_esr_full=tf, train_esr_lite=tl,
                            best_train_esr=min((r["train_full"] for r in history if not model.static and "train_full" in r),
                                               default=None),
                            esr_history=history, esr_history_member=member, resume_available=True,
@@ -3020,6 +3021,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 resume_info.update(esr_history=list(history), best_train_esr=best_train)
                 save(resume_path, resume_info)
                 progress_write(esr_history=list(history), esr_history_member=member, best_train_esr=best_train)
+            if not model.static:
+                # Recovery can leave these fields unset, and the selected
+                # widths may come from different epochs. Publish the scores
+                # of the actual exported weights once they are available.
+                progress_write(train_esr_full=training.get("train_esr_full"),
+                               train_esr_lite=training.get("train_esr_lite"))
         model_file = read(best_path)
         name = model_file["metadata"].get("name") or "ParaNAM"
         root = Path(spec.get("models_directory") or project / "models" / job.name)

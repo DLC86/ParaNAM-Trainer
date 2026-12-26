@@ -122,7 +122,9 @@ jobs:
           # Matrix. All other Vulkan skips still fail the job.
           ! grep -E "test_vulkan_(a2|hyper).py::.* SKIPPED" pytest.txt | grep -v -E 'test_vulkan_a2\.py::test_cooperative_backward_(against_storage16|cached_weights)\[(8|16)\] SKIPPED'
       - name: Verify single-width native exports with the built library
-        run: python -m pytest tests/paranam/test_features093.py -k "real_single and fast_cpu" -q -o addopts= --basetemp .test-temp-single-width
+        run: |
+          python -c "from paranam import gpugrad_model; from paranam.fast_cpu_model import available; assert gpugrad_model.cpu_available() or available(), 'Native CPU library not built'"
+          python -m pytest tests/paranam/test_features093.py::test_real_single_width_training_exports_only_trained_model -q -o addopts= --basetemp .test-temp-single-width
 
       - name: Fast CPU kernel ablation (development branch)
         if: github.ref_name == 'vulkan-multi-gpu-0101'

@@ -682,6 +682,13 @@ def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
     run(job)
     progress = read(job / "progress.json")
     assert progress["status"] == "completed"
+    from pathlib import Path
+    training = read(Path(progress["export"]))["metadata"]["training"]
+    for side in ("full", "lite"):
+        key = f"train_esr_{side}"
+        assert progress[key] is not None
+        assert progress[key] == training[key]
+    assert progress["best_train_esr"] <= progress["train_esr_full"]
     for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
         assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]
 
