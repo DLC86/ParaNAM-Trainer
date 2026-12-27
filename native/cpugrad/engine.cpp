@@ -189,7 +189,7 @@ PNAM_PUBLIC uint32_t pnam_capabilities(void) {
     caps |= 1;
 #endif
 #ifndef PNAM_CPUGRAD_NO_GPU
-    caps |= 2 | 4 | 32;  // GPU direct MR-STFT split step
+    caps |= 2 | 4 | 32 | 64;  // GPU direct and residual MR-STFT split steps
 #endif
     return caps;
 }
@@ -1617,7 +1617,9 @@ struct GpuSideBase {
     // Shared-weight fused step. coeffs: batch rows, homogeneous.
     virtual void step(const float* weights, const float* inputs, const float* targets,
                       const float* coeffs, float* gradient, float* outputsOrNull) = 0;
-    virtual void setTrainingData(const float* data, size_t count) = 0;
+    virtual size_t setTrainingData(const float* data, size_t count,
+                                   const uint32_t* targets = nullptr, size_t numTargets = 0) = 0;
+    virtual void useTargetSpectra(bool enabled) = 0;
     virtual bool enablePrefetch() = 0;
     virtual bool prefetch(int slot, const float* inputs, const float* targets) = 0;
     virtual void selectPrefetch(int slot) = 0;
@@ -1642,10 +1644,14 @@ struct GpuSide : GpuSideBase {
     gpugrad::GpuSpan<1> input, raw, output, dOutput, dRaw, dInput, scratch;
     std::unique_ptr<gpugrad::GpuMrStftLoss> mrStft;
     uint32_t offsetsTable = 0;
+    uint32_t spectraTable = 0;
     uint32_t targetShift = 0;
     bool usingResidentOffsets = false;
     size_t residentSamples = 0;
     std::vector<uint32_t> residentOffsets, streamedOffsets;
+    std::vector<uint32_t> residentSpectra;
+    std::unordered_map<uint32_t, uint32_t> targetSpectra;
+    bool spectraCacheEnabled = false;
     struct UploadSources { const float* inputs = nullptr; const float* targets = nullptr; };
     std::array<UploadSources, 2> uploadSources{};
     int selectedUpload = -1;
@@ -1698,6 +1704,7 @@ struct GpuSide : GpuSideBase {
         arena.GetBuffer(dInput, inLen);
         arena.GetBuffer(scratch, frames);
         offsetsTable = arena.Allocate(2 * batch);
+        spectraTable = arena.Allocate(batch);
         streamedOffsets.resize(2 * batch);
         for (int w = 0; w < batch; w++) {
             streamedOffsets[2 * w] = uint32_t(size_t(w) * (inLen + frames));
@@ -1705,6 +1712,7 @@ struct GpuSide : GpuSideBase {
         }
         context.UploadNow(offsetsTable, streamedOffsets.data(), streamedOffsets.size());
         mrStft = std::make_unique<gpugrad::GpuMrStftLoss>(context, frames);
+        mrStft->SetResidualFft(options.mrstft_residual != 0);
         if (options.mrstft_spectral_convergence) {
             mrStft->EnableConvergence();
             spectralReady = true;
@@ -1826,15 +1834,55 @@ struct GpuSide : GpuSideBase {
         packData(data.data(), inputs, targets);
         context.UploadData(0, data.data(), data.size());
     }
-    void setTrainingData(const float* data, size_t count) override {
+    size_t setTrainingData(const float* data, size_t count, const uint32_t* targets,
+                           size_t numTargets) override {
         require(data && count > 0 && streamedSamples() <= std::numeric_limits<uint32_t>::max()
                 && count <= std::numeric_limits<uint32_t>::max() - streamedSamples(),
                 "invalid resident GPU training data");
         stepRecordingValid = false;
         residentSamples = 0;
-        context.CreateData(streamedSamples() + count);
+        spectraCacheEnabled = false;
+        targetSpectra.clear();
+        const size_t spectraPerWindow = mrStft->GetSpectraFloatsPerWindow();
+        const size_t start = streamedSamples() + count;
+        const auto heap = context.GetDevice().GetInfo().MemoryBytes;
+        const auto cacheBudget = std::min<uint64_t>(128ull << 20, heap / 32);
+        size_t cacheCount = 0;
+        if (targets && numTargets && frames > 1024) {
+            cacheCount = std::min({numTargets, size_t(cacheBudget / sizeof(float)) / spectraPerWindow,
+                                   (std::numeric_limits<uint32_t>::max() - start) / spectraPerWindow});
+        }
+        try {
+            context.CreateData(start + cacheCount * spectraPerWindow);
+        } catch (const std::runtime_error&) {
+            if (!cacheCount) throw;
+            cacheCount = 0;
+            context.CreateData(start);
+        }
         context.UploadData(streamedSamples(), data, count);
+        if (cacheCount) {
+            // Launch a bounded group of CPU FFTs at a time, then retain
+            // their complex spectra in the same GPU data buffer as the audio.
+            constexpr size_t chunkSize = 32;
+            std::vector<float> spectra(std::min(cacheCount, chunkSize) * spectraPerWindow);
+            for (size_t first = 0; first < cacheCount; first += chunkSize) {
+                std::vector<const float*> chunk;
+                for (size_t i = first; i < std::min(cacheCount, first + chunkSize); ++i) {
+                    require(uint64_t(targets[i]) + frames <= count, "invalid target spectra offset");
+                    targetSpectra.emplace(targets[i], uint32_t(start + i * spectraPerWindow));
+                    chunk.push_back(data + targets[i]);
+                }
+                mrStft->ComputeTargetSpectra(chunk, spectra.data());
+                context.UploadData(start + first * spectraPerWindow, spectra.data(),
+                                   chunk.size() * spectraPerWindow);
+            }
+        }
         residentSamples = count;
+        return cacheCount;
+    }
+    void useTargetSpectra(bool enabled) override {
+        spectraCacheEnabled = enabled && !targetSpectra.empty();
+        stepRecordingValid = false;
     }
     void setResidentOffsets(const uint32_t* offsets) {
         require(residentSamples > 0, "resident GPU training data was not uploaded");
@@ -1849,10 +1897,19 @@ struct GpuSide : GpuSideBase {
         residentOffsets.resize(2 * batch);
         for (size_t i = 0; i < residentOffsets.size(); ++i)
             residentOffsets[i] = uint32_t(streamedSamples() + offsets[i]);
+        if (spectraCacheEnabled) {
+            residentSpectra.resize(batch);
+            for (int w = 0; w < batch; ++w) {
+                auto it = targetSpectra.find(offsets[2 * w + 1]);
+                residentSpectra[w] = it == targetSpectra.end() ? 0u : it->second;
+            }
+        }
         targetShift = 0;
     }
     void recordResidentOffsets() {
         context.RecordUpload(offsetsTable, residentOffsets.data(), residentOffsets.size());
+        if (spectraCacheEnabled)
+            context.RecordUpload(spectraTable, residentSpectra.data(), residentSpectra.size());
     }
     void recordForward() {
         struct { uint32_t offsets, dstOffset, dstStride, numCols; } gather = {
@@ -1971,7 +2028,6 @@ struct GpuSide : GpuSideBase {
     void step(const float* weights, const float* inputs, const float* targets,
               const float* coeffs, float* gradient, float* outputsOrNull) override {
         if (coeffs[3] != 0.f) {
-            require(!options.mrstft_residual, "GPU MR-STFT requires direct FFT");
             if (!options.mrstft_spectral_convergence) {
                 float norms[6];
                 stepBegin(weights, inputs, targets, coeffs, batch, norms);
@@ -2037,8 +2093,6 @@ struct GpuSide : GpuSideBase {
     void stepResident(const float* weights, const uint32_t* offsets,
                       const float* coeffs, float* gradient) override {
         require(offsets && coeffs && gradient, "invalid resident GPU step arguments");
-        require(coeffs[3] == 0.f || !options.mrstft_residual,
-                "GPU MR-STFT requires direct FFT");
         if (coeffs[3] != 0.f && !options.mrstft_spectral_convergence) {
             float norms[6];
             stepBeginResident(weights, offsets, coeffs, batch, norms);
@@ -2054,6 +2108,8 @@ struct GpuSide : GpuSideBase {
             if (!options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.SetHostWords(offsetsTable, residentOffsets.data(), residentOffsets.size());
+                if (spectraCacheEnabled)
+                    context.SetHostWords(spectraTable, residentSpectra.data(), residentSpectra.size());
                 context.Resubmit();
                 readGradient(gradient);
                 return;
@@ -2065,7 +2121,7 @@ struct GpuSide : GpuSideBase {
             recordWaveform(coeffs);
             if (coeffs[3] != 0.f) {
                 setMrStftTerm(coeffs);
-                mrStft->Record(offsetsTable, 0, output, dOutput, 0,
+                mrStft->Record(offsetsTable, spectraCacheEnabled ? spectraTable : 0, output, dOutput, 0,
                                batch, 1.0 / batch);
             }
             gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
@@ -2089,7 +2145,7 @@ struct GpuSide : GpuSideBase {
         if (level) recordLevelAdd();
         if (coeffs[3] != 0.f) {
             setMrStftTerm(coeffs);
-            mrStft->Record(offsetsTable, 0, output, dOutput, 0,
+            mrStft->Record(offsetsTable, spectraCacheEnabled ? spectraTable : 0, output, dOutput, 0,
                            batch, 1.0 / batch);
         }
         context.Submit();
@@ -2099,7 +2155,6 @@ struct GpuSide : GpuSideBase {
     void stepBeginResident(const float* weights, const uint32_t* offsets,
                            const float* coeffs, int totalBatch, float* norms) override {
         stepRecordingValid = false;
-        require(!options.mrstft_residual, "GPU split MR-STFT requires direct FFT");
         if (!spectralReady) {
             mrStft->EnableConvergence();
             spectralReady = true;
@@ -2118,7 +2173,8 @@ struct GpuSide : GpuSideBase {
             recordForward();
             recordWaveform(coeffs);
             setMrStftTerm(coeffs);
-            mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch);
+            mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch,
+                                spectraCacheEnabled ? spectraTable : 0);
             context.Submit();
         } else {
             context.Begin();
@@ -2131,7 +2187,8 @@ struct GpuSide : GpuSideBase {
             recordWaveform(coeffs);
             if (level) recordLevelAdd();
             setMrStftTerm(coeffs);
-            mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch);
+            mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch,
+                                spectraCacheEnabled ? spectraTable : 0);
             context.Submit();
         }
         mrStft->GetNorms(norms);
@@ -2140,7 +2197,6 @@ struct GpuSide : GpuSideBase {
     void stepBegin(const float* weights, const float* inputs, const float* targets,
                    const float* coeffs, int totalBatch, float* norms) override {
         stepRecordingValid = false;
-        require(!options.mrstft_residual, "GPU split MR-STFT requires direct FFT");
         if (!spectralReady) {
             mrStft->EnableConvergence();
             spectralReady = true;
@@ -2928,6 +2984,30 @@ PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
     });
 }
 
+PNAM_PUBLIC int pnam_gpu_set_training_data_cached(PnamGpuEngine* e, int side, const float* data,
+                                                   size_t count, const uint32_t* target_offsets,
+                                                   size_t num_offsets) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(data && target_offsets && num_offsets, "invalid GPU target spectra input");
+        return int(sideAt(e, side).setTrainingData(data, count, target_offsets, num_offsets));
+    });
+#else
+    (void)e; (void)side; (void)data; (void)count; (void)target_offsets; (void)num_offsets;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_use_target_spectra(PnamGpuEngine* e, int side, int enabled) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        sideAt(e, side).useTargetSpectra(enabled != 0);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)enabled;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
 PNAM_PUBLIC int pnam_gpu_step_resident(PnamGpuEngine* e, int side, const float* weights,
                                        const uint32_t* offsets, const float* coeffs,
                                        float* gradient) {

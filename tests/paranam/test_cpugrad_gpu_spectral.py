@@ -113,11 +113,12 @@ def test_split_spectral_combines_device_norms():
 
 @requires_gpu
 @pytest.mark.parametrize("convergence", [False, True])
-def test_gpu_direct_spectral_matches_host(convergence):
+@pytest.mark.parametrize("residual", [False, True])
+def test_gpu_spectral_matches_host(convergence, residual):
     rng = np.random.default_rng(42)
     frames, batch = 2048, 2
     pair = gm.GpugradPair(frames, batch, (1., 1.), active_sides=(0,), devices=[0],
-                          deterministic=True, spectral=True,
+                          deterministic=True, spectral=True, residual=residual,
                           spectral_convergence=convergence)
     try:
         weights = [rng.normal(0, .03, gm.weight_count(3)).astype(np.float32), None]
@@ -141,6 +142,18 @@ def test_gpu_direct_spectral_matches_host(convergence):
         actual = pair.spectral_step(weights, samples, targets, co)[0]
         expected = pair.step(weights, samples, loss, summed=True)[0]
         np.testing.assert_allclose(actual, expected, rtol=.03, atol=2e-5)
+        # Mix a cached target FFT and one computed live in the same step.
+        data = np.concatenate((samples.ravel(), targets.ravel()))
+        offsets = np.column_stack((np.arange(batch) * samples.shape[1],
+                                   samples.size + np.arange(batch) * frames)).astype(np.uint32)
+        assert pair.attach_data(data, offsets[:1, 1]) == 1
+        uncached = pair.step_resident(weights, offsets, co)[0]
+        pair.use_target_spectra(True)
+        cached = pair.step_resident(weights, offsets, co)[0]
+        # Exercise the stored commands and the refreshed spectra offsets.
+        repeated = pair.step_resident(weights, offsets[::-1].copy(), co)[0]
+        np.testing.assert_allclose(cached, uncached, rtol=.003, atol=2e-6)
+        np.testing.assert_allclose(repeated, cached, rtol=.003, atol=2e-6)
     finally:
         pair.close()
 

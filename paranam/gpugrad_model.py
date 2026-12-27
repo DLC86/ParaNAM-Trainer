@@ -50,9 +50,8 @@ failure.  Backward requires the matching forward (shared vs per-window)
 on the same engine; ``_Engine`` re-runs a per-window forward when the
 training loop asks for per-window gradients after a shared forward.
 
-Direct MR-STFT can run on the GPU with the native fused or split step.
-Residual FFT requests use the CPU states, since the GPU split path computes
-direct spectra. Older libraries and unsupported batches also use the host path.
+Direct and residual MR-STFT can run on the GPU with the native fused or split
+step. Older libraries and unsupported batches use the selected CPU loss.
 
 Trainable IR is applied on the host (``paranam.trainable_ir``), as with
 the legacy Vulkan pair: the engine frames include the IR tail and the
@@ -87,6 +86,12 @@ CAP_PER_WINDOW_GPU = 4
 CAP_CONDITIONER = 8
 CAP_TRAINABLE_IR = 16
 CAP_GPU_DIRECT_MRSTFT = 32
+CAP_GPU_RESIDUAL_MRSTFT = 64
+
+
+def _gpu_spectral_fft(library, residual):
+    required = CAP_GPU_RESIDUAL_MRSTFT if residual else CAP_GPU_DIRECT_MRSTFT
+    return bool((library.capabilities() or 0) & required)
 
 
 class CpugradUnavailable(RuntimeError):
@@ -237,6 +242,7 @@ _SYMBOLS = (
     "pnam_gpu_forward_per_window", "pnam_gpu_backward",
     "pnam_gpu_backward_per_window", "pnam_gpu_step",
     "pnam_gpu_step_per_window", "pnam_gpu_set_training_data", "pnam_gpu_step_resident",
+    "pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra",
     "pnam_gpu_adam_create", "pnam_gpu_adam_update",
     "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state",
     "pnam_gpu_adam_start", "pnam_gpu_adam_finish",
@@ -304,6 +310,10 @@ class _Library:
         sig("pnam_gpu_device_name", [handle], ctypes.c_char_p)
         sig("pnam_gpu_driver_name", [handle], ctypes.c_char_p)
         sig("pnam_gpu_data_budget", [handle, ctypes.c_int], ctypes.c_size_t)
+        u32 = np.ctypeslib.ndpointer(np.uint32, flags="C_CONTIGUOUS")
+        sig("pnam_gpu_set_training_data_cached", [handle, ctypes.c_int, f32, ctypes.c_size_t,
+                                                  u32, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_gpu_use_target_spectra", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_enable_prefetch", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_prefetch", [handle, ctypes.c_int, ctypes.c_int, f32, f32], ctypes.c_int)
         for name in ("pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch"):
@@ -678,12 +688,23 @@ class _Engine:
             return 0
         return int(self.lib.symbols["pnam_gpu_data_budget"](self.handle, self.side))
 
-    def set_training_data(self, data):
+    def set_training_data(self, data, target_offsets=None):
         self.lib.require(("pnam_gpu_set_training_data",), "resident GPU training data")
         data = np.ascontiguousarray(data, np.float32)
+        if target_offsets is not None:
+            status = self.lib.symbols["pnam_gpu_set_training_data_cached"](
+                self.handle, self.side, data, data.size, target_offsets, target_offsets.size)
+            if status < 0:
+                self.lib.fail("cpugrad GPU target spectra upload")
+            return status
         status = self.lib.symbols["pnam_gpu_set_training_data"](
             self.handle, self.side, data, data.size)
         self.lib.check(status, "cpugrad GPU training-data upload")
+        return 0
+
+    def use_target_spectra(self, enabled):
+        self.lib.check(self.lib.symbols["pnam_gpu_use_target_spectra"](
+            self.handle, self.side, int(bool(enabled))), "cpugrad GPU target spectra selection")
 
     def gpu_adam_create(self, block_sizes, learning_rate_scales):
         self.lib.require(("pnam_gpu_adam_create", "pnam_gpu_adam_update",
@@ -849,13 +870,8 @@ class _Engine:
 
     def step(self, weights, inputs, targets, coefficients):
         """Fused shared-weight step with homogeneous coefficients."""
-        if np.any(coefficients[:, 3] != 0) and not (
-                not self.residual_requested and self.spectral_convergence
-                and (self.lib.capabilities() or 0) & CAP_GPU_DIRECT_MRSTFT):
-            raise CpugradUnavailable(
-                "refusing a GPU step with a spectral coefficient: gpugrad "
-                "MR-STFT is residual-only and the residual checkbox is "
-                "authoritative; use the mrstft_* spectral gradient instead")
+        if np.any(coefficients[:, 3] != 0) and not _gpu_spectral_fft(self.lib, self.residual_requested):
+            raise CpugradUnavailable("This cpugrad library lacks the selected GPU spectral loss")
         result = np.empty(self.count, np.float32)
         started = time.perf_counter()
         status = self.lib.symbols["pnam_gpu_step"](
@@ -1176,14 +1192,36 @@ class GpugradPair:
         engines = [engine for side in self.active_sides for engine in self.parts[side]]
         return min((engine.data_budget_bytes() for engine in engines), default=0)
 
-    def attach_data(self, block):
+    def attach_data(self, block, target_offsets=None):
         block = np.ascontiguousarray(block, np.float32)
         if block.ndim != 1 or not block.size:
             raise ValueError("Invalid cpugrad resident audio array")
+        engines = [engine for side in self.active_sides for engine in self.parts[side]]
+        if target_offsets is not None and self.supports_target_spectra:
+            target_offsets = np.unique(np.asarray(target_offsets, np.uint32))
+            if not target_offsets.size:
+                target_offsets = None
+        else:
+            target_offsets = None
+        try:
+            counts = [engine.set_training_data(block, target_offsets) for engine in engines]
+        except (RuntimeError, MemoryError):
+            if target_offsets is None:
+                raise
+            print("WARNING: GPU target spectra cache unavailable; using uncached spectra.", flush=True)
+            counts = [engine.set_training_data(block) for engine in engines]
+        self._resident_audio = block
+        return min(counts, default=0)
+
+    @property
+    def supports_target_spectra(self):
+        return self.spectral_on_device and all(self.lib.has(name) for name in
+            ("pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra"))
+
+    def use_target_spectra(self, enabled):
         for side in self.active_sides:
             for engine in self.parts[side]:
-                engine.set_training_data(block)
-        self._resident_audio = block
+                engine.use_target_spectra(enabled)
 
     def enable_batch_uploads(self):
         if not self.capabilities["prefetch"]:
@@ -1437,8 +1475,8 @@ class GpugradPair:
                 return parts[0].step_resident(w, offsets, coefficients)
             bounds = self.bounds
             if coefficients[0, 3] != 0:
-                if self.residual_requested or self.frames <= 1024:
-                    raise CpugradUnavailable("cpugrad split resident MRSTFT needs direct FFT and frames > 1024")
+                if not self.spectral_on_device or self.frames <= 1024:
+                    raise CpugradUnavailable("cpugrad split resident MRSTFT needs a GPU FFT and frames > 1024")
                 with ThreadPoolExecutor(len(parts), thread_name_prefix="cpugrad-resident") as pool:
                     norms = list(pool.map(
                         lambda i: parts[i].spectral_begin_resident(
@@ -1673,8 +1711,7 @@ class GpugradPair:
         Never pad spectral norms with synthetic windows. If the extra arena
         does not fit, retain the established host fallback.
         """
-        if (not 0 < count < self.batch or self.ir_taps or self.residual_requested
-                or not (self.lib.capabilities() or 0) & CAP_GPU_DIRECT_MRSTFT
+        if (not 0 < count < self.batch or self.ir_taps or not self.spectral_on_device
                 or count in self._partial_rejected):
             return None
         if self._partial is not None and self._partial.batch != count:
@@ -1687,7 +1724,7 @@ class GpugradPair:
                     self.devices or [self.device_index], activation=self.activation,
                     channels=self.channels, half=self.half, deterministic=self.deterministic,
                     floor_dbfs=self.floor_dbfs, spectral_convergence=self.spectral_convergence,
-                    library=self.lib)
+                    residual=self.residual_requested, library=self.lib)
                 if self._profiling:
                     self._partial.enable_profiling()
             except (RuntimeError, MemoryError, OSError):
@@ -1695,21 +1732,19 @@ class GpugradPair:
                 return None
         return self._partial
 
-    def spectral_step(self, weights, samples, targets, coefficients):
-        """Run direct MR-STFT on the GPU, sharing norms across devices.
+    @property
+    def spectral_on_device(self):
+        return _gpu_spectral_fft(self.lib, self.residual_requested)
 
-        Return None when the existing host path is needed. In particular,
-        residual FFT, trainable IR, padded batches and older libraries retain
-        their established behavior.
-        """
+    def spectral_step(self, weights, samples, targets, coefficients):
+        """Run the selected MR-STFT on GPU, sharing norms across devices."""
         self._last_timed = False
         self._last_partial = len(samples) < self.batch
         if len(samples) < self.batch:
             partial = self._partial_pair(len(samples))
             return (partial.spectral_step(weights, samples, targets, coefficients)
                     if partial is not None else None)
-        if (self.residual_requested or self.ir_taps or len(samples) != self.batch
-                or not (self.lib.capabilities() or 0) & CAP_GPU_DIRECT_MRSTFT
+        if (self.ir_taps or len(samples) != self.batch or not self.spectral_on_device
                 or not all(self.lib.has(n) for n in
                            ("pnam_gpu_step", "pnam_gpu_step_begin", "pnam_gpu_step_finish"))
                 or any(np.ndim(weights[s]) != 1 for s in self.active_sides)):

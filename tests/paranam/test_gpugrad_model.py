@@ -415,9 +415,8 @@ def test_pair_multi_device_split(fake_lib):
 def test_residual_checkbox_is_authoritative(tmp_path, monkeypatch):
     """Residual off = direct mrstft_* states; on = residual states or refusal.
 
-    gpugrad's GPU MR-STFT is residual-only, so the spectral gradient
-    never goes through a GPU step coefficient (the fake asserts column
-    3 stays zero in pnam_gpu_step)."""
+    The fake library exposes neither GPU spectral formulation, so the
+    requested CPU loss must retain the user's FFT selection."""
     path = tmp_path / "lib.so"
     path.write_bytes(b"x")
     monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))

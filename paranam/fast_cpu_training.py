@@ -927,6 +927,30 @@ def benchmark_gpu_conditioner(pair, model, controls):
     return gpu_seconds < host_seconds * .97, host_seconds, gpu_seconds
 
 
+def benchmark_target_spectra(pair, model, controls, offsets, spectral_weight):
+    """Compare cached and freshly computed target FFTs on the same batch."""
+    weights = model.forward(controls)
+    coefficients = np.zeros((pair.batch, 8), np.float32)
+    coefficients[:, 0] = 2. / (pair.batch * pair.frames)
+    coefficients[:, 3], coefficients[:, 6] = spectral_weight, 1.
+
+    def trial(choice):
+        pair.use_target_spectra(choice == "cached")
+        gradients, elapsed = autotune.measure(
+            lambda: pair.step_resident(weights, offsets, coefficients))
+        return [gradients[side] for side in pair.active_sides], elapsed
+
+    chosen = "fresh"
+    try:
+        chosen, timings = autotune.choose("vram-target-spectra", [],
+            "fresh", ["cached"], trial, tolerance=.003, requested=True, cache=False)
+        print(f"cpugrad GPU target spectra benchmark: {chosen}; {timings}", flush=True)
+    except (RuntimeError, ValueError, MemoryError) as error:
+        print(f"WARNING: GPU target spectra benchmark failed ({error}); computing spectra as needed", flush=True)
+    finally:
+        pair.use_target_spectra(chosen == "cached")
+
+
 _cpu_spectral_lock = threading.Lock()
 
 
@@ -993,7 +1017,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                          prepared_coefficients=None):
     count = len(samples)
     if (device_offsets is not None and spectral_weight and
-            (audio.gpu_spectral is None or getattr(audio.gpu, "residual_requested", False))):
+            (audio.gpu_spectral is None or not getattr(audio.gpu, "spectral_on_device", True))):
         device_offsets = None
     if (device_offsets is not None and audio.gpu is not None
             and any(np.ndim(weights[s]) != 1 for s in audio.active_sides)):
@@ -1561,7 +1585,7 @@ def calibrate_buffering(owner, audio, model, controls, spectral_weight, *, reque
     x=rng.normal(0,.1,(pair.batch,pair.frames+model.context)).astype(np.float32)
     y=rng.normal(0,.1,(pair.batch,pair.frames)).astype(np.float32)
     co=waveform_coefficients(y,{"waveform_loss":"mse"})
-    co[:,3]=0 if cpugrad and (pair.residual_requested or audio.gpu_spectral is None) else spectral_weight
+    co[:,3]=0 if cpugrad and (not pair.spectral_on_device or audio.gpu_spectral is None) else spectral_weight
     weights=model.forward(controls)
     def step():
         if owner is not pair:
@@ -1750,11 +1774,15 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
         print(f"WARNING: cpugrad GPU unavailable ({error}); training on the CPU.", flush=True)
         return False
     driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
-    # Direct MR-STFT uses the GPU when the batch and library support it.
-    # Residual FFT and unsupported batches use the native CPU states.
+    # Unsupported batches retain the native CPU spectral loss.
+    spectral_backend = ""
+    if audio.gpu_spectral is not None:
+        if audio.gpu.spectral_on_device:
+            spectral_backend = f"; MRSTFT GPU {'residual' if residual else 'direct'} / CPU fallback"
+        else:
+            spectral_backend = "; MRSTFT on CPU"
     print(f"GPU: A2 on cpugrad/gpugrad ({audio.gpu.device}{driver}; "
-          f"library {gpugrad_model.version()})"
-          f"{'; MRSTFT GPU direct / CPU fallback' if audio.gpu_spectral is not None and not residual else '; MRSTFT on CPU' if audio.gpu_spectral is not None else ''}",
+          f"library {gpugrad_model.version()}){spectral_backend}",
           flush=True)
     # Always state both MRSTFT contracts, even at MRSTFT weight 0 (where
     # no spectral state is attached): the checkboxes are authoritative
@@ -2533,13 +2561,31 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             "PARANAM_CPUGRAD_DATA", "PARANAM_VULKAN_DATA", "1")
         if (resident_option is not False and not model.ir_taps and gpu_capability(audio.gpu, "resident")
                 and (audio.gpu.single_submit or audio.gpu.split_submit)):
-            from .gpugrad_model import audio_cache_candidates, print_audio_cache
+            from .gpugrad_model import audio_cache_candidates, cache_offsets, print_audio_cache
+            wants_spectra = (spectral_weight > 0 and audio.gpu_spectral is not None
+                and getattr(audio.gpu, "supports_target_spectra", False)
+                and gpu_option_enabled("PARANAM_CPUGRAD_SPECTRA_CACHE", None, "auto") is not False)
             try:
                 for block, inputs, targets in audio_cache_candidates(train, pair=audio.gpu):
                     try:
-                        audio.gpu.attach_data(block)
+                        target_offsets = None
+                        probe = None
+                        if wants_spectra:
+                            groups = [windows for index, windows in enumerate(chunks)
+                                      if targets[index] >= 0 and index not in synthetic_indices]
+                            probe = next((windows[:batch] for windows in groups if len(windows) >= batch), None)
+                            if probe is not None:
+                                target_offsets = [targets[index] + position + context
+                                                  for windows in groups for index, position in windows]
+                        cached = (audio.gpu.attach_data(block, target_offsets) if target_offsets is not None
+                                  else audio.gpu.attach_data(block))
                         resident_data = inputs, targets
                         print_audio_cache(block, inputs, "cpugrad optimizer")
+                        if cached and probe is not None:
+                            index = probe[0][0]
+                            offsets = cache_offsets(resident_data, index, probe, context)
+                            benchmark_target_spectra(audio.gpu, model, train[index][2], offsets,
+                                                     spectral_weight * spectral_scales[index])
                         break
                     except (RuntimeError, MemoryError) as error:
                         print(f"WARNING: resident audio allocation failed ({error}); trying a smaller cache", flush=True)
@@ -2830,7 +2876,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 return owner, False
             cached_data = device_data if device_net is not None else resident_data
             all_resident = cached_data is not None and all(np.all(offsets >= 0) for offsets in cached_data)
-            if all_resident and not getattr(owner, "residual_requested", False):
+            if all_resident and (not spectral_weight or getattr(owner, "spectral_on_device", True)):
                 return owner, False
             count = owner.enable_batch_uploads()
             use_uploads = count > 0 and calibrate_buffering(
@@ -2855,7 +2901,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             # Waveform-only commands have no transfer slots; don't enqueue a
             # ticket that would survive into the following spectral batch.
             cpugrad = getattr(upload_owner, "backend", None) == "cpugrad"
-            if (gpu_uploads and (offsets is None or getattr(upload_owner, "residual_requested", False))
+            if (gpu_uploads and (offsets is None or
+                                 (spectral_weight and not getattr(upload_owner, "spectral_on_device", True)))
                     and (coefficients is not None or cpugrad)
                     and (hyper or not isinstance(samples,list))
                     and not (hyper and device_net.waveform_supported and not np.any(coefficients[:, 3]))):

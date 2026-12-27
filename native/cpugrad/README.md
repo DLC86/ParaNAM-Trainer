@@ -66,6 +66,8 @@ Optional paths are selected alongside cpugrad's regular training step:
 - `PARANAM_CPUGRAD_ASYNC_ADAM=0` keeps benchmark-selected GPU Adam synchronous.
 - `PARANAM_CPUGRAD_REUSE_COMMANDS=0` disables reuse of acoustic GPU recordings.
 - `PARANAM_CPUGRAD_BALANCE=0` keeps the original multi-GPU batch partition.
+- `PARANAM_CPUGRAD_SPECTRA_CACHE=auto` compares cached and freshly computed
+  target FFTs for resident audio. The cache uses a bounded amount of VRAM.
 
 Use `0` to disable any option. Both GPU conditioner and GPU Adam must agree
 with the CPU reference and be at least 3% faster even when explicitly
@@ -73,5 +75,5 @@ enabled. The corresponding `PARANAM_VULKAN_*` aliases are still accepted
 when the cpugrad setting is absent, including `PARANAM_VULKAN_HYPER` and
 `PARANAM_VULKAN_FILM` for conditioner and Adam.
 
-The fused GPU MR-STFT supports direct FFT. Selecting the residual FFT uses
-the native CPU spectral loss while the acoustic network still runs on GPU.
+The fused GPU MR-STFT supports direct and residual FFT. Unsupported batches
+use the selected native CPU spectral loss while the acoustic network still runs on GPU.
