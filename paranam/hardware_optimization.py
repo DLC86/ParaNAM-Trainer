@@ -146,14 +146,37 @@ def apply_cpu_isa(preferences, deterministic=False):
             os.environ["PARANAM_FAST_CPU_ISA"] = isa
 
 
-def cpu_choices(preferences, frames, batch, workers, backend, options, deterministic=False, *, channels=None):
+CPUGRAD_WORKLOAD_LABELS = {
+    "static": "Static",
+    "hyper": "Parametric (HyperA2)",
+    "film": "Parametric (FiLM)",
+}
+
+CPUGRAD_GPU_OPTIONS = {
+    "level": "GPU level loss", "reuse": "Command reuse", "gpu_mrstft": "GPU MRSTFT",
+    "resident": "Resident audio", "spectra_cache": "Target FFT cache", "prefetch": "Host prefetch",
+    "double_buffer": "Double buffer", "activation_reuse": "Activation reuse",
+    "hyper": "GPU HyperA2", "film": "GPU FiLM", "adam": "GPU Adam",
+    "async_adam": "Async Adam", "cpu_validation": "CPU validation", "balance": "Multi-GPU balance",
+}
+
+
+def cpugrad_workload(preferences):
+    if (preferences or {}).get("capture_type") != "parametric":
+        return "static"
+    recipe = ((preferences or {}).get("advanced_training") or {}).get("hypernetwork_recipe", "")
+    return "film" if recipe in ("FiLMA2 Linear", "FiLMA2 Neural") else "hyper"
+
+
+def cpu_choices(preferences, frames, batch, workers, backend, options, deterministic=False, *, channels=None, workload=None):
     if deterministic or preferences.get("device") in ("kaggle", "colab", "colab_auto"):
         return workers, backend
     if not (profile := load("cpu")):
         return workers, backend
     if profile.get("engine") == "cpugrad":
+        workload = workload or cpugrad_workload(preferences)
         rows = [r for r in profile.get("results", [])
-                if r.get("frames") == frames and r.get("batch") == batch
+                if r.get("workload", "static") == workload and r.get("frames") == frames and r.get("batch") == batch
                 and (channels is None or r.get("channels") in channels)]
         if rows and not options.get("fast_cpu_threads") and not os.environ.get("PARANAM_FAST_CPU_THREADS"):
             n = rows[0].get("threads")
@@ -668,10 +691,11 @@ def run(backend="all", *, frames=8192, batch=16):
         rows = cpugrad_tuning.run(True, devices, allow_missing_gpu=True, **geometry)
         cpu_rows = {}
         for row in rows:
-            shape = (row["channels"], row["frames"], row["batch"])
-            cpu_rows.setdefault(shape, {key: row[key] for key in
+            workload = row.get("workload", "static")
+            shape = (workload, row["channels"], row["frames"], row["batch"])
+            cpu_rows.setdefault(shape, dict({key: row[key] for key in
                 ("channels", "frames", "batch", "threads", "cpu_step_ms",
-                 "cpu_validation_ms", "cpu_epoch_s")})
+                 "cpu_validation_ms", "cpu_epoch_s")}, workload=workload))
         _publish("cpu", list(cpu_rows.values()), engine="cpugrad")
     else:
         rows = cpugrad_tuning.run(backend == "vulkan", devices, **geometry)
@@ -698,32 +722,32 @@ def _cpugrad_gpu_rows(profile=None):
     return [row for row in profile.get("results", []) if row.get("gpu_status") == "measured"]
 
 
-def _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile=None):
+def _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
     return next((row for row in _cpugrad_gpu_rows(profile) if
-                 row.get("frames") == frames and row.get("batch") == batch
+                 row.get("workload", "static") == workload and row.get("frames") == frames and row.get("batch") == batch
                  and row.get("channels") == channels and row.get("half") == bool(half)
                  and row.get("device") == device_name and row.get("device_index") == device_index), {})
 
 
-def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile=None):
+def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
     """Only reuse a checked result for the exact GPU and training geometry."""
-    row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile)
+    row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile, workload=workload)
     if (type(row.get("max_sums")) is int and row["max_sums"] in (0, 32, 64, 128)
             and type(row.get("uniform")) is bool):
         return row["uniform"], row["max_sums"]
     return None
 
 
-def gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile=None):
-    row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile)
+def gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
+    row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile, workload=workload)
     choices = row.get("step_options")
     if not isinstance(choices, dict):
         return {}
     return {name: enabled for name, enabled in choices.items() if type(enabled) is bool}
 
 
-def gpu_step_options(frames, batch, channels, half, device_name, device_index, profile=None):
-    choices = gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile)
+def gpu_step_options(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
+    choices = gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile, workload=workload)
     overrides = {name: os.environ.get(key) for name, key in (
         ("level", "PARANAM_CPUGRAD_GPU_LEVEL"), ("reuse", "PARANAM_CPUGRAD_REUSE_COMMANDS"))}
     if not choices and all(value not in ("0", "1") for value in overrides.values()):
@@ -732,16 +756,20 @@ def gpu_step_options(frames, batch, channels, half, device_name, device_index, p
             for name, default in (("level", False), ("reuse", True))}
 
 
-def gpu_partition_rates(frames, batch, channels, half, devices):
+def gpu_partition_rates(frames, batch, channels, half, devices, *, workload="static"):
     """Estimate partition rates from the benchmark's full-batch measurements."""
     rows = _cpugrad_gpu_rows()
     rates = []
     for device in devices:
         times = []
         for width in channels:
-            match = next((row for row in rows if row.get("frames") == frames
+            match = next((row for row in rows if row.get("workload", "static") == workload
+                          and row.get("frames") == frames
                           and row.get("batch") == batch and row.get("channels") == width
                           and row.get("half") == bool(half) and row.get("device_index") == device), {})
+            if (os.environ.get("PARANAM_CPUGRAD_BALANCE") != "1"
+                    and (match.get("step_options") or {}).get("balance") is not True):
+                return None
             elapsed = match.get("gpu_step_ms")
             if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
                 return None
@@ -764,10 +792,12 @@ def benchmark_device(preferences=None, device_name=None):
     half = options.get("fast_cpu_vulkan_16bit", True) is True
     flavor = options.get("a2_flavor", "packed")
     widths = (3,) if flavor == "lite" else (8,) if flavor == "full" else (3, 8)
+    workload = cpugrad_workload(preferences)
     selected = []
     for width in widths:
         row = next((r for r in profile.get("results", [])
-                    if r.get("channels") == width and r.get("frames") == frames
+                    if r.get("workload", "static") == workload
+                    and r.get("channels") == width and r.get("frames") == frames
                     and r.get("batch") == batch and r.get("half") == half
                     and r.get("device") == device_name and r.get("device_index") is None), None)
         if not row:
@@ -792,11 +822,7 @@ def benchmark_gains(backend, row):
             return None
         gains = {"GPU vs CPU": speed(row.get("cpu_epoch_s"), row.get("gpu_epoch_s")),
                  "Uniform weights": speed(row.get("gpu_plain_ms"), row.get("gpu_uniform_ms"))}
-        labels = {"level": "GPU level loss", "reuse": "Command reuse", "resident": "Resident audio",
-                  "spectra_cache": "Target FFT cache", "double_buffer": "Double buffer",
-                  "adam": "GPU Adam", "async_adam": "Async Adam",
-                  "hyper": "GPU HyperA2", "film": "GPU FiLM", "activation_reuse": "Activation reuse",
-                  "prefetch": "Host prefetch"}
+        labels = CPUGRAD_GPU_OPTIONS
         trials = row.get("option_benchmarks")
         for key, trial in (trials.items() if isinstance(trials, dict) else ()):
             if key in labels and isinstance(trial, dict):

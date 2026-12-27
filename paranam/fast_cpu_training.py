@@ -137,6 +137,7 @@ class Model:
             raise ValueError("Full and Lite must use the same acoustic activation")
         self.activation = activations.pop()
         self.film = bool(template["layout"])
+        self.workload = "static" if self.static else "film" if self.film else "hyper"
         self.bases, self.scales, self.groups, self.branches = [], [], [], []
         self.channels = []
         packed = np.asarray(self.payload["weights"], np.float32)
@@ -435,7 +436,7 @@ class Audio:
                 half=original.half, deterministic=original.deterministic,
                 floor_dbfs=self.mrstft_floor_dbfs,
                 spectral_convergence=self.mrstft_spectral_convergence,
-                library=original.lib)
+                library=original.lib, workload=original.workload)
             if any(engine.storage16 != original._side_engines(side)[0].storage16
                    for side in self.active_sides for engine in candidate._side_engines(side)):
                 candidate.close()
@@ -1422,6 +1423,8 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                 devices = [int(single)]
         spectral = bool(spectral_weight and frames > 1024 and gpu_mrstft)
         residual = bool(spectral and os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL") == "1")
+        workload = getattr(audio.model, "workload", "static")
+
         def create(storage16):
             channels = getattr(audio.model, "channels", (3, 8))
             ir_taps = getattr(audio.model, "ir_taps", 0)
@@ -1431,7 +1434,8 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
             if len(selected) > 1 and not deterministic and os.environ.get("PARANAM_CPUGRAD_BALANCE") != "0":
                 from .hardware_optimization import gpu_partition_rates
                 rates = gpu_partition_rates(frames + max(0, ir_taps - 1), batch,
-                                            [channels[side] for side in audio.active_sides], storage16, selected)
+                                            [channels[side] for side in audio.active_sides], storage16, selected,
+                                            workload=workload)
                 if rates is not None:
                     partition = gpugrad_model.device_shares(batch, len(selected), rates)
             return gpugrad_model.GpugradPair(
@@ -1439,7 +1443,7 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                 activation=getattr(audio.model, "activation", "LeakyReLU"),
                 ir_taps=ir_taps,
                 channels=channels,
-                half=storage16, deterministic=deterministic, partition_sizes=partition,
+                half=storage16, deterministic=deterministic, partition_sizes=partition, workload=workload,
                 floor_dbfs=audio.mrstft_floor_dbfs, residual=residual,
                 spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True),
                 prefetch=(gpu_option_enabled("PARANAM_CPUGRAD_PREFETCH", "PARANAM_VULKAN_PREFETCH") is not False
@@ -2041,13 +2045,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if audio.gpu is None and cpugrad_cpu_selected():
             from .hardware_optimization import cpu_choices
             workers, backend = cpu_choices(prefs, frames, batch, workers, backend, options,
-                                           deterministic, channels=[model.channels[i] for i in audio.active_sides])
+                                           deterministic, channels=[model.channels[i] for i in audio.active_sides], workload=model.workload)
             audio.mrstft_backend = backend
             print(f"CPU (cpugrad): {workers} workers | MRSTFT {backend}", flush=True)
         elif audio.gpu is None:
             from .hardware_optimization import cpu_choices
             workers,selected_backend=cpu_choices(prefs,frames,batch,workers,backend,options,deterministic,
-                channels=[model.channels[i] for i in audio.active_sides])
+                channels=[model.channels[i] for i in audio.active_sides], workload=model.workload)
             audio.mrstft_backend=selected_backend
             print(f"Fast CPU hardware settings: {workers} workers | MRSTFT {selected_backend}",flush=True)
         elif backend=="auto":
@@ -2256,10 +2260,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             target_offsets = target_offsets or None
                         cached = (audio.gpu.attach_data(block, target_offsets) if target_offsets is not None
                                   else audio.gpu.attach_data(block))
+                        if target_offsets is not None and cached:
+                            try:
+                                audio.gpu.use_target_spectra(True)
+                            except (RuntimeError, MemoryError) as error:
+                                print(f"WARNING: GPU FFT cache unavailable ({error}); using uncached spectra.", flush=True)
+                                audio.gpu.attach_data(block)
                         resident_data = inputs, targets
                         print_audio_cache(block, inputs, "cpugrad optimizer")
-                        if target_offsets is not None and cached:
-                            audio.gpu.use_target_spectra(True)
                         break
                     except (RuntimeError, MemoryError) as error:
                         print(f"WARNING: resident audio allocation failed ({error}); trying a smaller cache", flush=True)

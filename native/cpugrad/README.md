@@ -52,31 +52,32 @@ when a batch is split across devices.
 
 Optional paths are selected alongside cpugrad's regular training step:
 
-- `PARANAM_CPUGRAD_DATA=1` keeps training audio resident when supported.
-- `PARANAM_CPUGRAD_PREFETCH=1` enables asynchronous host batch preparation.
-- `PARANAM_CPUGRAD_DOUBLE_BUFFER=1` compares ordinary uploads with two transfer
-  slots on a separate Vulkan queue. If supported and faster, the slots
-  overlap the upload of the next streamed batch with the current GPU step.
-- `PARANAM_CPUGRAD_CONDITIONER=auto` compares CPU and GPU forward/backward for
-  HyperA2 and FiLM on the first real control vector.
-- `PARANAM_CPUGRAD_REUSE_ACTIVATIONS=auto` preserves the old activation-reuse
-  policy. It tests joining consecutive windows, including mixed batches.
-- `PARANAM_CPUGRAD_GPU_ADAM=auto` compares three trial updates using the first
-  real gradient of eligible single-GPU HyperA2 and FiLM jobs.
-- `PARANAM_CPUGRAD_ASYNC_ADAM=0` keeps benchmark-selected GPU Adam synchronous.
-- `PARANAM_CPUGRAD_GPU_LEVEL=1` enables GPU calculation of the level loss
-  for acoustic models without a trainable IR. Use `0` for CPU calculation.
-  Without an override, a matching hardware profile selects the path.
-- `PARANAM_CPUGRAD_REUSE_COMMANDS=0` disables reuse of acoustic GPU recordings.
-- `PARANAM_CPUGRAD_BALANCE=0` keeps the original multi-GPU batch partition.
-- `PARANAM_CPUGRAD_SPECTRA_CACHE=auto` compares cached and freshly computed
-  target FFTs for resident audio. The cache uses a bounded amount of VRAM.
+- PARANAM_CPUGRAD_DATA controls resident audio. The trainer checks the
+  device budget, retries smaller capture subsets after allocation failures,
+  and streams windows from RAM for captures outside the cache.
+- PARANAM_CPUGRAD_PREFETCH and PARANAM_CPUGRAD_DOUBLE_BUFFER control
+  asynchronous preparation and transfer slots for streamed batches.
+- PARANAM_CPUGRAD_CONDITIONER, PARANAM_CPUGRAD_GPU_ADAM and
+  PARANAM_CPUGRAD_ASYNC_ADAM control the optional parametric GPU passes.
+- PARANAM_CPUGRAD_REUSE_ACTIVATIONS and PARANAM_CPUGRAD_REUSE_COMMANDS control
+  adjacent-window and recorded-command reuse.
+- PARANAM_CPUGRAD_GPU_LEVEL controls fused GPU level loss for models without
+  a trainable IR.
+- PARANAM_CPUGRAD_BALANCE controls the benchmark-selected multi-GPU partition.
+- PARANAM_CPUGRAD_SPECTRA_CACHE controls the bounded FFT cache for resident
+  target audio. Failed cache setup falls back to fresh spectra.
 
-Use `0` to disable any option. Both GPU conditioner and GPU Adam must agree
-with the CPU reference and be at least 3% faster even when explicitly
-enabled. The corresponding `PARANAM_VULKAN_*` aliases are still accepted
-when the cpugrad setting is absent, including `PARANAM_VULKAN_HYPER` and
-`PARANAM_VULKAN_FILM` for conditioner and Adam.
+Use 0 or 1 for an explicit override. Otherwise the worker loads suitable
+hardware benchmark results and uses defaults for unmeasured settings.
+Hardware, loss, optimizer, and capture eligibility still apply. The
+corresponding PARANAM_VULKAN_* aliases remain accepted.
+
+The explicit benchmark reports Static, Parametric (HyperA2), and
+Parametric (FiLM) profiles separately. The parametric cases follow the
+legacy Vulkan acoustic shape order with native cpugrad implementations.
+They compare each candidate with a reference, use alternating timing
+blocks, and confirm a winning comparison before saving the choice.
+Training reads the profile without timing alternatives.
 
 The fused GPU MR-STFT supports direct and residual FFT. Unsupported batches
 use the selected native CPU spectral loss while the acoustic network still runs on GPU.

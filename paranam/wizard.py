@@ -1009,7 +1009,7 @@ class WizardWindow(
             process.kill()
 
     def show_hardware_benchmark_results(self):
-        from .hardware_optimization import load, benchmark_gains
+        from .hardware_optimization import load, benchmark_gains, CPUGRAD_WORKLOAD_LABELS
         result = {key: (profile or {}).get("benchmark_results", (profile or {}).get("results", [])) for key in ("cpu", "vulkan")
                   if (profile := load(key))}
         dialog = QMessageBox(self)
@@ -1021,7 +1021,9 @@ class WizardWindow(
                 row["gain_percent"] = gains
                 parts = ", ".join(f"{key}: {value:+.1f}%" if value is not None else f"{key}: N/A"
                                   for key, value in gains.items())
-                lines.append(f"{'GPU' if backend == 'vulkan' else 'CPU'} {row['channels']}ch, "
+                workload = CPUGRAD_WORKLOAD_LABELS.get(row.get("workload", "static"), "Static")
+                kind = f"{workload} " if "cpu_step_ms" in row else ""
+                lines.append(f"{kind}{'GPU' if backend == 'vulkan' else 'CPU'} {row['channels']}ch, "
                              f"NY {row['frames']}, batch {row['batch']}: {parts}")
         dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured benchmark gain vs default (source hardware, before manual edits):\n"
                        + ("\n".join(lines) or "No benchmark results"))

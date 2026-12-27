@@ -124,3 +124,70 @@ def test_cpugrad_profile_editor_and_portable_roundtrip(monkeypatch, tmp_path):
     opt.reset()
     assert portable.import_profile(path) == "vulkan"
     assert opt.gpu_tuning(8192, 16, 8, True, "Test GPU", None) == (True, 32)
+
+
+def test_parametric_benchmark_preserves_vulkan_shape_order(monkeypatch):
+    seen = []
+    passes = []
+
+    def measure(channels, train, validation, threads, use_gpu, device, *,
+                frames, batch, workload, half_modes):
+        seen.append((workload, channels, frames, batch, half_modes[0]))
+        return [dict(workload=workload, channels=channels, frames=frames, batch=batch,
+                     half=half_modes[0], device_index=device, cpu_step_ms=10., gpu_status="measured",
+                     gpu_step_ms=1., recommended="gpu")]
+
+    def isolated(workload, channels, half, device):
+        assert len(seen) == 2 + 2 * (len(opt.VULKAN_CASES) - 1 + 4)
+        passes.append((workload, channels, half, device))
+        return {}, {}
+
+    monkeypatch.setattr(tuning, "_parametric_passes", isolated)
+    monkeypatch.setattr(tuning, "tune_size", measure)
+    monkeypatch.setattr(tuning, "_geometry_inputs", lambda *_: (None, None))
+    monkeypatch.setattr(tuning.time, "monotonic", lambda: 0.)
+    tuning.run(True, allow_missing_gpu=True, frames=4096, batch=4)
+    for workload in ("hyper", "film"):
+        shapes = [entry[1:] for entry in seen if entry[0] == workload]
+        old = [(c, ny, batch, bool(half)) for c, ny, batch, half in opt.VULKAN_CASES if c in (3, 8)]
+        assert shapes[:len(old)] == old
+        assert shapes[-4:] == [(c, 4096, 4, half) for half in (False, True) for c in (8, 3)]
+    assert len(set(passes)) == len(passes) == 8
+
+
+def test_parametric_profiles_and_editor_choices_are_independent(monkeypatch, tmp_path):
+    from paranam import hardware_profile_editor as editor
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.delenv("PARANAM_CPUGRAD_TUNING", raising=False)
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
+    row = dict(channels=8, frames=8192, batch=16, threads=8, half=True,
+               device="Test GPU", device_index=None, gpu_status="measured",
+               cpu_step_ms=10., cpu_epoch_s=2., gpu_epoch_s=1., uniform=False, max_sums=0)
+    rows = [dict(row, workload="static", step_options={"resident": True}),
+            dict(row, workload="hyper", step_options={"resident": False, "hyper": True})]
+    with __import__("tempfile").TemporaryDirectory() as folder:
+        opt._publish("vulkan", rows, folder, engine="cpugrad")
+    profile = opt.load("vulkan")
+    static, parametric = editor.records("vulkan", profile)
+    assert static["label"].startswith("Static")
+    assert parametric["label"].startswith("Parametric (HyperA2)")
+    assert parametric["options"] == ["resident", "hyper"]
+    geometry = (8192, 16, 8, True, "Test GPU", None)
+    assert opt.gpu_benchmark_options(*geometry, workload="film") == {}
+    assert editor.save("vulkan", profile, {(parametric["kind"], parametric["key"]): [1, 32, 1, 0]})
+    assert opt.gpu_benchmark_options(*geometry) == {"resident": True}
+    assert opt.gpu_benchmark_options(*geometry, workload="hyper") == {"resident": True, "hyper": False}
+    assert opt.gpu_tuning(*geometry, workload="hyper") == (True, 32)
+
+
+def test_audio_cache_skips_captures_outside_available_vram(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.delenv("PARANAM_VULKAN_AUDIO_CACHE_MB", raising=False)
+    x, y = np.arange(10, dtype=np.float32), np.zeros(10, np.float32)
+    captures = [(x, y, None), (x, y, None)]
+    candidates = list(tuning.gpu.audio_cache_candidates(captures, pair=SimpleNamespace(data_budget_bytes=80)))
+    block, inputs, targets = candidates[0]
+    assert block.nbytes == 80
+    assert tuning.gpu.cache_offsets((inputs, targets), 0, [(0, 0)], 1).tolist() == [[0, 11]]
+    assert tuning.gpu.cache_offsets((inputs, targets), 1, [(1, 0)], 1) is None
+    assert list(tuning.gpu.audio_cache_candidates(captures, pair=SimpleNamespace(data_budget_bytes=79))) == []

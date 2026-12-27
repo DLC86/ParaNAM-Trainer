@@ -68,6 +68,12 @@ def _validate_rows(backend, rows):
             raise ValueError("Invalid batch or frame count")
         c = row.get("channels")
         if "cpu_step_ms" in row:
+            workload = row.get("workload", "static")
+            if not isinstance(workload, str) or workload not in opt.CPUGRAD_WORKLOAD_LABELS:
+                raise ValueError("Invalid cpugrad workload")
+            choices = row.get("step_options", {})
+            if not isinstance(choices, dict) or any(type(v) is not bool for v in choices.values()):
+                raise ValueError("Invalid cpugrad benchmark choices")
             if type(c) is not int or c not in (3,8) or type(row.get("threads")) is not int or not 1 <= row["threads"] <= min(32,row["batch"]):
                 raise ValueError("Invalid cpugrad CPU configuration")
             if backend=="vulkan" and (type(row.get("half")) is not bool

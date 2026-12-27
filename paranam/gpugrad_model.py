@@ -1029,7 +1029,8 @@ class GpugradPair:
                  activation="LeakyReLU", ir_taps=0, channels=CHANNELS,
                  half=False, deterministic=False, floor_dbfs=-300.0,
                  residual=False, spectral=False, library=None,
-                 spectral_convergence=True, partition_sizes=None, prefetch=False):
+                 spectral_convergence=True, partition_sizes=None, prefetch=False,
+                 workload="static", use_profile=True):
         if activation not in ACTIVATIONS:
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
         self.channels = tuple(channels)
@@ -1046,6 +1047,8 @@ class GpugradPair:
                 f"cpugrad library {self.lib.path} is a CPU-only build "
                 f"({self.lib.version()}); the GPU backend (gpugrad/Vulkan) is absent")
         self.frames, self.batch = frames, batch
+        self.workload = workload
+        self.use_profile = use_profile
         self.capabilities = dict(type(self).capabilities)
         self.active_sides = tuple(active_sides)
         self.scales, self.activation = tuple(scales), activation
@@ -1118,27 +1121,29 @@ class GpugradPair:
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
             from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, load
-            profile = (load("vulkan") or {}) if not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0" else {}
+            profile = {}
+            if use_profile and not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0":
+                profile = load("vulkan") or {}
             benchmark_options = []
             for side in self.active_sides:
                 for engine in self.parts[side]:
                     geometry = (self.engine_frames, engine.batch, self.channels[side],
                                 half, engine.device, engine.device_index)
                     if not deterministic:
-                        choice = gpu_tuning(*geometry, profile=profile)
+                        choice = gpu_tuning(*geometry, profile=profile, workload=workload)
                         if choice is not None:
                             engine.tuning(*choice)
-                        measured = gpu_benchmark_options(*geometry, profile=profile)
+                        measured = gpu_benchmark_options(*geometry, profile=profile, workload=workload)
                         if not measured and self.devices:
                             # The offline tuner measures each GPU at the full job
                             # batch. Its feature choices can guide the partition,
                             # while kernel launch parameters require an exact match.
                             measured = gpu_benchmark_options(
                                 self.engine_frames, self.batch, self.channels[side],
-                                half, engine.device, engine.device_index, profile=profile)
+                                half, engine.device, engine.device_index, profile=profile, workload=workload)
                         benchmark_options.append(measured)
                     if self.lib.has("pnam_gpu_step_options"):
-                        options = gpu_step_options(*geometry, profile=profile)
+                        options = gpu_step_options(*geometry, profile=profile, workload=workload)
                         if options is not None:
                             engine.step_options(**options)
             # Enable pair-wide optimizations only when every participating engine measured them.
@@ -1593,7 +1598,8 @@ class GpugradPair:
             half=self.half, deterministic=self.deterministic, floor_dbfs=self.floor_dbfs,
             residual=self.residual_requested, spectral=any(s is not None for s in self.spectral),
             library=self.lib, spectral_convergence=self.spectral_convergence,
-            partition_sizes=sizes, prefetch=self.prefetch_requested)
+            partition_sizes=sizes, prefetch=self.prefetch_requested,
+            workload=self.workload, use_profile=self.use_profile)
         if self._profiling:
             candidate.enable_profiling()
         return candidate
@@ -1750,7 +1756,8 @@ class GpugradPair:
                     self.devices or [self.device_index], activation=self.activation,
                     channels=self.channels, half=self.half, deterministic=self.deterministic,
                     floor_dbfs=self.floor_dbfs, spectral_convergence=self.spectral_convergence,
-                    residual=self.residual_requested, library=self.lib)
+                    residual=self.residual_requested, library=self.lib,
+                    workload=getattr(self, "workload", "static"), use_profile=getattr(self, "use_profile", True))
                 if self._profiling:
                     self._partial.enable_profiling()
             except (RuntimeError, MemoryError, OSError):
