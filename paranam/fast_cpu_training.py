@@ -887,15 +887,6 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                                           spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True))
             gradient += spectral_weight*spectral_scale*spectral
         return gradient * reduction
-    if (audio.gpu is not None and audio.gpu_spectral is not None and device_offsets is None
-            and gpu_capability(audio.gpu, "joined")
-            and not round_streamed_audio and hasattr(audio, "joined_vulkan_gradients")
-            and isinstance(samples,list)
-            and gpu_reuse_enabled(audio.gpu)):
-        with timer("vulkan joined windows"):
-            joined = audio.joined_vulkan_gradients(weights, samples, targets, pool, side_loss)
-        if joined is not None:
-            return [joined[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
             and not synthetic and 0 < count <= audio.gpu.batch and device_offsets is None
             and not round_streamed_audio and hasattr(audio.gpu, "spectral_step")):
@@ -908,6 +899,15 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             result = audio.gpu.spectral_step(weights, samples, targets, coefficients)
         if result is not None:
             return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+    if (audio.gpu is not None and audio.gpu_spectral is not None and device_offsets is None
+            and gpu_capability(audio.gpu, "joined")
+            and not round_streamed_audio and hasattr(audio, "joined_vulkan_gradients")
+            and isinstance(samples,list)
+            and gpu_reuse_enabled(audio.gpu)):
+        with timer("vulkan joined windows"):
+            joined = audio.joined_vulkan_gradients(weights, samples, targets, pool, side_loss)
+        if joined is not None:
+            return [joined[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if (audio.gpu is not None and (not spectral_weight or synthetic)
             and hasattr(audio.gpu, "waveform_step") and device_offsets is None):
         coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
@@ -2014,7 +2014,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         audio.deterministic = deterministic
         context = model.context
         if model.ir_taps:
-            print(f"Trainable IR: {model.ir_taps} taps (CPU FIR, first tap fixed)", flush=True)
+            print(f"Trainable IR: {model.ir_taps} taps (first tap fixed)", flush=True)
         if flavor != "packed":
             audio.active_sides = (0 if flavor == "lite" else 1,)
         audio.mrstft_backend = backend

@@ -253,7 +253,7 @@ def _compare_parametric_option(name, baseline, candidate, tolerance, choices, ti
 
 
 def benchmark_step_options(engine, weights, batches, tolerance, cpu_spectral_step, cpu_validation, validation,
-                           *, probe=None):
+                           *, probe=None, ir_taps=32):
     """Compare optional GPU paths using the same loss and input in each trial."""
     x, y = batches[0]
     coefficients = np.zeros((engine.batch, 8), np.float32)
@@ -405,11 +405,33 @@ def benchmark_step_options(engine, weights, batches, tolerance, cpu_spectral_ste
             return np.concatenate(result)
 
         compare("cpu_validation", device_validation, cpu_validation)
+    if probe is None and ir_taps and engine.lib.has("pnam_gpu_ir_mode"):
+        taps = ir_taps
+        samples = np.pad(x, ((0, 0), (taps - 1, 0)))
+        ir_weights = np.concatenate((weights, np.linspace(.003, -.003, taps - 1, dtype=np.float32)))
+        coefficients[:, 4] = .00001
+        coefficients[:, 5] = 10 * np.log10(np.mean(y * y, axis=1) + 1e-14)
+        try:
+            ir = gpu._Engine(engine.lib, engine.channels, engine.frames, engine.batch, .01, "LeakyReLU",
+                             engine.device_index, half=engine.half, ir_taps=taps)
+            try:
+                def run_ir(fir, level):
+                    ir.ir_mode(fir)
+                    if ir.lib.has("pnam_gpu_step_options"):
+                        ir.step_options(level=level, reuse=False)
+                    return ir.step(ir_weights, samples, y, coefficients)
+
+                compare("gpu_ir", lambda: run_ir(False, False), lambda: run_ir(True, False))
+                compare("gpu_ir_level", lambda: run_ir(True, False), lambda: run_ir(True, True))
+            finally:
+                ir.close()
+        except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+            timings["gpu_ir"] = {"status": "unavailable", "reason": str(exc)}
     return choices, timings
 
 
 def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
-              frames=FRAMES, batch=BATCH, seconds=SECONDS, *, workload="static", half_modes=(False, True)):
+              frames=FRAMES, batch=BATCH, seconds=SECONDS, *, workload="static", half_modes=(False, True), ir_taps=32):
     from .hardware_optimization import _weights, relative_error, KERNEL_STEP_TOLERANCE, STEP_MARGIN
     rng = np.random.default_rng(123)
     probe = None if workload == "static" else ParametricProbe(workload, channels)
@@ -568,8 +590,10 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
                         options, timings = benchmark_step_options(
                             engine, weights, data_batches,
                             max(tolerance, .0003) if probe is None else KERNEL_STEP_TOLERANCE,
-                            spectral_reference, cpu_validation, validation, probe=probe)
+                            spectral_reference, cpu_validation, validation, probe=probe, ir_taps=ir_taps)
                         entry.update(step_options=options, option_benchmarks=timings)
+                        if "gpu_ir" in timings:
+                            entry["ir_taps"] = ir_taps
                 finally:
                     engine.close()
             except (RuntimeError, ValueError, OSError, MemoryError) as exc:
@@ -760,7 +784,7 @@ def _benchmark_partition(rows, devices):
             row.setdefault("option_benchmarks", {})["balance"] = report
 
 
-def run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=BATCH):
+def run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=BATCH, ir_taps=32):
     from .hardware_optimization import CPUGRAD_WORKLOAD_LABELS, VULKAN_CASES
 
     devices = list(dict.fromkeys(devices or [None])) if use_gpu else [None]
@@ -800,7 +824,8 @@ def run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=
                     try:
                         cases_for_device = tune_size(channels, train, validation, threads, use_gpu, device,
                                                      frames=ny, batch=size, workload=workload,
-                                                     half_modes=(False, True) if workload == "static" else (half,))
+                                                     half_modes=(False, True) if workload == "static" else (half,),
+                                                     **({"ir_taps": ir_taps} if ir_taps != 32 else {}))
                     except (RuntimeError, ValueError, OSError, MemoryError) as error:
                         print(f"Skipped {label} {channels}ch {ny}/{size}: {error}", flush=True)
                         continue

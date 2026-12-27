@@ -61,8 +61,12 @@ Optional paths are selected alongside cpugrad's regular training step:
   PARANAM_CPUGRAD_ASYNC_ADAM control the optional parametric GPU passes.
 - PARANAM_CPUGRAD_REUSE_ACTIVATIONS and PARANAM_CPUGRAD_REUSE_COMMANDS control
   adjacent-window and recorded-command reuse.
-- PARANAM_CPUGRAD_GPU_LEVEL controls fused GPU level loss for models without
-  a trainable IR.
+- PARANAM_CPUGRAD_GPU_IR enables the fused GPU path for trainable FIR.
+  Full shared-weight batches can keep FIR and its gradients in the acoustic
+  submission. The benchmark matches the configured tap count. Smaller or
+  unsupported batches can use host FIR.
+- PARANAM_CPUGRAD_GPU_LEVEL controls fused GPU level loss, including with
+  the fused GPU FIR path.
 - PARANAM_CPUGRAD_BALANCE controls the benchmark-selected multi-GPU partition.
 - PARANAM_CPUGRAD_SPECTRA_CACHE controls the bounded FFT cache for resident
   target audio. Failed cache setup falls back to fresh spectra.

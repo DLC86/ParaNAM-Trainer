@@ -969,7 +969,7 @@ class WizardWindow(
         process.finished.connect(self._hardware_benchmark_finished)
         process.errorOccurred.connect(self._hardware_benchmark_error)
         args = ["--hardware-benchmark", "all", str(self.advanced_fields["ny"].value()),
-                str(self.batch_size.value())]
+                str(self.batch_size.value()), str(self.advanced_fields["trainable_ir_taps"].currentData() or 32)]
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam", *args]
         process.start(sys.executable, args)
@@ -1868,7 +1868,7 @@ class WizardWindow(
         ir.addItem("Off", 0)
         for taps in (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
             ir.addItem(f"{taps} taps", taps)
-        ir.setToolTip("Experimental: jointly train a causal impulse response after each static A2 width. Exports a Sequential NAM containing WaveNet and Linear; requires a compatible player. Vulkan runs the IR on the CPU.")
+        ir.setToolTip("Experimental: jointly train a causal impulse response after each static A2 width. Exports a Sequential NAM containing WaveNet and Linear; requires a compatible player. The GPU benchmark can select a fused GPU FIR with a host fallback.")
         self.advanced_fields["trainable_ir_taps"] = ir
         advanced_form.addRow("Trainable impulse response", ir)
         ir.currentIndexChanged.connect(self.save_preferences)

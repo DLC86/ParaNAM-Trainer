@@ -157,6 +157,7 @@ CPUGRAD_GPU_OPTIONS = {
     "resident": "Resident audio", "spectra_cache": "Target FFT cache", "prefetch": "Host prefetch",
     "double_buffer": "Double buffer", "activation_reuse": "Activation reuse",
     "hyper": "GPU HyperA2", "film": "GPU FiLM", "adam": "GPU Adam",
+    "gpu_ir": "GPU trainable FIR", "gpu_ir_level": "GPU level loss with FIR",
     "async_adam": "Async Adam", "cpu_validation": "CPU validation", "balance": "Multi-GPU balance",
 }
 
@@ -675,7 +676,7 @@ def _run_legacy(backend):
     return 0
 
 
-def run(backend="all", *, frames=8192, batch=16):
+def run(backend="all", *, frames=8192, batch=16, ir_taps=32):
     if backend not in ("all", "cpu", "vulkan"):
         raise ValueError("Invalid benchmark backend")
     from . import cpugrad_tuning
@@ -684,6 +685,8 @@ def run(backend="all", *, frames=8192, batch=16):
     if devices is None and (device := os.environ.get("PARANAM_VULKAN_DEVICE", "").strip()):
         devices = [int(device)]
     geometry = {"frames": frames, "batch": batch}
+    if ir_taps != 32:
+        geometry["ir_taps"] = ir_taps
     if backend == "all":
         # The GPU tuner already measures and validates against the same CPU
         # step. Keep that CPU measurement as its profile instead of timing it
@@ -738,12 +741,14 @@ def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile
     return None
 
 
-def gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
+def gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile=None, *,
+                          workload="static", ir_taps=0):
     row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile, workload=workload)
     choices = row.get("step_options")
     if not isinstance(choices, dict):
         return {}
-    return {name: enabled for name, enabled in choices.items() if type(enabled) is bool}
+    return {name: enabled for name, enabled in choices.items() if type(enabled) is bool
+            and (name not in ("gpu_ir", "gpu_ir_level") or ir_taps == row.get("ir_taps"))}
 
 
 def gpu_step_options(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):

@@ -60,6 +60,21 @@ def test_backend_options_reach_jobs_and_guard_resume(
     assert not training.job_can_resume(workspace, job)
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_new_native_runs_freeze_independent_seeds(workspace, monkeypatch, deterministic):
+    values = iter((402, 871))
+    monkeypatch.setattr("secrets.randbits", lambda _: next(values))
+    workspace.preferences["advanced_parametric"]["deterministic_training"] = deterministic
+    workspace.generate_plan()
+    ready(workspace)
+    first, second = training.make_job(workspace), training.make_job(workspace)
+    learning = [read_json(job / "spec.json")["learning"] for job in (first, second)]
+    if deterministic:
+        assert learning[0].get("seed") == learning[1].get("seed")
+    else:
+        assert [settings["seed"] for settings in learning] == [402, 871]
+
+
 def test_ui_saves_determinism_and_forces_benchmark_off(window, workspace):
     window._attach(workspace)
     fields = window.advanced_fields

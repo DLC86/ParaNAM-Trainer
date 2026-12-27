@@ -22,6 +22,8 @@ def main():
     if args and args[0] == "--hardware-benchmark":
         from .hardware_optimization import run
         geometry = dict(frames=int(args[2]), batch=int(args[3])) if len(args) >= 4 else {}
+        if len(args) >= 5:
+            geometry["ir_taps"] = int(args[4])
         return run(args[1] if len(args) > 1 else "all", **geometry)
     if args and args[0] == "--apply-update":
         from .update_install import apply_update

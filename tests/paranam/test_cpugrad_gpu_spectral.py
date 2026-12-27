@@ -297,3 +297,36 @@ def test_parametric_gpu_worker_applies_saved_choices_without_timing(kind, tmp_pa
     with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
         assert int(checkpoint["step"]) > 0
         assert np.isfinite(checkpoint["w0"]).all()
+
+
+@requires_gpu
+@pytest.mark.parametrize("spectral, convergence", [(False, True), (True, True), (True, False)])
+def test_gpu_fir_and_level_match_host_fir_and_level(spectral, convergence):
+    library = gm._library()
+    if not library.has("pnam_gpu_ir_mode"):
+        pytest.skip("requires native GPU FIR")
+    frames, batch, taps = 1153, 2, 32
+    rng = np.random.default_rng(128)
+    from paranam.hardware_optimization import _weights
+    base = _weights(3, gm.weight_count(3), rng)
+    weights = np.concatenate((base, rng.normal(0, .003, taps - 1).astype(np.float32)))
+    x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD + taps - 1)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    coefficients = np.zeros((batch, 8), np.float32)
+    coefficients[:, 0] = 2. / y.size
+    coefficients[:, 3] = .0005 if spectral else 0
+    coefficients[:, 4] = .00001
+    coefficients[:, 5] = 10 * np.log10(np.mean(y * y, axis=1))
+    coefficients[:, 6] = 1.
+    engine = gm._Engine(library, 3, frames, batch, .01, "LeakyReLU", None,
+                        ir_taps=taps, spectral_convergence=convergence)
+    try:
+        engine.step_options(level=False)
+        host = engine.step(weights, x, y, coefficients)
+        engine.ir_mode(True)
+        engine.step_options(level=True)
+        device = engine.step(weights, x, y, coefficients)
+        for actual, expected in ((device[:-taps+1], host[:-taps+1]), (device[-taps+1:], host[-taps+1:])):
+            assert np.linalg.norm(actual - expected) <= .0003 * np.linalg.norm(expected)
+    finally:
+        engine.close()

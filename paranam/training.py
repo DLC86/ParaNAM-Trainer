@@ -897,6 +897,9 @@ def make_job(workspace, resume=False, job_directory=None):
             # worker seeded 938 + round*101 + member); freeze each
             # member's initial weights in its own native template so the
             # cpugrad worker trains the same ensemble the spec declares.
+            if not learning["trainer"]["deterministic"]:
+                from secrets import randbits
+                learning["seed"] = randbits(32)
             seed = learning.get("seed", 938)
             if active:
                 seed += round_index * 101

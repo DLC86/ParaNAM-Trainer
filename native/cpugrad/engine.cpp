@@ -1621,6 +1621,7 @@ struct GpuSideBase {
     virtual size_t setTrainingData(const float* data, size_t count,
                                    const uint32_t* targets = nullptr, size_t numTargets = 0) = 0;
     virtual void useTargetSpectra(bool enabled) = 0;
+    virtual void setIrMode(bool enabled) = 0;
     virtual void setStepOptions(bool level, bool reuse) = 0;
     virtual bool enablePrefetch() = 0;
     virtual bool prefetch(int slot, const float* inputs, const float* targets) = 0;
@@ -1655,6 +1656,8 @@ struct GpuSide : GpuSideBase {
     std::unordered_map<uint32_t, uint32_t> targetSpectra;
     bool spectraCacheEnabled = false;
     bool deviceLevel = false;
+    bool deviceFir = false;
+    uint32_t firTail = 0, firGradient = 0;
     struct UploadSources { const float* inputs = nullptr; const float* targets = nullptr; };
     std::array<UploadSources, 2> uploadSources{};
     int selectedUpload = -1;
@@ -1708,6 +1711,10 @@ struct GpuSide : GpuSideBase {
         arena.GetBuffer(dRaw, rawFrames);
         arena.GetBuffer(dInput, inLen);
         arena.GetBuffer(scratch, frames);
+        if (irTail) {
+            firTail = arena.Allocate(irTail);
+            firGradient = arena.Allocate(irTail);
+        }
         offsetsTable = arena.Allocate(2 * batch);
         levelTargets = arena.Allocate(batch);
         spectraTable = arena.Allocate(batch);
@@ -1719,7 +1726,7 @@ struct GpuSide : GpuSideBase {
         context.UploadNow(offsetsTable, streamedOffsets.data(), streamedOffsets.size());
         mrStft = std::make_unique<gpugrad::GpuMrStftLoss>(context, frames);
         mrStft->SetResidualFft(options.mrstft_residual != 0);
-        if (options.mrstft_spectral_convergence) {
+        if (options.mrstft_spectral_convergence || options.mrstft_residual) {
             mrStft->EnableConvergence();
             spectralReady = true;
         }
@@ -1789,7 +1796,9 @@ struct GpuSide : GpuSideBase {
         for (const auto& block : context.GetGradientBlocks())
             for (size_t i = 0; i < block.dWeights.count; i++)
                 gradient[weightMap[next++]] = block.dWeights.host[i];
-        if (irTail)
+        if (deviceFir)
+            context.GetHostWords(firGradient, gradient + weightCount, irTail);
+        else if (irTail)
             std::copy(pendingDTail.begin(), pendingDTail.end(), gradient + weightCount);
     }
     size_t streamedSamples() const { return size_t(batch) * (inLen + frames); }
@@ -1917,20 +1926,48 @@ struct GpuSide : GpuSideBase {
         if (spectraCacheEnabled)
             context.RecordUpload(spectraTable, residentSpectra.data(), residentSpectra.size());
     }
+    void setIrMode(bool enabled) override {
+        deviceFir = enabled && irTail;
+        stepRecordingValid = false;
+    }
+    void recordFir(uint32_t operation, const gpugrad::GpuSpan<1>& rawSpan,
+                   const gpugrad::GpuSpan<1>& signal) {
+        struct { uint32_t raw, rawStride, signal, signalStride, taps, gradient, frames, count, windows; } push = {
+            rawSpan.GetOffset(), rawSpan.GetWindowStride(), signal.GetOffset(), signal.GetWindowStride(),
+            firTail, firGradient, uint32_t(frames), uint32_t(irTail), uint32_t(batch)};
+        const auto columns = operation == 0 ? size_t(frames) : rawFrames;
+        context.Dispatch("trainable_fir", {operation}, push,
+            operation == 2 ? uint32_t(irTail) : gpugrad::NumGroups(columns),
+            operation == 2 ? 1u : uint32_t(batch));
+    }
+    void recordAcousticBackward() {
+        if (deviceFir) {
+            recordFir(2, raw, dOutput);
+            recordFir(1, dRaw, dOutput);
+        } else if (!irTail) {
+            gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
+        }
+        model.Backward(input, dRaw, dInput);
+        context.RecordDownloadParameters();
+        if (deviceFir) context.RecordDownload(firGradient, irTail);
+    }
     void recordForward() {
         struct { uint32_t offsets, dstOffset, dstStride, numCols; } gather = {
             offsetsTable, input.GetOffset(), input.GetWindowStride(), uint32_t(inLen)};
         context.Dispatch("gather_windows", {}, gather, gpugrad::NumGroups(inLen), uint32_t(batch));
         raw.SetZero();
         model.Forward(input, raw);
-        if (!irTail) {
+        if (deviceFir) {
+            context.RecordUpload(firTail, pendingTail.data(), irTail);
+            recordFir(0, raw, output);
+        } else if (!irTail) {
             // output aliases raw's contents for the loss kernels.
             gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, raw, output);
         }
     }
     // After a forward submission: make `output` hold the post-IR prediction.
     void finishForwardHost(float* outputsOrNull) {
-        if (irTail) {
+        if (irTail && !deviceFir) {
             context.Download(raw, hostA.data());
             for (int w = 0; w < batch; w++)
                 fir_forward(hostA.data() + size_t(w) * rawFrames, pendingTail.data(), irTail,
@@ -1959,7 +1996,7 @@ struct GpuSide : GpuSideBase {
         }
     }
     bool useDeviceLevel(bool level) const {
-        return level && !irTail && deviceLevel;
+        return level && (!irTail || deviceFir) && deviceLevel;
     }
     void setStepOptions(bool level, bool reuse) override {
         deviceLevel = level;
@@ -2004,7 +2041,7 @@ struct GpuSide : GpuSideBase {
     // Backward from dOutput (post-IR) to the summed weight gradient.
     // dOutput must already hold waveform + level + spectral gradient.
     void backwardFromDOutput(float* gradient) {
-        if (irTail) {
+        if (irTail && !deviceFir) {
             context.Download(dOutput, hostA.data());
             context.Download(raw, hostB.data());
             std::fill(pendingDTail.begin(), pendingDTail.end(), 0.f);
@@ -2014,19 +2051,9 @@ struct GpuSide : GpuSideBase {
                              frames, hostA.data() + size_t(w) * frames,
                              dRawHost.data() + size_t(w) * rawFrames, pendingDTail.data());
             context.Upload(dRaw, dRawHost.data());
-        } else {
-            // dRaw aliases dOutput's contents (same length without IR).
-            context.Begin();
-            gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
-            model.Backward(input, dRaw, dInput);
-            context.RecordDownloadParameters();
-            context.Submit();
-            readGradient(gradient);
-            return;
         }
         context.Begin();
-        model.Backward(input, dRaw, dInput);
-        context.RecordDownloadParameters();
+        recordAcousticBackward();
         context.Submit();
         readGradient(gradient);
     }
@@ -2052,25 +2079,16 @@ struct GpuSide : GpuSideBase {
 
     void step(const float* weights, const float* inputs, const float* targets,
               const float* coeffs, float* gradient, float* outputsOrNull) override {
-        if (coeffs[3] != 0.f) {
-            if (!options.mrstft_spectral_convergence) {
-                float norms[6];
-                stepBegin(weights, inputs, targets, coeffs, batch, norms);
-                stepFinish(norms, gradient);
-                if (outputsOrNull) context.Download(output, outputsOrNull);
-                return;
-            }
-        }
         const bool level = levelActive(coeffs);
         setWeights(weights);
         context.ZeroGradients();
         uploadData(inputs, targets);
         context.SelectRecording(0);
-        if ((!level || useDeviceLevel(level)) && !irTail) {
+        if ((!level || useDeviceLevel(level)) && (!irTail || deviceFir)) {
             // The recording includes the parameter upload. Refresh its host
             // staging and data each step, then reuse the same command buffer
             // while the loss constants and kernel configuration are unchanged.
-            if (!level && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
+            if (!level && !irTail && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.Resubmit();
                 if (outputsOrNull) context.Download(output, outputsOrNull);
@@ -2084,15 +2102,17 @@ struct GpuSide : GpuSideBase {
             if (level) recordDeviceLevel(coeffs);
             if (coeffs[3] != 0.f) {
                 setMrStftTerm(coeffs);
+                if (!spectralReady) {
+                    mrStft->EnableConvergence();
+                    spectralReady = true;
+                }
                 mrStft->Record(offsetsTable, 0, output, dOutput, targetShift,
-                               batch, 1.0 / batch);
+                               batch, 1.0 / batch, !options.mrstft_spectral_convergence);
             }
-            gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
-            model.Backward(input, dRaw, dInput);
-            context.RecordDownloadParameters();
+            recordAcousticBackward();
             context.Submit();
             std::copy_n(coeffs, PNAM_COEFFS, stepRecordingCoeffs.begin());
-            stepRecordingValid = !level;
+            stepRecordingValid = !level && !irTail;
             if (outputsOrNull) context.Download(output, outputsOrNull);
             readGradient(gradient);
             return;
@@ -2103,14 +2123,19 @@ struct GpuSide : GpuSideBase {
         recordForward();
         context.Submit();
         finishForwardHost(outputsOrNull);
-        if (level) prepareLevel(coeffs);
+        if (level && !useDeviceLevel(level)) prepareLevel(coeffs);
         context.Begin();
         recordWaveform(coeffs);
-        if (level) recordLevelAdd();
+        if (useDeviceLevel(level)) recordDeviceLevel(coeffs);
+        else if (level) recordLevelAdd();
         if (coeffs[3] != 0.f) {
             setMrStftTerm(coeffs);
+            if (!spectralReady) {
+                mrStft->EnableConvergence();
+                spectralReady = true;
+            }
             mrStft->Record(offsetsTable, 0, output, dOutput, targetShift,
-                           batch, 1.0 / batch);
+                           batch, 1.0 / batch, !options.mrstft_spectral_convergence);
         }
         context.Submit();
         backwardFromDOutput(gradient);
@@ -2119,19 +2144,13 @@ struct GpuSide : GpuSideBase {
     void stepResident(const float* weights, const uint32_t* offsets,
                       const float* coeffs, float* gradient) override {
         require(offsets && coeffs && gradient, "invalid resident GPU step arguments");
-        if (coeffs[3] != 0.f && !options.mrstft_spectral_convergence) {
-            float norms[6];
-            stepBeginResident(weights, offsets, coeffs, batch, norms);
-            stepFinish(norms, gradient);
-            return;
-        }
         const bool level = levelActive(coeffs);
         setWeights(weights);
         context.ZeroGradients();
         setResidentOffsets(offsets);
         context.SelectRecording(0);
-        if ((!level || useDeviceLevel(level)) && !irTail) {
-            if (!level && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
+        if ((!level || useDeviceLevel(level)) && (!irTail || deviceFir)) {
+            if (!level && !irTail && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.SetHostWords(offsetsTable, residentOffsets.data(), residentOffsets.size());
                 if (spectraCacheEnabled)
@@ -2148,15 +2167,17 @@ struct GpuSide : GpuSideBase {
             if (level) recordDeviceLevel(coeffs);
             if (coeffs[3] != 0.f) {
                 setMrStftTerm(coeffs);
+                if (!spectralReady) {
+                    mrStft->EnableConvergence();
+                    spectralReady = true;
+                }
                 mrStft->Record(offsetsTable, spectraCacheEnabled ? spectraTable : 0, output, dOutput, 0,
-                               batch, 1.0 / batch);
+                               batch, 1.0 / batch, !options.mrstft_spectral_convergence);
             }
-            gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
-            model.Backward(input, dRaw, dInput);
-            context.RecordDownloadParameters();
+            recordAcousticBackward();
             context.Submit();
             std::copy_n(coeffs, PNAM_COEFFS, stepRecordingCoeffs.begin());
-            stepRecordingValid = !level;
+            stepRecordingValid = !level && !irTail;
             readGradient(gradient);
             return;
         }
@@ -2166,14 +2187,19 @@ struct GpuSide : GpuSideBase {
         recordForward();
         context.Submit();
         finishForwardHost(nullptr);
-        if (level) prepareLevel(coeffs);
+        if (level && !useDeviceLevel(level)) prepareLevel(coeffs);
         context.Begin();
         recordWaveform(coeffs);
-        if (level) recordLevelAdd();
+        if (useDeviceLevel(level)) recordDeviceLevel(coeffs);
+        else if (level) recordLevelAdd();
         if (coeffs[3] != 0.f) {
             setMrStftTerm(coeffs);
+            if (!spectralReady) {
+                mrStft->EnableConvergence();
+                spectralReady = true;
+            }
             mrStft->Record(offsetsTable, spectraCacheEnabled ? spectraTable : 0, output, dOutput, 0,
-                           batch, 1.0 / batch);
+                           batch, 1.0 / batch, !options.mrstft_spectral_convergence);
         }
         context.Submit();
         backwardFromDOutput(gradient);
@@ -2194,7 +2220,7 @@ struct GpuSide : GpuSideBase {
         std::copy_n(coeffs, PNAM_COEFFS, pendingCoeffs.begin());
         pendingTotal = totalBatch;
         pending = true;
-        if ((!level || useDeviceLevel(level)) && !irTail) {
+        if ((!level || useDeviceLevel(level)) && (!irTail || deviceFir)) {
             context.Begin();
             recordResidentOffsets();
             recordForward();
@@ -2210,10 +2236,11 @@ struct GpuSide : GpuSideBase {
             recordForward();
             context.Submit();
             finishForwardHost(nullptr);
-            if (level) prepareLevel(coeffs);
+            if (level && !useDeviceLevel(level)) prepareLevel(coeffs);
             context.Begin();
             recordWaveform(coeffs);
-            if (level) recordLevelAdd();
+            if (useDeviceLevel(level)) recordDeviceLevel(coeffs);
+            else if (level) recordLevelAdd();
             setMrStftTerm(coeffs);
             mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch,
                                 spectraCacheEnabled ? spectraTable : 0);
@@ -2237,7 +2264,7 @@ struct GpuSide : GpuSideBase {
         std::copy_n(coeffs, PNAM_COEFFS, pendingCoeffs.begin());
         pendingTotal = totalBatch;
         pending = true;
-        if ((!level || useDeviceLevel(level)) && !irTail) {
+        if ((!level || useDeviceLevel(level)) && (!irTail || deviceFir)) {
             context.Begin();
             recordForward();
             recordWaveform(coeffs);
@@ -2250,10 +2277,11 @@ struct GpuSide : GpuSideBase {
             recordForward();
             context.Submit();
             finishForwardHost(nullptr);
-            if (level) prepareLevel(coeffs);
+            if (level && !useDeviceLevel(level)) prepareLevel(coeffs);
             context.Begin();
             recordWaveform(coeffs);
-            if (level) recordLevelAdd();
+            if (useDeviceLevel(level)) recordDeviceLevel(coeffs);
+            else if (level) recordLevelAdd();
             setMrStftTerm(coeffs);
             mrStft->RecordNorms(offsetsTable, output, targetShift, 1.0 / totalBatch);
             context.Submit();
@@ -2269,10 +2297,8 @@ struct GpuSide : GpuSideBase {
             context.Begin();
             setMrStftTerm(pendingCoeffs.data());
             mrStft->RecordRest(dOutput, 1.0 / pendingTotal, pendingTotal);
-            if (!irTail) {
-                gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
-                model.Backward(input, dRaw, dInput);
-                context.RecordDownloadParameters();
+            if (!irTail || deviceFir) {
+                recordAcousticBackward();
                 context.Submit();
                 readGradient(gradient);
                 return;
@@ -2744,6 +2770,18 @@ PNAM_PUBLIC int pnam_gpu_adam_get_state(PnamGpuEngine* e, float* state) {
 #endif
     });
 }
+PNAM_PUBLIC int pnam_gpu_ir_mode(PnamGpuEngine* e, int side, int enabled) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        sideAt(e, side).setIrMode(enabled != 0);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)enabled;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
+
 PNAM_PUBLIC int pnam_gpu_step_options(PnamGpuEngine* e, int side, int level, int reuse) {
 #ifndef PNAM_CPUGRAD_NO_GPU
     return guard([&] {

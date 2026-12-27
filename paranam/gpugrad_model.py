@@ -251,7 +251,7 @@ _SYMBOLS = (
     "pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
     "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch",
     "pnam_gpu_step_begin", "pnam_gpu_step_begin_resident", "pnam_gpu_step_finish",
-    "pnam_gpu_tuning", "pnam_gpu_step_options", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
+    "pnam_gpu_tuning", "pnam_gpu_step_options", "pnam_gpu_ir_mode", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
     "pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times",
     "a2_create", "a2_create_activation", "a2_destroy", "a2_count",
     "a2_forward", "a2_backward", "a2_mse",
@@ -345,6 +345,7 @@ class _Library:
         sig("pnam_gpu_side_channels", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_set_weights", [handle, ctypes.c_int, f32], ctypes.c_int)
         sig("pnam_gpu_tuning", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_uint32], ctypes.c_int)
+        sig("pnam_gpu_ir_mode", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_step_options", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_profile", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_weight_grad_us", [handle, ctypes.c_int], ctypes.c_double)
@@ -591,7 +592,7 @@ class _Engine:
 
     def __init__(self, lib, channels, frames, batch, scale, activation, device,
                  half=False, deterministic=False, floor_dbfs=-300.0,
-                 residual=False, spectral_convergence=True, prefetch=False):
+                 residual=False, spectral_convergence=True, prefetch=False, ir_taps=0):
         self.lib = lib
         self.channels, self.frames, self.batch = channels, frames, batch
         self.device_index = device
@@ -618,12 +619,12 @@ class _Engine:
                      f"half={int(half)}, device={device})")
         try:
             side = lib.symbols["pnam_gpu_add_side"](
-                self.handle, channels, float(scale), ACTIVATIONS[activation], 0)
+                self.handle, channels, float(scale), ACTIVATIONS[activation], ir_taps)
             if side < 0:
                 lib.fail(f"cpugrad GPU add_side (channels={channels}, "
                          f"activation={activation})")
             self.side = side
-            self.count = weight_count(channels)
+            self.count = weight_count(channels) + max(0, ir_taps - 1)
             native = int(lib.symbols["pnam_gpu_side_count"](self.handle, side))
             if native != self.count:
                 raise CpugradUnavailable(
@@ -676,6 +677,10 @@ class _Engine:
         if getattr(self, "handle", None):
             self.lib.symbols["pnam_gpu_destroy"](self.handle)
             self.handle = None
+
+    def ir_mode(self, enabled):
+        self.lib.check(self.lib.symbols["pnam_gpu_ir_mode"](self.handle, self.side, int(enabled)),
+                       "cpugrad GPU FIR mode")
 
     def step_options(self, *, level=False, reuse=True):
         self.lib.check(self.lib.symbols["pnam_gpu_step_options"](
@@ -1074,6 +1079,8 @@ class GpugradPair:
         self.spectral = [None, None]
         self.spectral_cache = None
         self._partial = None
+        self._ir_engines = {}
+        self._ir_rejected = False
         self._partial_rejected = set()
         self._gpu_adam_engine = None
         self._gpu_adam_block_sizes = None
@@ -1141,6 +1148,13 @@ class GpugradPair:
                             measured = gpu_benchmark_options(
                                 self.engine_frames, self.batch, self.channels[side],
                                 half, engine.device, engine.device_index, profile=profile, workload=workload)
+                        if self.ir_taps:
+                            ir_choices = gpu_benchmark_options(
+                                self.frames, self.batch, self.channels[side], half,
+                                engine.device, engine.device_index, profile=profile, workload=workload,
+                                ir_taps=self.ir_taps)
+                            measured.update({key: ir_choices[key] for key in ("gpu_ir", "gpu_ir_level")
+                                             if key in ir_choices})
                         benchmark_options.append(measured)
                     if self.lib.has("pnam_gpu_step_options"):
                         options = gpu_step_options(*geometry, profile=profile, workload=workload)
@@ -1166,6 +1180,9 @@ class GpugradPair:
 
     # -- lifecycle -----------------------------------------------------
     def close(self):
+        for engine in getattr(self, "_ir_engines", {}).values():
+            engine.close()
+        self._ir_engines = {}
         partial = getattr(self, "_partial", None)
         if partial is not None:
             self._partial = None
@@ -1769,6 +1786,38 @@ class GpugradPair:
     def spectral_on_device(self):
         return _gpu_spectral_fft(self.lib, self.residual_requested)
 
+    def _fused_ir_parts(self, side):
+        if not self.ir_taps:
+            return self.parts[side]
+        override = os.environ.get("PARANAM_CPUGRAD_GPU_IR")
+        enabled = (override == "1" if override in ("0", "1")
+                   else self.benchmark_options.get("gpu_ir", False))
+        if not enabled or self._ir_rejected or not self.lib.has("pnam_gpu_ir_mode"):
+            return None
+        try:
+            for index, original in enumerate(self.parts[side]):
+                key = side, index
+                if key not in self._ir_engines:
+                    engine = _Engine(self.lib, self.channels[side], self.frames, original.batch,
+                                     self.scales[side], self.activation, original.device_index,
+                                     half=self.half, deterministic=self.deterministic,
+                                     floor_dbfs=self.floor_dbfs, residual=self.residual_requested,
+                                     spectral_convergence=self.spectral_convergence, ir_taps=self.ir_taps)
+                    self._ir_engines[key] = engine
+                    engine.ir_mode(True)
+                    if self.lib.has("pnam_gpu_step_options"):
+                        level = os.environ.get("PARANAM_CPUGRAD_GPU_LEVEL")
+                        enabled_level = level == "1" if level in ("0", "1") else self.benchmark_options.get("gpu_ir_level", False)
+                        engine.step_options(level=enabled_level, reuse=False)
+            return [self._ir_engines[side, index] for index in range(len(self.parts[side]))]
+        except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+            self._ir_rejected = True
+            for engine in self._ir_engines.values():
+                engine.close()
+            self._ir_engines.clear()
+            print(f"WARNING: GPU FIR unavailable ({exc}); using host FIR.", flush=True)
+            return None
+
     def spectral_step(self, weights, samples, targets, coefficients):
         """Run the selected MR-STFT on GPU, sharing norms across devices."""
         self._last_timed = False
@@ -1777,7 +1826,7 @@ class GpugradPair:
             partial = self._partial_pair(len(samples))
             return (partial.spectral_step(weights, samples, targets, coefficients)
                     if partial is not None else None)
-        if (self.ir_taps or len(samples) != self.batch or not self.spectral_on_device
+        if (len(samples) != self.batch or not self.spectral_on_device
                 or not all(self.lib.has(n) for n in
                            ("pnam_gpu_step", "pnam_gpu_step_begin", "pnam_gpu_step_finish"))
                 or any(np.ndim(weights[s]) != 1 for s in self.active_sides)):
@@ -1789,10 +1838,13 @@ class GpugradPair:
         # Native split steps accept scalar coefficients except target level.
         if any(np.any(co[:, f] != co[0, f]) for f in (0, 1, 2, 3, 4, 6)):
             return None
+        selected = {side: self._fused_ir_parts(side) for side in self.active_sides}
+        if any(parts is None for parts in selected.values()):
+            return None
         x = self._inputs(samples)
 
         def chain(side):
-            parts = self.parts[side]
+            parts = selected[side]
             w = np.ascontiguousarray(weights[side], np.float32)
 
             def begin(i):
@@ -1800,16 +1852,20 @@ class GpugradPair:
                 return parts[i].spectral_begin(w, x[sl], y[sl], co[sl], self.batch)
 
             if len(parts) == 1:
-                if self.spectral_convergence:
-                    return parts[0].step(w, x, y, co)
-                norms = [begin(0)]
-                return parts[0].spectral_finish(norms[0])
+                return parts[0].step(w, x, y, co)
             with ThreadPoolExecutor(len(parts), thread_name_prefix="cpugrad-device") as pool:
                 norms = list(pool.map(begin, range(len(parts))))
                 combined = np.sqrt(np.sum(np.square(np.asarray(norms, np.float64)), axis=0))
                 return np.sum(list(pool.map(lambda p: p.spectral_finish(combined), parts)), axis=0)
 
-        result = self._both(chain)
+        try:
+            result = self._both(chain)
+        except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+            if not self.ir_taps:
+                raise
+            self._ir_rejected = True
+            print(f"WARNING: GPU FIR step failed ({exc}); using host FIR.", flush=True)
+            return None
         self._last_timed = True
         return result
 
@@ -1817,7 +1873,7 @@ class GpugradPair:
         """Fused native waveform loss for a full batch with shared weights."""
         self._last_timed = False
         self._last_partial = len(samples) < self.batch
-        if (len(samples) != self.batch or self.ir_taps
+        if (len(samples) != self.batch
                 or not self.lib.has("pnam_gpu_step")
                 or any(np.ndim(weights[s]) != 1 for s in self.active_sides)):
             return None
@@ -1827,10 +1883,13 @@ class GpugradPair:
                 or np.any(co[:, 3])
                 or any(np.any(co[:, f] != co[0, f]) for f in (0, 1, 2, 4, 6))):
             return None
+        selected = {side: self._fused_ir_parts(side) for side in self.active_sides}
+        if any(parts is None for parts in selected.values()):
+            return None
         x = self._inputs(samples)
 
         def chain(side):
-            parts = self.parts[side]
+            parts = selected[side]
             w = np.ascontiguousarray(weights[side], np.float32)
             if len(parts) == 1:
                 return parts[0].step(w, x, y, co)
@@ -1841,7 +1900,14 @@ class GpugradPair:
 
             return np.sum(list(self._devices.map(run, range(len(parts)))), axis=0)
 
-        result = self._both(chain)
+        try:
+            result = self._both(chain)
+        except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+            if not self.ir_taps:
+                raise
+            self._ir_rejected = True
+            print(f"WARNING: GPU FIR step failed ({exc}); using host FIR.", flush=True)
+            return None
         self._last_timed = True
         return result
 
@@ -1873,6 +1939,13 @@ class GpugradPair:
             if partial is not None:
                 return partial.mse_step(weights, samples, targets, multiplier)
         factor = 2 * multiplier / (count * self.frames)
+        if self.ir_taps and count == self.batch:
+            coefficients = np.zeros((self.batch, 8), np.float32)
+            coefficients[:, 0] = factor
+            coefficients[:, 6] = 1.
+            result = self.waveform_step(weights, samples, targets, coefficients)
+            if result is not None:
+                return result
         if not self.ir_taps and count == self.batch and \
                 self.lib.has("pnam_gpu_step") and \
                 all(np.ndim(weights[s]) == 1 for s in self.active_sides):

@@ -680,6 +680,29 @@ def test_parametric_gradients_all_waveform_losses(fake_lib):
         pair.close()
 
 
+def test_parametric_mrstft_prefers_fused_gpu_step_over_joined_windows(monkeypatch):
+    from paranam.fast_cpu_training import parametric_gradients
+
+    weights, samples, targets = batch_data()
+    calls = []
+
+    def spectral_step(*args):
+        calls.append("fused")
+        return [np.zeros_like(w) for w in weights]
+
+    def joined(*args):
+        pytest.fail("A compatible fused MRSTFT batch should not use the joined host path")
+
+    audio = SimpleNamespace(
+        gpu=SimpleNamespace(batch=len(samples), spectral_step=spectral_step, backend="cpugrad",
+                            benchmark_options={"activation_reuse": True}),
+        gpu_spectral=True, active_sides=(0, 1), joined_vulkan_gradients=joined,
+    )
+    parametric_gradients(None, audio, weights, list(samples), targets,
+                         {"waveform_loss": "mse"}, None, False, 1., .0005, 1.)
+    assert calls == ["fused"]
+
+
 # ------------------------------------------------------------ device model
 
 def test_four_device_model_and_legacy_mapping(monkeypatch):
