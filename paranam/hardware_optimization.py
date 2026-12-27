@@ -741,6 +741,20 @@ def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile
     return None
 
 
+GPU_ARITHMETIC_MODES = {"conventional": 0, "packed16": 1, "packed_acc32": 2, "cooperative_matrix": 3}
+
+
+def gpu_arithmetic(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
+    value = os.environ.get("PARANAM_CPUGRAD_GPU_ARITHMETIC", "auto")
+    if value != "auto":
+        if value not in GPU_ARITHMETIC_MODES:
+            raise ValueError(f"Unknown cpugrad GPU arithmetic {value!r}")
+        return GPU_ARITHMETIC_MODES[value]
+    row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile, workload=workload)
+    value = row.get("arithmetic", "conventional")
+    return GPU_ARITHMETIC_MODES.get(value, 0) if isinstance(value, str) else 0
+
+
 def gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile=None, *,
                           workload="static", ir_taps=0):
     row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile, workload=workload)

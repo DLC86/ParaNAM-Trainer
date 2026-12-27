@@ -109,6 +109,12 @@ def fields(record):
     if kind=="cpugrad-gpu":
         options = tuple((opt.CPUGRAD_GPU_OPTIONS[key], ((None, "Default"), *BOOL))
                         for key in record.get("options", ()))
+        modes = record.get("arithmetic_modes", ())
+        if modes:
+            labels = {"conventional": "Conventional", "packed16": "Packed FP16",
+                      "packed_acc32": "Packed FP16 / FP32 accumulation",
+                      "cooperative_matrix": "Cooperative matrix"}
+            options += (("GPU arithmetic", tuple((mode, labels[mode]) for mode in modes)),)
         return (("Uniform weights", BOOL), ("Weight-gradient limit",
                 ((0, "Device default"), (32, "32"), (64, "64"), (128, "128"))), *options)
     if kind=="cpu-isa":
@@ -144,10 +150,16 @@ def records(backend,profile):
                                ("measured", "eligible", "below_margin", "unstable", "confirmation_rejected"))
                            and (key not in ("hyper", "film") or key == r.get("workload"))
                            and (key not in ("adam", "async_adam") or r.get("workload") in ("hyper", "film"))]
+                arithmetic = r.get("arithmetic_benchmarks") or {}
+                modes = [name for name in opt.GPU_ARITHMETIC_MODES
+                         if name in arithmetic and arithmetic[name].get("status") != "unavailable"]
+                if modes:
+                    modes.insert(0, "conventional")
                 out.append(dict(kind="cpugrad-gpu", key=str(i), label=label+
                                 f" \u00b7 {r.get('device')} \u00b7 {'16' if r.get('half') else '32'} bit",
-                                options=options, values=[int(r["uniform"]), r["max_sums"],
-                                                         *(choices.get(key) for key in options)]))
+                                options=options, arithmetic_modes=modes,
+                                values=[int(r["uniform"]), r["max_sums"], *(choices.get(key) for key in options),
+                                        *([r.get("arithmetic", "conventional")] if modes else [])]))
         return out
     if backend=="vulkan":
         return _native_records(profile)
@@ -207,6 +219,8 @@ def save(backend,profile,edits):
                 row["threads"]=vals[0]
             else:
                 row.update(uniform=bool(vals[0]), max_sums=vals[1])
+                if r.get("arithmetic_modes"):
+                    row["arithmetic"] = vals[-1]
                 choices = row.setdefault("step_options", {})
                 for key, value in zip(r.get("options", ()), vals[2:]):
                     if value is None:

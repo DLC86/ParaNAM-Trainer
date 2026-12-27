@@ -330,3 +330,34 @@ def test_gpu_fir_and_level_match_host_fir_and_level(spectral, convergence):
             assert np.linalg.norm(actual - expected) <= .0003 * np.linalg.norm(expected)
     finally:
         engine.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("channels,mode", [(8, 1), (8, 2), (3, 2), (8, 3)])
+def test_packed_gpu_arithmetic_executes_forward_and_backward(channels, mode):
+    from paranam.hardware_optimization import _weights, relative_error
+
+    frames, batch = 1024, 2
+    lib = gm._library()
+    engine = gm._Engine(lib, channels, frames, batch, .01, "LeakyReLU", None, half=True)
+    try:
+        if not engine.arithmetic_modes() & (1 << mode):
+            pytest.skip("requires the selected FP16 arithmetic mode")
+        rng = np.random.default_rng(128)
+        w = _weights(channels, gm.weight_count(channels), rng)
+        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
+        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+        co = np.zeros((batch, 8), np.float32)
+        co[:, 0], co[:, 6] = 2 / y.size, 1
+        ref = engine.step(w, x, y, co)
+        ref_out, _ = engine.forward(w, x)
+        engine.arithmetic(mode)
+        gradient = engine.step(w, x, y, co)
+        output, _ = engine.forward(w, x)
+        for actual, expected in ((gradient, ref), (output, ref_out)):
+            error = relative_error(actual, expected)
+            assert error is not None and error < .02
+        engine.arithmetic(0)
+        np.testing.assert_array_equal(engine.step(w, x, y, co), ref)
+    finally:
+        engine.close()

@@ -338,6 +338,8 @@ PNAM_PUBLIC int pnam_gpu_conditioner_backward(PnamGpuEngine* e,
                                               float* gradient_params);
 
 // Set before the next step. Zero selects the device's default gradient limit.
+PNAM_PUBLIC int pnam_gpu_arithmetic_modes(PnamGpuEngine* e, int side);
+PNAM_PUBLIC int pnam_gpu_arithmetic(PnamGpuEngine* e, int side, unsigned mode);
 PNAM_PUBLIC int pnam_gpu_ir_mode(PnamGpuEngine* e, int side, int enabled);
 PNAM_PUBLIC int pnam_gpu_step_options(PnamGpuEngine* e, int side, int level, int reuse);
 PNAM_PUBLIC int pnam_gpu_tuning(PnamGpuEngine* e, int side, int uniform, uint32_t max_sums);

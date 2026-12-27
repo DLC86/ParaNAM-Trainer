@@ -1621,6 +1621,8 @@ struct GpuSideBase {
     virtual size_t setTrainingData(const float* data, size_t count,
                                    const uint32_t* targets = nullptr, size_t numTargets = 0) = 0;
     virtual void useTargetSpectra(bool enabled) = 0;
+    virtual unsigned arithmeticModes() const = 0;
+    virtual void setArithmetic(unsigned mode) = 0;
     virtual void setIrMode(bool enabled) = 0;
     virtual void setStepOptions(bool level, bool reuse) = 0;
     virtual bool enablePrefetch() = 0;
@@ -1925,6 +1927,16 @@ struct GpuSide : GpuSideBase {
         context.RecordUpload(offsetsTable, residentOffsets.data(), residentOffsets.size());
         if (spectraCacheEnabled)
             context.RecordUpload(spectraTable, residentSpectra.data(), residentSpectra.size());
+    }
+    unsigned arithmeticModes() const override {
+        if (options.deterministic || !context.HasHalfMemory() || !context.GetDevice().HasFloat16())
+            return 1u;
+        return C == 8 ? (context.GetDevice().HasCooperativeMatrix() ? 15u : 7u) : 5u;
+    }
+    void setArithmetic(unsigned mode) override {
+        require(mode <= 3 && (arithmeticModes() & (1u << mode)), "GPU arithmetic mode unavailable");
+        context.SetPackedArithmetic(mode);
+        stepRecordingValid = false;
     }
     void setIrMode(bool enabled) override {
         deviceFir = enabled && irTail;
@@ -2770,6 +2782,27 @@ PNAM_PUBLIC int pnam_gpu_adam_get_state(PnamGpuEngine* e, float* state) {
 #endif
     });
 }
+PNAM_PUBLIC int pnam_gpu_arithmetic_modes(PnamGpuEngine* e, int side) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] { return int(sideAt(e, side).arithmeticModes()); });
+#else
+    (void)e; (void)side;
+    return 0;
+#endif
+}
+
+PNAM_PUBLIC int pnam_gpu_arithmetic(PnamGpuEngine* e, int side, unsigned mode) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        sideAt(e, side).setArithmetic(mode);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)mode;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
+
 PNAM_PUBLIC int pnam_gpu_ir_mode(PnamGpuEngine* e, int side, int enabled) {
 #ifndef PNAM_CPUGRAD_NO_GPU
     return guard([&] {

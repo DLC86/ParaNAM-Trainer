@@ -430,6 +430,49 @@ def benchmark_step_options(engine, weights, batches, tolerance, cpu_spectral_ste
     return choices, timings
 
 
+def _tune_arithmetic(engine, weights, samples, step):
+    from . import native_autotune
+    from .hardware_optimization import GPU_ARITHMETIC_MODES, compare_vulkan_step
+
+    modes = engine.arithmetic_modes()
+    if modes == 1:
+        return "conventional", {}
+    current = 0
+
+    def trial(mode):
+        nonlocal current
+        if mode != current:
+            engine.arithmetic(mode)
+            current = mode
+        gradient = step()
+        output, _ = engine.forward(weights, samples)
+        return output, gradient
+
+    baseline = lambda: trial(0)
+    reference = baseline()
+    timings = {}
+    for name in ("packed16", "packed_acc32", "cooperative_matrix"):
+        mode = GPU_ARITHMETIC_MODES[name]
+        if not modes & (1 << mode):
+            timings[name] = {"status": "unavailable"}
+            continue
+        timings[name] = compare_vulkan_step(baseline, lambda: trial(mode), native_autotune.measure,
+                                            reference, .001)
+    eligible = [name for name, result in timings.items() if result["status"] == "eligible"]
+    eligible.sort(key=lambda name: timings[name]["seconds"]["candidate"] / timings[name]["seconds"]["default"])
+    selected = "conventional"
+    for name in eligible:
+        mode = GPU_ARITHMETIC_MODES[name]
+        confirmation = compare_vulkan_step(baseline, lambda: trial(mode), native_autotune.measure,
+                                            reference, .001)
+        timings[name]["confirmation"] = confirmation
+        if confirmation["status"] == "eligible":
+            selected = name
+            break
+    engine.arithmetic(GPU_ARITHMETIC_MODES[selected])
+    return selected, timings
+
+
 def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
               frames=FRAMES, batch=BATCH, seconds=SECONDS, *, workload="static", half_modes=(False, True), ir_taps=32):
     from .hardware_optimization import _weights, relative_error, KERNEL_STEP_TOLERANCE, STEP_MARGIN
@@ -582,6 +625,10 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
                                      gpu_epoch_s=epoch,
                                      recommended="gpu" if epoch < row["cpu_epoch_s"] else "cpu")
                         engine.tuning(uniform, limit)
+                        conditioned = weights if probe is None else probe.model.forward(probe.for_batch(x))[probe.side]
+                        arithmetic, arithmetic_timings = _tune_arithmetic(engine, conditioned, x, step)
+                        entry.update(arithmetic=arithmetic, arithmetic_benchmarks=arithmetic_timings)
+
                         def spectral_reference():
                             result = step() if probe is None else probe.step(
                                 lambda w: gpu_step(engine, w, x, y, cpu.spectral, cpu.pool.map), probe.for_batch(x))

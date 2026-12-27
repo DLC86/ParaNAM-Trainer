@@ -867,6 +867,16 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
     if (device_offsets is not None and audio.gpu is not None
             and any(np.ndim(weights[s]) != 1 for s in audio.active_sides)):
         device_offsets = None
+    def report_mrstft_route(route):
+        if not (spectral_weight and not synthetic and audio.gpu is not None):
+            return
+        routes = getattr(audio, "_reported_mrstft_routes", None)
+        if routes is None:
+            routes = audio._reported_mrstft_routes = set()
+        if route not in routes:
+            routes.add(route)
+            print(f"Training MRSTFT path: {route}", flush=True)
+
     def side_loss(side, pred):
         spectral_job = None
         if spectral_weight and not synthetic and (count == audio.gpu.batch
@@ -898,6 +908,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         with timer("cpugrad GPU spectral step"):
             result = audio.gpu.spectral_step(weights, samples, targets, coefficients)
         if result is not None:
+            report_mrstft_route("fused GPU")
             return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if (audio.gpu is not None and audio.gpu_spectral is not None and device_offsets is None
             and gpu_capability(audio.gpu, "joined")
@@ -907,6 +918,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         with timer("vulkan joined windows"):
             joined = audio.joined_vulkan_gradients(weights, samples, targets, pool, side_loss)
         if joined is not None:
+            report_mrstft_route("separate FFT with activation reuse")
             return [joined[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if (audio.gpu is not None and (not spectral_weight or synthetic)
             and hasattr(audio.gpu, "waveform_step") and device_offsets is None):
@@ -927,6 +939,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                for field in (0, 1, 2, 3, 4, 6)):
             with timer("resident GPU fused step"):
                 by_side = audio.gpu.step_resident(weights, device_offsets, coefficients)
+            report_mrstft_route("fused GPU with resident audio")
             return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
         device_offsets = None
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
@@ -938,6 +951,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         with timer("vulkan partial fused step"):
             partial = audio.partial_vulkan_step(weights, samples, targets, coefficients)
         if partial is not None:
+            report_mrstft_route("fused partial GPU")
             return [partial[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
             and (audio.gpu.single_submit or getattr(audio.gpu, "split_submit", False)) and count == audio.gpu.batch):
@@ -959,11 +973,14 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                     targets = rounded_audio(targets, dtype)
                 by_side = fused_step(weights, samples, targets, coefficients)
         if by_side is not None:
+            report_mrstft_route("fused GPU")
             return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if audio.gpu is not None and audio.gpu_spectral is not None:
+        report_mrstft_route("separate GPU or CPU FFT")
         with timer("vulkan step"):
             by_side = audio.gpu.step(weights, samples, side_loss, summed=True)
         return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+    report_mrstft_route("CPU FFT")
     groups = [(i,) for i in range(count)]
     group_kernels = None
     if audio.gpu is None:
@@ -1457,8 +1474,8 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                 raise
             audio.gpu = create(False)
             print("WARNING: GPU does not support 16-bit storage; using FP32.", flush=True)
-        if spectral and (residual or os.environ.get("PARANAM_VULKAN_MRSTFT") == "gpu"
-                         or gpu_profile_option(audio.gpu, "gpu_mrstft", default=True)):
+        profile_fft = gpu_profile_option(audio.gpu, "gpu_mrstft", default=True)
+        if spectral and (residual or os.environ.get("PARANAM_VULKAN_MRSTFT") == "gpu" or profile_fft):
             audio.gpu.attach_spectral(audio.mrstft_floor_dbfs, residual=residual,
                                       spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True))
             audio.gpu_spectral = audio.gpu.spectral
@@ -1474,8 +1491,12 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
     if spectral_weight:
         if audio.gpu_spectral is not None and audio.gpu.spectral_on_device:
             spectral_backend = f"; MRSTFT GPU {'residual' if residual else 'direct'} / CPU fallback"
+        elif not gpu_mrstft:
+            spectral_backend = "; MRSTFT on CPU (explicit backend)"
+        elif spectral and not profile_fft and not residual:
+            spectral_backend = "; MRSTFT on CPU (saved benchmark)"
         else:
-            spectral_backend = "; MRSTFT on CPU"
+            spectral_backend = "; MRSTFT on CPU (GPU FFT unavailable for this configuration)"
     print(f"GPU: A2 on cpugrad/gpugrad ({audio.gpu.device}{driver}; "
           f"library {gpugrad_model.version()}){spectral_backend}",
           flush=True)

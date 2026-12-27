@@ -251,6 +251,7 @@ _SYMBOLS = (
     "pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
     "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch",
     "pnam_gpu_step_begin", "pnam_gpu_step_begin_resident", "pnam_gpu_step_finish",
+    "pnam_gpu_arithmetic_modes", "pnam_gpu_arithmetic",
     "pnam_gpu_tuning", "pnam_gpu_step_options", "pnam_gpu_ir_mode", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
     "pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times",
     "a2_create", "a2_create_activation", "a2_destroy", "a2_count",
@@ -345,6 +346,8 @@ class _Library:
         sig("pnam_gpu_side_channels", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_set_weights", [handle, ctypes.c_int, f32], ctypes.c_int)
         sig("pnam_gpu_tuning", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_uint32], ctypes.c_int)
+        sig("pnam_gpu_arithmetic_modes", [handle, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_arithmetic", [handle, ctypes.c_int, ctypes.c_uint], ctypes.c_int)
         sig("pnam_gpu_ir_mode", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_step_options", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_profile", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
@@ -677,6 +680,18 @@ class _Engine:
         if getattr(self, "handle", None):
             self.lib.symbols["pnam_gpu_destroy"](self.handle)
             self.handle = None
+
+    def arithmetic_modes(self):
+        if not self.lib.has("pnam_gpu_arithmetic_modes"):
+            return 1
+        modes = self.lib.symbols["pnam_gpu_arithmetic_modes"](self.handle, self.side)
+        if modes < 0:
+            self.lib.fail("cpugrad GPU arithmetic capabilities")
+        return modes
+
+    def arithmetic(self, mode):
+        self.lib.check(self.lib.symbols["pnam_gpu_arithmetic"](self.handle, self.side, mode),
+                       "cpugrad GPU arithmetic")
 
     def ir_mode(self, enabled):
         self.lib.check(self.lib.symbols["pnam_gpu_ir_mode"](self.handle, self.side, int(enabled)),
@@ -1127,7 +1142,7 @@ class GpugradPair:
                 "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
-            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, load
+            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, load
             profile = {}
             if use_profile and not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0":
                 profile = load("vulkan") or {}
@@ -1156,6 +1171,9 @@ class GpugradPair:
                             measured.update({key: ir_choices[key] for key in ("gpu_ir", "gpu_ir_level")
                                              if key in ir_choices})
                         benchmark_options.append(measured)
+                        mode = gpu_arithmetic(*geometry, profile=profile, workload=workload)
+                        if mode and engine.arithmetic_modes() & (1 << mode):
+                            engine.arithmetic(mode)
                     if self.lib.has("pnam_gpu_step_options"):
                         options = gpu_step_options(*geometry, profile=profile, workload=workload)
                         if options is not None:

@@ -52,6 +52,11 @@ when a batch is split across devices.
 
 Optional paths are selected alongside cpugrad's regular training step:
 
+- PARANAM_CPUGRAD_GPU_ARITHMETIC selects conventional, packed16, or
+  packed_acc32, or cooperative_matrix. Packed convolution requires FP16
+  storage and shader arithmetic. Cooperative matrix also requires Vulkan
+  subgroup FP16 inputs with FP32 accumulators at 16 × 16 × 16. The benchmark checks predictions and the full gradient
+  against conventional convolution at the same storage precision.
 - PARANAM_CPUGRAD_DATA controls resident audio. The trainer checks the
   device budget, retries smaller capture subsets after allocation failures,
   and streams windows from RAM for captures outside the cache.
