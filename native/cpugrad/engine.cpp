@@ -1621,6 +1621,7 @@ struct GpuSideBase {
     virtual size_t setTrainingData(const float* data, size_t count,
                                    const uint32_t* targets = nullptr, size_t numTargets = 0) = 0;
     virtual void useTargetSpectra(bool enabled) = 0;
+    virtual void setStepOptions(bool level, bool reuse) = 0;
     virtual bool enablePrefetch() = 0;
     virtual bool prefetch(int slot, const float* inputs, const float* targets) = 0;
     virtual void selectPrefetch(int slot) = 0;
@@ -1653,6 +1654,7 @@ struct GpuSide : GpuSideBase {
     std::vector<uint32_t> residentSpectra;
     std::unordered_map<uint32_t, uint32_t> targetSpectra;
     bool spectraCacheEnabled = false;
+    bool deviceLevel = false;
     struct UploadSources { const float* inputs = nullptr; const float* targets = nullptr; };
     std::array<UploadSources, 2> uploadSources{};
     int selectedUpload = -1;
@@ -1689,6 +1691,8 @@ struct GpuSide : GpuSideBase {
           context(device, batch_, 2 * weightCount + 4096,
                   arenaFloats(batch_, frames, irTail, weightCount)) {
         model.SetHeadScale(headScale);
+        const char* levelSetting = std::getenv("PARANAM_CPUGRAD_GPU_LEVEL");
+        deviceLevel = levelSetting && std::strcmp(levelSetting, "1") == 0;
         context.SetHalfMemory(options.half && !options.deterministic);
         if (options.deterministic) context.SetFullBarriers(true);
         model.SetTrainingContext(&context);
@@ -1955,8 +1959,12 @@ struct GpuSide : GpuSideBase {
         }
     }
     bool useDeviceLevel(bool level) const {
-        const char* setting = std::getenv("PARANAM_CPUGRAD_GPU_LEVEL");
-        return level && !irTail && setting && std::strcmp(setting, "1") == 0;
+        return level && !irTail && deviceLevel;
+    }
+    void setStepOptions(bool level, bool reuse) override {
+        deviceLevel = level;
+        options.disable_recording_reuse = !reuse;
+        stepRecordingValid = false;
     }
     void recordDeviceLevel(const float* coeffs) {
         std::vector<float> targets(batch);
@@ -2735,6 +2743,17 @@ PNAM_PUBLIC int pnam_gpu_adam_get_state(PnamGpuEngine* e, float* state) {
         return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
 #endif
     });
+}
+PNAM_PUBLIC int pnam_gpu_step_options(PnamGpuEngine* e, int side, int level, int reuse) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        sideAt(e, side).setStepOptions(level != 0, reuse != 0);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)level; (void)reuse;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
 }
 PNAM_PUBLIC int pnam_gpu_tuning(PnamGpuEngine* e, int side, int uniform, uint32_t maxSums) {
     return guard([&]() -> int {

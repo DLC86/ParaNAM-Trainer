@@ -155,6 +155,203 @@ def measure_limits(engine, step, channels):
     return choose_limit(times), times
 
 
+def benchmark_step_options(engine, weights, batches, tolerance, film=False):
+    """Compare optional GPU paths using the same loss and input in each trial."""
+    x, y = batches[0]
+    coefficients = np.zeros((engine.batch, 8), np.float32)
+    coefficients[:, 0], coefficients[:, 6] = 2. / y.size, 1.
+    choices, timings = {}, {}
+
+    def compare(name, baseline, candidate):
+        try:
+            reference = baseline()
+            actual = candidate()
+            if not acceptable(actual, reference, tolerance):
+                timings[name] = {"status": "numerical_mismatch"}
+                return
+            results = [[], []]
+            for order in ((0, 1), (1, 0), (0, 1)):
+                for i in order:
+                    call = (baseline, candidate)[i]
+                    start = time.perf_counter()
+                    call()
+                    results[i].append((time.perf_counter() - start) * 1000)
+            host_ms, opt_ms = (float(np.median(samples)) for samples in results)
+            choices[name] = opt_ms < host_ms * .97
+            timings[name] = {"status": "measured", "baseline_ms": host_ms, "candidate_ms": opt_ms}
+        except (RuntimeError, ValueError, MemoryError) as error:
+            timings[name] = {"status": "unavailable", "reason": str(error)}
+
+    def streamed():
+        return engine.step(weights, x, y, coefficients)
+
+    if engine.lib.has("pnam_gpu_step_options"):
+        coefficients[:, 4] = .00001
+        coefficients[:, 5] = 10 * np.log10(np.mean(y * y, axis=1) + 1e-14)
+
+        def stepped(level, reuse):
+            engine.step_options(level=level, reuse=reuse)
+            streamed()
+            return streamed()
+
+        compare("level", lambda: stepped(False, True), lambda: stepped(True, True))
+        coefficients[:, 4:6] = 0
+        compare("reuse", lambda: stepped(False, False), lambda: stepped(False, True))
+        engine.step_options(level=False, reuse=choices.get("reuse", True))
+
+    if all(engine.lib.has(symbol) for symbol in ("pnam_gpu_set_training_data", "pnam_gpu_step_resident")):
+        block = np.concatenate((x.ravel(), y.ravel()))
+        offsets = np.column_stack((np.arange(engine.batch) * x.shape[1],
+                                   x.size + np.arange(engine.batch) * y.shape[1])).astype(np.uint32)
+        try:
+            engine.set_training_data(block)
+            resident = lambda: engine.step_resident(weights, offsets, coefficients)
+            compare("resident", streamed, resident)
+            if (engine.frames > 1024 and all(engine.lib.has(symbol) for symbol in
+                    ("pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra"))
+                    and engine.set_training_data(block, np.ascontiguousarray(offsets[:, 1]))):
+                coefficients[:, 3] = .0005
+
+                def spectral(cached):
+                    engine.use_target_spectra(cached)
+                    return resident()
+
+                compare("spectra_cache", lambda: spectral(False), lambda: spectral(True))
+        except (RuntimeError, ValueError, MemoryError) as error:
+            timings.setdefault("resident", {"status": "unavailable", "reason": str(error)})
+    coefficients[:, 3:6] = 0.
+    inputs = batches[:2]
+    if len(inputs) == 2:
+        def pack(values):
+            return tuple(np.array(value, dtype=np.float32, order="C", copy=True) for value in values)
+
+        def sequential():
+            return np.concatenate([engine.step(weights, *pack(values), coefficients) for values in inputs])
+
+        with ThreadPoolExecutor(1) as producer:
+            def pipelined():
+                first = producer.submit(pack, inputs[0]).result()
+                next_batch = producer.submit(pack, inputs[1])
+                a = engine.step(weights, *first, coefficients)
+                b = engine.step(weights, *next_batch.result(), coefficients)
+                return np.concatenate((a, b))
+
+            compare("prefetch", sequential, pipelined)
+    if all(engine.lib.has(symbol) for symbol in gpu._GPU_PREFETCH) and engine.enable_batch_uploads():
+        # Submit the next upload before consuming the current slot, as in
+        # the worker. Return both gradients so stale audio fails the guard.
+        def double_buffered():
+            pending = []
+            try:
+                for slot, (samples, targets) in enumerate(inputs):
+                    if not engine.prefetch_batch(samples, targets, slot):
+                        raise RuntimeError("cpugrad GPU transfer slot is unavailable")
+                    pending.append(slot)
+                result = []
+                for slot, (samples, targets) in enumerate(inputs):
+                    engine.select_prefetch(slot)
+                    result.append(engine.step(weights, samples, targets, coefficients))
+                return np.concatenate(result)
+            finally:
+                for slot in pending:
+                    engine.release_prefetch(slot)
+
+        compare("double_buffer", lambda: np.concatenate(
+            [engine.step(weights, samples, targets, coefficients) for samples, targets in inputs]),
+            double_buffered)
+    if engine.batch >= 2 and engine.batch % 2 == 0:
+        # batches() supplies consecutive views of the same capture. A joined
+        # pair keeps the complete first window and the second window's tail.
+        if np.array_equal(x[::2, engine.frames:], x[1::2, :-engine.frames]):
+            try:
+                joined = gpu._Engine(engine.lib, engine.channels, 2 * engine.frames,
+                                     engine.batch // 2, .01, "LeakyReLU",
+                                     engine.device_index, half=engine.half)
+                try:
+                    packed = np.concatenate((x[::2], x[1::2, -engine.frames:]), axis=1)
+                    targets = y.reshape(engine.batch // 2, 2 * engine.frames)
+                    co = np.ascontiguousarray(coefficients[::2])
+                    compare("activation_reuse", streamed, lambda: joined.step(weights, packed, targets, co))
+                finally:
+                    joined.close()
+            except (RuntimeError, ValueError, MemoryError) as error:
+                timings["activation_reuse"] = {"status": "unavailable", "reason": str(error)}
+    if engine.lib.has("pnam_gpu_adam_create"):
+        from .fast_cpu_training import optimize
+        gradient = streamed()
+        state = np.zeros(2 * weights.size, np.float32)
+        scales = np.ones(1, np.float32)
+        rate = .001
+
+        def cpu_adam():
+            updated = weights.copy()
+            moments = [(np.zeros_like(weights), np.zeros_like(weights))]
+            optimize([updated], [gradient.copy()], moments, 1, [rate],
+                     {"class": "AdamW", "weight_decay": 0.}, None)
+            return updated
+
+        try:
+            engine.gpu_adam_create((weights.size,), scales)
+
+            def device_adam(defer=False):
+                engine.gpu_adam_set_state(state)
+                updated = engine.gpu_adam_update(weights, gradient, scales, 1, rate, 1., 0., defer=defer)
+                return engine.gpu_adam_finish(weights.size) if defer else updated
+
+            compare("adam", cpu_adam, device_adam)
+            if engine.lib.has("pnam_gpu_adam_start") and engine.lib.has("pnam_gpu_adam_finish"):
+                compare("async_adam", device_adam, lambda: device_adam(True))
+        except (RuntimeError, ValueError, MemoryError) as error:
+            timings.setdefault("adam", {"status": "unavailable", "reason": str(error)})
+    name = "film" if film else "hyper"
+    if engine.lib.has("pnam_gpu_film_create" if film else "pnam_gpu_hyper_create"):
+        from .fast_cpu_model import Conditioner, HyperBranch
+        rng = np.random.default_rng(128)
+        size = min(128, weights.size)
+        base = weights[:size].copy()
+        dx = rng.normal(0, .1, size).astype(np.float32)
+        controls = rng.uniform(size=4).astype(np.float32)
+        outputs = 2 if film else size
+        shapes = [(16, 4), (16,), (outputs, 16), (outputs,)]
+        network = rng.normal(0, .04, sum(math.prod(shape) for shape in shapes)).astype(np.float32)
+        widths = [4, 16, outputs]
+        net = Conditioner(network, shapes, .01)
+
+        def pack(output, gradient_base, gradient_parameters):
+            return np.concatenate([output, gradient_base, *[g.ravel() for g in gradient_parameters]])
+
+        try:
+            if film:
+                indices = np.arange(size, dtype=np.int32)
+                engine.gpu_film_create(size, widths, .01, indices, np.zeros_like(indices),
+                                       indices, np.ones_like(indices))
+
+                def cpu():
+                    gamma, beta = net.forward(controls)
+                    gradient = np.array([np.dot(dx, base), np.sum(dx)], np.float32)
+                    return pack(base * (1 + gamma) + beta, dx * (1 + gamma), net.backward(gradient))
+            else:
+                anchor = np.zeros(size, np.float32)
+                engine.gpu_hyper_create(size, widths, .01, anchor, [(0, 0, size, 0, 0, 0)])
+                branch = HyperBranch(base, Conditioner(np.concatenate((network, anchor)), shapes, .01),
+                                     [dict(mode="full", export_offset=0, numel=size)])
+
+                def cpu():
+                    output = branch.forward(controls)
+                    gradient_base, *gradient_parameters = branch.backward(dx)
+                    return pack(output, gradient_base, gradient_parameters)
+
+            def device():
+                output = engine.gpu_conditioner_forward(base, network, controls)
+                gradient_base, gradient_parameters = engine.gpu_conditioner_backward(dx, size, network.size)
+                return pack(output, gradient_base, [gradient_parameters])
+
+            compare(name, cpu, device)
+        except (RuntimeError, ValueError, MemoryError) as error:
+            timings[name] = {"status": "unavailable", "reason": str(error)}
+    return choices, timings
+
+
 def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
               frames=FRAMES, batch=BATCH, seconds=SECONDS):
     from .hardware_optimization import _weights
@@ -182,7 +379,8 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
             results.append(entry)
             try:
                 engine = gpu._Engine(gpu._library(), channels, frames, batch, .01,
-                                     "LeakyReLU", device, half=half)
+                                     "LeakyReLU", device, half=half,
+                                     prefetch=all(gpu._library().has(name) for name in gpu._GPU_PREFETCH))
                 try:
                     entry["device"] = engine.device
                     engine.tuning(False, 0)
@@ -227,6 +425,9 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
                                  gpu_uniform_ms=uniform_ms, gpu_validation_ms=gpu_val_ms,
                                  gpu_epoch_s=epoch,
                                  recommended="gpu" if epoch < row["cpu_epoch_s"] else "cpu")
+                    engine.tuning(uniform, limit)
+                    entry["step_options"], entry["option_benchmarks"] = benchmark_step_options(
+                        engine, weights, data_batches, max(tolerance, .0003), film=half)
                 finally:
                     engine.close()
             except (RuntimeError, ValueError, OSError, MemoryError) as exc:

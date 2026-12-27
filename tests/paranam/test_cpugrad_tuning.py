@@ -77,6 +77,21 @@ def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
     assert devices.resolve_automatic_device(prefs) == "cpu"
 
 
+def test_gpu_step_options_match_geometry_and_allow_explicit_overrides(monkeypatch):
+    row = dict(gpu_status="measured", frames=8192, batch=16, channels=3, half=True,
+               device="Test GPU", device_index=None, step_options={"level": True, "reuse": False})
+    monkeypatch.setattr(opt, "load", lambda _: {"engine": "cpugrad", "results": [row]})
+    for key in ("PARANAM_CPUGRAD_TUNING", "PARANAM_CPUGRAD_GPU_LEVEL",
+                "PARANAM_CPUGRAD_REUSE_COMMANDS"):
+        monkeypatch.delenv(key, raising=False)
+    geometry = (8192, 16, 3, True, "Test GPU", None)
+    assert opt.gpu_step_options(*geometry) == {"level": True, "reuse": False}
+    assert opt.gpu_step_options(2048, *geometry[1:]) is None
+    monkeypatch.setenv("PARANAM_CPUGRAD_GPU_LEVEL", "0")
+    monkeypatch.setenv("PARANAM_CPUGRAD_REUSE_COMMANDS", "1")
+    assert opt.gpu_step_options(*geometry) == {"level": False, "reuse": True}
+
+
 def test_auto_preserved_when_loading_and_cloud_ignores_tuning(monkeypatch):
     prefs = {"device": "auto"}
     assert devices.migrate_preferences(prefs, resolve_auto=False) == []

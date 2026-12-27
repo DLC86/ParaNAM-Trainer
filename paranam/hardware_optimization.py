@@ -703,6 +703,30 @@ def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile
     return None
 
 
+def gpu_step_options(frames, batch, channels, half, device_name, device_index):
+    if os.environ.get("PARANAM_CPUGRAD_TUNING") == "0":
+        return None
+    profile = load("vulkan")
+    if not profile or profile.get("engine") != "cpugrad":
+        return None
+    for row in profile.get("results", []):
+        if (row.get("gpu_status") == "measured" and row.get("frames") == frames
+                and row.get("batch") == batch and row.get("channels") == channels
+                and row.get("half") == bool(half) and row.get("device") == device_name
+                and row.get("device_index") == device_index
+                and isinstance(row.get("step_options"), dict)):
+            choices = row["step_options"]
+            return {
+                name: (os.environ[key] == "1" if os.environ.get(key) in ("0", "1")
+                       else choices.get(name) is True if type(choices.get(name)) is bool else default)
+                for name, key, default in (
+                    ("level", "PARANAM_CPUGRAD_GPU_LEVEL", False),
+                    ("reuse", "PARANAM_CPUGRAD_REUSE_COMMANDS", True),
+                )
+            }
+    return None
+
+
 def benchmark_device(preferences=None, device_name=None):
     """Return a measured local recommendation, or None without a complete match."""
     preferences = preferences or {}
@@ -740,9 +764,21 @@ def benchmark_gains(backend, row):
     """Throughput gain, not time saved; missing measurements are unavailable."""
     if "cpu_step_ms" in row:
         def speed(a, b):
-            return (a / b - 1) * 100 if a and b else None
-        return {"GPU vs CPU": speed(row.get("cpu_epoch_s"), row.get("gpu_epoch_s")),
-                "Uniform weights": speed(row.get("gpu_plain_ms"), row.get("gpu_uniform_ms"))}
+            if all(type(value) in (float, int) and 0 < value < float("inf") for value in (a, b)):
+                return (a / b - 1) * 100
+            return None
+        gains = {"GPU vs CPU": speed(row.get("cpu_epoch_s"), row.get("gpu_epoch_s")),
+                 "Uniform weights": speed(row.get("gpu_plain_ms"), row.get("gpu_uniform_ms"))}
+        labels = {"level": "GPU level loss", "reuse": "Command reuse", "resident": "Resident audio",
+                  "spectra_cache": "Target FFT cache", "double_buffer": "Double buffer",
+                  "adam": "GPU Adam", "async_adam": "Async Adam",
+                  "hyper": "GPU HyperA2", "film": "GPU FiLM", "activation_reuse": "Activation reuse",
+                  "prefetch": "Host prefetch"}
+        trials = row.get("option_benchmarks")
+        for key, trial in (trials.items() if isinstance(trials, dict) else ()):
+            if key in labels and isinstance(trial, dict):
+                gains[labels[key]] = speed(trial.get("baseline_ms"), trial.get("candidate_ms"))
+        return gains
     import math
     def gain(times, default, chosen):
         try:

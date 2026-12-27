@@ -251,7 +251,7 @@ _SYMBOLS = (
     "pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
     "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch",
     "pnam_gpu_step_begin", "pnam_gpu_step_begin_resident", "pnam_gpu_step_finish",
-    "pnam_gpu_tuning", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
+    "pnam_gpu_tuning", "pnam_gpu_step_options", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
     "pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times",
     "a2_create", "a2_create_activation", "a2_destroy", "a2_count",
     "a2_forward", "a2_backward", "a2_mse",
@@ -345,6 +345,7 @@ class _Library:
         sig("pnam_gpu_side_channels", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_set_weights", [handle, ctypes.c_int, f32], ctypes.c_int)
         sig("pnam_gpu_tuning", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_uint32], ctypes.c_int)
+        sig("pnam_gpu_step_options", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_profile", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_weight_grad_us", [handle, ctypes.c_int], ctypes.c_double)
         sig("pnam_gpu_kernel_time", [handle, ctypes.c_int, ctypes.c_size_t,
@@ -675,6 +676,10 @@ class _Engine:
         if getattr(self, "handle", None):
             self.lib.symbols["pnam_gpu_destroy"](self.handle)
             self.handle = None
+
+    def step_options(self, *, level=False, reuse=True):
+        self.lib.check(self.lib.symbols["pnam_gpu_step_options"](
+            self.handle, self.side, int(level), int(reuse)), "cpugrad GPU step options")
 
     def tuning(self, uniform=False, max_sums=0):
         self.lib.require(("pnam_gpu_tuning",), "GPU tuning")
@@ -1114,13 +1119,18 @@ class GpugradPair:
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
             if not deterministic:
-                from .hardware_optimization import gpu_tuning
+                from .hardware_optimization import gpu_tuning, gpu_step_options
                 for side in self.active_sides:
                     for engine in self.parts[side]:
                         choice = gpu_tuning(self.engine_frames, engine.batch, self.channels[side],
                                             half, engine.device, engine.device_index)
                         if choice is not None:
                             engine.tuning(*choice)
+                        if self.lib.has("pnam_gpu_step_options"):
+                            options = gpu_step_options(self.engine_frames, engine.batch, self.channels[side],
+                                                       half, engine.device, engine.device_index)
+                            if options is not None:
+                                engine.step_options(**options)
             names = [e.device for e in self.parts[self.active_sides[0]]]
             self.device = " + ".join(names) if len(set(names)) > 1 else \
                 (f"{len(names)} x {names[0]}" if len(names) > 1 else names[0])

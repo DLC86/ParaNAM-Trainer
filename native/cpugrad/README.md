@@ -64,9 +64,9 @@ Optional paths are selected alongside cpugrad's regular training step:
 - `PARANAM_CPUGRAD_GPU_ADAM=auto` compares three trial updates using the first
   real gradient of eligible single-GPU HyperA2 and FiLM jobs.
 - `PARANAM_CPUGRAD_ASYNC_ADAM=0` keeps benchmark-selected GPU Adam synchronous.
-- `PARANAM_CPUGRAD_GPU_LEVEL=1` opts into GPU calculation of the level loss
-  for acoustic models without a trainable IR. The default uses the CPU
-  level calculation.
+- `PARANAM_CPUGRAD_GPU_LEVEL=1` enables GPU calculation of the level loss
+  for acoustic models without a trainable IR. Use `0` for CPU calculation.
+  Without an override, a matching hardware profile selects the path.
 - `PARANAM_CPUGRAD_REUSE_COMMANDS=0` disables reuse of acoustic GPU recordings.
 - `PARANAM_CPUGRAD_BALANCE=0` keeps the original multi-GPU batch partition.
 - `PARANAM_CPUGRAD_SPECTRA_CACHE=auto` compares cached and freshly computed
@@ -80,3 +80,10 @@ when the cpugrad setting is absent, including `PARANAM_VULKAN_HYPER` and
 
 The fused GPU MR-STFT supports direct and residual FFT. Unsupported batches
 use the selected native CPU spectral loss while the acoustic network still runs on GPU.
+
+The hardware benchmark reports individual CPU/GPU or baseline/candidate
+timings for level loss, command reuse, resident audio, cached target FFTs,
+upload buffering, host preparation, activation reuse, conditioner and Adam.
+Level loss and command reuse can be selected from a compatible profile.
+The worker still measures the options whose benefit depends on the real
+capture set, model or multi-GPU partition.
