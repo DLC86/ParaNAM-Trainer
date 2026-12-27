@@ -44,6 +44,26 @@ def _make_nonzero_model(*, slimmable: bool = False) -> _HyperWaveNet:
                     dtype=parameter.dtype,
                 )
             )
+        # Pin the trunk to a fixed pattern: its random init is unseeded, and a
+        # ReLU trunk whose units are all dead at both settings in a test would
+        # make distinct settings bake to identical weights (tests #1104).
+        # Rows pick out gain (both signs) and each switch one-hot, so the
+        # encoded settings used in this file always activate distinct units.
+        trunk = model._hypernet._trunk[0]
+        trunk.weight.copy_(
+            _torch.tensor(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                device=trunk.weight.device,
+                dtype=trunk.weight.dtype,
+            )
+        )
+        trunk.bias.zero_()
     model.eval()
     return model
 
