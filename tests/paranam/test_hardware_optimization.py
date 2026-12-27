@@ -244,15 +244,6 @@ def test_vulkan_benchmark_cases_cover_packed_static_fp32_first():
     assert len(set(opt.VULKAN_CASES)) == len(opt.VULKAN_CASES)
 
 
-def test_benchmark_clears_every_override_of_the_native_search():
-    import re
-    from pathlib import Path
-    source = (Path(__file__).parents[2]/"native/vulkan_a2/engine.cpp").read_text(encoding="utf-8")
-    knobs = re.search(r"for \(const char\* knob : \{(.*?)\}\)", source, re.S)[1]
-    native = {"PARANAM_VULKAN_"+k for k in re.findall(r'"(\w+)"', knobs)}
-    assert native and native <= set(opt.VULKAN_KERNEL_KNOBS)
-
-
 @pytest.mark.parametrize("output_error,gradient_error,valid", [
     (.00009,.00009,True), (.00011,0.,False), (0.,.00011,False),
     (0.,float("nan"),False),

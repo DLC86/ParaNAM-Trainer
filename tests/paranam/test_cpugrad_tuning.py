@@ -25,6 +25,31 @@ def test_signal_and_window_alignment():
     np.testing.assert_array_equal(y, x[:, tuning.gpu.RECEPTIVE_FIELD:])
 
 
+@pytest.mark.parametrize("gpu_status", ["measured", "unavailable"])
+def test_combined_benchmark_reuses_cpu_measurements(monkeypatch, tmp_path, gpu_status):
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.delenv("PARANAM_VULKAN_DEVICES", raising=False)
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
+    calls = []
+
+    def measure(use_gpu, devices, *, allow_missing_gpu):
+        calls.append((use_gpu, devices, allow_missing_gpu))
+        return [dict(channels=c, frames=8192, batch=16, threads=8, half=half,
+                     cpu_step_ms=10., cpu_validation_ms=5., cpu_epoch_s=2.,
+                     gpu_status=gpu_status)
+                for c in (3, 8) for half in (False, True)]
+
+    monkeypatch.setattr(tuning, "run", measure)
+    assert opt.run() == 0
+    assert calls == [(True, None, True)]
+    assert [row["channels"] for row in opt.load("cpu")["results"]] == [3, 8]
+    profile = opt.load("vulkan")
+    if gpu_status == "measured":
+        assert len(profile["results"]) == 4
+    else:
+        assert profile is None
+
+
 def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
     from paranam.fast_cpu_training import effective_engine
     monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))

@@ -26,8 +26,8 @@ def script():
 
 def test_pin_is_the_pnam_revision(script):
     assert re.fullmatch(r"[0-9a-f]{40}", script.PIN)
-    assert script.PIN == "bc882621113ced0d172e6a377e7044c5975833f1"
-    assert script.URL == "https://github.com/IllusionFpv/cpugrad.git"
+    assert script.PIN == "69c33c7ade3f6bc80f56294525ce52b6de24b458"
+    assert script.URL == "https://github.com/DLC86/cpugrad-PNAM.git"
     assert script.BRANCH == "pnam"
     assert script.SOURCE == ROOT / "build" / "cpugrad-pnam"
     # The CMake placeholder/engine contract and the cloud bundle agree on names.

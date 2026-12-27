@@ -217,9 +217,8 @@ jobs:
         shell: bash
         run: |
           app="dist/ParaNAM Trainer.app"
-          engine=$(find "$app" -name libparanam_vulkan_a2.dylib -type f -print -quit)
+          engine=$(find "$app" -name libparanam_cpugrad.dylib -type f -print -quit)
           test -n "$engine"
-          otool -L "$engine" | tee /dev/stderr | grep -q 'libvulkan\.1\.dylib'
           for component in libvulkan.1.dylib '*[Mm]olten[Vv][Kk]*.json' '*[Mm]olten[Vv][Kk]*.dylib'; do
             test -n "$(find "$app" -iname "$component" -print -quit)"
           done

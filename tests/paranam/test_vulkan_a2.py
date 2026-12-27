@@ -11,7 +11,7 @@ import torch
 from paranam import fast_cpu_model, vulkan_model
 from paranam.fast_cpu_model import Kernel
 from paranam.fast_cpu_prepare import build_template
-from paranam.fast_cpu_training import attach_vulkan, parametric_gradients, read, run, save
+from paranam.fast_cpu_training import attach_training_gpu, parametric_gradients, read, run, save
 
 
 def _vulkan_ready():
@@ -550,7 +550,7 @@ def test_attached_engines_keep_the_16bit_choice(monkeypatch, half):
         monkeypatch.delenv(key, raising=False)
     audio = SimpleNamespace(model=SimpleNamespace(scales=(.01, .02)), active_sides=(0, 1), gpu=None, gpu_spectral=None,
                             mrstft_floor_dbfs=-300.)
-    assert attach_vulkan(audio, 4096, 2, .0005, True, required=True, half=half)
+    assert attach_training_gpu(audio, 4096, 2, .0005, True, required=True, half=half)
     assert audio.gpu.single_submit
     records = audio.gpu.precision_report()
     if half and not all(r["storage16_supported"] for r in records):

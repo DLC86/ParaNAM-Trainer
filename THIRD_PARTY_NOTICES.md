@@ -90,10 +90,10 @@ the actual source revisions, not the latest upstream release:
   (BSD-style notices, Julien Pommier and upstream contributors): the native
   double-precision and SIMD single-precision MRSTFT backends. Original notices
   are retained from the source files and dependency directories.
-- [cpugrad (pnam fork)](https://github.com/IllusionFpv/cpugrad/tree/bc882621113ced0d172e6a377e7044c5975833f1),
-  IllusionFpv's fork of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
-  Mike Oliphant), pinned at `bc882621113ced0d172e6a377e7044c5975833f1` on
-  branch `pnam`. Its CPU kernels and gpugrad Vulkan backend -- including
+- [cpugrad (ParaNAM `pnam` branch)](https://github.com/DLC86/cpugrad-PNAM/tree/4f2391073d4965b04d9c4debb09391d5362b6e44),
+  based on IllusionFpv's fork of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
+  Mike Oliphant), pinned at `4f2391073d4965b04d9c4debb09391d5362b6e44` on
+  branch `pnam`. Its CPU kernels and gpugrad GPU backend -- including
   IllusionFpv's spectral-convergence MR-STFT loss and 16-bit support --
   are compiled into ParaNAM's `paranam_cpugrad` library
   (`native/cpugrad`), which also ships to Kaggle/Colab workers as
@@ -101,20 +101,16 @@ the actual source revisions, not the latest upstream release:
   the exact pinned tree and its recursive NeuralAudio/Eigen/AudioDSP
   submodules and preserves their license and notice files
   (`licenses/cpugrad` in the installer, `licenses/` in the cloud bundle).
-- ParaNAM's Vulkan engine in `native/vulkan_a2` implements its own shader
-  and training integration, based on the A2 math and inspired by the
-  [gpugrad Vulkan backend](https://github.com/mikeoliphant/cpugrad).
-  Credits include MRSTFT target caching and residual FFT, deferred barriers,
-  adaptive weight-gradient kernels, uniform-buffer weight reads, read-only
-  and vectorized accesses, RADV tuning, and Dense alternatives. ParaNAM also
-  adds its own parametric conditioning, multi-GPU scheduling and hardware
-  benchmark integration. The native engine and associated shaders are
-  distributed under GPL-3.0-only.
+- Earlier ParaNAM releases included a separate Vulkan A2 engine and shaders
+  in `native/vulkan_a2`, based on the A2 math and inspired by the
+  [gpugrad Vulkan backend](https://github.com/mikeoliphant/cpugrad). That
+  engine was removed from this branch; its prior-release attribution and
+  GPL-3.0-only licensing are retained here for source history.
 
 Build instructions and pinned source retrieval are in
 `packaging/build_fast_cpu.py`, `packaging/build_vulkan_a2.py`,
 `packaging/build_cpugrad.py`, `native/fast_cpu/CMakeLists.txt`,
-`native/vulkan_a2/CMakeLists.txt` and `native/cpugrad/CMakeLists.txt`.
+and `native/cpugrad/CMakeLists.txt`.
 The corresponding source of each released build is identified by its GitHub
 release/build commit and the pinned dependency revisions. Source, patches,
 build scripts and dependency retrieval information are available from

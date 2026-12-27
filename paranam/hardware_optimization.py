@@ -651,19 +651,35 @@ def _run_legacy(backend):
     return 0
 
 
-def run(backend):
-    if backend not in ("cpu", "vulkan"):
+def run(backend="all"):
+    if backend not in ("all", "cpu", "vulkan"):
         raise ValueError("Invalid benchmark backend")
     from . import cpugrad_tuning
     devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",")
                if x.strip()] or None
-    rows = cpugrad_tuning.run(backend == "vulkan", devices)
-    if backend == "vulkan":
+    if backend == "all":
+        # The GPU tuner already measures and validates against the same CPU
+        # step. Keep that CPU measurement as its profile instead of timing it
+        # again in a separate run.
+        rows = cpugrad_tuning.run(True, devices, allow_missing_gpu=True)
+        cpu_rows = {}
+        for row in rows:
+            shape = (row["channels"], row["frames"], row["batch"])
+            cpu_rows.setdefault(shape, {key: row[key] for key in
+                ("channels", "frames", "batch", "threads", "cpu_step_ms",
+                 "cpu_validation_ms", "cpu_epoch_s")})
+        _publish("cpu", list(cpu_rows.values()), engine="cpugrad")
+    else:
+        rows = cpugrad_tuning.run(backend == "vulkan", devices)
+    if backend == "vulkan" or (backend == "all" and any(
+            row.get("gpu_status") in ("measured", "numerical_mismatch") for row in rows)):
         # A generation directory keeps profile publication and editing atomic.
         with tempfile.TemporaryDirectory(prefix="paranam-cpugrad-") as directory:
-            _publish(backend, rows, directory, engine="cpugrad")
+            _publish("vulkan", rows, directory, engine="cpugrad")
+    elif backend == "cpu":
+        _publish("cpu", rows, engine="cpugrad")
     else:
-        _publish(backend, rows, engine="cpugrad")
+        print("No compatible GPU benchmark result. CPU results saved.", flush=True)
     print("cpugrad tuning completed.", flush=True)
     return 0
 

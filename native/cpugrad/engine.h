@@ -270,25 +270,72 @@ typedef struct {
     int deterministic;      // fixed reduction order; forces half off
     int check_nonfinite;    // PNAM_ERR_NONFINITE on non-finite gradient
     float mrstft_floor_dbfs;  // -300 = no floor
-    int mrstft_residual;    // residual-FFT formulation (gpugrad's native one).
-                            // NOTE: gpugrad's GPU MR-STFT is always the
-                            // residual formulation; this flag only selects
-                            // the formulation of the host-side stats loss.
-                            // Callers whose residual checkbox is OFF must
-                            // keep coeffs[3] == 0 in GPU steps (no spectral
-                            // term) and compute the spectral gradient via
-                            // the direct mrstft_* states instead, as
-                            // paranam/gpugrad_model.py does. Never claim
-                            // residual is off while coeffs[3] != 0 here.
+    int mrstft_residual;    // residual FFT requires the host spectral loss;
+                            // fused GPU steps with coeffs[3] use direct FFT.
     int mrstft_spectral_convergence;  // 0 = log-magnitude only; older
                             // struct_size without this field means 1
                             // (the historical loss).
+    int transfer_queue;     // request a separate transfer queue when available
+    int disable_recording_reuse;
 } PnamGpuOptions;
 
 PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create(int batch, int frames, int half, int device_index);
 PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create_ex(const PnamGpuOptions* options);
 PNAM_PUBLIC void pnam_gpu_destroy(PnamGpuEngine* e);
 PNAM_PUBLIC const char* pnam_gpu_device_name(PnamGpuEngine* e);
+PNAM_PUBLIC const char* pnam_gpu_driver_name(PnamGpuEngine* e);
+// Conservative per-side ceiling for an additional persistent training-data buffer.
+PNAM_PUBLIC size_t pnam_gpu_data_budget(PnamGpuEngine* e, int side);
+// Enable returns 1 when supported, 0 when an independent upload queue or
+// memory is unavailable. The producer queues one batch per slot; the
+// consumer selects it for the matching streamed step and then releases it.
+PNAM_PUBLIC int pnam_gpu_enable_prefetch(PnamGpuEngine* e, int side);
+PNAM_PUBLIC int pnam_gpu_prefetch(PnamGpuEngine* e, int side, int slot,
+                                  const float* inputs, const float* targets);
+PNAM_PUBLIC int pnam_gpu_select_prefetch(PnamGpuEngine* e, int side, int slot);
+PNAM_PUBLIC int pnam_gpu_release_prefetch(PnamGpuEngine* e, int side, int slot);
+
+// Optional device-side Adam for arbitrary parameter blocks. The ordinary
+// cpugrad step and host optimizer remain available; callers create this only
+// for compatible training jobs. State is block-major [m, v] and can be copied
+// to/from the host at checkpoint boundaries.
+PNAM_PUBLIC int pnam_gpu_adam_create(PnamGpuEngine* e, size_t block_count,
+                                     const size_t* block_sizes,
+                                     const float* learning_rate_scales);
+PNAM_PUBLIC int pnam_gpu_adam_update(PnamGpuEngine* e, const float* weights,
+                                     const float* gradients,
+                                     const float* learning_rate_scales,
+                                     size_t timestep, float learning_rate,
+                                     float gradient_scale, float weight_decay,
+                                     float* updated_weights);
+PNAM_PUBLIC int pnam_gpu_adam_set_state(PnamGpuEngine* e, const float* state);
+PNAM_PUBLIC int pnam_gpu_adam_get_state(PnamGpuEngine* e, float* state);
+// Optional asynchronous update. Finish it before using the same device
+// handle for another computation or reading the optimizer state.
+PNAM_PUBLIC int pnam_gpu_adam_start(PnamGpuEngine* e, const float* weights,
+                                    const float* gradients, const float* learning_rate_scales,
+                                    size_t timestep, float learning_rate,
+                                    float gradient_scale, float weight_decay);
+PNAM_PUBLIC int pnam_gpu_adam_finish(PnamGpuEngine* e, float* updated_weights);
+
+// Optional GPU conditioner beside the ordinary cpugrad A2 path. One
+// conditioner can be attached to each engine handle; it uses the same
+// selected Vulkan device and leaves CPU conditioner/optimizer paths intact.
+PNAM_PUBLIC int pnam_gpu_hyper_create(PnamGpuEngine* e, int count,
+                                      const int* widths, int num_widths, float slope,
+                                      const float* anchor, const PnamHyperTarget* targets,
+                                      int num_targets);
+PNAM_PUBLIC int pnam_gpu_film_create(PnamGpuEngine* e, int count,
+                                     const int* widths, int num_widths, float slope,
+                                     const int* gamma_index, const int* gamma_slot, int num_gamma,
+                                     const int* beta_index, const int* beta_slot, int num_beta);
+PNAM_PUBLIC int pnam_gpu_conditioner_forward(PnamGpuEngine* e, const float* base,
+                                             const float* conditioner_params,
+                                             const float* controls, float* weights);
+PNAM_PUBLIC int pnam_gpu_conditioner_backward(PnamGpuEngine* e,
+                                              const float* gradient_weights,
+                                              float* gradient_base,
+                                              float* gradient_params);
 
 // Set before the next step. Zero selects the device's default gradient limit.
 PNAM_PUBLIC int pnam_gpu_tuning(PnamGpuEngine* e, int side, int uniform, uint32_t max_sums);
@@ -335,6 +382,13 @@ PNAM_PUBLIC int pnam_gpu_backward_per_window(PnamGpuEngine* e, int side, const f
 PNAM_PUBLIC int pnam_gpu_step(PnamGpuEngine* e, int side, const float* weights,
                               const float* inputs, const float* targets, const float* coeffs,
                               float* gradient, double* stats);
+// Upload one packed resident audio array, then train from offsets[batch,2]
+// (input base, target base) without copying windows on each step.
+PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
+                                           const float* data, size_t count);
+PNAM_PUBLIC int pnam_gpu_step_resident(PnamGpuEngine* e, int side, const float* weights,
+                                       const uint32_t* offsets, const float* coeffs,
+                                       float* gradient);
 // Fused step, per-window weights (batch, count) and arbitrary per-window
 // coefficients (parametric / FiLM / mixed captures): correct for every
 // option combination via gpugrad's split MR-STFT norms over batch-1
@@ -355,6 +409,9 @@ PNAM_PUBLIC int pnam_gpu_step_per_window(PnamGpuEngine* e, int side, const float
 PNAM_PUBLIC int pnam_gpu_step_begin(PnamGpuEngine* e, int side, const float* weights,
                                     const float* inputs, const float* targets,
                                     const float* coeffs, int total_batch, float* norms /*[6]*/);
+PNAM_PUBLIC int pnam_gpu_step_begin_resident(PnamGpuEngine* e, int side, const float* weights,
+                                             const uint32_t* offsets, const float* coeffs,
+                                             int total_batch, float* norms /*[6]*/);
 PNAM_PUBLIC int pnam_gpu_step_finish(PnamGpuEngine* e, int side, const float* global_norms /*[6]*/,
                                      float* gradient, double* stats);
 

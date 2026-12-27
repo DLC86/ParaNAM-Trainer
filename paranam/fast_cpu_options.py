@@ -17,11 +17,8 @@ is reported to the user/log, never applied silently to a frozen job):
 * ``kaggle`` -> ``kaggle``
 * ``colab`` (manual notebook), ``colab_auto`` -> ``colab_auto``
 
-``auto``/Automatic is not a device any more: it resolves to ``gpu`` when a
-cpugrad library built with the GPU backend is present and to ``cpu``
-otherwise -- a CPU-only DSO is present on every install, so its mere
-presence must not resolve Automatic to a GPU it cannot run (see
-``resolve_automatic_device``).
+``auto`` uses the benchmark recommendation when it matches the training
+settings. Otherwise it prefers a usable GPU and falls back to CPU.
 """
 
 # Legacy macOS driver choices, retained only to label/migrate old jobs.
@@ -103,6 +100,7 @@ def migrate_preferences(preferences, *, resolve_auto=True):
     """
     notes = []
     device = preferences.get("device", "gpu")
+    automatic = device == "auto"
     if device == "auto" and not resolve_auto:
         pass
     elif device == "auto":
@@ -118,7 +116,9 @@ def migrate_preferences(preferences, *, resolve_auto=True):
             notes.append(note)
         device = mapped
     advanced = preferences.get("advanced_training") or {}
-    if device == "cpu" and advanced.get("fast_cpu_vulkan") is True:
+    if automatic and resolve_auto and advanced.get("fast_cpu_vulkan") is True:
+        preferences["advanced_training"] = {**advanced, "fast_cpu_vulkan": False}
+    elif device == "cpu" and advanced.get("fast_cpu_vulkan") is True:
         preferences["device"] = "gpu"
         notes.append("Legacy Fast CPU + Vulkan option now selects GPU (cpugrad)")
     if preferences.get("cloud_training_engine") not in (None, "vulkan"):

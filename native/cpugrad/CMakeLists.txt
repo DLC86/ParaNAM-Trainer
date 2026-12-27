@@ -2,12 +2,12 @@ cmake_minimum_required(VERSION 3.24)
 project(paranam_cpugrad LANGUAGES C CXX)
 
 # The cpugrad/gpugrad sources are not vendored: packaging/build_cpugrad.py
-# fetches IllusionFpv/cpugrad (branch pnam) at a pinned revision into
+# fetches the ParaNAM fork of IllusionFpv/cpugrad (branch pnam) at a pinned revision into
 # build/cpugrad-pnam, submodules included, and passes it as CPUGRAD_DIR.
 # Its CMakeLists provides the header-only cpugrad INTERFACE library and,
 # when the Vulkan backend is enabled, gpugrad (which compiles its GLSL
 # kernels with glslc and embeds the SPIR-V).
-set(CPUGRAD_DIR "" CACHE PATH "Recursive checkout of IllusionFpv/cpugrad (pnam) at the pinned revision")
+set(CPUGRAD_DIR "" CACHE PATH "Recursive checkout of the ParaNAM cpugrad fork (pnam) at the pinned revision")
 if(NOT EXISTS "${CPUGRAD_DIR}/cpugrad/OuterProduct.h" OR NOT EXISTS "${CPUGRAD_DIR}/CMakeLists.txt")
   message(FATAL_ERROR "The pinned cpugrad checkout is required (use packaging/build_cpugrad.py, or pass -DCPUGRAD_DIR=<checkout>)")
 endif()
@@ -28,7 +28,7 @@ set(CPUGRAD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
 if(APPLE)
   # Link the SDK's dylib loader, not vulkan.framework, which is not bundled
-  # (same as native/vulkan_a2). gpugrad dlopens the loader at run time on
+  # (same as the retired Vulkan build). gpugrad dlopens the loader at run time on
   # macOS/Linux; this keeps FindVulkan and the install rpath pointed at
   # the loader the frozen app ships.
   set(CMAKE_FIND_FRAMEWORK NEVER)

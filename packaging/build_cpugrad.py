@@ -1,4 +1,4 @@
-"""Build the cpugrad engine (IllusionFpv/cpugrad ``pnam``) from pinned source.
+"""Build the cpugrad engine from the pinned ParaNAM ``pnam`` source.
 
 The engine replaces the separate Fast CPU and Vulkan A2 libraries: one DSO
 (``paranam_cpugrad``) built from ``native/cpugrad`` against the cpugrad /
@@ -34,8 +34,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "bc882621113ced0d172e6a377e7044c5975833f1"
-URL = "https://github.com/IllusionFpv/cpugrad.git"
+PIN = "69c33c7ade3f6bc80f56294525ce52b6de24b458"
+URL = "https://github.com/DLC86/cpugrad-PNAM.git"
 BRANCH = "pnam"  # the branch PIN was taken from; the pin, not the tip, is fetched
 SOURCE = ROOT / "build" / "cpugrad-pnam"
 SUBMODULE = ROOT / "external" / "cpugrad"
@@ -129,7 +129,7 @@ def submodule_source(submodule=SUBMODULE, head=_head):
 
 
 def fetch_pinned(source=SOURCE, run=_run, head=_head):
-    """Fetch IllusionFpv/cpugrad at PIN into ``source``, submodules included.
+    """Fetch the ParaNAM cpugrad fork at PIN into ``source``, submodules included.
 
     An existing checkout at the pin is reused (only its submodules are
     refreshed); one at any other revision is an error, never silently
@@ -296,7 +296,12 @@ def build(required=False, gpu=None, force=False):
         print("Vulkan SDK not found: skipping the cpugrad engine "
               f"({GPU_ENV}=ON in an optional build)", flush=True)
         return False
-    source = submodule_source() or fetch_pinned()
+    source = submodule_source()
+    if source is None:
+        source = fetch_pinned()
+    elif not (source / "deps" / "NeuralAudio" / "deps" / "eigen" / "Eigen" / "Core").is_file():
+        fetch_with_retry(_run, source, "submodule", "update", "--init", "--recursive",
+                         "--depth", "1", "--jobs", "2", shallow_fallback=True)
     env, folder = None, "cpugrad"
     if sys.platform == "win32":
         # Same clang-cl/MSVC selection as Fast CPU; its folder names are
@@ -321,7 +326,7 @@ def build(required=False, gpu=None, force=False):
         stage_cloud_library(licenses)
     _BUILT = True
     print(f"cpugrad engine built ({'GPU+CPU' if enabled else 'CPU-only'}, "
-          f"IllusionFpv/cpugrad@{PIN[:7]})", flush=True)
+          f"DLC86/cpugrad-PNAM@{PIN[:7]})", flush=True)
     return True
 
 

@@ -1,4 +1,4 @@
-"""Which Vulkan driver the Vulkan A2 engine uses on macOS, and a check that runs both.
+"""Which Vulkan driver cpugrad uses on macOS, and a check that runs both.
 
 macOS has two Vulkan-on-Metal drivers, both in the LunarG SDK: KosmicKrisp (conformant; Apple Silicon with
 macOS 26 or later) and MoltenVK (portability subset; any Mac). PARANAM_VULKAN_DRIVER chooses:
@@ -138,12 +138,11 @@ def _weights(count, channels, rng):
 
 def _run(output, frames=8192, batch=8, repeats=5):
     """One forward, backward and MRSTFT gradient on the driver of this process; results saved to `output`."""
-    from . import fast_cpu_model, vulkan_model
+    from . import fast_cpu_model, gpugrad_model
     rng = np.random.default_rng(5)
-    pair = vulkan_model.VulkanPair(frames, batch, (.01, .01))
-    pair.attach_spectral()
-    weights = [_weights(pair.engines[s].count, c, rng) for s, c in enumerate(vulkan_model.CHANNELS)]
-    samples = [(.3*rng.standard_normal(frames + vulkan_model.RECEPTIVE_FIELD)).astype(np.float32)
+    pair = gpugrad_model.GpugradPair(frames, batch, (.01, .01), spectral=True)
+    weights = [_weights(pair.engines[s].count, c, rng) for s, c in enumerate(gpugrad_model.CHANNELS)]
+    samples = [(.3*rng.standard_normal(frames + gpugrad_model.RECEPTIVE_FIELD)).astype(np.float32)
                for _ in range(batch)]
     error = rng.standard_normal((batch, frames)).astype(np.float32)
     target = rng.normal(0, .1, (batch, frames)).astype(np.float32)
@@ -162,7 +161,7 @@ def _run(output, frames=8192, batch=8, repeats=5):
     print(f"  forward + backward + MRSTFT, {batch} windows of {frames}: {elapsed*1000:.1f} ms")
     cpu_checked = fast_cpu_model.library_path().is_file()
     if cpu_checked:
-        for side, channels in enumerate(vulkan_model.CHANNELS):
+        for side, channels in enumerate(gpugrad_model.CHANNELS):
             cpu = fast_cpu_model.Kernel(channels, frames, .01)
             out = cpu.forward(weights[side], samples[0])
             grad = cpu.backward(error[0].copy())
@@ -171,7 +170,7 @@ def _run(output, frames=8192, batch=8, repeats=5):
             print(f"  against Fast CPU, {channels} channels: output {forward_error:.1e}, "
                   f"gradient {gradient_error:.1e}")
             if not (forward_error <= 1e-4 and gradient_error <= 1e-4):
-                raise RuntimeError("Vulkan A2 differs from the FP32 CPU reference")
+                raise RuntimeError("cpugrad GPU differs from the FP32 CPU reference")
     from .fast_cpu_loss import spectral_gradient
     expected = spectral_gradient(y[1], target)
     np.testing.assert_allclose(spectral, expected, rtol=1e-3,
@@ -196,7 +195,10 @@ def main(args=None):
         except RuntimeError as error:
             # Distinguish the exact enumeration error from a broken ICD,
             # missing library, shader error, crash or numerical regression.
-            if requested() == "kosmickrisp" and str(error) == "Vulkan A2 engine unavailable: no Vulkan device":
+            no_device = str(error) == "Vulkan A2 engine unavailable: no Vulkan device" or (
+                str(error).startswith("cpugrad GPU engine creation")
+                and str(error).endswith(": No Vulkan devices found"))
+            if requested() == "kosmickrisp" and no_device:
                 print(f"  UNAVAILABLE: {error}", flush=True)
                 return NO_VULKAN_DEVICE
             raise

@@ -100,12 +100,14 @@ def test_device_training_matches_cpu(tmp_path, monkeypatch, capsys, data, optimi
     cpu = _train(tmp_path / "cpu", monkeypatch, device=False, optimizer=optimizer)
     device = _train(tmp_path / "device", monkeypatch, device=True, data=data, optimizer=optimizer)
     out = capsys.readouterr().out
-    # cpugrad contract: the A2 runs on the GPU, but the conditioner, Adam
-    # and training audio stay on the host (capability resident=False), so
-    # the legacy PARANAM_VULKAN_HYPER/DATA switches change nothing.
+    # cpugrad keeps the conditioner and Adam on the host. The explicit DATA
+    # switch may cache audio on the GPU without changing the trained result.
     assert out.count("GPU: A2 on cpugrad/gpugrad") == 2
     assert "hypernetwork and Adam on Vulkan" not in out
-    assert "training audio on Vulkan" not in out
+    if data:
+        assert "training audio resident on cpugrad" in out
+    else:
+        assert "training audio resident on cpugrad" not in out
     # Residual is never default-on; spectral convergence defaults on.
     assert out.count("MRSTFT residual FFT: off") == 4  # logged at job start and at attach, per run
     assert out.count("MRSTFT spectral convergence: on") == 2
@@ -141,13 +143,14 @@ def test_device_training_falls_back(tmp_path, monkeypatch, capsys, failing):
     def no_data(self, block):
         raise RuntimeError("not enough device memory")
     monkeypatch.setattr(vulkan_model.VulkanPair, "attach_data", no_data)
+    from paranam import gpugrad_model
+    monkeypatch.setattr(gpugrad_model.GpugradPair, "attach_data", no_data)
     result = _train(tmp_path / "failing", monkeypatch, device=True, data=True)
     out = capsys.readouterr().out
-    # cpugrad never attempts the resident conditioner/audio paths, so
-    # their allocation failures cannot occur and need no fallback warning;
-    # the host conditioner/Adam path is simply the only path.
+    # cpugrad does not attempt the legacy conditioner. Resident audio
+    # allocation can fail independently and falls back to streamed host data.
     assert "GPU: A2 on cpugrad/gpugrad" in out
-    assert "training audio stays in system memory" not in out
+    assert "training audio stays in system memory" in out
     assert "hypernetwork and Adam stay on the CPU" not in out
     monkeypatch.setattr(vulkan_hyper.VulkanHyperEngine, "__init__", create)
     _equal(result, _train(tmp_path / "plain", monkeypatch, device=True, data=True))
@@ -170,11 +173,10 @@ def test_device_path_is_automatic_for_old_jobs(tmp_path, monkeypatch, capsys, le
     save(job / "spec.json", spec)
     T.run(job, require_vulkan=True)
     out = capsys.readouterr().out
-    # The legacy fast_cpu_vulkan_on_device option is retained only for old
-    # job fingerprints; cpugrad has no resident path for it to enable.
+    # The legacy preference does not enable the GPU conditioner. Audio
+    # residency remains controlled by the separate data setting.
     assert "GPU: A2 on cpugrad/gpugrad" in out
     assert "hypernetwork and Adam on Vulkan" not in out
-    assert "training audio on Vulkan" not in out
 
 @pytest.mark.parametrize("data", [False, True])
 @pytest.mark.parametrize("optimizer", ["Adam", "AdamW"])
@@ -193,12 +195,12 @@ def test_split_device_conditioner(tmp_path, monkeypatch, capsys, data, optimizer
     split = _train(tmp_path / "split", monkeypatch, device=True, data=data, batch=3,
                    optimizer=optimizer, epochs=1, residual=residual)
     out = capsys.readouterr().out
-    # cpugrad splits the batch into fixed shares across devices inside
-    # GpugradPair; there is no split-submit or resident conditioner.
+    # cpugrad splits the batch across devices inside GpugradPair. Audio
+    # residency can be enabled independently of the host conditioner/Adam.
     assert "two submissions per device" not in out
     assert out.count("GPU: A2 on cpugrad/gpugrad") == 2
     assert "hypernetwork and Adam on Vulkan" not in out
-    assert "training audio on Vulkan" not in out
+    assert ("training audio resident on cpugrad" in out) == data
     assert out.count("MRSTFT spectral convergence: on") == 2
     if residual:
         assert out.count("MRSTFT residual FFT: requested and active") == 2
@@ -229,11 +231,10 @@ def test_audio_residency_without_device_optimizer(tmp_path, monkeypatch, capsys,
     reference = _train(tmp_path / "reference", monkeypatch, device=False, data=False, batch=3, epochs=1)
     resident = _train(tmp_path / "resident", monkeypatch, device=False, data=True, batch=3, epochs=1)
     out = capsys.readouterr().out
-    # No audio residency on cpugrad (resident=False): requesting it via
-    # the legacy switch is a no-op, audio and optimizer stay on the host,
+    # Audio can stay resident without moving the optimizer off the host,
     # and training is unchanged (also across a device split).
     assert out.count("GPU: A2 on cpugrad/gpugrad") == 2
-    assert "training audio on Vulkan" not in out
+    assert "training audio resident on cpugrad" in out
     assert "hypernetwork and Adam on Vulkan" not in out
     _close(reference, resident)
 
@@ -461,8 +462,8 @@ def test_waveform_only_resident_batches(tmp_path, monkeypatch, data, split, flav
 
     monkeypatch.setattr(DeviceConditioner, "waveform_step", observed)
     new = _train(tmp_path / "new", monkeypatch, **kwargs)
-    # cpugrad GPU backend has no resident waveform path (capability
-    # resident=False): batches take the host path and must still match.
+    # cpugrad runs the resident waveform step directly without creating a
+    # legacy DeviceConditioner.
     assert calls == []
     _close(old, new)
 

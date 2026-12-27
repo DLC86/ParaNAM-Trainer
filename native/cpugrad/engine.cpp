@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstring>
 #include <list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -165,10 +166,10 @@ PNAM_PUBLIC const char* pnam_cpugrad_version(void) {
 #elif defined(PNAM_CPUGRAD_NO_GPU)
     return "paranam-cpugrad 1 (CPU graph, no gpugrad/Vulkan)";
 #elif defined(PARANAM_CPUGRAD_PIN)
-    return "paranam-cpugrad 1 (cpugrad CPU graph + gpugrad Vulkan, "
-           "IllusionFpv/cpugrad@" PARANAM_CPUGRAD_PIN ")";
+    return "paranam-cpugrad 1 (cpugrad CPU graph + gpugrad GPU, "
+           "cpugrad/pnam@" PARANAM_CPUGRAD_PIN ")";
 #else
-    return "paranam-cpugrad 1 (cpugrad CPU graph + gpugrad Vulkan)";
+    return "paranam-cpugrad 1 (cpugrad CPU graph + gpugrad GPU)";
 #endif
 }
 
@@ -1616,6 +1617,15 @@ struct GpuSideBase {
     // Shared-weight fused step. coeffs: batch rows, homogeneous.
     virtual void step(const float* weights, const float* inputs, const float* targets,
                       const float* coeffs, float* gradient, float* outputsOrNull) = 0;
+    virtual void setTrainingData(const float* data, size_t count) = 0;
+    virtual bool enablePrefetch() = 0;
+    virtual bool prefetch(int slot, const float* inputs, const float* targets) = 0;
+    virtual void selectPrefetch(int slot) = 0;
+    virtual void releasePrefetch(int slot) = 0;
+    virtual void stepResident(const float* weights, const uint32_t* offsets,
+                              const float* coeffs, float* gradient) = 0;
+    virtual void stepBeginResident(const float* weights, const uint32_t* offsets,
+                                   const float* coeffs, int totalBatch, float* norms) = 0;
     virtual void stepBegin(const float* weights, const float* inputs, const float* targets,
                            const float* coeffs, int totalBatch, float* norms) = 0;
     virtual void stepFinish(const float* globalNorms, float* gradient) = 0;
@@ -1632,6 +1642,13 @@ struct GpuSide : GpuSideBase {
     gpugrad::GpuSpan<1> input, raw, output, dOutput, dRaw, dInput, scratch;
     std::unique_ptr<gpugrad::GpuMrStftLoss> mrStft;
     uint32_t offsetsTable = 0;
+    uint32_t targetShift = 0;
+    bool usingResidentOffsets = false;
+    size_t residentSamples = 0;
+    std::vector<uint32_t> residentOffsets, streamedOffsets;
+    struct UploadSources { const float* inputs = nullptr; const float* targets = nullptr; };
+    std::array<UploadSources, 2> uploadSources{};
+    int selectedUpload = -1;
     std::vector<size_t> weightMap;  // gradient-block order -> .nam order
     // Split-step state between begin/finish.
     std::array<float, PNAM_COEFFS> pendingCoeffs{};
@@ -1680,10 +1697,13 @@ struct GpuSide : GpuSideBase {
         arena.GetBuffer(dRaw, rawFrames);
         arena.GetBuffer(dInput, inLen);
         arena.GetBuffer(scratch, frames);
-        offsetsTable = arena.Allocate(batch);
-        std::vector<uint32_t> offsets(batch);
-        for (int w = 0; w < batch; w++) offsets[w] = uint32_t(size_t(w) * (inLen + frames));
-        context.UploadNow(offsetsTable, offsets.data(), offsets.size());
+        offsetsTable = arena.Allocate(2 * batch);
+        streamedOffsets.resize(2 * batch);
+        for (int w = 0; w < batch; w++) {
+            streamedOffsets[2 * w] = uint32_t(size_t(w) * (inLen + frames));
+            streamedOffsets[2 * w + 1] = streamedOffsets[2 * w];
+        }
+        context.UploadNow(offsetsTable, streamedOffsets.data(), streamedOffsets.size());
         mrStft = std::make_unique<gpugrad::GpuMrStftLoss>(context, frames);
         if (options.mrstft_spectral_convergence) {
             mrStft->EnableConvergence();
@@ -1758,16 +1778,81 @@ struct GpuSide : GpuSideBase {
         if (irTail)
             std::copy(pendingDTail.begin(), pendingDTail.end(), gradient + weightCount);
     }
-    // Data buffer layout per window: [input (inLen), target (frames)].
-    void uploadData(const float* inputs, const float* targets) {
-        std::vector<float> data(size_t(batch) * (inLen + frames), 0.f);
+    size_t streamedSamples() const { return size_t(batch) * (inLen + frames); }
+    // Reserve the first streamedSamples() words for scratch. Audio cached for
+    // the whole job starts after scratch and survives streamed or ESR batches.
+    void packData(float* data, const float* inputs, const float* targets) const {
         for (int w = 0; w < batch; w++) {
-            std::copy_n(inputs + size_t(w) * inLen, inLen, data.data() + size_t(w) * (inLen + frames));
+            float* window = data + size_t(w) * (inLen + frames);
+            std::copy_n(inputs + size_t(w) * inLen, inLen, window);
             if (targets)
-                std::copy_n(targets + size_t(w) * frames, frames,
-                            data.data() + size_t(w) * (inLen + frames) + inLen);
+                std::copy_n(targets + size_t(w) * frames, frames, window + inLen);
+            else
+                std::fill_n(window + inLen, frames, 0.f);
         }
+    }
+    bool enablePrefetch() override {
+        return context.EnableDataPrefetch(streamedSamples());
+    }
+    bool prefetch(int slot, const float* inputs, const float* targets) override {
+        if (!context.PrefetchData(slot, [&](float* staging) { packData(staging, inputs, targets); }))
+            return false;
+        uploadSources.at(slot) = {inputs, targets};
+        return true;
+    }
+    void selectPrefetch(int slot) override { selectedUpload = slot; }
+    void releasePrefetch(int slot) override {
+        context.DiscardPrefetchedData(slot);
+        uploadSources.at(slot) = {};
+        if (selectedUpload == slot) selectedUpload = -1;
+    }
+    void uploadData(const float* inputs, const float* targets) {
+        if (usingResidentOffsets) {
+            stepRecordingValid = false;
+            context.UploadNow(offsetsTable, streamedOffsets.data(), streamedOffsets.size());
+            usingResidentOffsets = false;
+        }
+        targetShift = uint32_t(inLen);
+        if (selectedUpload >= 0) {
+            const auto& source = uploadSources.at(selectedUpload);
+            if (source.inputs == inputs && source.targets == targets) {
+                context.UsePrefetchedData(selectedUpload);
+                uploadSources.at(selectedUpload) = {};
+                selectedUpload = -1;
+                return;
+            }
+        }
+        std::vector<float> data(streamedSamples());
+        packData(data.data(), inputs, targets);
         context.UploadData(0, data.data(), data.size());
+    }
+    void setTrainingData(const float* data, size_t count) override {
+        require(data && count > 0 && streamedSamples() <= std::numeric_limits<uint32_t>::max()
+                && count <= std::numeric_limits<uint32_t>::max() - streamedSamples(),
+                "invalid resident GPU training data");
+        stepRecordingValid = false;
+        residentSamples = 0;
+        context.CreateData(streamedSamples() + count);
+        context.UploadData(streamedSamples(), data, count);
+        residentSamples = count;
+    }
+    void setResidentOffsets(const uint32_t* offsets) {
+        require(residentSamples > 0, "resident GPU training data was not uploaded");
+        require(offsets, "invalid resident GPU window offsets");
+        for (int w = 0; w < batch; w++) {
+            require(uint64_t(offsets[2 * w]) + inLen <= residentSamples &&
+                    uint64_t(offsets[2 * w + 1]) + frames <= residentSamples,
+                    "resident GPU window offset is outside training data");
+        }
+        if (!usingResidentOffsets) stepRecordingValid = false;
+        usingResidentOffsets = true;
+        residentOffsets.resize(2 * batch);
+        for (size_t i = 0; i < residentOffsets.size(); ++i)
+            residentOffsets[i] = uint32_t(streamedSamples() + offsets[i]);
+        targetShift = 0;
+    }
+    void recordResidentOffsets() {
+        context.RecordUpload(offsetsTable, residentOffsets.data(), residentOffsets.size());
     }
     void recordForward() {
         struct { uint32_t offsets, dstOffset, dstStride, numCols; } gather = {
@@ -1801,7 +1886,7 @@ struct GpuSide : GpuSideBase {
             float scale;
         } push = {offsetsTable, output.GetOffset(), output.GetWindowStride(),
                   dOutput.GetOffset(), dOutput.GetWindowStride(), uint32_t(frames),
-                  uint32_t(inLen), uint32_t(batch), float(coeffs[0] * whole)};
+                  targetShift, uint32_t(batch), float(coeffs[0] * whole)};
         if (coeffs[1] == 0.f) {
             context.Dispatch("mse_loss", {}, push, gpugrad::NumGroups(frames), uint32_t(batch));
         } else {
@@ -1904,7 +1989,7 @@ struct GpuSide : GpuSideBase {
             // The recording includes the parameter upload. Refresh its host
             // staging and data each step, then reuse the same command buffer
             // while the loss constants and kernel configuration are unchanged.
-            if (stepRecordingValid && context.CanResubmit() &&
+            if (!options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.Resubmit();
                 if (outputsOrNull) context.Download(output, outputsOrNull);
@@ -1917,7 +2002,7 @@ struct GpuSide : GpuSideBase {
             recordWaveform(coeffs);
             if (coeffs[3] != 0.f) {
                 setMrStftTerm(coeffs);
-                mrStft->Record(offsetsTable, 0, output, dOutput, uint32_t(inLen),
+                mrStft->Record(offsetsTable, 0, output, dOutput, targetShift,
                                batch, 1.0 / batch);
             }
             gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
@@ -1942,11 +2027,114 @@ struct GpuSide : GpuSideBase {
         if (level) recordLevelAdd();
         if (coeffs[3] != 0.f) {
             setMrStftTerm(coeffs);
-            mrStft->Record(offsetsTable, 0, output, dOutput, uint32_t(inLen),
+            mrStft->Record(offsetsTable, 0, output, dOutput, targetShift,
                            batch, 1.0 / batch);
         }
         context.Submit();
         backwardFromDOutput(gradient);
+    }
+
+    void stepResident(const float* weights, const uint32_t* offsets,
+                      const float* coeffs, float* gradient) override {
+        require(offsets && coeffs && gradient, "invalid resident GPU step arguments");
+        require(coeffs[3] == 0.f || !options.mrstft_residual,
+                "GPU MR-STFT requires direct FFT");
+        if (coeffs[3] != 0.f && !options.mrstft_spectral_convergence) {
+            float norms[6];
+            stepBeginResident(weights, offsets, coeffs, batch, norms);
+            stepFinish(norms, gradient);
+            return;
+        }
+        const bool level = levelActive(coeffs);
+        setWeights(weights);
+        context.ZeroGradients();
+        setResidentOffsets(offsets);
+        context.SelectRecording(0);
+        if (!level && !irTail) {
+            if (!options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
+                std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
+                context.SetHostWords(offsetsTable, residentOffsets.data(), residentOffsets.size());
+                context.Resubmit();
+                readGradient(gradient);
+                return;
+            }
+            stepRecordingValid = false;
+            context.Begin();
+            recordResidentOffsets();
+            recordForward();
+            recordWaveform(coeffs);
+            if (coeffs[3] != 0.f) {
+                setMrStftTerm(coeffs);
+                mrStft->Record(offsetsTable, 0, output, dOutput, 0,
+                               batch, 1.0 / batch);
+            }
+            gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
+            model.Backward(input, dRaw, dInput);
+            context.RecordDownloadParameters();
+            context.Submit();
+            std::copy_n(coeffs, PNAM_COEFFS, stepRecordingCoeffs.begin());
+            stepRecordingValid = true;
+            readGradient(gradient);
+            return;
+        }
+        stepRecordingValid = false;
+        context.Begin();
+        recordResidentOffsets();
+        recordForward();
+        context.Submit();
+        finishForwardHost(nullptr);
+        if (level) prepareLevel(coeffs);
+        context.Begin();
+        recordWaveform(coeffs);
+        if (level) recordLevelAdd();
+        if (coeffs[3] != 0.f) {
+            setMrStftTerm(coeffs);
+            mrStft->Record(offsetsTable, 0, output, dOutput, 0,
+                           batch, 1.0 / batch);
+        }
+        context.Submit();
+        backwardFromDOutput(gradient);
+    }
+
+    void stepBeginResident(const float* weights, const uint32_t* offsets,
+                           const float* coeffs, int totalBatch, float* norms) override {
+        stepRecordingValid = false;
+        require(!options.mrstft_residual, "GPU split MR-STFT requires direct FFT");
+        if (!spectralReady) {
+            mrStft->EnableConvergence();
+            spectralReady = true;
+        }
+        const bool level = levelActive(coeffs);
+        setWeights(weights);
+        context.ZeroGradients();
+        setResidentOffsets(offsets);
+        context.SelectRecording(0);
+        std::copy_n(coeffs, PNAM_COEFFS, pendingCoeffs.begin());
+        pendingTotal = totalBatch;
+        pending = true;
+        if (!level && !irTail) {
+            context.Begin();
+            recordResidentOffsets();
+            recordForward();
+            recordWaveform(coeffs);
+            setMrStftTerm(coeffs);
+            mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch);
+            context.Submit();
+        } else {
+            context.Begin();
+            recordResidentOffsets();
+            recordForward();
+            context.Submit();
+            finishForwardHost(nullptr);
+            if (level) prepareLevel(coeffs);
+            context.Begin();
+            recordWaveform(coeffs);
+            if (level) recordLevelAdd();
+            setMrStftTerm(coeffs);
+            mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch);
+            context.Submit();
+        }
+        mrStft->GetNorms(norms);
     }
 
     void stepBegin(const float* weights, const float* inputs, const float* targets,
@@ -1970,7 +2158,7 @@ struct GpuSide : GpuSideBase {
             recordForward();
             recordWaveform(coeffs);
             setMrStftTerm(coeffs);
-            mrStft->RecordNorms(offsetsTable, output, uint32_t(inLen), 1.0 / totalBatch);
+            mrStft->RecordNorms(offsetsTable, output, targetShift, 1.0 / totalBatch);
             context.Submit();
         } else {
             context.Begin();
@@ -1982,7 +2170,7 @@ struct GpuSide : GpuSideBase {
             recordWaveform(coeffs);
             if (level) recordLevelAdd();
             setMrStftTerm(coeffs);
-            mrStft->RecordNorms(offsetsTable, output, uint32_t(inLen), 1.0 / totalBatch);
+            mrStft->RecordNorms(offsetsTable, output, targetShift, 1.0 / totalBatch);
             context.Submit();
         }
         mrStft->GetNorms(norms);
@@ -2013,15 +2201,132 @@ struct GpuSide : GpuSideBase {
 }  // namespace
 #endif  // PNAM_CPUGRAD_NO_GPU
 
+#ifndef PNAM_CPUGRAD_NO_GPU
+#include "GpuAdam.h"
+#include "GpuConditioner.h"
+namespace {
+
+class GpuAdamSession {
+public:
+    GpuAdamSession(gpugrad::GpuDevice& device, const std::vector<size_t>& counts,
+                   const std::vector<float>& scales)
+        : context(device, 1, parameterCapacity(counts), stateCapacity(counts)) {
+        require(!counts.empty() && counts.size() == scales.size(),
+                "GPU Adam needs matching non-empty parameter blocks and scales");
+        size_t offset = 0;
+        for (size_t i = 0; i < counts.size(); ++i) {
+            require(counts[i] > 0 && counts[i] <= std::numeric_limits<uint32_t>::max(),
+                    "GPU Adam parameter block has an invalid size");
+            require(std::isfinite(scales[i]) && scales[i] >= 0.f,
+                    "GPU Adam parameter block has an invalid learning-rate scale");
+            weights.push_back(context.AllocateParameters(counts[i]));
+            gradients.push_back(context.AllocateParameters(counts[i]));
+            context.AddWeightGradient(weights.back(), gradients.back(), scales[i]);
+            offsets.push_back(offset);
+            offset += counts[i];
+        }
+        adam = std::make_unique<gpugrad::GpuAdam>(context);
+    }
+
+    void update(const float* w, const float* g, const float* scales, size_t step,
+                float learningRate, float gradientScale, float decay, float* updated) {
+        require(updated, "GPU Adam update has no destination");
+        start(w, g, scales, step, learningRate, gradientScale, decay);
+        finish(updated);
+    }
+
+    void start(const float* w, const float* g, const float* scales, size_t step,
+               float learningRate, float gradientScale, float decay) {
+        require(!pending && w && g && scales && step > 0,
+                "GPU Adam update has a missing argument");
+        require(std::isfinite(learningRate) && learningRate >= 0.f &&
+                std::isfinite(gradientScale) && gradientScale >= 0.f &&
+                std::isfinite(decay) && decay >= 0.f,
+                "GPU Adam update has invalid settings");
+        for (size_t i = 0; i < weights.size(); ++i) {
+            const size_t n = weights[i].count;
+            require(std::isfinite(scales[i]) && scales[i] >= 0.f,
+                    "GPU Adam update has an invalid learning-rate scale");
+            std::copy_n(w + offsets[i], n, weights[i].host);
+            std::copy_n(g + offsets[i], n, gradients[i].host);
+        }
+        context.ParametersChanged();
+        context.Begin();
+        adam->SetLearningRateScales(std::span<const float>(scales, weights.size()));
+        adam->SetStep(step, learningRate, gradientScale, decay);
+        adam->Record();
+        context.RecordDownloadParameters();
+        context.SubmitStart();
+        pending = true;
+    }
+
+    void finish(float* updated) {
+        require(updated && pending, "GPU Adam needs a pending update and a destination");
+        context.Finish();
+        pending = false;
+        for (size_t i = 0; i < weights.size(); ++i)
+            std::copy_n(weights[i].host, weights[i].count, updated + offsets[i]);
+    }
+
+    void setState(const float* state) {
+        require(state && !pending, "GPU Adam state cannot be set while an update is pending");
+        size_t offset = 0;
+        for (size_t i = 0; i < weights.size(); ++i) {
+            const size_t n = 2 * weights[i].count;
+            adam->SetState(i, std::span<const float>(state + offset, n));
+            offset += n;
+        }
+    }
+
+    void getState(float* state) {
+        require(state && !pending, "GPU Adam state cannot be read while an update is pending");
+        context.Begin();
+        adam->RecordStateDownload();
+        context.Submit();
+        size_t offset = 0;
+        for (size_t i = 0; i < weights.size(); ++i) {
+            const auto block = adam->ReadState(i);
+            std::copy(block.begin(), block.end(), state + offset);
+            offset += block.size();
+        }
+    }
+
+private:
+    static size_t parameterCapacity(const std::vector<size_t>& counts) {
+        size_t total = 0;
+        for (size_t n : counts) total += 2 * n;
+        // GpuTrainingContext aligns every parameter block; leave ample room
+        // for device-specific uniform-buffer alignment without changing data.
+        return total + 512 * counts.size() + 16;
+    }
+    static size_t stateCapacity(const std::vector<size_t>& counts) {
+        size_t total = 48;  // GpuAdam settings and alignment slack
+        for (size_t n : counts) total += (2 * n + 15) & ~size_t(15);
+        return total;
+    }
+
+    gpugrad::GpuTrainingContext context;
+    std::vector<gpugrad::GpuParameters> weights, gradients;
+    std::vector<size_t> offsets;
+    std::unique_ptr<gpugrad::GpuAdam> adam;
+    bool pending = false;
+};
+
+
+}  // namespace
+#endif
+
 struct PNAM_HIDDEN PnamGpuEngine {
     PnamGpuOptions options{};
-    std::string deviceName;
+    std::string deviceName, driverName;
 #ifndef PNAM_CPUGRAD_NO_GPU
     std::unique_ptr<gpugrad::GpuDevice> device;
     std::vector<std::unique_ptr<GpuSideBase>> sides;
     std::vector<std::unique_ptr<GpuSideBase>> singleSides;  // batch-1, lazy
     std::vector<std::array<int, 3>> sideConfig;             // channels, activation, irTaps
     std::vector<float> sideHeadScale;
+    std::unique_ptr<GpuAdamSession> gpuAdam;
+    std::unique_ptr<gpugrad::GpuConditioner> gpuConditioner;
 #endif
     std::vector<std::vector<float>> storedWeights;
     // Last forward, for backward.
@@ -2096,12 +2401,14 @@ PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create_ex(const PnamGpuOptions* options) {
                 options->mrstft_floor_dbfs >= -300.f && options->mrstft_floor_dbfs <= 0.f,
                 "MR-STFT floor must be in [-300, 0] dBFS");
         auto e = std::make_unique<PnamGpuEngine>();
-        e->options = *options;
-        if (options->struct_size < sizeof(PnamGpuOptions))
-            e->options.mrstft_spectral_convergence = 1;  // historical loss
+        e->options.mrstft_spectral_convergence = 1;  // historical loss
+        std::memcpy(&e->options, options,
+                    std::min<size_t>(options->struct_size, sizeof(PnamGpuOptions)));
 #ifndef PNAM_CPUGRAD_NO_GPU
-        e->device = std::make_unique<gpugrad::GpuDevice>(false, false, options->device_index);
+        e->device = std::make_unique<gpugrad::GpuDevice>(
+            false, false, options->device_index, e->options.transfer_queue != 0);
         e->deviceName = e->device->GetName();
+        e->driverName = e->device->GetInfo().Driver;
 #else
         throw std::runtime_error("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
 #endif
@@ -2125,6 +2432,232 @@ PNAM_PUBLIC PnamGpuEngine* pnam_gpu_create(int batch, int frames, int half, int 
 PNAM_PUBLIC void pnam_gpu_destroy(PnamGpuEngine* e) { delete e; }
 PNAM_PUBLIC const char* pnam_gpu_device_name(PnamGpuEngine* e) {
     return e ? e->deviceName.c_str() : "";
+}
+PNAM_PUBLIC const char* pnam_gpu_driver_name(PnamGpuEngine* e) {
+    return e ? e->driverName.c_str() : "";
+}
+PNAM_PUBLIC int pnam_gpu_enable_prefetch(PnamGpuEngine* e, int side) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] { return int(sideAt(e, side).enablePrefetch()); });
+#else
+    (void)e; (void)side;
+    return 0;
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_prefetch(PnamGpuEngine* e, int side, int slot,
+                                  const float* inputs, const float* targets) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(slot >= 0 && slot < 2 && inputs && targets, "invalid GPU upload batch");
+        return int(sideAt(e, side).prefetch(slot, inputs, targets));
+    });
+#else
+    (void)e; (void)side; (void)slot; (void)inputs; (void)targets;
+    return 0;
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_select_prefetch(PnamGpuEngine* e, int side, int slot) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(slot >= 0 && slot < 2, "invalid GPU upload slot");
+        sideAt(e, side).selectPrefetch(slot);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)slot;
+    return PNAM_ERR;
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_release_prefetch(PnamGpuEngine* e, int side, int slot) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(slot >= 0 && slot < 2, "invalid GPU upload slot");
+        sideAt(e, side).releasePrefetch(slot);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)slot;
+    return PNAM_ERR;
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_hyper_create(PnamGpuEngine* e, int count,
+                                      const int* widths, int num_widths, float slope,
+                                      const float* anchor, const PnamHyperTarget* targets,
+                                      int num_targets) {
+    return guard([&]() -> int {
+        require(e && count > 0 && widths && num_widths >= 2 && anchor && targets &&
+                num_targets > 0, "pnam_gpu_hyper_create: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(!e->gpuConditioner, "pnam_gpu_hyper_create: conditioner already exists");
+        std::vector<int> shape(widths, widths + num_widths);
+        e->gpuConditioner = std::make_unique<gpugrad::GpuConditioner>(
+            *e->device, false, count, shape, slope, anchor, targets, num_targets,
+            nullptr, nullptr, 0, nullptr, nullptr, 0);
+        return PNAM_OK;
+#else
+        (void)slope; (void)anchor; (void)targets; (void)num_targets;
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_film_create(PnamGpuEngine* e, int count,
+                                     const int* widths, int num_widths, float slope,
+                                     const int* gamma_index, const int* gamma_slot, int num_gamma,
+                                     const int* beta_index, const int* beta_slot, int num_beta) {
+    return guard([&]() -> int {
+        require(e && count > 0 && widths && num_widths >= 2,
+                "pnam_gpu_film_create: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(!e->gpuConditioner, "pnam_gpu_film_create: conditioner already exists");
+        std::vector<int> shape(widths, widths + num_widths);
+        e->gpuConditioner = std::make_unique<gpugrad::GpuConditioner>(
+            *e->device, true, count, shape, slope, nullptr, static_cast<const PnamHyperTarget*>(nullptr), 0,
+            gamma_index, gamma_slot, num_gamma, beta_index, beta_slot, num_beta);
+        return PNAM_OK;
+#else
+        (void)slope; (void)gamma_index; (void)gamma_slot; (void)num_gamma;
+        (void)beta_index; (void)beta_slot; (void)num_beta;
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_conditioner_forward(PnamGpuEngine* e, const float* base,
+                                             const float* conditioner_params,
+                                             const float* controls, float* weights) {
+    return guard([&]() -> int {
+        require(e && base && conditioner_params && controls && weights,
+                "pnam_gpu_conditioner_forward: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(bool(e->gpuConditioner), "pnam_gpu_conditioner_forward: no conditioner");
+        e->gpuConditioner->forward(base, conditioner_params, controls, weights);
+        return PNAM_OK;
+#else
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_conditioner_backward(PnamGpuEngine* e,
+                                              const float* gradient_weights,
+                                              float* gradient_base,
+                                              float* gradient_params) {
+    return guard([&]() -> int {
+        require(e && gradient_weights && gradient_base && gradient_params,
+                "pnam_gpu_conditioner_backward: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(bool(e->gpuConditioner), "pnam_gpu_conditioner_backward: no conditioner");
+        e->gpuConditioner->backward(gradient_weights, gradient_base, gradient_params);
+        return PNAM_OK;
+#else
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC size_t pnam_gpu_data_budget(PnamGpuEngine* e, int side) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    try {
+        sideAt(e, side);
+        if (!e->device || e->device->GetInfo().MemoryBytes == 0) return 0;
+        // Keep most device memory available for other applications and leave
+        // room for allocations not visible through Vulkan's heap size.
+        const size_t sideCount = std::max<size_t>(1, e->sides.size());
+        return size_t(std::min<uint64_t>(1ull << 30,
+            e->device->GetInfo().MemoryBytes / (12 * sideCount)));
+    } catch (...) { return 0; }
+#else
+    (void)e; (void)side;
+    return 0;
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_adam_create(PnamGpuEngine* e, size_t block_count,
+                                     const size_t* block_sizes,
+                                     const float* learning_rate_scales) {
+    return guard([&]() -> int {
+        require(e && block_count && block_sizes && learning_rate_scales,
+                "pnam_gpu_adam_create: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(!e->gpuAdam, "pnam_gpu_adam_create: optimizer already exists");
+        std::vector<size_t> counts(block_sizes, block_sizes + block_count);
+        std::vector<float> scales(learning_rate_scales, learning_rate_scales + block_count);
+        e->gpuAdam = std::make_unique<GpuAdamSession>(*e->device, counts, scales);
+        return PNAM_OK;
+#else
+        (void)block_count; (void)block_sizes; (void)learning_rate_scales;
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_adam_update(PnamGpuEngine* e, const float* weights,
+                                     const float* gradients,
+                                     const float* learning_rate_scales,
+                                     size_t timestep, float learning_rate,
+                                     float gradient_scale, float weight_decay,
+                                     float* updated_weights) {
+    return guard([&]() -> int {
+        require(e && weights && gradients && learning_rate_scales && updated_weights,
+                "pnam_gpu_adam_update: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(bool(e->gpuAdam), "pnam_gpu_adam_update: optimizer was not created");
+        e->gpuAdam->update(weights, gradients, learning_rate_scales, timestep,
+                           learning_rate, gradient_scale, weight_decay, updated_weights);
+        return PNAM_OK;
+#else
+        (void)timestep; (void)learning_rate; (void)gradient_scale; (void)weight_decay;
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_adam_start(PnamGpuEngine* e, const float* weights,
+                                    const float* gradients, const float* learning_rate_scales,
+                                    size_t timestep, float learning_rate,
+                                    float gradient_scale, float weight_decay) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuAdam, "GPU Adam was not configured");
+        e->gpuAdam->start(weights, gradients, learning_rate_scales, timestep,
+                          learning_rate, gradient_scale, weight_decay);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)weights; (void)gradients; (void)learning_rate_scales;
+    (void)timestep; (void)learning_rate; (void)gradient_scale; (void)weight_decay;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_adam_finish(PnamGpuEngine* e, float* updated_weights) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuAdam, "GPU Adam was not configured");
+        e->gpuAdam->finish(updated_weights);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)updated_weights;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_adam_set_state(PnamGpuEngine* e, const float* state) {
+    return guard([&]() -> int {
+        require(e && state, "pnam_gpu_adam_set_state: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(bool(e->gpuAdam), "pnam_gpu_adam_set_state: optimizer was not created");
+        e->gpuAdam->setState(state);
+        return PNAM_OK;
+#else
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_adam_get_state(PnamGpuEngine* e, float* state) {
+    return guard([&]() -> int {
+        require(e && state, "pnam_gpu_adam_get_state: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(bool(e->gpuAdam), "pnam_gpu_adam_get_state: optimizer was not created");
+        e->gpuAdam->getState(state);
+        return PNAM_OK;
+#else
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
 }
 PNAM_PUBLIC int pnam_gpu_tuning(PnamGpuEngine* e, int side, int uniform, uint32_t maxSums) {
     return guard([&]() -> int {
@@ -2380,6 +2913,42 @@ PNAM_PUBLIC int pnam_gpu_step(PnamGpuEngine* e, int side, const float* weights,
     });
 }
 
+PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
+                                           const float* data, size_t count) {
+    return guard([&]() -> int {
+        require(e && data && count > 0, "pnam_gpu_set_training_data: invalid argument");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        auto& s = sideAt(e, side);
+        s.setTrainingData(data, count);
+        return PNAM_OK;
+#else
+        (void)side; (void)data; (void)count;
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+
+PNAM_PUBLIC int pnam_gpu_step_resident(PnamGpuEngine* e, int side, const float* weights,
+                                       const uint32_t* offsets, const float* coeffs,
+                                       float* gradient) {
+    return guard([&]() -> int {
+        require(e && offsets && coeffs && gradient, "pnam_gpu_step_resident: invalid argument");
+        require(coeffs_valid(coeffs, e->options.batch), "pnam_gpu_step_resident: non-finite coefficient");
+        require(coeffs_homogeneous(coeffs, e->options.batch),
+                "pnam_gpu_step_resident: coefficients differ per window");
+        require(coeffs[3] == 0.f || e->options.frames > 1024,
+                "MR-STFT requires frames > 1024");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        auto& s = sideAt(e, side);
+        s.stepResident(resolveWeights(e, side, weights), offsets, coeffs, gradient);
+        return finishStepStatus(e, gradient, s.count(), nullptr, nullptr, nullptr);
+#else
+        (void)side; (void)weights;
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+
 PNAM_PUBLIC int pnam_gpu_step_per_window(PnamGpuEngine* e, int side, const float* weights_batch,
                                          const float* inputs, const float* targets,
                                          const float* coeffs, float* gradient_summed,
@@ -2466,6 +3035,27 @@ PNAM_PUBLIC int pnam_gpu_step_begin(PnamGpuEngine* e, int side, const float* wei
 #ifndef PNAM_CPUGRAD_NO_GPU
         auto& s = sideAt(e, side);
         s.stepBegin(resolveWeights(e, side, weights), inputs, targets, coeffs, total_batch, norms);
+        return PNAM_OK;
+#else
+        (void)side; (void)weights;
+        return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_step_begin_resident(PnamGpuEngine* e, int side, const float* weights,
+                                             const uint32_t* offsets, const float* coeffs,
+                                             int total_batch, float* norms) {
+    return guard([&]() -> int {
+        require(e && offsets && coeffs && norms && total_batch >= e->options.batch,
+                "pnam_gpu_step_begin_resident: invalid argument");
+        require(coeffs_valid(coeffs, e->options.batch),
+                "pnam_gpu_step_begin_resident: non-finite coefficient");
+        require(coeffs_homogeneous(coeffs, e->options.batch),
+                "pnam_gpu_step_begin_resident: coefficients differ per window");
+        require(e->options.frames > 1024, "split MR-STFT step requires frames > 1024");
+#ifndef PNAM_CPUGRAD_NO_GPU
+        auto& s = sideAt(e, side);
+        s.stepBeginResident(resolveWeights(e, side, weights), offsets, coeffs, total_batch, norms);
         return PNAM_OK;
 #else
         (void)side; (void)weights;

@@ -91,7 +91,8 @@ def main():
         build_cpu_trainer()
         from build_cpugrad import build as build_cpugrad_engine
 
-        # cpugrad engine (IllusionFpv/cpugrad pnam) is the GPU+CPU training engine:
+        # cpugrad engine (ParaNAM's pnam fork, based on IllusionFpv/cpugrad)
+        # is the GPU+CPU training engine:
         # gpugrad Vulkan backend when the SDK is there, CPU-only otherwise.
         # SDK-enabled release builds require it (PARANAM_REQUIRE_VULKAN=1).
         # The old Vulkan A2 engine is no longer built into installers;

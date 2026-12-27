@@ -297,7 +297,7 @@ def test_pair_surface_forward_backward_errors(fake_lib):
         assert pair.activation == "LeakyReLU" and pair.active_sides == (0, 1)
         assert pair.capabilities["resident"] is False
         assert pair.capabilities["autotune"] is False
-        assert pair.capabilities["joined"] is False
+        assert pair.capabilities["joined"] is True
         assert pair.single_submit is False and pair.split_submit is False
         weights, samples, targets = batch_data()
         outputs = pair.forward(weights, samples)
@@ -583,7 +583,7 @@ def test_attach_training_gpu_routing(fake_lib, monkeypatch):
     from paranam import fast_cpu_training as native
     legacy = []
     monkeypatch.setattr(native, "attach_vulkan",
-                        lambda *a, **k: legacy.append(k) or True)
+                        lambda *a, **k: legacy.append(k) or True, raising=False)
     audio = fake_audio()
     assert native.attach_training_gpu(audio, 2048, 4, 0.0005, True, required=True)
     assert isinstance(audio.gpu, gm.GpugradPair) and not legacy
@@ -601,7 +601,7 @@ def test_attach_training_gpu_no_legacy_fallback(tmp_path, monkeypatch):
     from paranam import fast_cpu_training as native
     legacy = []
     monkeypatch.setattr(native, "attach_vulkan",
-                        lambda *a, **k: legacy.append(k) or True)
+                        lambda *a, **k: legacy.append(k) or True, raising=False)
     # DSO absent: explicit GPU hard-fails; non-explicit falls back to CPU
     # (returns False), never to the legacy Vulkan engine.
     monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(tmp_path / "absent.so"))
@@ -627,14 +627,13 @@ def test_capability_gating(fake_lib):
     from paranam import fast_cpu_training as native
     pair = make_pair(fake_lib)
     try:
-        assert native.gpu_capability(pair, "joined") is False
+        assert native.gpu_capability(pair, "joined") is True
         assert native.gpu_capability(pair, "resident") is False
         assert native.gpu_capability(pair, "autotune") is False
         assert native.gpu_capability(pair, "prefetch") is False
         assert native.gpu_capability(SimpleNamespace(), "joined") is True  # legacy
-        audio = fake_audio()
+        audio = native.Audio(fake_audio().model, 2048)
         audio.gpu = pair
-        audio.frames = 2048
         weights, samples, targets = batch_data()
         with ThreadPoolExecutor(2) as pool:
             assert native.Audio._joined_vulkan(audio, samples, targets, pool) is None
@@ -653,8 +652,6 @@ def test_parametric_gradients_all_waveform_losses(fake_lib):
         audio.gpu = pair
         audio.gpu_spectral = pair.spectral
         audio.frames = 2048
-        audio.joined_vulkan_gradients = lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("joined windows must be gated off for cpugrad"))
         weights, samples, targets = batch_data()
         cases = [
             {"waveform_loss": "mse"},
@@ -785,6 +782,7 @@ def test_cloud_probe_uses_cpugrad(fake_lib, monkeypatch, capsys):
 
 def test_cloud_runtime_environment_points_at_cpugrad(tmp_path, monkeypatch):
     from paranam import cloud_vulkan
+    monkeypatch.delenv("PARANAM_CPUGRAD_LIBRARY", raising=False)
     driver_dir = tmp_path / "nvidia"
     driver_dir.mkdir()
     (driver_dir / "libEGL_nvidia.so.0").write_bytes(b"x")

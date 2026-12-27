@@ -30,14 +30,51 @@ from . import native_autotune as autotune
 
 
 def gpu_capability(gpu, name, default=True):
-    """Legacy-Vulkan machinery gate: cpugrad declares capabilities;
-    engines without the declaration keep the legacy behaviour."""
+    """Capability gate for optional cpugrad GPU paths."""
     if gpu is None:
         return False
     capabilities = getattr(gpu, "capabilities", None)
     if isinstance(capabilities, dict) and name in capabilities:
         return bool(capabilities[name])
     return bool(getattr(gpu, name, default))
+
+
+def gpu_option_enabled(name, legacy_name, default="1"):
+    """Resolve a cpugrad option while preserving the former Vulkan default.
+
+    The new name wins when both are set. ``auto`` keeps the legacy automatic
+    request policy; any existing benchmark for that path can still turn it off.
+    """
+    value = os.environ.get(name)
+    if value is None and legacy_name:
+        value = os.environ.get(legacy_name)
+    value = str(default if value is None else value).strip().lower()
+    if value in ("0", "off", "false", "no", "disabled"):
+        return False
+    if value in ("1", "on", "true", "yes", "enabled"):
+        return True
+    if value == "auto":
+        return None
+    raise ValueError(f"{name} must be 0, 1, or auto (got {value!r})")
+
+
+def gpu_reuse_mode():
+    """Activation reuse kept on the old ``auto`` default for Vulkan jobs."""
+    value = os.environ.get(
+        "PARANAM_CPUGRAD_REUSE_ACTIVATIONS",
+        os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS", "auto")).strip().lower()
+    if value not in ("0", "1", "auto"):
+        raise ValueError("PARANAM_CPUGRAD_REUSE_ACTIVATIONS must be 0, 1, or auto")
+    return value
+
+
+def gpu_parametric_option(name, film):
+    """Enabled conditioner and Adam paths qualify through their benchmark."""
+    if not film or name in os.environ:
+        return gpu_option_enabled(name, "PARANAM_VULKAN_HYPER", "auto") is not False
+    if gpu_option_enabled("PARANAM_VULKAN_HYPER", None, "1") is False:
+        return False
+    return gpu_option_enabled("PARANAM_VULKAN_FILM", None, "auto") is not False
 
 
 def cpugrad_cpu_selected():
@@ -308,7 +345,7 @@ class Audio:
         retain the original independent loss boundaries.
         """
         groups = [(i,) for i in range(len(samples))]
-        mode = os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS" if gpu else "PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "auto")
+        mode = gpu_reuse_mode() if gpu else os.environ.get("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "auto")
         reuse = mode == "1" or (mode == "auto" and (gpu or getattr(self,"_cpu_reuse",True)))
         if (reuse
                 and not getattr(self, "deterministic", False)
@@ -333,7 +370,7 @@ class Audio:
                     grouped.append((i,))
                 used.add(i)
             # If coalescing leaves insufficient tasks, use the normal path.
-            if len(grouped)*len(self.active_sides) >= min(len(samples)*len(self.active_sides),
+            if gpu or len(grouped)*len(self.active_sides) >= min(len(samples)*len(self.active_sides),
                                                            getattr(pool, "_max_workers", 1)):
                 groups = grouped
         return groups
@@ -382,6 +419,20 @@ class Audio:
         devices = original.devices or [original.device_index]
         if batch < len(devices):
             devices = devices[:1]
+        if getattr(original, "backend", None) == "cpugrad":
+            from .gpugrad_model import GpugradPair
+            candidate = GpugradPair(
+                frames, batch, original.scales, self.active_sides, devices,
+                activation=original.activation, channels=original.channels,
+                half=original.half, deterministic=original.deterministic,
+                floor_dbfs=self.mrstft_floor_dbfs,
+                spectral_convergence=self.mrstft_spectral_convergence,
+                library=original.lib)
+            if any(engine.storage16 != original._side_engines(side)[0].storage16
+                   for side in self.active_sides for engine in candidate._side_engines(side)):
+                candidate.close()
+                raise RuntimeError("Auxiliary cpugrad engine precision differs")
+            return candidate
         flags = [e.precision_flags for side in self.active_sides for e in original._side_engines(side)]
         if (not flags or any(f is None for f in flags) or len({f & 4 for f in flags}) != 1
                 or any(len({e.precision_flags for e in original._side_engines(side)}) != 1
@@ -413,14 +464,20 @@ class Audio:
     def _joined_vulkan(self, samples, targets, pool):
         if not gpu_capability(self.gpu, "joined"):
             return None
-        mode = os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS", "auto")
-        from .vulkan_model import physical_engine
-        if (mode == "0" or (mode == "auto" and (not autotune.enabled() or
-                not all(physical_engine(e) for side in self.active_sides for e in self.gpu._side_engines(side))))
+        mode = gpu_reuse_mode()
+        cpugrad = getattr(self.gpu, "backend", None) == "cpugrad"
+        physical = True
+        if not cpugrad:
+            from .vulkan_model import physical_engine
+            physical = all(physical_engine(e) for side in self.active_sides
+                           for e in self.gpu._side_engines(side))
+        if (mode == "0" or (mode == "auto" and not cpugrad and (not autotune.enabled() or not physical))
                 or getattr(self, "_joined_gpu_unavailable", False)):
             return None
-        groups = self.window_groups(samples, targets, pool, gpu=True)
-        if len(groups) < 2 or any(len(g)!=2 for g in groups):
+        windows = self.window_groups(samples, targets, pool, gpu=True)
+        groups = [group for group in windows if len(group) == 2]
+        singles = [group[0] for group in windows if len(group) == 1]
+        if not groups or (not cpugrad and (len(groups) < 2 or singles)):
             return None
         if len(groups) < len(self.gpu.devices or [self.gpu.device_index]):
             return None
@@ -429,19 +486,25 @@ class Audio:
                 self._joined_gpu = None
                 self._joined_gpu = self._matching_gpu(self.frames*2, len(groups))
             x = [np.concatenate((samples[i], samples[j][-self.frames:])) for i,j in groups]
-            return self._joined_gpu, groups, x
+            return self._joined_gpu, groups, x, singles
         except (RuntimeError, MemoryError, OSError):
             self._joined_gpu = None
             self._joined_gpu_unavailable = True
             return None
 
     def _joined_choice(self, kind, pair, baseline, joined):
-        mode = os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","auto")
+        mode = gpu_reuse_mode()
+        cpugrad = getattr(self.gpu, "backend", None) == "cpugrad"
         if mode == "1":
             return joined()
-        if mode == "0" or not autotune.enabled():
+        if mode == "0" or (not cpugrad and not autotune.enabled()):
             return None
-        from .vulkan_model import library_path
+        if cpugrad:
+            from .gpugrad_model import library_path
+            label = "cpugrad-joined"
+        else:
+            from .vulkan_model import library_path
+            label = "vulkan-joined"
         key = [autotune.binary_identity(library_path()),self.gpu.device,self.gpu.driver,
                self.gpu.devices,self.gpu.batch,self.frames,self.active_sides,self.gpu.channels,
                [e.precision_flags for side in self.active_sides for e in self.gpu._side_engines(side)],
@@ -457,9 +520,11 @@ class Audio:
                     if result is None:
                         raise RuntimeError("unavailable Vulkan path")
                     return [result[i] for i in self.active_sides],elapsed
-                selected,times = autotune.choose("vulkan-joined",key,"normal",["joined"],trial,tolerance=.003)
+                selected,times = autotune.choose(label,key,"normal",["joined"],trial,
+                                                 tolerance=.003, requested=cpugrad)
                 decisions[token]=selected
-                print(f"Vulkan activation reuse ({kind}): {selected}; calibration: {times}",flush=True)
+                backend = "cpugrad" if getattr(self.gpu, "backend", None) == "cpugrad" else "Vulkan"
+                print(f"{backend} activation reuse ({kind}): {selected}; calibration: {times}",flush=True)
             except (RuntimeError,MemoryError,OSError,ValueError):
                 decisions[token]="normal"
         return joined() if decisions[token]=="joined" else None
@@ -471,12 +536,28 @@ class Audio:
         joined = self._joined_vulkan(samples, targets, pool)
         if joined is None:
             return None
-        pair, groups, x = joined
+        pair, groups, x, singles = joined
         y = np.stack([np.concatenate((targets[i],targets[j])) for i,j in groups])
+        joined_weights = self._joined_weights(weights, groups)
         try:
+            def joined_step():
+                if not singles:
+                    return pair.mse_step(joined_weights, x, y, multiplier)
+                short = self.gpu._partial_pair(len(singles))
+                if short is None:
+                    return None
+                ordinary = [samples[i] for i in singles]
+                solo_weights = self._joined_weights(weights, [(i,) for i in singles])
+                a = pair.mse_step(joined_weights, x, y, multiplier * (2 * len(groups) / len(samples)))
+                b = short.mse_step(solo_weights, ordinary, np.asarray(targets)[singles],
+                                   multiplier * (len(singles) / len(samples)))
+                if a is None or b is None:
+                    return None
+                return [a[i] + b[i] if i in self.active_sides else None for i in range(2)]
+
             result=self._joined_choice("mse",pair,
                   lambda: self.gpu.mse_step(weights,samples,targets,multiplier),
-                  lambda: pair.mse_step(weights,x,y,multiplier))
+                  joined_step)
             if result is None:
                 self._joined_mse_rejected=True
                 self._joined_gpu=None
@@ -497,8 +578,9 @@ class Audio:
         joined = self._joined_vulkan(samples, targets, pool)
         if joined is None:
             return None
-        pair, groups, x = joined
+        pair, groups, x, singles = joined
         order = np.asarray(groups).ravel()
+        joined_weights = self._joined_weights(weights, groups)
         def original_loss(side, prediction):
             pred = np.empty_like(targets)
             pred[order] = prediction.reshape(len(order), self.frames)
@@ -506,8 +588,30 @@ class Audio:
             return np.ascontiguousarray(gradient[order].reshape(len(groups), 2*self.frames))
         try:
             normal = baseline or (lambda: self.gpu.step(weights,samples,loss,summed=True))
+            def joined_step():
+                if not singles:
+                    return pair.step(joined_weights,x,original_loss,summed=True)
+                short = self.gpu._partial_pair(len(singles))
+                if short is None:
+                    return None
+                solo_weights = self._joined_weights(weights, [(i,) for i in singles])
+                a = pair.forward(joined_weights, x)
+                b = short.forward(solo_weights, [samples[i] for i in singles])
+                joined_error, solo_error = [None, None], [None, None]
+                for side in self.active_sides:
+                    pred = np.empty_like(targets)
+                    pred[order] = a[side].reshape(len(order), self.frames)
+                    pred[singles] = b[side]
+                    gradient = loss(side, pred)
+                    joined_error[side] = gradient[order].reshape(len(groups), 2*self.frames)
+                    solo_error[side] = gradient[singles]
+                ga = pair.backward(joined_error, summed=True)
+                gb = short.backward(solo_error, summed=True)
+                return [ga[side] + gb[side] if side in self.active_sides else None
+                        for side in range(2)]
+
             result=self._joined_choice("spectral",pair,normal,
-                lambda: pair.step(weights,x,original_loss,summed=True))
+                joined_step)
             if result is None:
                 self._joined_spectral_rejected=True
                 self._joined_gpu=None
@@ -516,6 +620,18 @@ class Audio:
             self._joined_gpu = None
             self._joined_gpu_unavailable = True
             return None
+
+    @staticmethod
+    def _joined_weights(weights, groups):
+        """Use each joined pair's first conditioned vector (controls match)."""
+        result = list(weights)
+        for side, value in enumerate(weights):
+            if value is None:
+                continue
+            rows = np.asarray(value)
+            if rows.ndim > 1:
+                result[side] = np.ascontiguousarray(rows[[pair[0] for pair in groups]])
+        return result
 
     def partial_vulkan_step(self, weights, samples, targets, coefficients):
         """Keep both waveform and spectral loss on GPU for short batches."""
@@ -540,8 +656,16 @@ class Audio:
             self._partial_gpu_unavailable = True
         return None
 
-    def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool):
+    def gpu_mse_gradients(self, weights, samples, targets, mse_multiplier, pool, offsets=None):
         """Mean MSE gradient of a batch per side, as audio.window(..., True) averaged over windows."""
+        if (offsets is not None and getattr(self.gpu, "backend", None) == "cpugrad"
+                and not self.model.ir_taps and all(np.ndim(weights[s]) == 1 for s in self.active_sides)):
+            coefficients = np.zeros((len(samples), 8), np.float32)
+            coefficients[:, 0] = 2 * mse_multiplier / (len(samples) * targets.shape[1])
+            coefficients[:, 6] = 1.
+            fused = self.gpu.step_resident(weights, offsets, coefficients)
+            return [fused[s] if s in self.active_sides else np.zeros_like(weights[s])
+                    for s in range(2)]
         fused = self._joined_vulkan_mse(weights, samples, targets, mse_multiplier, pool)
         if fused is None:
             fused = (self.gpu.mse_step(weights, samples, targets, mse_multiplier)
@@ -712,6 +836,97 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
         w -= (lr / (1-0.9**step))*m / (np.sqrt(v/(1-0.999**step)) + 1e-8)
 
 
+def benchmark_gpu_adam(pair, params, gradients, moments, rates, step, clip, optimizer):
+    """Compare GPU Adam with the real host optimizer on the current gradient.
+
+    Both paths run from copied weights and moments. The GPU state is restored
+    before returning, so calibration cannot advance the job's optimizer.
+    """
+    host_weights = [p.copy() for p in params]
+    host_moments = [(m.copy(), v.copy()) for m, v in moments]
+    gpu_weights = [p.copy() for p in params]
+    gpu_moments = [(m.copy(), v.copy()) for m, v in moments]
+    gradient_copies = [g.copy() for g in gradients]
+    original_moments = [(m.copy(), v.copy()) for m, v in moments]
+    try:
+        # Warm the GPU path once, then compare several real optimizer steps so
+        # command setup and transfer costs are included in the decision.
+        pair.set_gpu_adam_state(gpu_moments)
+        pair.update_gpu_adam(gpu_weights, gradient_copies, gpu_moments,
+                             rates, step, clip, optimizer)
+        host_start = time.perf_counter()
+        for offset in range(3):
+            optimize(host_weights, gradient_copies, host_moments, step + offset,
+                     rates, optimizer, clip)
+        host_seconds = (time.perf_counter() - host_start) / 3.0
+        pair.set_gpu_adam_state(original_moments)
+        gpu_weights = [p.copy() for p in params]
+        gpu_moments = [(m.copy(), v.copy()) for m, v in moments]
+        gpu_start = time.perf_counter()
+        for offset in range(3):
+            pair.update_gpu_adam(gpu_weights, gradient_copies, gpu_moments,
+                                 rates, step + offset, clip, optimizer)
+        gpu_seconds = (time.perf_counter() - gpu_start) / 3.0
+        compatible = all(np.allclose(a, b, rtol=2e-5, atol=2e-7)
+                         for a, b in zip(host_weights, gpu_weights))
+        pair.get_gpu_adam_state(gpu_moments)
+        compatible = compatible and all(
+            np.allclose(a, b, rtol=2e-5, atol=2e-7)
+            for host_pair, gpu_pair in zip(host_moments, gpu_moments)
+            for a, b in zip(host_pair, gpu_pair))
+        selected = compatible and gpu_seconds < host_seconds * 0.97
+        return selected, host_seconds, gpu_seconds
+    finally:
+        pair.set_gpu_adam_state(original_moments)
+
+
+def benchmark_gpu_conditioner(pair, model, controls):
+    """Measure conditioner forward/backward and verify both paths agree."""
+    rng = np.random.default_rng(952704)
+    if model.film:
+        branch = model.branches[0]
+        acoustic = [rng.normal(0, .1, branch.lite.size).astype(np.float32),
+                    rng.normal(0, .1, branch.base.size).astype(np.float32)]
+    else:
+        acoustic = [rng.normal(0, .1, branch.base.size).astype(np.float32)
+                    for branch in model.branches]
+
+    def host_call():
+        weights = model.forward(controls)
+        return weights, model.backward(acoustic)
+
+    def gpu_call():
+        weights = pair.conditioner_forward(model, controls)
+        return weights, pair.conditioner_backward(model, acoustic)
+
+    expected_weights, expected_gradients = host_call()
+    actual_weights, actual_gradients = gpu_call()
+
+    def arrays(value):
+        if isinstance(value, np.ndarray):
+            return [value]
+        if isinstance(value, (tuple, list)):
+            return [item for child in value for item in arrays(child)]
+        raise TypeError("conditioner benchmark returned an unsupported value")
+
+    reference = arrays(expected_weights) + arrays(expected_gradients)
+    candidate = arrays(actual_weights) + arrays(actual_gradients)
+    if len(reference) != len(candidate) or any(
+            not np.allclose(a, b, rtol=3e-4, atol=3e-6)
+            for a, b in zip(reference, candidate)):
+        return False, float("inf"), float("inf")
+
+    def measure(call):
+        start = time.perf_counter()
+        for _ in range(3):
+            call()
+        return (time.perf_counter() - start) / 3.0
+
+    host_seconds = measure(host_call)
+    gpu_seconds = measure(gpu_call)
+    return gpu_seconds < host_seconds * .97, host_seconds, gpu_seconds
+
+
 _cpu_spectral_lock = threading.Lock()
 
 
@@ -735,8 +950,9 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
                  and not mse and (gpu.single_submit or gpu.split_submit))
     offsets = None
     data = hyper_data if hyper else resident_data
-    if data is not None and (hyper or (use_recipe and not synthetic and count == batch)):
-        from .vulkan_hyper import cache_offsets
+    cpugrad = getattr(gpu, "backend", None) == "cpugrad"
+    if data is not None and (hyper or ((cpugrad or use_recipe) and not synthetic and count == batch)):
+        from .gpugrad_model import cache_offsets
         offsets = cache_offsets(data, index, windows, context)
     # HyperA2's resident path only needs target values for level-dependent losses.
     if hyper and offsets is not None and waveform not in ("segment_esr", "dual_file_esr_level"):
@@ -751,19 +967,21 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
         coefficients[:, 6] = reduction
     samples = [x[pos:pos+frames+context] for _, pos in windows]
     if offsets is None and (hyper or fused) and data is not None:
-        from .vulkan_hyper import rounded_audio
-        from .vulkan_model import resident_audio_dtype
+        from .gpugrad_model import rounded_audio, resident_audio_dtype
         dtype = resident_audio_dtype(gpu)
         samples, targets = rounded_audio(samples, dtype), rounded_audio(targets, dtype)
     # For streamed GPU batches, this is the second host buffer: pack on the
     # producer rather than copying on the submission thread. Short final batches
     # still use the existing padding path.
-    mode = os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","auto")
+    mode = gpu_reuse_mode()
     positions = {pos for _,pos in windows}
+    available_pairs = sum(pos + frames in positions for pos in positions)
     potentially_joined = (not hyper and gpu_capability(gpu, "joined", default=False)
-                          and len(positions) == count and count%2==0 and
-                          mode != "0" and (mode=="1" or autotune.enabled()) and
-                          all(pos+frames in positions or pos-frames in positions for pos in positions))
+                          and len(positions) == count
+                          and mode != "0" and (cpugrad or mode=="1" or autotune.enabled())
+                          and (available_pairs > 0 if cpugrad else
+                               count % 2 == 0 and all(pos+frames in positions or pos-frames in positions
+                                                      for pos in positions)))
     if gpu is not None and offsets is None and not potentially_joined:
         samples = np.ascontiguousarray(samples, dtype=np.float32)
     return index, p, samples, targets, offsets, coefficients, hyper
@@ -774,18 +992,12 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                          timer=PhaseTimer(False), device_offsets=None, round_streamed_audio=False,
                          prepared_coefficients=None):
     count = len(samples)
-    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
-            and not synthetic and 0 < count <= audio.gpu.batch and device_offsets is None
-            and not round_streamed_audio and hasattr(audio.gpu, "spectral_step")):
-        coefficients = prepared_coefficients
-        if coefficients is None:
-            coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
-            coefficients[:, 3] = spectral_weight * spectral_scale
-            coefficients[:, 6] = reduction
-        with timer("cpugrad GPU spectral step"):
-            result = audio.gpu.spectral_step(weights, samples, targets, coefficients)
-        if result is not None:
-            return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+    if (device_offsets is not None and spectral_weight and
+            (audio.gpu_spectral is None or getattr(audio.gpu, "residual_requested", False))):
+        device_offsets = None
+    if (device_offsets is not None and audio.gpu is not None
+            and any(np.ndim(weights[s]) != 1 for s in audio.active_sides)):
+        device_offsets = None
     def side_loss(side, pred):
         spectral_job = None
         if spectral_weight and not synthetic and (count == audio.gpu.batch
@@ -810,7 +1022,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             and gpu_capability(audio.gpu, "joined")
             and not round_streamed_audio and hasattr(audio, "joined_vulkan_gradients")
             and isinstance(samples,list)
-            and os.environ.get("PARANAM_VULKAN_REUSE_ACTIVATIONS","auto") != "0"):
+            and gpu_reuse_mode() != "0"):
         with timer("vulkan joined windows"):
             baseline = None
             if count == audio.gpu.batch and (audio.gpu.single_submit or getattr(audio.gpu,"split_submit",False)):
@@ -825,6 +1037,18 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             joined = audio.joined_vulkan_gradients(weights, samples, targets, pool, side_loss,baseline)
         if joined is not None:
             return [joined[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
+            and not synthetic and 0 < count <= audio.gpu.batch and device_offsets is None
+            and not round_streamed_audio and hasattr(audio.gpu, "spectral_step")):
+        coefficients = prepared_coefficients
+        if coefficients is None:
+            coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
+            coefficients[:, 3] = spectral_weight * spectral_scale
+            coefficients[:, 6] = reduction
+        with timer("cpugrad GPU spectral step"):
+            result = audio.gpu.spectral_step(weights, samples, targets, coefficients)
+        if result is not None:
+            return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if (audio.gpu is not None and (not spectral_weight or synthetic)
             and hasattr(audio.gpu, "waveform_step") and device_offsets is None):
         coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
@@ -833,6 +1057,19 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             result = audio.gpu.waveform_step(weights, samples, targets, coefficients)
         if result is not None:
             return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+    if (audio.gpu is not None and device_offsets is not None and not synthetic
+            and count == audio.gpu.batch and hasattr(audio.gpu, "step_resident")):
+        coefficients = prepared_coefficients
+        if coefficients is None:
+            coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
+            coefficients[:, 3] = spectral_weight * spectral_scale
+            coefficients[:, 6] = reduction
+        if all(np.all(coefficients[:, field] == coefficients[0, field])
+               for field in (0, 1, 2, 3, 4, 6)):
+            with timer("resident GPU fused step"):
+                by_side = audio.gpu.step_resident(weights, device_offsets, coefficients)
+            return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+        device_offsets = None
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
             and count < audio.gpu.batch and hasattr(audio, "partial_vulkan_step")):
         coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
@@ -857,13 +1094,13 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 by_side = audio.gpu.step_resident(weights, device_offsets, coefficients)
             else:
                 if round_streamed_audio:
-                    from .vulkan_hyper import rounded_audio
-                    from .vulkan_model import resident_audio_dtype
+                    from .gpugrad_model import rounded_audio, resident_audio_dtype
                     dtype = resident_audio_dtype(audio.gpu)
                     samples = rounded_audio(samples, dtype)
                     targets = rounded_audio(targets, dtype)
                 by_side = fused_step(weights, samples, targets, coefficients)
-        return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+        if by_side is not None:
+            return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if audio.gpu is not None and audio.gpu_spectral is not None:
         with timer("vulkan step"):
             by_side = audio.gpu.step(weights, samples, side_loss, summed=True)
@@ -986,6 +1223,7 @@ def effective_engine(options, device=None, preferences=None):
     """
     if device == "auto":
         device = resolve_automatic_device(preferences)
+        options = {**options, "fast_cpu_vulkan": False}
     elif device is not None:
         device, _ = canonical_device(device)
     requested = device == "gpu" or device in CLOUD_TRAINING_DEVICES \
@@ -1061,12 +1299,16 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
     compare a real batch including loss/global reduction and preserve old
     engines on allocation failure or a slower/numerically different trial."""
     pair=audio.gpu
+    # This branch rebalances cpugrad's native A2 partitions. The retired
+    # Vulkan conditioner owns separate replicas and is not part of this path.
+    if device_net is not None:
+        return None
     sizes=pair.balance_proposal() if pair.devices else None
     if windows is None or (sizes is None and not recheck):
         return None
     if sizes is None and pair.devices:
         sizes=pair.sizes
-    from .vulkan_hyper import device_conditioner,audio_cache_candidates
+    from .gpugrad_model import audio_cache_candidates
     def same_coverage(old,new):
         return old is None or (new is not None and
             np.all((np.asarray(old[0])<0)|(np.asarray(new[0])>=0)))
@@ -1085,24 +1327,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
             print("Vulkan live autotune: comparing conventional FP32 arithmetic with unchanged storage precision",flush=True)
         candidate_data=None
         candidate_resident=None
-        if device_net is not None:
-            split_key="PARANAM_VULKAN_WGRAD_SPLIT"
-            previous_split=os.environ.get(split_key)
-            if split_gradient is not None:
-                os.environ[split_key]=str(int(split_gradient))
-            try:
-                candidate_net,candidate_data=device_conditioner(candidate,model,moments,optimizer,clip,
-                    audio.mrstft_floor_dbfs,train if device_data is not None else None)
-            finally:
-                if previous_split is None:
-                    os.environ.pop(split_key,None)
-                else:
-                    os.environ[split_key]=previous_split
-            if candidate_net is None or not same_coverage(device_data,candidate_data):
-                return None
-            candidate_net.allow_mixed=getattr(device_net,"allow_mixed",True)
-            candidate_net.async_choices=dict(getattr(device_net,"async_choices",{}))
-        elif resident_data is not None:
+        if resident_data is not None:
             for block,inputs,targets in audio_cache_candidates(train,pair=candidate):
                 if not same_coverage(resident_data,(inputs,targets)):
                     continue
@@ -1311,15 +1536,22 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
             film_net.release()
 
 
-def calibrate_buffering(owner, audio, model, controls, spectral_weight):
+def calibrate_buffering(owner, audio, model, controls, spectral_weight, *, requested=False):
     """Compare host staging with actual alternating transfer slots on a
     representative complete streamed batch, before the first optimizer step."""
-    if (not autotune.enabled() or audio.deterministic or
+    cpugrad = getattr(owner, "backend", None) == "cpugrad"
+    requested = requested or cpugrad
+    if ((not autotune.enabled() and not requested) or audio.deterministic or
             (owner is not audio.gpu and not all(hasattr(e.lib,"vk_a2_hyper_read_gradient") for side in owner.active_sides for e in owner.replicas[side])) or
             os.environ.get("PARANAM_VULKAN_TEST_UPLOAD_QUEUE") or
-            os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER_FORCE")=="1" or not spectral_weight):
+            os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER_FORCE")=="1" or
+            (not spectral_weight and not requested)):
         return True
-    from .vulkan_model import library_path,select_batch_uploads
+    if cpugrad:
+        from .gpugrad_model import library_path
+        select_batch_uploads = owner.select_batch_uploads
+    else:
+        from .vulkan_model import library_path, select_batch_uploads
     pair=audio.gpu
     key=[autotune.binary_identity(library_path()),pair.device,pair.driver,pair.devices,
          pair.frames,pair.batch,pair.active_sides,pair.channels,
@@ -1329,7 +1561,7 @@ def calibrate_buffering(owner, audio, model, controls, spectral_weight):
     x=rng.normal(0,.1,(pair.batch,pair.frames+model.context)).astype(np.float32)
     y=rng.normal(0,.1,(pair.batch,pair.frames)).astype(np.float32)
     co=waveform_coefficients(y,{"waveform_loss":"mse"})
-    co[:,3]=spectral_weight
+    co[:,3]=0 if cpugrad and (pair.residual_requested or audio.gpu_spectral is None) else spectral_weight
     weights=model.forward(controls)
     def step():
         if owner is not pair:
@@ -1350,7 +1582,11 @@ def calibrate_buffering(owner, audio, model, controls, spectral_weight):
                     select_batch_uploads(tickets)
                     if i<2:
                         ticket=pool.submit(owner.prefetch_batch,x,y,(i+1)%2)
-                    results.append(step())
+                    try:
+                        results.append(step())
+                    finally:
+                        if cpugrad:
+                            owner.release_batch_uploads(tickets)
             return results
         result,elapsed=autotune.measure(loop)
         if owner is pair:
@@ -1362,7 +1598,8 @@ def calibrate_buffering(owner, audio, model, controls, spectral_weight):
         # Keep a transfer failure visible: an outstanding semaphore must not
         # be reused after a failed submission. A supported slower path is safe
         # to disable after all three tickets have been consumed.
-        choice,times=autotune.choose("vram-buffer",key,"host",["double"],trial,tolerance=1e-4)
+        choice,times=autotune.choose("vram-buffer",key,"host",["double"],trial,
+                                     tolerance=1e-4, requested=requested)
         print(f"Vulkan VRAM buffering autotune: {choice}; calibration: {times}",flush=True)
         if choice!="double":
             owner.disable_batch_uploads()
@@ -1456,76 +1693,6 @@ def calibrate_cpu_batch(audio, batch, workers, backend, options, spectral_weight
     return workers,selected_backend
 
 
-def attach_vulkan(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False, half=False):
-    """Put the A2 (and the training MRSTFT) of this member on the Vulkan GPU; False, with a warning, if impossible."""
-    from . import vulkan_model
-    if not vulkan_model.available():
-        where = "is not installed (packaging/build_vulkan_a2.py)"
-        message = f"Vulkan was requested but the Vulkan A2 library {where}"
-        if required:
-            raise VulkanUnavailable(message)
-        print(f"WARNING: {message}; training on the CPU.", flush=True)
-        return False
-    try:
-        # PARANAM_VULKAN_DEVICES=0,1: one training's batch split across several GPUs (same results as one GPU)
-        devices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
-        devices = [int(d) for d in devices.split(",")] if devices else None
-        spectral = bool(spectral_weight and frames > 1024 and gpu_mrstft)
-        def pair():
-            activation = getattr(audio.model, "activation", "LeakyReLU")
-            kwargs = {"activation": activation} if activation != "LeakyReLU" else {}
-            taps = getattr(audio.model, "ir_taps", 0)
-            if taps:
-                kwargs["ir_taps"] = taps
-            widths = getattr(audio.model, "channels", (3,8))
-            if tuple(widths) != (3,8):
-                kwargs["channels"] = widths
-            gpu = vulkan_model.VulkanPair(frames, batch, audio.model.scales, audio.active_sides, devices, **kwargs)
-            if spectral:  # here, not later: it may rebuild the engines, which must get the same storage options
-                gpu.attach_spectral(audio.mrstft_floor_dbfs)
-            return gpu
-        try:
-            with _engine_storage(half):
-                audio.gpu = pair()
-        except RuntimeError as error:
-            if not half or "16-bit storage" not in str(error):
-                raise
-            print(f"WARNING: {error}; using 32-bit GPU memory.", flush=True)
-            with _engine_storage(False, force_fp32=True):
-                audio.gpu = pair()
-        if spectral:
-            audio.gpu_spectral = audio.gpu.spectral
-    except (OSError, RuntimeError, ValueError) as error:
-        audio.gpu = audio.gpu_spectral = None
-        if required:
-            raise VulkanUnavailable(f"Vulkan GPU unavailable ({error})") from error
-        print(f"WARNING: Vulkan GPU unavailable ({error}); training on the CPU.", flush=True)
-        return False
-    driver = f", driver {audio.gpu.driver}" if audio.gpu.driver else ""
-    print(f"Fast CPU: A2{' and MRSTFT' if audio.gpu_spectral is not None else ''} on Vulkan ({audio.gpu.device}{driver})",
-          flush=True)
-    if getattr(audio.gpu, "split_submit", False):
-        print("Vulkan step: two submissions per device, global MRSTFT normalization.", flush=True)
-    report = audio.gpu.precision_report()
-    print(f"Vulkan precision: 16-bit checkbox {'ON' if half else 'OFF'}; "
-          f"environment overrides FP16={os.environ.get('PARANAM_VULKAN_FP16', 'unset')}, "
-          f"PACKED={os.environ.get('PARANAM_VULKAN_PACKED', 'unset')}", flush=True)
-    for record in report:
-        storage, packed = record["storage16"], record["packed16"]
-        mode = ("unknown (native library lacks precision reporting)" if storage is None else
-                "FP16 activations / BF16 layer gradients, cooperative matrix forward" if record.get("cooperative_matrix") else
-                "FP16 activations / BF16 layer gradients, packed FP16 products / FP32 sums" if record.get("packed_acc32") else
-                "FP16 activations / BF16 layer gradients, packed FP16 convolution" if packed else
-                "FP16 activations / BF16 layer gradients, FP32 arithmetic" if storage else
-                "FP32 storage and arithmetic")
-        print(f"  {record['width']} on {record['device']}: {mode}; "
-              f"storageBuffer16BitAccess={record['storage16_supported']}, "
-              f"shaderFloat16={record['float16_supported']}", flush=True)
-    if half and any(r["storage16"] is not True for r in report):
-        print("WARNING: 16-bit storage was requested but is not confirmed on every active engine.", flush=True)
-    return True
-
-
 def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, required=False,
                    half=False, devices=None):
     """Put the A2 (and training MRSTFT) on the cpugrad GPU engine.
@@ -1554,14 +1721,26 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                 devices = [int(single)]
         spectral = bool(spectral_weight and frames > 1024 and gpu_mrstft)
         residual = bool(spectral and os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL") == "1")
-        audio.gpu = gpugrad_model.GpugradPair(
-            frames, batch, audio.model.scales, audio.active_sides, devices,
-            activation=getattr(audio.model, "activation", "LeakyReLU"),
-            ir_taps=getattr(audio.model, "ir_taps", 0),
-            channels=getattr(audio.model, "channels", (3, 8)),
-            half=half, deterministic=bool(getattr(audio, "deterministic", False)),
-            floor_dbfs=audio.mrstft_floor_dbfs, residual=residual, spectral=spectral,
-            spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True))
+        def create(storage16):
+            return gpugrad_model.GpugradPair(
+                frames, batch, audio.model.scales, audio.active_sides, devices,
+                activation=getattr(audio.model, "activation", "LeakyReLU"),
+                ir_taps=getattr(audio.model, "ir_taps", 0),
+                channels=getattr(audio.model, "channels", (3, 8)),
+                half=storage16, deterministic=bool(getattr(audio, "deterministic", False)),
+                floor_dbfs=audio.mrstft_floor_dbfs, residual=residual, spectral=spectral,
+                spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True),
+                prefetch=(gpu_option_enabled("PARANAM_CPUGRAD_PREFETCH", "PARANAM_VULKAN_PREFETCH") is not False
+                          and gpu_option_enabled("PARANAM_CPUGRAD_DOUBLE_BUFFER",
+                                                 "PARANAM_VULKAN_DOUBLE_BUFFER") is not False))
+
+        try:
+            audio.gpu = create(half)
+        except RuntimeError as error:
+            if not half or "no 16-bit storage buffer access" not in str(error):
+                raise
+            audio.gpu = create(False)
+            print("WARNING: GPU does not support 16-bit storage; using FP32.", flush=True)
         if spectral:
             audio.gpu_spectral = audio.gpu.spectral
     except (OSError, RuntimeError, ValueError) as error:
@@ -1596,7 +1775,7 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
         mode = ("16-bit activations/gradients (gpugrad half memory, FP32 head sum)"
                 if storage else "FP32 storage and arithmetic")
         print(f"  {record['width']} on {record['device']}: {mode}", flush=True)
-    if half and any(r["storage16"] is not True for r in report):
+    if half and getattr(audio, "deterministic", False) and any(r["storage16"] is not True for r in report):
         print("WARNING: 16-bit storage was requested but deterministic mode "
               "forces it off in the cpugrad engine.", flush=True)
     return True
@@ -2275,6 +2454,34 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     raise ValueError("Checkpoint is missing its inactive Adam layout")
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
+        gpu_adam = None
+        gpu_adam_requested = gpu_parametric_option("PARANAM_CPUGRAD_GPU_ADAM", model.film)
+        gpu_adam_enabled = None if gpu_adam_requested else False
+        decay = optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY)
+        adam_supported = (optimizer.get("class") == "AdamW" or
+                          (optimizer.get("class") == "Adam" and decay == 0))
+        if (gpu_adam_requested and audio.gpu is not None
+                and not model.static and optimizer_views is None and not (model.film and deterministic)
+                and not audio.gpu.devices
+                and gpu_capability(audio.gpu, "gpu_adam", False)
+                and adam_supported and (audio.gpu.single_submit or audio.gpu.split_submit)):
+            try:
+                audio.gpu.configure_gpu_adam(model.params, moments)
+                gpu_adam = audio.gpu
+                print("cpugrad GPU Adam available for benchmark", flush=True)
+            except (RuntimeError, ValueError) as error:
+                print(f"WARNING: cpugrad GPU Adam unavailable ({error}); using host Adam", flush=True)
+
+        def sync_gpu_adam_state():
+            if gpu_adam is not None and gpu_adam_enabled:
+                gpu_adam.finish_gpu_adam(model.params)
+                gpu_adam.get_gpu_adam_state(moments)
+
+        defer_gpu_adam = (gpu_adam is not None and not (profile or deterministic)
+                          and clip is None and not model_config.get("check_nonfinite_gradients")
+                          and gpu_capability(gpu_adam, "gpu_adam_async", False)
+                          and gpu_option_enabled("PARANAM_CPUGRAD_ASYNC_ADAM", None) is not False)
+
         if spec.get("static_captures") is not None:
             # Publish the restored member's history before its first epoch.
             # Otherwise the queue can briefly show the preceding member's ESR.
@@ -2301,58 +2508,38 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         audit_overrides = {}
         audited_arithmetic = False
         timer = PhaseTimer(enabled=profile)
-        # HyperA2 conditioner and Adam, and the training audio, on the Vulkan device as well (experimental option;
-        # PARANAM_VULKAN_HYPER and PARANAM_VULKAN_DATA override it)
+        # A2 and its training audio use cpugrad. GPU conditioner and Adam
+        # sessions are optional companions; the host implementations remain
+        # the fallback and can be selected independently.
         device_net = None
         device_data = None
         resident_data = None
-        wanted = "1"  # Automatic for old and new jobs; environment overrides are for diagnostics.
-        hyper_on_device = (os.environ.get("PARANAM_VULKAN_HYPER", wanted) == "1"
-                           and gpu_capability(audio.gpu, "resident"))
-        eligible = (hyper_on_device and (audio.gpu.single_submit or audio.gpu.split_submit
-                                         or (not spectral_weight and frames > 1024))
-                    and not model.film and not model.static and active_views is None)
         film_net = None
-        if hyper_on_device and model.film and not deterministic and os.environ.get("PARANAM_VULKAN_FILM", "auto") != "0":
-            from .vulkan_hyper import VulkanFilm
-            try:
-                device = audio.gpu.devices[0] if audio.gpu.devices else audio.gpu.device_index
-                candidate = VulkanFilm(model.branches[0], device)
-                force_film = os.environ.get("PARANAM_VULKAN_FILM") == "1"
-                if candidate.calibrate_optimizer(train[0][2], optimizer, clip, force=force_film):
-                    candidate.configure_optimizer(model.params, moments, optimizer, clip)
-                    film_net = candidate
-                    print("Fast CPU: shared FiLM conditioner and Adam on Vulkan", flush=True)
-                elif not candidate.optimizer_supported and candidate.calibrate(train[0][2], force=force_film):
-                    film_net = candidate
-                    print("Fast CPU: shared FiLM conditioner on Vulkan (CPU Adam)", flush=True)
-            except (RuntimeError, MemoryError) as error:
-                print(f"WARNING: Vulkan FiLM conditioner unavailable ({error}); using CPU", flush=True)
-        if hyper_on_device and not eligible and film_net is None:
-            print("Fast CPU: optimizer and audio stay on the CPU (needs compatible fused HyperA2 training).", flush=True)
-        if eligible:
-            from .vulkan_hyper import device_conditioner
-            device_net, device_data = device_conditioner(
-                audio.gpu, model, moments, optimizer, clip, audio.mrstft_floor_dbfs,
-                train if os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1" else None)
-            if device_net is not None:
-                device_net.allow_async = not profile and clip is None and not model_config.get("check_nonfinite_gradients")
-                device_net.allow_mixed = not profile
-                print("Fast CPU: hypernetwork and Adam on Vulkan", flush=True)
-                if device_net.waveform_supported:
-                    print("Vulkan: waveform-only batches keep the conditioner and Adam resident", flush=True)
-        # Audio residency is useful even when the conditioner/optimizer cannot
-        # run on the device (FiLM, heterogeneous GPUs, or memory fallback).
-        if (device_net is None and gpu_capability(audio.gpu, "resident")
-                and (audio.gpu.single_submit or audio.gpu.split_submit)
-                and os.environ.get("PARANAM_VULKAN_DATA", wanted) == "1"):
-            from .vulkan_hyper import audio_cache_candidates, print_audio_cache
+        conditioner_requested = gpu_parametric_option("PARANAM_CPUGRAD_CONDITIONER", model.film)
+        gpu_conditioner = None
+        gpu_conditioner_enabled = None if conditioner_requested else False
+        if (conditioner_requested and audio.gpu is not None
+                and not model.static and not (model.film and deterministic)
+                and gpu_capability(audio.gpu, "conditioner", False)):
+            if audio.gpu.configure_conditioner(model):
+                gpu_conditioner = audio.gpu
+                print("cpugrad GPU HyperA2/FiLM conditioner available", flush=True)
+            else:
+                gpu_conditioner_enabled = False
+        elif conditioner_requested is True and not model.static and audio.gpu is not None:
+            gpu_conditioner_enabled = False
+            print("WARNING: cpugrad GPU conditioner unavailable; using host conditioner", flush=True)
+        resident_option = gpu_option_enabled(
+            "PARANAM_CPUGRAD_DATA", "PARANAM_VULKAN_DATA", "1")
+        if (resident_option is not False and not model.ir_taps and gpu_capability(audio.gpu, "resident")
+                and (audio.gpu.single_submit or audio.gpu.split_submit)):
+            from .gpugrad_model import audio_cache_candidates, print_audio_cache
             try:
                 for block, inputs, targets in audio_cache_candidates(train, pair=audio.gpu):
                     try:
                         audio.gpu.attach_data(block)
                         resident_data = inputs, targets
-                        print_audio_cache(block, inputs, "GPU FiLM optimizer" if film_net is not None and film_net.optimizer_enabled else "CPU optimizer")
+                        print_audio_cache(block, inputs, "cpugrad optimizer")
                         break
                     except (RuntimeError, MemoryError) as error:
                         print(f"WARNING: resident audio allocation failed ({error}); trying a smaller cache", flush=True)
@@ -2625,27 +2812,35 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 commit_epoch(*args[:6], metrics, *args[6:])
                 pending_epoch = None
 
-        prefetch_enabled = (os.environ.get("PARANAM_VULKAN_PREFETCH", "1") != "0" if audio.gpu is not None
+        prefetch_option = gpu_option_enabled(
+            "PARANAM_CPUGRAD_PREFETCH", "PARANAM_VULKAN_PREFETCH", "1")
+        prefetch_enabled = (prefetch_option is not False if audio.gpu is not None
                             else not deterministic and cpu_spare > (validation_workers+1 if cpu_async else 0)
                             and os.environ.get("PARANAM_FAST_CPU_PREFETCH", "1") != "0")
         if prefetch_enabled:
             print(f"{'Vulkan' if audio.gpu is not None else 'Fast CPU'}: asynchronous batch preparation (two host buffers)", flush=True)
 
-        gpu_uploads = False
-        if gpu_capability(audio.gpu, "prefetch") and prefetch_enabled and os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER", "1") == "1":
-            from .vulkan_model import select_batch_uploads
-            upload_owner = device_net if device_net is not None else audio.gpu
+        double_buffer_option = gpu_option_enabled(
+            "PARANAM_CPUGRAD_DOUBLE_BUFFER", "PARANAM_VULKAN_DOUBLE_BUFFER", "1")
+
+        def configure_uploads():
+            owner = device_net if device_net is not None else audio.gpu
+            if (not gpu_capability(audio.gpu, "prefetch") or not prefetch_enabled
+                    or double_buffer_option is False):
+                return owner, False
             cached_data = device_data if device_net is not None else resident_data
             all_resident = cached_data is not None and all(np.all(offsets >= 0) for offsets in cached_data)
-            count = 0 if all_resident else upload_owner.enable_batch_uploads()
-            gpu_uploads = count > 0
-            if gpu_uploads:
-                gpu_uploads = calibrate_buffering(upload_owner,audio,model,train[0][2],spectral_weight)
-            if all_resident:
-                print("Vulkan VRAM double buffering unnecessary: training audio is resident", flush=True)
-            else:
-                print(f"Vulkan VRAM double buffering: {count} engines enabled" if gpu_uploads else
-                      "Vulkan VRAM double buffering unavailable or slower; using host prefetch", flush=True)
+            if all_resident and not getattr(owner, "residual_requested", False):
+                return owner, False
+            count = owner.enable_batch_uploads()
+            use_uploads = count > 0 and calibrate_buffering(
+                owner, audio, model, train[0][2], spectral_weight,
+                requested=double_buffer_option is None)
+            print(f"GPU double buffering: {count} engines enabled" if use_uploads else
+                  "GPU double buffering unavailable or slower; using host prefetch", flush=True)
+            return owner, use_uploads
+
+        upload_owner, gpu_uploads = configure_uploads()
 
         def prepare(windows, slot=0):
             prepared = prepare_training_batch(
@@ -2659,7 +2854,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             tickets = []
             # Waveform-only commands have no transfer slots; don't enqueue a
             # ticket that would survive into the following spectral batch.
-            if (gpu_uploads and offsets is None and coefficients is not None
+            cpugrad = getattr(upload_owner, "backend", None) == "cpugrad"
+            if (gpu_uploads and (offsets is None or getattr(upload_owner, "residual_requested", False))
+                    and (coefficients is not None or cpugrad)
                     and (hyper or not isinstance(samples,list))
                     and not (hyper and device_net.waveform_supported and not np.any(coefficients[:, 3]))):
                 owner = device_net if hyper else audio.gpu
@@ -2747,8 +2944,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     with timer("batch preparation wait"):
                         prepared, tickets = next_batch.result() if next_batch is not None else prepare(windows)
                         index, p, samples, targets, offsets, coefficients, hyper = prepared
+                    if defer_gpu_adam:
+                        with timer("adam wait"):
+                            gpu_adam.finish_gpu_adam(model.params)
                     if tickets:
-                        select_batch_uploads(tickets)
+                        if getattr(upload_owner, "backend", None) == "cpugrad":
+                            upload_owner.select_batch_uploads(tickets)
+                        else:
+                            from .vulkan_model import select_batch_uploads
+                            select_batch_uploads(tickets)
                     if prefetch_pool is not None and done < total:
                         next_batch = prefetch_pool.submit(prepare, batches[done], done % 2)
                     else:
@@ -2786,7 +2990,32 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if device_net is not None:
                         device_net.release()
                     with timer("conditioner forward"):
-                        weights = film_net.forward(p) if film_net is not None else model.forward(p)
+                        if gpu_conditioner is not None:
+                            if gpu_conditioner_enabled is None:
+                                try:
+                                    (gpu_conditioner_enabled, host_seconds,
+                                     gpu_seconds) = benchmark_gpu_conditioner(
+                                         gpu_conditioner, model, p)
+                                    winner = "GPU" if gpu_conditioner_enabled else "host"
+                                    print(f"cpugrad conditioner benchmark: {winner} selected "
+                                          f"(host {host_seconds*1000:.2f} ms, "
+                                          f"GPU {gpu_seconds*1000:.2f} ms)", flush=True)
+                                except (RuntimeError, ValueError, MemoryError) as error:
+                                    gpu_conditioner_enabled = False
+                                    print(f"WARNING: cpugrad conditioner benchmark failed ({error}); "
+                                          "using host conditioner", flush=True)
+                            if gpu_conditioner_enabled:
+                                try:
+                                    weights = gpu_conditioner.conditioner_forward(model, p)
+                                except (RuntimeError, ValueError, MemoryError) as error:
+                                    gpu_conditioner_enabled = False
+                                    print(f"WARNING: cpugrad GPU conditioner forward failed ({error}); "
+                                          "using host conditioner", flush=True)
+                                    weights = film_net.forward(p) if film_net is not None else model.forward(p)
+                            else:
+                                weights = film_net.forward(p) if film_net is not None else model.forward(p)
+                        else:
+                            weights = film_net.forward(p) if film_net is not None else model.forward(p)
                     if modern and (waveform == "mse" or index in synthetic_indices) and (
                         not spectral_weight or index in synthetic_indices
                     ):
@@ -2795,7 +3024,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         scale = (1. if index in synthetic_indices and waveform != "mse" else scales[index]) * reduction
                         with timer("native forward + backward (mse)"):
                             if audio.gpu is not None:
-                                acoustic = audio.gpu_mse_gradients(weights, samples, targets, scale, pool)
+                                acoustic = audio.gpu_mse_gradients(weights, samples, targets,
+                                                                   scale, pool, offsets)
                             else:
                                 acoustic = audio.cpu_mse_gradients(weights, samples, targets, scale, pool)
                     elif use_recipe:
@@ -2806,9 +3036,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     else:
                         with timer("native forward + backward (mse)"):
                             if audio.gpu is not None:
-                                acoustic = audio.gpu_mse_gradients(weights, samples, targets, 1., pool)
+                                acoustic = audio.gpu_mse_gradients(weights, samples, targets,
+                                                                   1., pool, offsets)
                             else:
                                 acoustic = audio.cpu_mse_gradients(weights, samples, targets, 1., pool)
+                    if tickets and getattr(upload_owner, "backend", None) == "cpugrad":
+                        upload_owner.release_batch_uploads(tickets)
                     if (audio.gpu is not None and audio.gpu.devices and
                             (gpu_capability(audio.gpu, "autotune") or gpu_capability(audio.gpu, "balance", False))
                             and len(windows)==batch and done%8==0):
@@ -2823,7 +3056,17 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             gpu_ms_total[phase] = gpu_ms_total.get(phase, 0.) + ms
                             gpu_ms_count[phase] = gpu_ms_count.get(phase, 0) + 1
                     with timer("conditioner backward"):
-                        gradients = film_net.backward(*acoustic) if film_net is not None else model.backward(acoustic)
+                        if gpu_conditioner is not None and gpu_conditioner_enabled:
+                            try:
+                                gradients = gpu_conditioner.conditioner_backward(model, acoustic)
+                            except (RuntimeError, ValueError, MemoryError) as error:
+                                gpu_conditioner_enabled = False
+                                print(f"WARNING: cpugrad GPU conditioner backward failed ({error}); "
+                                      "using host conditioner", flush=True)
+                                model.forward(p)
+                                gradients = film_net.backward(*acoustic) if film_net is not None else model.backward(acoustic)
+                        else:
+                            gradients = film_net.backward(*acoustic) if film_net is not None else model.backward(acoustic)
                     film_adam = film_net is not None and film_net.optimizer_enabled
                     check_finite = model_config.get("check_nonfinite_gradients")
                     finite = (np.isfinite(gradients) if film_adam else
@@ -2846,10 +3089,35 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     with timer("adam"):
                         if film_adam:
                             film_net.update(gradients, step, audio_lr, hyper_lr)
+                        elif gpu_adam is not None:
+                            if gpu_adam_enabled is None:
+                                try:
+                                    (gpu_adam_enabled, host_seconds,
+                                     gpu_seconds) = benchmark_gpu_adam(
+                                         gpu_adam, model.params, gradients, moments,
+                                         rates, step, clip, optimizer)
+                                    if host_seconds is None:
+                                        print("cpugrad GPU Adam auto: benchmark disabled; using host Adam", flush=True)
+                                    else:
+                                        winner = "GPU" if gpu_adam_enabled else "host"
+                                        print(f"cpugrad GPU Adam auto: {winner}; host {host_seconds*1000:.3f} ms/update, "
+                                              f"GPU {gpu_seconds*1000:.3f} ms/update", flush=True)
+                                except (RuntimeError, ValueError) as error:
+                                    gpu_adam_enabled = False
+                                    print(f"WARNING: cpugrad GPU Adam calibration failed ({error}); using host Adam", flush=True)
+                            if gpu_adam_enabled:
+                                gpu_adam.update_gpu_adam(
+                                    model.params, gradients, moments, rates, step, clip, optimizer,
+                                    defer=defer_gpu_adam)
+                            else:
+                                optimize(model.params, gradients, moments, step, rates,
+                                         optimizer, clip, validate=not modern,
+                                         active_views=optimizer_views)
                         else:
                             optimize(model.params, gradients, moments, step, rates, optimizer, clip,
                                      validate=not modern, active_views=optimizer_views)
                     report_batch(done, batch_started)
+                sync_gpu_adam_state()
                 if device_net is not None:
                     device_net.release()
                 if film_net is not None:
@@ -2923,6 +3191,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if result is not None:
                         audio.gpu, device_net, device_data, resident_data = result
                         audio.gpu_spectral = audio.gpu.spectral if any(s is not None for s in audio.gpu.spectral) else None
+                        if gpu_conditioner is not None:
+                            gpu_conditioner = audio.gpu if audio.gpu.configure_conditioner(model) else None
+                        upload_owner, gpu_uploads = configure_uploads()
                 if gpu_capability(audio.gpu, "autotune") and autotune.enabled() and not deterministic and audit_profiles is None:
                     audit_profiles=list(autotune.vulkan_audit_profiles(audio.gpu,
                         residual=os.environ.get("PARANAM_VULKAN_MRSTFT_RESIDUAL")=="1"))
@@ -2994,14 +3265,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         audio._joined_mse_rejected=False
                         audio._joined_spectral_rejected=False
                         audio._partial_gpu=None
-                        upload_owner=device_net if device_net is not None else audio.gpu
-                        cached_data=device_data if device_net is not None else resident_data
-                        all_resident=cached_data is not None and all(np.all(o>=0) for o in cached_data)
-                        gpu_uploads=bool(not all_resident and prefetch_enabled and
-                            gpu_capability(audio.gpu, "prefetch") and
-                            os.environ.get("PARANAM_VULKAN_DOUBLE_BUFFER","1")=="1" and upload_owner.enable_batch_uploads())
-                        if gpu_uploads:
-                            gpu_uploads=calibrate_buffering(upload_owner,audio,model,train[0][2],spectral_weight)
+                        upload_owner, gpu_uploads = configure_uploads()
                 elif recheck and audio.gpu is None and not deterministic and autotune.enabled() and active_job:
                     finish_pending()
                     previous_backend=audio.mrstft_backend

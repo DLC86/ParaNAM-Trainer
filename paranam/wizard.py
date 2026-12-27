@@ -918,23 +918,22 @@ class WizardWindow(
         self.hardware_optimization_status = label("Hardware defaults", "muted")
         panel.addWidget(self.hardware_optimization_status)
         panel.addWidget(label(
-            "Run a dedicated benchmark while training is stopped. Local jobs reuse compatible settings; "
-            "Kaggle and Colab always use hardware defaults.", "muted"))
+            "Benchmark CPU and GPU while training is stopped. Local jobs reuse compatible results. "
+            "Kaggle and Colab use hardware defaults.", "muted"))
         row = QHBoxLayout()
         self.hardware_benchmark_buttons = [
-            button("Run GPU benchmark", lambda: self.run_hardware_benchmark("vulkan")),
-            button("Run CPU benchmark", lambda: self.run_hardware_benchmark("cpu")),
+            button("Run benchmark", self.run_hardware_benchmark),
             button("View results", self.show_hardware_benchmark_results),
             button("Edit configuration…", self.edit_hardware_optimization),
             button("Reset optimization", self.reset_hardware_optimization),
             button("Export profile…", self.export_hardware_profile),
             button("Import profile…", self.import_hardware_profile),
         ]
-        for item in self.hardware_benchmark_buttons[:5]:
+        for item in self.hardware_benchmark_buttons[:4]:
             row.addWidget(item)
         panel.addLayout(row)
         transfer = QHBoxLayout()
-        for item in self.hardware_benchmark_buttons[5:]:
+        for item in self.hardware_benchmark_buttons[4:]:
             transfer.addWidget(item)
         transfer.addStretch()
         panel.addLayout(transfer)
@@ -949,7 +948,7 @@ class WizardWindow(
         if not getattr(self, "_hardware_benchmark", None):
             self.hardware_optimization_status.setText(status())
 
-    def run_hardware_benchmark(self, backend):
+    def run_hardware_benchmark(self):
         queue = self.queue_controller
         if (getattr(self, "_hardware_benchmark", None) or self.busy()
                 or queue.preparing or any(queue.local_ids.values()) or any(queue.remote_ids.values())
@@ -969,7 +968,7 @@ class WizardWindow(
         process.readyReadStandardOutput.connect(self._hardware_benchmark_read)
         process.finished.connect(self._hardware_benchmark_finished)
         process.errorOccurred.connect(self._hardware_benchmark_error)
-        args = ["--hardware-benchmark", backend]
+        args = ["--hardware-benchmark"]
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam", *args]
         process.start(sys.executable, args)
@@ -2362,12 +2361,9 @@ class WizardWindow(
     def _refresh_local_training_devices(self):
         from . import gpugrad_model
         from .fast_cpu_model import available as native_available
-        from .vulkan_model import training_device_available
 
-        # Transitional: the legacy engines count as available until the
-        # cpugrad DSO is packaged; the worker prefers cpugrad when present.
         choices = (
-            ("gpu", gpugrad_model.available() or training_device_available(),
+            ("gpu", gpugrad_model.gpu_available(),
              "Train on this computer's GPU (cpugrad/Vulkan).",
              "GPU training engine unavailable on this installation or processor."),
             ("cpu", gpugrad_model.cpu_available() or native_available(),

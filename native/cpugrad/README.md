@@ -3,10 +3,12 @@
 This engine backs all four training devices -- **GPU** (gpugrad Vulkan
 backend), **CPU** (cpugrad kernels), **Kaggle** and **Colab** (the bundled
 Linux GPU library). Legacy Vulkan/PyTorch-GPU selections map to GPU and
-Fast CPU/PyTorch-CPU selections map to CPU; there is no Automatic device.
+Fast CPU/PyTorch-CPU selections map to CPU. Automatic uses a compatible
+benchmark result when available, otherwise prefers GPU.
 
-Native training engine built on [IllusionFpv's cpugrad fork](https://github.com/IllusionFpv/cpugrad)
-(branch `pnam`, pinned in `packaging/build_cpugrad.py`): the header-only
+Native training engine built on the [ParaNAM cpugrad fork](https://github.com/DLC86/cpugrad-PNAM)
+(branch `pnam`, based on IllusionFpv's upstream branch and pinned in
+`packaging/build_cpugrad.py`): the header-only
 `cpugrad` CPU kernels and, when the Vulkan SDK is available, the `gpugrad`
 Vulkan backend (GLSL kernels compiled with glslc and embedded as SPIR-V).
 
@@ -40,9 +42,36 @@ entry points then report that clearly instead of pretending to run) and
 `pnam_cpugrad_version()` returns `const char*`; `pnam_cpugrad_has_gpu()`
 is 1 only in GPU builds (the Kaggle/Colab probe refuses CPU-only DSOs).
 
-MR-STFT residual: gpugrad's GPU spectral term is always the residual-FFT
-formulation. The user's residual checkbox is authoritative, so the
-Python layer never puts a spectral weight (`coeffs[3]`) into a GPU step
-while the checkbox is off; the spectral gradient is computed by the
-direct (or, when requested, residual) `mrstft_*` states of this same
-DSO. See `PnamGpuOptions.mrstft_residual` in `engine.h`.
+For GPU runs, the C ABI can keep a packed training-audio array in each
+gpugrad data buffer with `pnam_gpu_set_training_data`; subsequent
+`pnam_gpu_step_resident` calls supply only input/target offset pairs. The
+data budget query is deliberately conservative, and allocation failure keeps
+the streamed host path available. Resident batches use the same waveform and
+direct MR-STFT loss paths as streamed batches, including shared global norms
+when a batch is split across devices.
+
+Optional paths are selected alongside cpugrad's regular training step:
+
+- `PARANAM_CPUGRAD_DATA=1` keeps training audio resident when supported.
+- `PARANAM_CPUGRAD_PREFETCH=1` enables asynchronous host batch preparation.
+- `PARANAM_CPUGRAD_DOUBLE_BUFFER=1` compares ordinary uploads with two transfer
+  slots on a separate Vulkan queue. If supported and faster, the slots
+  overlap the upload of the next streamed batch with the current GPU step.
+- `PARANAM_CPUGRAD_CONDITIONER=auto` compares CPU and GPU forward/backward for
+  HyperA2 and FiLM on the first real control vector.
+- `PARANAM_CPUGRAD_REUSE_ACTIVATIONS=auto` preserves the old activation-reuse
+  policy. It tests joining consecutive windows, including mixed batches.
+- `PARANAM_CPUGRAD_GPU_ADAM=auto` compares three trial updates using the first
+  real gradient of eligible single-GPU HyperA2 and FiLM jobs.
+- `PARANAM_CPUGRAD_ASYNC_ADAM=0` keeps benchmark-selected GPU Adam synchronous.
+- `PARANAM_CPUGRAD_REUSE_COMMANDS=0` disables reuse of acoustic GPU recordings.
+- `PARANAM_CPUGRAD_BALANCE=0` keeps the original multi-GPU batch partition.
+
+Use `0` to disable any option. Both GPU conditioner and GPU Adam must agree
+with the CPU reference and be at least 3% faster even when explicitly
+enabled. The corresponding `PARANAM_VULKAN_*` aliases are still accepted
+when the cpugrad setting is absent, including `PARANAM_VULKAN_HYPER` and
+`PARANAM_VULKAN_FILM` for conditioner and Adam.
+
+The fused GPU MR-STFT supports direct FFT. Selecting the residual FFT uses
+the native CPU spectral loss while the acoustic network still runs on GPU.

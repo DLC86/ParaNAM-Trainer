@@ -305,8 +305,7 @@ def automatic_vulkan_fallback(store, entry):
         return entry
     job = Path(entry["job"])
     from . import gpugrad_model
-    from .vulkan_model import training_device_available
-    if not (gpugrad_model.available() or training_device_available()) or "gpu" not in switch_options(entry):
+    if not gpugrad_model.gpu_available() or "gpu" not in switch_options(entry):
         return store.update(entry["id"], automatic_vulkan_unavailable=True)
     try:
         updated = store.switch_device(entry["id"], "gpu")

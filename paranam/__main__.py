@@ -21,7 +21,7 @@ def main():
         return run(args[1], args[2])
     if args and args[0] == "--hardware-benchmark":
         from .hardware_optimization import run
-        return run(args[1])
+        return run(args[1] if len(args) > 1 else "all")
     if args and args[0] == "--apply-update":
         from .update_install import apply_update
 

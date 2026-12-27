@@ -61,9 +61,11 @@ option is not used by this layer.
 """
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 import numpy as np
@@ -102,6 +104,98 @@ def library_path():
     return Path(override) if override else Path(__file__).with_name(library_filename())
 
 
+def resident_audio_dtype(pair=None):
+    """The gpugrad data buffer is float32, including when activations use half."""
+    return np.dtype(np.float32)
+
+
+def resident_audio_budget(pair):
+    """Conservative cache ceiling reported by every active cpugrad side/device."""
+    return max(0, int(getattr(pair, "data_budget_bytes", 0)))
+
+
+def training_data(captures, max_samples=None, dtype=np.float32):
+    """Pack input/target captures and deduplicate identical input recordings."""
+    parts, seen, inputs, targets, at = [], {}, [], [], 0
+    for x, y, *_ in captures:
+        value = np.ascontiguousarray(x)
+        key = (value.size, hashlib.sha1(value.data).digest())
+        needed = (0 if key in seen else value.size) + y.size
+        if max_samples is not None and at + needed > max_samples:
+            inputs.append(-1)
+            targets.append(-1)
+            continue
+        if key not in seen:
+            seen[key] = at
+            parts.append(value.astype(dtype))
+            at += value.size
+        inputs.append(seen[key])
+        targets.append(at)
+        parts.append(np.asarray(y).astype(dtype))
+        at += y.size
+    block = np.concatenate(parts) if parts else np.empty(0, dtype)
+    return block, np.asarray(inputs, np.int64), np.asarray(targets, np.int64)
+
+
+def audio_cache_candidates(captures, *, pair=None, max_bytes=None, dtype=None):
+    """Yield progressively smaller complete capture caches that fit cpugrad."""
+    dtype = np.dtype(dtype if dtype is not None else resident_audio_dtype(pair))
+    if pair is not None:
+        safe = resident_audio_budget(pair)
+        max_bytes = safe if max_bytes is None else min(safe, max_bytes)
+    limit = os.environ.get("PARANAM_VULKAN_AUDIO_CACHE_MB")
+    if limit is not None:
+        try:
+            cap = max(0, int(float(limit) * 1024**2))
+        except (ValueError, OverflowError):
+            cap = 0
+        max_bytes = cap if max_bytes is None else min(max_bytes, cap)
+    budget = min((1 << 32) - 1, max_bytes // dtype.itemsize) if max_bytes is not None else (1 << 32) - 1
+    for _ in range(8):
+        if budget <= 0:
+            return
+        block, inputs, targets = training_data(captures, budget, dtype)
+        if not block.size:
+            return
+        yield block, inputs, targets
+        budget = block.size // 2
+        del block
+
+
+def print_audio_cache(block, inputs, mode):
+    cached = int(np.count_nonzero(inputs >= 0))
+    print(f"Training audio resident on cpugrad ({block.nbytes / 1e9:.2f} GB per GPU, "
+          f"{cached}/{len(inputs)} captures; {mode}) - {block.dtype.name}", flush=True)
+
+
+def cache_offsets(data, index, windows, context):
+    if data is None or data[0][index] < 0 or data[1][index] < 0:
+        return None
+    return np.asarray([(data[0][index] + pos, data[1][index] + pos + context)
+                       for _, pos in windows], dtype=np.uint32)
+
+
+def rounded_audio(value, dtype=np.float32):
+    """Convert streamed windows to the dtype used by resident cpugrad audio."""
+    return np.asarray(value, dtype).astype(np.float32, copy=False)
+
+
+def device_shares(batch, devices, rates=None):
+    """Split whole windows across devices to minimize predicted finish time."""
+    if devices < 1:
+        raise ValueError("At least one GPU is required")
+    if rates is None or batch < devices:
+        return [batch // devices + (i < batch % devices) for i in range(devices)]
+    rates = np.asarray(rates, dtype=np.float64)
+    if rates.shape != (devices,) or not np.isfinite(rates).all() or np.min(rates) <= 0:
+        raise ValueError("Invalid cpugrad device rates")
+    result = [1] * devices
+    for _ in range(batch - devices):
+        i = min(range(devices), key=lambda j: (result[j] + 1) / rates[j])
+        result[i] += 1
+    return result
+
+
 def available():
     """The DSO file is present (symbols/GPU are probed on load/create)."""
     return library_path().is_file()
@@ -122,7 +216,15 @@ class _GpuOptions(ctypes.Structure):
                 ("check_nonfinite", ctypes.c_int),
                 ("mrstft_floor_dbfs", ctypes.c_float),
                 ("mrstft_residual", ctypes.c_int),
-                ("mrstft_spectral_convergence", ctypes.c_int)]
+                ("mrstft_spectral_convergence", ctypes.c_int),
+                ("transfer_queue", ctypes.c_int),
+                ("disable_recording_reuse", ctypes.c_int)]
+
+
+class _GpuHyperTarget(ctypes.Structure):
+    _fields_ = [("mode", ctypes.c_int), ("offset", ctypes.c_int),
+                ("count", ctypes.c_int), ("out", ctypes.c_int),
+                ("rank", ctypes.c_int), ("rest", ctypes.c_int)]
 
 
 # Every symbol this layer may call, by its exact engine.h name.
@@ -130,11 +232,19 @@ _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
     "pnam_cpugrad_has_gpu",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
-    "pnam_gpu_device_name", "pnam_gpu_add_side", "pnam_gpu_side_count",
+    "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
     "pnam_gpu_forward_per_window", "pnam_gpu_backward",
     "pnam_gpu_backward_per_window", "pnam_gpu_step",
-    "pnam_gpu_step_per_window", "pnam_gpu_step_begin", "pnam_gpu_step_finish",
+    "pnam_gpu_step_per_window", "pnam_gpu_set_training_data", "pnam_gpu_step_resident",
+    "pnam_gpu_adam_create", "pnam_gpu_adam_update",
+    "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state",
+    "pnam_gpu_adam_start", "pnam_gpu_adam_finish",
+    "pnam_gpu_hyper_create", "pnam_gpu_film_create",
+    "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward",
+    "pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
+    "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch",
+    "pnam_gpu_step_begin", "pnam_gpu_step_begin_resident", "pnam_gpu_step_finish",
     "pnam_gpu_tuning", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
     "pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times",
     "a2_create", "a2_create_activation", "a2_destroy", "a2_count",
@@ -153,6 +263,8 @@ _GPU_REQUIRED = ("pnam_gpu_create_ex", "pnam_gpu_destroy", "pnam_gpu_add_side",
 _CPU_REQUIRED = ("a2_create", "a2_destroy", "a2_count", "a2_forward", "a2_backward")
 _CPU_MRSTFT_REQUIRED = ("mrstft_create", "mrstft_destroy", "mrstft_count",
                         "mrstft_forward", "mrstft_backward")
+_GPU_PREFETCH = ("pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
+                 "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch")
 
 
 class _Library:
@@ -162,6 +274,9 @@ class _Library:
         self.raw = raw
         self.path = Path(path)
         self.symbols = {}
+        self._driver_lock = threading.Lock()
+        self._driver_request = None
+        self._driver_name = ""
         for name in _SYMBOLS:
             fn = getattr(raw, name, None)
             if fn is not None:
@@ -187,6 +302,32 @@ class _Library:
         sig("pnam_gpu_create_ex", [ctypes.POINTER(_GpuOptions)], handle)
         sig("pnam_gpu_destroy", [handle], None)
         sig("pnam_gpu_device_name", [handle], ctypes.c_char_p)
+        sig("pnam_gpu_driver_name", [handle], ctypes.c_char_p)
+        sig("pnam_gpu_data_budget", [handle, ctypes.c_int], ctypes.c_size_t)
+        sig("pnam_gpu_enable_prefetch", [handle, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_prefetch", [handle, ctypes.c_int, ctypes.c_int, f32, f32], ctypes.c_int)
+        for name in ("pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch"):
+            sig(name, [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+        sizes = np.ctypeslib.ndpointer(np.uintp, ndim=1, flags="C_CONTIGUOUS")
+        flat = np.ctypeslib.ndpointer(np.float32, ndim=1, flags="C_CONTIGUOUS")
+        sig("pnam_gpu_adam_create", [handle, ctypes.c_size_t, sizes, flat], ctypes.c_int)
+        sig("pnam_gpu_adam_update", [handle, flat, flat, flat, ctypes.c_size_t,
+                                      ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                                      flat], ctypes.c_int)
+        sig("pnam_gpu_adam_set_state", [handle, flat], ctypes.c_int)
+        sig("pnam_gpu_adam_get_state", [handle, flat], ctypes.c_int)
+        sig("pnam_gpu_adam_start", [handle, flat, flat, flat, ctypes.c_size_t,
+                                     ctypes.c_float, ctypes.c_float, ctypes.c_float], ctypes.c_int)
+        sig("pnam_gpu_adam_finish", [handle, flat], ctypes.c_int)
+        ints = np.ctypeslib.ndpointer(np.int32, ndim=1, flags="C_CONTIGUOUS")
+        target = ctypes.POINTER(_GpuHyperTarget)
+        sig("pnam_gpu_hyper_create", [handle, ctypes.c_int, ints, ctypes.c_int,
+                                       ctypes.c_float, flat, target, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_film_create", [handle, ctypes.c_int, ints, ctypes.c_int,
+                                      ctypes.c_float, ints, ints, ctypes.c_int,
+                                      ints, ints, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_conditioner_forward", [handle, flat, flat, flat, flat], ctypes.c_int)
+        sig("pnam_gpu_conditioner_backward", [handle, flat, flat, flat], ctypes.c_int)
         sig("pnam_gpu_add_side",
             [handle, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int],
             ctypes.c_int)
@@ -210,12 +351,17 @@ class _Library:
         sig("pnam_gpu_step",
             [handle, ctypes.c_int, f32, f32, f32, f32, f32, ctypes.c_void_p],
             ctypes.c_int)
+        sig("pnam_gpu_set_training_data", [handle, ctypes.c_int, f32, ctypes.c_size_t], ctypes.c_int)
+        u32_2d = np.ctypeslib.ndpointer(np.uint32, ndim=2, flags="C_CONTIGUOUS")
+        sig("pnam_gpu_step_resident", [handle, ctypes.c_int, f32, u32_2d, f32, f32], ctypes.c_int)
         sig("pnam_gpu_step_per_window",
             [handle, ctypes.c_int, f32, f32, f32, f32,
              ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int)
         sig("pnam_gpu_step_begin",
             [handle, ctypes.c_int, f32, f32, f32, f32, ctypes.c_int, f32],
             ctypes.c_int)
+        sig("pnam_gpu_step_begin_resident",
+            [handle, ctypes.c_int, f32, u32_2d, f32, ctypes.c_int, f32], ctypes.c_int)
         sig("pnam_gpu_step_finish",
             [handle, ctypes.c_int, f32, f32, ctypes.c_void_p], ctypes.c_int)
         # CPU-compatible surface (identical to fast_cpu_model).
@@ -297,6 +443,29 @@ class _Library:
         caps = self.capabilities()
         return bool(caps & CAP_GPU) if caps is not None else False
 
+    def open_gpu(self, options):
+        create = self.symbols["pnam_gpu_create_ex"]
+        if sys.platform == "darwin":
+            from . import vulkan_driver
+            with self._driver_lock:
+                request = vulkan_driver.requested()
+                if request != self._driver_request:
+                    def available():
+                        handle = create(ctypes.byref(options))
+                        if handle:
+                            self.symbols["pnam_gpu_destroy"](handle)
+                        return bool(handle)
+
+                    self._driver_name = vulkan_driver.select(available) or ""
+                    self._driver_request = request
+                return create(ctypes.byref(options))
+        return create(ctypes.byref(options))
+
+    def driver_name(self, handle):
+        fn = self.symbols.get("pnam_gpu_driver_name")
+        value = fn(handle) if fn else None
+        return value.decode(errors="replace") if value else self._driver_name
+
 
 _lib = None
 _lib_path = None
@@ -354,7 +523,10 @@ def device_name(device=None):
     options = _GpuOptions(struct_size=ctypes.sizeof(_GpuOptions), batch=1, frames=1,
                           device_index=-1 if device is None else int(device),
                           mrstft_floor_dbfs=-300., mrstft_spectral_convergence=1)
-    handle = lib.symbols["pnam_gpu_create_ex"](ctypes.byref(options))
+    try:
+        handle = lib.open_gpu(options)
+    except RuntimeError:
+        return None
     if not handle:
         return None
     try:
@@ -408,7 +580,7 @@ class _Engine:
 
     def __init__(self, lib, channels, frames, batch, scale, activation, device,
                  half=False, deterministic=False, floor_dbfs=-300.0,
-                 residual=False, spectral_convergence=True):
+                 residual=False, spectral_convergence=True, prefetch=False):
         self.lib = lib
         self.channels, self.frames, self.batch = channels, frames, batch
         self.device_index = device
@@ -426,8 +598,10 @@ class _Engine:
             deterministic=int(deterministic), check_nonfinite=0,
             mrstft_floor_dbfs=float(floor_dbfs),
             mrstft_residual=int(bool(residual)),
-            mrstft_spectral_convergence=int(bool(spectral_convergence)))
-        self.handle = lib.symbols["pnam_gpu_create_ex"](ctypes.byref(options))
+            mrstft_spectral_convergence=int(bool(spectral_convergence)),
+            transfer_queue=int(prefetch),
+            disable_recording_reuse=int(os.environ.get("PARANAM_CPUGRAD_REUSE_COMMANDS") == "0"))
+        self.handle = lib.open_gpu(options)
         if not self.handle:
             lib.fail(f"cpugrad GPU engine creation (batch={batch}, frames={frames}, "
                      f"half={int(half)}, device={device})")
@@ -456,7 +630,7 @@ class _Engine:
         self.device = (value.decode(errors="replace")
                        if isinstance(value, bytes) and value else
                        str(value) if value else "Vulkan GPU (cpugrad)")
-        self.driver = ""  # engine.h exposes no driver query
+        self.driver = lib.driver_name(self.handle)
         # 16-bit storage is on exactly when requested and not forced off
         # by deterministic mode (engine.cpp SetHalfMemory(half && !det)).
         self.storage16 = bool(half) and not deterministic
@@ -465,6 +639,27 @@ class _Engine:
         self._last_inputs = None
         self._last_per_window = False
         self.last_step_ms = 0.
+        self.batch_upload_enabled = False
+
+    def enable_batch_uploads(self):
+        status = self.lib.symbols["pnam_gpu_enable_prefetch"](self.handle, self.side)
+        self.batch_upload_enabled = status == 1
+        return self.batch_upload_enabled
+
+    def prefetch_batch(self, x, y, slot):
+        status = self.lib.symbols["pnam_gpu_prefetch"](self.handle, self.side, slot, x, y)
+        if status < 0:
+            print("WARNING: cpugrad transfer queue failed; this engine will use host uploads", flush=True)
+            self.batch_upload_enabled = False
+        return status == 1
+
+    def select_prefetch(self, slot):
+        self.lib.check(self.lib.symbols["pnam_gpu_select_prefetch"](
+            self.handle, self.side, slot), "cpugrad GPU select upload slot")
+
+    def release_prefetch(self, slot):
+        self.lib.check(self.lib.symbols["pnam_gpu_release_prefetch"](
+            self.handle, self.side, slot), "cpugrad GPU release upload slot")
 
     def close(self):
         if getattr(self, "handle", None):
@@ -477,6 +672,109 @@ class _Engine:
             raise ValueError("Invalid GPU weight-gradient limit")
         self.lib.check(self.lib.symbols["pnam_gpu_tuning"](
             self.handle, self.side, int(bool(uniform)), int(max_sums)), "cpugrad GPU tuning")
+
+    def data_budget_bytes(self):
+        if not self.lib.has("pnam_gpu_data_budget"):
+            return 0
+        return int(self.lib.symbols["pnam_gpu_data_budget"](self.handle, self.side))
+
+    def set_training_data(self, data):
+        self.lib.require(("pnam_gpu_set_training_data",), "resident GPU training data")
+        data = np.ascontiguousarray(data, np.float32)
+        status = self.lib.symbols["pnam_gpu_set_training_data"](
+            self.handle, self.side, data, data.size)
+        self.lib.check(status, "cpugrad GPU training-data upload")
+
+    def gpu_adam_create(self, block_sizes, learning_rate_scales):
+        self.lib.require(("pnam_gpu_adam_create", "pnam_gpu_adam_update",
+                          "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state"),
+                         "GPU Adam")
+        sizes = np.ascontiguousarray(block_sizes, dtype=np.uintp)
+        scales = np.ascontiguousarray(learning_rate_scales, np.float32)
+        if sizes.ndim != 1 or not sizes.size or scales.shape != sizes.shape or np.any(sizes == 0):
+            raise ValueError("Invalid cpugrad GPU Adam block layout")
+        status = self.lib.symbols["pnam_gpu_adam_create"](
+            self.handle, sizes.size, sizes, scales)
+        self.lib.check(status, "cpugrad GPU Adam create")
+
+    def gpu_adam_update(self, weights, gradients, learning_rate_scales, step,
+                        learning_rate, gradient_scale, decay, *, defer=False):
+        weights = np.ascontiguousarray(weights, np.float32)
+        gradients = np.ascontiguousarray(gradients, np.float32)
+        scales = np.ascontiguousarray(learning_rate_scales, np.float32)
+        args = (self.handle, weights, gradients, scales, int(step), float(learning_rate),
+                float(gradient_scale), float(decay))
+        if defer:
+            status = self.lib.symbols["pnam_gpu_adam_start"](*args)
+            self.lib.check(status, "cpugrad GPU Adam submit")
+            return None
+        updated = np.empty_like(weights)
+        status = self.lib.symbols["pnam_gpu_adam_update"](*args, updated)
+        self.lib.check(status, "cpugrad GPU Adam update")
+        return updated
+
+    def gpu_adam_finish(self, count):
+        updated = np.empty(count, np.float32)
+        status = self.lib.symbols["pnam_gpu_adam_finish"](self.handle, updated)
+        self.lib.check(status, "cpugrad GPU Adam completion")
+        return updated
+
+    def gpu_adam_set_state(self, state):
+        state = np.ascontiguousarray(state, np.float32)
+        status = self.lib.symbols["pnam_gpu_adam_set_state"](self.handle, state)
+        self.lib.check(status, "cpugrad GPU Adam state upload")
+
+    def gpu_adam_get_state(self, count):
+        state = np.empty(int(count), np.float32)
+        status = self.lib.symbols["pnam_gpu_adam_get_state"](self.handle, state)
+        self.lib.check(status, "cpugrad GPU Adam state download")
+        return state
+
+    def gpu_hyper_create(self, count, widths, slope, anchor, targets):
+        self.lib.require(("pnam_gpu_hyper_create",), "GPU HyperA2 conditioner")
+        widths = np.ascontiguousarray(widths, np.int32)
+        anchor = np.ascontiguousarray(anchor, np.float32)
+        packed = (_GpuHyperTarget * len(targets))(*[
+            _GpuHyperTarget(int(mode), int(offset), int(size), int(out),
+                            int(rank), int(rest))
+            for mode, offset, size, out, rank, rest in targets])
+        status = self.lib.symbols["pnam_gpu_hyper_create"](
+            self.handle, int(count), widths, int(widths.size), float(slope),
+            anchor, packed, len(targets))
+        self.lib.check(status, "cpugrad GPU HyperA2 create")
+
+    def gpu_film_create(self, count, widths, slope, gamma_index, gamma_slot,
+                        beta_index, beta_slot):
+        self.lib.require(("pnam_gpu_film_create",), "GPU FiLM conditioner")
+        widths = np.ascontiguousarray(widths, np.int32)
+        gamma_index = np.ascontiguousarray(gamma_index, np.int32)
+        gamma_slot = np.ascontiguousarray(gamma_slot, np.int32)
+        beta_index = np.ascontiguousarray(beta_index, np.int32)
+        beta_slot = np.ascontiguousarray(beta_slot, np.int32)
+        status = self.lib.symbols["pnam_gpu_film_create"](
+            self.handle, int(count), widths, int(widths.size), float(slope),
+            gamma_index, gamma_slot, int(gamma_index.size),
+            beta_index, beta_slot, int(beta_index.size))
+        self.lib.check(status, "cpugrad GPU FiLM create")
+
+    def gpu_conditioner_forward(self, base, conditioner_params, controls):
+        base = np.ascontiguousarray(base, np.float32)
+        conditioner_params = np.ascontiguousarray(conditioner_params, np.float32)
+        controls = np.ascontiguousarray(controls, np.float32)
+        weights = np.empty_like(base)
+        status = self.lib.symbols["pnam_gpu_conditioner_forward"](
+            self.handle, base, conditioner_params, controls, weights)
+        self.lib.check(status, "cpugrad GPU conditioner forward")
+        return weights
+
+    def gpu_conditioner_backward(self, gradient_weights, count, param_count):
+        gradient_weights = np.ascontiguousarray(gradient_weights, np.float32)
+        gradient_base = np.empty(int(count), np.float32)
+        gradient_params = np.empty(int(param_count), np.float32)
+        status = self.lib.symbols["pnam_gpu_conditioner_backward"](
+            self.handle, gradient_weights, gradient_base, gradient_params)
+        self.lib.check(status, "cpugrad GPU conditioner backward")
+        return gradient_base, gradient_params
 
     def profile(self, enabled):
         self.lib.require(("pnam_gpu_profile", "pnam_gpu_weight_grad_us"), "GPU profiling")
@@ -571,6 +869,22 @@ class _Engine:
         self._last_weights = None
         return result
 
+    def step_resident(self, weights, offsets, coefficients):
+        self.lib.require(("pnam_gpu_step_resident",), "resident GPU training step")
+        offsets = np.ascontiguousarray(offsets, np.uint32)
+        coefficients = np.ascontiguousarray(coefficients, np.float32)
+        if offsets.shape != (self.batch, 2) or coefficients.shape != (self.batch, 8):
+            raise ValueError("Invalid cpugrad resident step shape")
+        result = np.empty(self.count, np.float32)
+        started = time.perf_counter()
+        status = self.lib.symbols["pnam_gpu_step_resident"](
+            self.handle, self.side, np.ascontiguousarray(weights, np.float32),
+            offsets, coefficients, result)
+        self.lib.check(status, "cpugrad GPU resident step")
+        self.last_step_ms = (time.perf_counter() - started) * 1000.
+        self._last_weights = None
+        return result
+
     def step_ms(self):
         return 0.0  # engine.h exposes no timing query
 
@@ -583,6 +897,21 @@ class _Engine:
             np.ascontiguousarray(targets, np.float32),
             np.ascontiguousarray(coefficients, np.float32), total, norms)
         self.lib.check(status, "cpugrad GPU spectral begin")
+        self.last_step_ms = (time.perf_counter() - started) * 1000.
+        return norms
+
+    def spectral_begin_resident(self, weights, offsets, coefficients, total):
+        self.lib.require(("pnam_gpu_step_begin_resident",), "resident split MRSTFT")
+        offsets = np.ascontiguousarray(offsets, np.uint32)
+        coefficients = np.ascontiguousarray(coefficients, np.float32)
+        if offsets.shape != (self.batch, 2) or coefficients.shape != (self.batch, 8):
+            raise ValueError("Invalid cpugrad resident spectral-begin shape")
+        norms = np.empty(6, np.float32)
+        started = time.perf_counter()
+        status = self.lib.symbols["pnam_gpu_step_begin_resident"](
+            self.handle, self.side, np.ascontiguousarray(weights, np.float32),
+            offsets, coefficients, total, norms)
+        self.lib.check(status, "cpugrad GPU resident spectral begin")
         self.last_step_ms = (time.perf_counter() - started) * 1000.
         return norms
 
@@ -656,26 +985,22 @@ class GpugradSpectral:
 
 
 class GpugradPair:
-    """Lite/Full cpugrad GPU engines with the VulkanPair duck-type surface.
+    """Lite/Full cpugrad GPU engines with the training loop's batch API.
 
-    The Python training loop keeps the conditioner, waveform/spectral
-    losses, Adam, checkpointing, pause and progress; this pair only runs
-    the A2 forward/backward (and the batch MRSTFT gradient) through the
-    cpugrad DSO.  Capability flags tell the loop which legacy-Vulkan
-    machinery must not be used with this backend: no resident
-    audio/optimizer, no timed autotune/rebalance, no joined windows, no
-    transfer-slot prefetch.  Multi-device batches are split into fixed
-    equal shares here, so the loop sees one batch exactly as on a
-    single GPU.
+    This pair runs A2 forward/backward, MRSTFT, and resident audio through
+    cpugrad/gpugrad. Optional HyperA2/FiLM and Adam sessions attach to the same
+    handles; host implementations remain available. This class never loads
+    the retired Vulkan A2 DSO.
     """
 
     backend = "cpugrad"
-    capabilities = {"resident": False, "autotune": False, "joined": False, "balance": True,
+    capabilities = {"resident": False, "autotune": False, "joined": True, "balance": True,
                     "prefetch": False, "partial_step": False,
-                    "hardware_profile": False, "multi_device": True}
-    resident = False
+                    "hardware_profile": False, "multi_device": True, "conditioner": False,
+                    "gpu_adam": False, "gpu_adam_async": False}
+    resident = True
     autotune = False
-    joined = False
+    joined = True
     single_submit = False
     split_submit = False
 
@@ -683,7 +1008,7 @@ class GpugradPair:
                  activation="LeakyReLU", ir_taps=0, channels=CHANNELS,
                  half=False, deterministic=False, floor_dbfs=-300.0,
                  residual=False, spectral=False, library=None,
-                 spectral_convergence=True, partition_sizes=None):
+                 spectral_convergence=True, partition_sizes=None, prefetch=False):
         if activation not in ACTIVATIONS:
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
         self.channels = tuple(channels)
@@ -700,6 +1025,8 @@ class GpugradPair:
                 f"cpugrad library {self.lib.path} is a CPU-only build "
                 f"({self.lib.version()}); the GPU backend (gpugrad/Vulkan) is absent")
         self.frames, self.batch = frames, batch
+        self.capabilities = dict(type(self).capabilities)
+        self.capabilities["balance"] = os.environ.get("PARANAM_CPUGRAD_BALANCE") != "0"
         self.active_sides = tuple(active_sides)
         self.scales, self.activation = tuple(scales), activation
         self.ir_taps = int(ir_taps or 0)
@@ -709,6 +1036,7 @@ class GpugradPair:
         self.floor_dbfs = floor_dbfs
         self.residual_requested = bool(residual)
         self.spectral_convergence = bool(spectral_convergence)
+        self.prefetch_requested = bool(prefetch) and not self.ir_taps
         devices = list(devices) if devices else [None]
         devices = devices[:batch]
         self.devices = devices if len(devices) > 1 else None
@@ -724,11 +1052,17 @@ class GpugradPair:
         self.spectral_cache = None
         self._partial = None
         self._partial_rejected = set()
+        self._gpu_adam_engine = None
+        self._gpu_adam_block_sizes = None
+        self._gpu_adam_pending = False
+        self._gpu_conditioners = {}
         self._profiling = False
         self._last_partial = False
         self._last_timed = False
         self._balance_samples = []
         self._chains = ThreadPoolExecutor(2, thread_name_prefix="cpugrad-side")
+        self._devices = (ThreadPoolExecutor(len(devices), thread_name_prefix="cpugrad-device")
+                         if len(devices) > 1 else None)
         self._spectra = ThreadPoolExecutor(2, thread_name_prefix="cpugrad-mrstft")
         # Native CPU FFT calls release the GIL. Share window workers between
         # sides so residual-FFT and other host fallbacks can run in parallel.
@@ -741,9 +1075,28 @@ class GpugradPair:
                             self.scales[side], activation, device,
                             half=half, deterministic=deterministic,
                             floor_dbfs=floor_dbfs, residual=residual,
-                            spectral_convergence=spectral_convergence)
+                            spectral_convergence=spectral_convergence,
+                            prefetch=self.prefetch_requested)
                     for size, device in zip(self.sizes, devices)]
                 self.engines[side] = self.parts[side][0]
+            self.single_submit = all(self.lib.has(name) for name in
+                                     ("pnam_gpu_step", "pnam_gpu_step_resident"))
+            self.split_submit = all(self.lib.has(name) for name in
+                                    ("pnam_gpu_step_begin", "pnam_gpu_step_begin_resident",
+                                     "pnam_gpu_step_finish"))
+            self.capabilities["resident"] = self.lib.has("pnam_gpu_set_training_data") and (
+                self.lib.has("pnam_gpu_step_resident") or
+                self.lib.has("pnam_gpu_step_begin_resident"))
+            self.capabilities["gpu_adam"] = all(self.lib.has(name) for name in (
+                "pnam_gpu_adam_create", "pnam_gpu_adam_update",
+                "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state"))
+            self.capabilities["gpu_adam_async"] = self.capabilities["gpu_adam"] and all(
+                self.lib.has(name) for name in ("pnam_gpu_adam_start", "pnam_gpu_adam_finish"))
+            self.capabilities["conditioner"] = all(self.lib.has(name) for name in (
+                "pnam_gpu_hyper_create", "pnam_gpu_film_create",
+                "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
+            self.capabilities["prefetch"] = self.prefetch_requested and all(
+                self.lib.has(name) for name in _GPU_PREFETCH)
             if not deterministic:
                 from .hardware_optimization import gpu_tuning
                 for side in self.active_sides:
@@ -755,7 +1108,8 @@ class GpugradPair:
             names = [e.device for e in self.parts[self.active_sides[0]]]
             self.device = " + ".join(names) if len(set(names)) > 1 else \
                 (f"{len(names)} x {names[0]}" if len(names) > 1 else names[0])
-            self.driver = ""
+            self.driver = " + ".join(dict.fromkeys(
+                engine.driver for engine in self.parts[self.active_sides[0]] if engine.driver))
             if spectral:
                 self.attach_spectral(floor_dbfs, residual=residual,
                                      spectral_convergence=spectral_convergence)
@@ -788,10 +1142,10 @@ class GpugradPair:
         self.parts = [None, None]
         self.engines = [None, None]
         self.spectral = [None, None]
-        for pool in (getattr(self, "_chains", None),):
+        for pool in (getattr(self, "_chains", None), getattr(self, "_devices", None)):
             if pool is not None:
                 pool.shutdown(wait=False)
-        self._chains = None
+        self._chains = self._devices = None
 
     def __del__(self):
         try:
@@ -816,6 +1170,293 @@ class GpugradPair:
     # -- reporting -----------------------------------------------------
     def _side_engines(self, side):
         return self.parts[side]
+
+    @property
+    def data_budget_bytes(self):
+        engines = [engine for side in self.active_sides for engine in self.parts[side]]
+        return min((engine.data_budget_bytes() for engine in engines), default=0)
+
+    def attach_data(self, block):
+        block = np.ascontiguousarray(block, np.float32)
+        if block.ndim != 1 or not block.size:
+            raise ValueError("Invalid cpugrad resident audio array")
+        for side in self.active_sides:
+            for engine in self.parts[side]:
+                engine.set_training_data(block)
+        self._resident_audio = block
+
+    def enable_batch_uploads(self):
+        if not self.capabilities["prefetch"]:
+            return 0
+        return sum(engine.enable_batch_uploads()
+                   for side in self.active_sides for engine in self.parts[side])
+
+    def disable_batch_uploads(self):
+        for side in self.active_sides:
+            for engine in self.parts[side]:
+                engine.batch_upload_enabled = False
+
+    def prefetch_batch(self, samples, targets, slot):
+        # Only enqueue arrays that the matching fused step can pass to C
+        # without repacking. Keeping their references in the tickets also
+        # prevents their addresses from being reused by another batch.
+        if (not isinstance(samples, np.ndarray) or samples.dtype != np.float32
+                or not samples.flags.c_contiguous
+                or samples.shape != (self.batch, self.engine_frames + RECEPTIVE_FIELD)
+                or not isinstance(targets, np.ndarray) or targets.dtype != np.float32
+                or not targets.flags.c_contiguous or targets.shape != (self.batch, self.frames)):
+            return []
+        tickets = []
+        for side in self.active_sides:
+            for engine, (start, stop) in zip(self.parts[side], self.bounds):
+                if not engine.batch_upload_enabled:
+                    continue
+                x, y = samples[start:stop], targets[start:stop]
+                if engine.prefetch_batch(x, y, slot):
+                    tickets.append((engine, slot, x, y))
+        return tickets
+
+    @staticmethod
+    def select_batch_uploads(tickets):
+        for engine, slot, _, _ in tickets:
+            engine.select_prefetch(slot)
+
+    @staticmethod
+    def release_batch_uploads(tickets):
+        for engine, slot, _, _ in tickets:
+            engine.release_prefetch(slot)
+
+    @staticmethod
+    def _conditioner_shape(branch):
+        params = branch.net.params
+        if not params or len(params) % 2:
+            raise CpugradUnavailable("GPU conditioner needs dense weight/bias pairs")
+        widths = [int(params[0].shape[1])]
+        for i in range(0, len(params), 2):
+            weight, bias = params[i], params[i + 1]
+            if weight.ndim != 2 or bias.shape != (weight.shape[0],) or weight.shape[1] != widths[-1]:
+                raise CpugradUnavailable("GPU conditioner parameter shapes are inconsistent")
+            widths.append(int(weight.shape[0]))
+        return np.asarray(widths, np.int32)
+
+    @staticmethod
+    def _conditioner_params(branch):
+        return np.concatenate([p.reshape(-1) for p in branch.net.params]).astype(
+            np.float32, copy=False)
+
+    def configure_conditioner(self, model):
+        """Attach optional HyperA2/FiLM passes beside cpugrad's A2 engines."""
+        if model.static or not self.capabilities.get("conditioner"):
+            return False
+        if self._gpu_conditioners:
+            return True
+        try:
+            if model.film:
+                branch = model.branches[0]
+                side = 1 if 1 in self.active_sides else self.active_sides[0]
+                engine = self.parts[side][0]
+                widths = self._conditioner_shape(branch)
+                gamma_index = np.concatenate([ix for ix, _ in branch.gamma]).astype(np.int32)
+                gamma_slot = np.concatenate([slot for _, slot in branch.gamma]).astype(np.int32)
+                beta_index = np.concatenate([ix for ix, _ in branch.beta]).astype(np.int32)
+                beta_slot = np.concatenate([slot for _, slot in branch.beta]).astype(np.int32)
+                engine.gpu_film_create(branch.base.size, widths, branch.net.slope,
+                                       gamma_index, gamma_slot, beta_index, beta_slot)
+                self._gpu_conditioners["film"] = (engine, branch)
+            else:
+                for side, branch in enumerate(model.branches):
+                    if side not in self.active_sides:
+                        continue
+                    engine = self.parts[side][0]
+                    targets = []
+                    for target in branch.targets:
+                        low_rank = target["mode"] != "full"
+                        targets.append((1 if low_rank else 0,
+                                        int(target["export_offset"]), int(target["numel"]),
+                                        int(target.get("out_features", 0)),
+                                        int(target.get("rank", 0)),
+                                        int(target.get("rest_features", 0))))
+                    widths = self._conditioner_shape(branch)
+                    engine.gpu_hyper_create(branch.base.size, widths, branch.net.slope,
+                                            branch.net.anchor, targets)
+                    self._gpu_conditioners[side] = (engine, branch)
+            return bool(self._gpu_conditioners)
+        except (RuntimeError, ValueError, MemoryError) as error:
+            self._gpu_conditioners.clear()
+            print(f"WARNING: cpugrad GPU conditioner unavailable ({error}); using host conditioner", flush=True)
+            return False
+
+    def conditioner_forward(self, model, controls):
+        if not self._gpu_conditioners:
+            return model.forward(controls)
+        if model.film:
+            engine, branch = self._gpu_conditioners["film"]
+            weights = engine.gpu_conditioner_forward(
+                branch.base, self._conditioner_params(branch), controls)
+            return weights[branch.lite].copy(), weights
+        result = []
+        for side, branch in enumerate(model.branches):
+            entry = self._gpu_conditioners.get(side)
+            if entry is None:
+                result.append(branch.forward(controls))
+            else:
+                engine, _ = entry
+                result.append(engine.gpu_conditioner_forward(
+                    branch.base, self._conditioner_params(branch), controls))
+        return result
+
+    def conditioner_backward(self, model, acoustic):
+        if not self._gpu_conditioners:
+            return model.backward(acoustic)
+        if model.film:
+            entry = self._gpu_conditioners.get("film")
+            if entry is None:
+                return model.backward(acoustic)
+            engine, branch = entry
+            grad = np.ascontiguousarray(acoustic[1], np.float32).copy()
+            grad[branch.lite] += acoustic[0]
+            base, flat = engine.gpu_conditioner_backward(
+                grad, branch.base.size, self._conditioner_params(branch).size)
+            result = [base]
+            offset = 0
+            for param in branch.net.params:
+                size = param.size
+                result.append(flat[offset:offset + size].reshape(param.shape).copy())
+                offset += size
+            return result
+
+        result = []
+        for side, branch in enumerate(model.branches):
+            entry = self._gpu_conditioners.get(side)
+            if entry is None:
+                result.extend(branch.backward(acoustic[side]))
+                continue
+            engine, _ = entry
+            base, flat = engine.gpu_conditioner_backward(
+                acoustic[side], branch.base.size, self._conditioner_params(branch).size)
+            result.append(base)
+            offset = 0
+            for param in branch.net.params:
+                size = param.size
+                result.append(flat[offset:offset + size].reshape(param.shape).copy())
+                offset += size
+        return result
+
+    def configure_gpu_adam(self, params, moments):
+        """Lazily add the optional GPU optimizer beside ordinary cpugrad steps."""
+        sizes = tuple(int(p.size) for p in params)
+        if not sizes or any(n <= 0 for n in sizes):
+            raise CpugradUnavailable("GPU Adam needs non-empty parameter arrays")
+        if self._gpu_adam_engine is None:
+            side = self.active_sides[0]
+            self._gpu_adam_engine = self.parts[side][0]
+            scales = np.ones(len(sizes), np.float32)
+            self._gpu_adam_engine.gpu_adam_create(sizes, scales)
+            self._gpu_adam_block_sizes = sizes
+            self.set_gpu_adam_state(moments)
+        elif self._gpu_adam_block_sizes != sizes:
+            raise CpugradUnavailable("GPU Adam parameter layout changed during training")
+
+    def _pack_gpu_adam_state(self, moments):
+        if len(moments) != len(self._gpu_adam_block_sizes):
+            raise CpugradUnavailable("GPU Adam moment layout differs from parameters")
+        state = np.empty(2 * sum(self._gpu_adam_block_sizes), np.float32)
+        offset = 0
+        for size, (first, second) in zip(self._gpu_adam_block_sizes, moments):
+            if first.size != size or second.size != size:
+                raise CpugradUnavailable("GPU Adam moment shape differs from parameters")
+            state[offset:offset+size] = first.reshape(-1)
+            state[offset+size:offset+2*size] = second.reshape(-1)
+            offset += 2*size
+        return state
+
+    def set_gpu_adam_state(self, moments):
+        self._gpu_adam_engine.gpu_adam_set_state(self._pack_gpu_adam_state(moments))
+
+    def get_gpu_adam_state(self, moments):
+        if self._gpu_adam_engine is None:
+            return
+        state = self._gpu_adam_engine.gpu_adam_get_state(
+            2 * sum(self._gpu_adam_block_sizes))
+        offset = 0
+        for size, (first, second) in zip(self._gpu_adam_block_sizes, moments):
+            first[...] = state[offset:offset+size].reshape(first.shape)
+            second[...] = state[offset+size:offset+2*size].reshape(second.shape)
+            offset += 2*size
+
+    def update_gpu_adam(self, params, gradients, moments, rates, step, clip,
+                        optimizer, *, defer=False):
+        self.configure_gpu_adam(params, moments)
+        if len(gradients) != len(params) or len(rates) != len(params):
+            raise CpugradUnavailable("GPU Adam input layout differs from parameters")
+        values = np.asarray(rates, np.float32)
+        base_rate = float(np.max(values)) if values.size else 0.
+        scales = values / base_rate if base_rate > 0 else np.ones_like(values)
+        gradient_scale = 1.
+        if clip is not None:
+            norm = np.sqrt(sum(np.sum(np.square(g, dtype=np.float64)) for g in gradients))
+            gradient_scale = min(1., float(clip)/(float(norm)+1e-6))
+        flat_weights = np.concatenate([p.reshape(-1) for p in params]).astype(np.float32, copy=False)
+        flat_gradients = np.concatenate([g.reshape(-1) for g in gradients]).astype(np.float32, copy=False)
+        from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+        decay = (float(optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY))
+                 if optimizer.get("class") == "AdamW" else 0.)
+        updated = self._gpu_adam_engine.gpu_adam_update(
+            flat_weights, flat_gradients, scales, step, base_rate,
+            gradient_scale, decay, defer=defer)
+        self._gpu_adam_pending = defer
+        if updated is not None:
+            self._apply_gpu_adam(params, updated)
+
+    def finish_gpu_adam(self, params):
+        if self._gpu_adam_pending:
+            updated = self._gpu_adam_engine.gpu_adam_finish(sum(self._gpu_adam_block_sizes))
+            self._gpu_adam_pending = False
+            self._apply_gpu_adam(params, updated)
+
+    def _apply_gpu_adam(self, params, updated):
+        offset = 0
+        for param, size in zip(params, self._gpu_adam_block_sizes):
+            param[...] = updated[offset:offset+size].reshape(param.shape)
+            offset += size
+
+    def step_resident(self, weights, offsets, coefficients):
+        offsets = np.ascontiguousarray(offsets, np.uint32)
+        coefficients = np.ascontiguousarray(coefficients, np.float32)
+        if offsets.shape != (self.batch, 2) or coefficients.shape != (self.batch, 8):
+            raise ValueError("Invalid cpugrad resident batch")
+        if any(np.any(coefficients[:, field] != coefficients[0, field])
+               for field in (0, 1, 2, 3, 4, 6)):
+            raise CpugradUnavailable("cpugrad resident fused step needs homogeneous coefficients")
+        self._last_timed = False
+
+        def chain(side):
+            parts = self.parts[side]
+            w = np.ascontiguousarray(weights[side], np.float32)
+            if len(parts) == 1:
+                return parts[0].step_resident(w, offsets, coefficients)
+            bounds = self.bounds
+            if coefficients[0, 3] != 0:
+                if self.residual_requested or self.frames <= 1024:
+                    raise CpugradUnavailable("cpugrad split resident MRSTFT needs direct FFT and frames > 1024")
+                with ThreadPoolExecutor(len(parts), thread_name_prefix="cpugrad-resident") as pool:
+                    norms = list(pool.map(
+                        lambda i: parts[i].spectral_begin_resident(
+                            w, offsets[slice(*bounds[i])], coefficients[slice(*bounds[i])], self.batch),
+                        range(len(parts))))
+                    combined = np.sqrt(np.sum(np.square(np.asarray(norms, np.float64)), axis=0))
+                    grads = list(pool.map(lambda p: p.spectral_finish(combined), parts))
+                return np.sum(grads, axis=0)
+            with ThreadPoolExecutor(len(parts), thread_name_prefix="cpugrad-resident") as pool:
+                grads = list(pool.map(
+                    lambda i: parts[i].step_resident(
+                        w, offsets[slice(*bounds[i])], coefficients[slice(*bounds[i])]),
+                    range(len(parts))))
+            return np.sum(grads, axis=0)
+
+        result = self._both(chain)
+        self._last_timed = True
+        return result
 
     def precision_report(self):
         records = []
@@ -876,8 +1517,7 @@ class GpugradPair:
         times = np.median(self._balance_samples, axis=0)
         self._balance_samples.clear()
         rates = np.asarray(self.sizes) / times
-        from .vulkan_model import shares
-        sizes = [int(n) for n in shares(self.batch, len(self.devices), rates)]
+        sizes = [int(n) for n in device_shares(self.batch, len(self.devices), rates)]
         if sizes != self.sizes and max(np.asarray(sizes) / rates) < .9 * max(times):
             return sizes
         return None
@@ -889,7 +1529,7 @@ class GpugradPair:
             half=self.half, deterministic=self.deterministic, floor_dbfs=self.floor_dbfs,
             residual=self.residual_requested, spectral=any(s is not None for s in self.spectral),
             library=self.lib, spectral_convergence=self.spectral_convergence,
-            partition_sizes=sizes)
+            partition_sizes=sizes, prefetch=self.prefetch_requested)
         if self._profiling:
             candidate.enable_profiling()
         return candidate
@@ -1104,6 +1744,45 @@ class GpugradPair:
         result = self._both(chain)
         self._last_timed = True
         return result
+
+    def waveform_step(self, weights, samples, targets, coefficients):
+        """Fused native waveform loss for a full batch with shared weights."""
+        self._last_timed = False
+        self._last_partial = len(samples) < self.batch
+        if (len(samples) != self.batch or self.ir_taps
+                or not self.lib.has("pnam_gpu_step")
+                or any(np.ndim(weights[s]) != 1 for s in self.active_sides)):
+            return None
+        co = np.ascontiguousarray(coefficients, np.float32)
+        y = np.ascontiguousarray(targets, np.float32)
+        if (co.shape != (self.batch, 8) or y.shape != (self.batch, self.frames)
+                or np.any(co[:, 3])
+                or any(np.any(co[:, f] != co[0, f]) for f in (0, 1, 2, 4, 6))):
+            return None
+        x = self._inputs(samples)
+
+        def chain(side):
+            parts = self.parts[side]
+            w = np.ascontiguousarray(weights[side], np.float32)
+            if len(parts) == 1:
+                return parts[0].step(w, x, y, co)
+
+            def run(i):
+                sl = slice(*self.bounds[i])
+                return parts[i].step(w, x[sl], y[sl], co[sl])
+
+            return np.sum(list(self._devices.map(run, range(len(parts)))), axis=0)
+
+        result = self._both(chain)
+        self._last_timed = True
+        return result
+
+    def step_single(self, weights, samples, targets, coefficients):
+        if np.any(np.asarray(coefficients)[:, 3]):
+            return self.spectral_step(weights, samples, targets, coefficients)
+        return self.waveform_step(weights, samples, targets, coefficients)
+
+    step_split = step_single  # spectral_step shares norms across devices
 
     def mse_step(self, weights, samples, targets, multiplier):
         """Summed MSE gradient per side (mean over windows, as the CPU path).

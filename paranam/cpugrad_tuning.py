@@ -234,7 +234,7 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
         return results
 
 
-def run(use_gpu, devices=None):
+def run(use_gpu, devices=None, *, allow_missing_gpu=False):
     devices = (devices or [None]) if use_gpu else [None]
     # Train and validation regions are disjoint, as in a NAM capture.
     count = TRAIN_WINDOWS + math.ceil(VALIDATION_FRAMES / FRAMES) + 1
@@ -254,7 +254,7 @@ def run(use_gpu, devices=None):
                       + (f", GPU {row['gpu_step_ms']:.2f} ms/step, recommend {row['recommended']}"
                          if row.get("gpu_status") == "measured" else
                          f", GPU {row['gpu_status']}" if use_gpu else ""), flush=True)
-    if use_gpu and not any(r.get("gpu_status") == "measured" for r in rows):
+    if use_gpu and not allow_missing_gpu and not any(r.get("gpu_status") == "measured" for r in rows):
         raise RuntimeError("No GPU configuration passed the cpugrad tuning checks: "
                            + str([r.get("reason", r.get("gpu_status")) for r in rows]))
     return rows

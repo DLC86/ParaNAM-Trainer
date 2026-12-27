@@ -584,20 +584,20 @@ def test_vulkan_engine_is_opt_in_per_job_with_developer_override(monkeypatch):
 
 def test_missing_vulkan_falls_back_to_the_cpu(monkeypatch, capsys):
     from types import SimpleNamespace
-    from paranam import fast_cpu_training as native, vulkan_model
-    audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
-    monkeypatch.setattr(vulkan_model, "available", lambda: False)
-    assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
+    from paranam import fast_cpu_training as native, gpugrad_model
+    audio = native.Audio(SimpleNamespace(scales=(.01, .01)), 8192)
+    monkeypatch.setattr(gpugrad_model, "available", lambda: False)
+    assert not native.attach_training_gpu(audio, 8192, 16, .0005, True)
     message = capsys.readouterr().out
     assert audio.gpu is None
     assert "training on the CPU" in message
     assert "not installed" in message
 
-    def no_device(*args):
+    def no_device(*args, **kwargs):
         raise RuntimeError("no Vulkan device")
-    monkeypatch.setattr(vulkan_model, "available", lambda: True)
-    monkeypatch.setattr(vulkan_model, "VulkanPair", no_device)
-    assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
+    monkeypatch.setattr(gpugrad_model, "available", lambda: True)
+    monkeypatch.setattr(gpugrad_model, "GpugradPair", no_device)
+    assert not native.attach_training_gpu(audio, 8192, 16, .0005, True)
     assert audio.gpu is None and audio.gpu_spectral is None
     assert "no Vulkan device" in capsys.readouterr().out
 
@@ -694,31 +694,26 @@ def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
 
 
 def test_vulkan_storage_fallback_really_retries_in_fp32(monkeypatch, capsys):
-    import os
     from types import SimpleNamespace
-    from paranam import fast_cpu_training as native, vulkan_model
-    audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
-    monkeypatch.setattr(vulkan_model, "available", lambda: True)
-    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
-    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "1")
+    from paranam import fast_cpu_training as native, gpugrad_model
+    audio = native.Audio(SimpleNamespace(scales=(.01, .01)), 8192)
+    monkeypatch.setattr(gpugrad_model, "available", lambda: True)
     attempts = []
 
-    def pair(*args):
-        mode = tuple(os.environ[key] for key in ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED"))
-        attempts.append(mode)
-        if mode == ("1", "1"):
-            raise RuntimeError("16-bit memory needs 16-bit storage buffer access")
+    def pair(*args, half, **kwargs):
+        attempts.append(half)
+        if half:
+            raise RuntimeError("This GPU has no 16-bit storage buffer access")
         return SimpleNamespace(driver="MoltenVK", device="test GPU",
             precision_report=lambda: [dict(width="Full", device="test GPU", storage16=False,
                                            packed16=False, storage16_supported=False, float16_supported=True)])
 
-    monkeypatch.setattr(vulkan_model, "VulkanPair", pair)
-    assert native.attach_vulkan(audio, 8192, 16, 0., False, required=True, half=True)
-    assert attempts == [("1", "1"), ("0", "0")]
-    assert os.environ["PARANAM_VULKAN_FP16"] == os.environ["PARANAM_VULKAN_PACKED"] == "1"
+    monkeypatch.setattr(gpugrad_model, "GpugradPair", pair)
+    assert native.attach_training_gpu(audio, 8192, 16, 0., False, required=True, half=True)
+    assert attempts == [True, False]
     log = capsys.readouterr().out
     assert "checkbox ON" in log and "FP32 storage and arithmetic" in log
-    assert "not confirmed" in log
+    assert "does not support 16-bit storage" in log
 
 
 def test_vulkan_precision_report_and_timings_are_native_state(monkeypatch):

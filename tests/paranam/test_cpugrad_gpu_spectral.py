@@ -7,6 +7,8 @@ import pytest
 
 from paranam import gpugrad_model as gm
 
+requires_gpu = pytest.mark.skipif(os.environ.get("PARANAM_TEST_CPUGRAD_GPU") != "1",
+                                  reason="requires the cpugrad Vulkan build")
 
 def test_balance_requires_measurements_and_predicts_improvement():
     pair = gm.GpugradPair.__new__(gm.GpugradPair)
@@ -109,8 +111,7 @@ def test_split_spectral_combines_device_norms():
         pair.parts = [None, None]
 
 
-@pytest.mark.skipif(os.environ.get("PARANAM_TEST_CPUGRAD_GPU") != "1",
-                    reason="requires the cpugrad Vulkan build")
+@requires_gpu
 @pytest.mark.parametrize("convergence", [False, True])
 def test_gpu_direct_spectral_matches_host(convergence):
     rng = np.random.default_rng(42)
@@ -142,3 +143,139 @@ def test_gpu_direct_spectral_matches_host(convergence):
         np.testing.assert_allclose(actual, expected, rtol=.03, atol=2e-5)
     finally:
         pair.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("film", [False, True])
+def test_gpu_conditioner_reuses_recordings(film):
+    from paranam.fast_cpu_model import Conditioner, HyperBranch
+
+    rng = np.random.default_rng(591)
+    engine = gm._Engine(gm._library(), 3, 384, 1, .01, "LeakyReLU", None)
+    base = rng.normal(0, .1, 12).astype(np.float32)
+    try:
+        if film:
+            widths = [2, 4, 3]
+            ix, slots = np.array([3, 7]), np.array([0, 1])
+            bias_ix, bias_slot = np.array([3]), np.array([2])
+            engine.gpu_film_create(base.size, widths, .01, ix, slots, bias_ix, bias_slot)
+        else:
+            widths = [2, 4, 13]
+            table = [(0, 0, 3, 0, 0, 0), (1, 4, 6, 2, 2, 3)]
+            anchor = rng.normal(0, .1, widths[-1]).astype(np.float32)
+            engine.gpu_hyper_create(base.size, widths, .01, anchor, table)
+        shapes = [shape for a, b in zip(widths, widths[1:]) for shape in ((b, a), (b,))]
+        count = sum(int(np.prod(shape)) for shape in shapes)
+        for _ in range(3):
+            flat = rng.normal(0, .1, count).astype(np.float32)
+            controls = rng.normal(0, .3, widths[0]).astype(np.float32)
+            acoustic = rng.normal(0, .1, base.size).astype(np.float32)
+            if film:
+                net = Conditioner(flat, shapes, .01)
+                coefficients = net.forward(controls)
+                expected = base.copy()
+                expected[ix] *= 1 + coefficients[slots]
+                expected[bias_ix] += coefficients[bias_slot]
+                expected_base = acoustic.copy()
+                expected_base[ix] *= 1 + coefficients[slots]
+                dcoeff = np.zeros_like(coefficients)
+                dcoeff[slots] = acoustic[ix] * base[ix]
+                dcoeff[bias_slot] = acoustic[bias_ix]
+                expected_net = net.backward(dcoeff)
+            else:
+                targets = [dict(mode="full", export_offset=0, numel=3),
+                           dict(mode="rank", export_offset=4, numel=6,
+                                out_features=2, rank=2, rest_features=3)]
+                branch = HyperBranch(base, Conditioner(np.concatenate((flat, anchor)), shapes, .01), targets)
+                expected = branch.forward(controls)
+                expected_base, *expected_net = branch.backward(acoustic)
+            actual = engine.gpu_conditioner_forward(base, flat, controls)
+            actual_base, actual_net = engine.gpu_conditioner_backward(acoustic, base.size, count)
+            np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
+            np.testing.assert_allclose(actual_base, expected_base, rtol=2e-5, atol=2e-6)
+            np.testing.assert_allclose(actual_net, np.concatenate([g.ravel() for g in expected_net]),
+                                       rtol=2e-5, atol=2e-6)
+    finally:
+        engine.close()
+
+
+@requires_gpu
+def test_streamed_batches_preserve_resident_audio():
+    rng = np.random.default_rng(911)
+    frames, batch = 384, 2
+    pair = gm.GpugradPair(frames, batch, (.01, .01), active_sides=(0,), prefetch=True)
+    try:
+        weights = [rng.normal(0, .03, gm.weight_count(3)).astype(np.float32), None]
+        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
+        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+        coefficients = np.zeros((batch, 8), np.float32)
+        coefficients[:, 0], coefficients[:, 6] = 2 / y.size, 1.
+        pair.attach_data(np.concatenate((x.ravel(), y.ravel())))
+        offsets = np.column_stack((np.arange(batch) * x.shape[1],
+                                   x.size + np.arange(batch) * frames)).astype(np.uint32)
+        reference = pair.waveform_step(weights, x, y, coefficients)[0]
+        np.testing.assert_allclose(pair.step_resident(weights, offsets, coefficients)[0],
+                                   reference, rtol=2e-5, atol=2e-6)
+        other_x, other_y = np.ascontiguousarray(x * .5), np.ascontiguousarray(y * .3)
+        streamed = pair.waveform_step(weights, other_x, other_y, coefficients)[0]
+        if pair.enable_batch_uploads():
+            batches = [(other_x, other_y), (x, y)]
+            tickets = [pair.prefetch_batch(*values, i) for i, values in enumerate(batches)]
+            assert all(tickets)
+            for ticket, values, expected in zip(tickets, batches, (streamed, reference)):
+                pair.select_batch_uploads(ticket)
+                candidate = pair.waveform_step(weights, *values, coefficients)[0]
+                pair.release_batch_uploads(ticket)
+                np.testing.assert_allclose(candidate, expected, rtol=2e-5, atol=2e-6)
+        np.testing.assert_allclose(pair.step_resident(weights, offsets, coefficients)[0],
+                                   reference, rtol=2e-5, atol=2e-6)
+    finally:
+        pair.close()
+
+
+@requires_gpu
+def test_async_adam_matches_synchronous_update():
+    rng = np.random.default_rng(512)
+    engine = gm._Engine(gm._library(), 3, 384, 1, .01, "LeakyReLU", None)
+    try:
+        weights = rng.normal(0, .1, 17).astype(np.float32)
+        gradient = rng.normal(0, .1, 17).astype(np.float32)
+        scales = np.array([1., .3], np.float32)
+        moments = np.zeros(2 * weights.size, np.float32)
+        engine.gpu_adam_create((10, 7), scales)
+        engine.gpu_adam_set_state(moments)
+        expected = engine.gpu_adam_update(weights, gradient, scales, 1, .001, 1., .0001)
+        expected_state = engine.gpu_adam_get_state(moments.size)
+        engine.gpu_adam_set_state(moments)
+        engine.gpu_adam_update(weights, gradient, scales, 1, .001, 1., .0001, defer=True)
+        np.testing.assert_array_equal(engine.gpu_adam_finish(weights.size), expected)
+        np.testing.assert_array_equal(engine.gpu_adam_get_state(moments.size), expected_state)
+    finally:
+        engine.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("kind", ["HyperA2", "neural"])
+def test_parametric_gpu_worker_benchmarks_conditioner_and_adam(kind, tmp_path, monkeypatch, capsys):
+    from paranam.fast_cpu_training import read, run, save
+    from tests.paranam.test_vulkan_a2 import _parametric_job
+
+    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
+    monkeypatch.setenv("PARANAM_CPUGRAD_CONDITIONER", "1")
+    monkeypatch.setenv("PARANAM_CPUGRAD_GPU_ADAM", "1")
+    monkeypatch.setenv("PARANAM_CPUGRAD_DOUBLE_BUFFER", "0")
+    monkeypatch.setenv("PARANAM_CPUGRAD_REUSE_ACTIVATIONS", "0")
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=1, vulkan=True, kind=kind)
+    spec = read(job / "spec.json")
+    spec["model"]["optimizer"] = {"class": "AdamW", "weight_decay": 0.}
+    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_16bit"] = False
+    save(job / "spec.json", spec)
+
+    run(job, require_vulkan=True)
+    log = capsys.readouterr().out
+    assert "cpugrad conditioner benchmark" in log
+    assert "cpugrad GPU Adam auto:" in log
+    with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
+        assert int(checkpoint["step"]) > 0
+        assert np.isfinite(checkpoint["w0"]).all()

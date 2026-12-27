@@ -123,10 +123,11 @@ def compare(trial, reference_choice, candidate, reference, tolerance, margin):
     return False,False,{},"unstable"
 
 
-def choose(kind, key, baseline, candidates, trial, *, tolerance=2e-4, margin=.01, cache=True):
+def choose(kind, key, baseline, candidates, trial, *, tolerance=2e-4, margin=.01,
+           cache=True, requested=False):
     """Numerically guarded, order-balanced calibration with confirmation."""
     global _warm_pending
-    if not enabled():
+    if not enabled() and not requested:
         return baseline, {}
     allowed = [baseline,*candidates]
     hit = cached(kind,key,allowed) if cache else None
