@@ -64,6 +64,9 @@ Optional paths are selected alongside cpugrad's regular training step:
 - `PARANAM_CPUGRAD_GPU_ADAM=auto` compares three trial updates using the first
   real gradient of eligible single-GPU HyperA2 and FiLM jobs.
 - `PARANAM_CPUGRAD_ASYNC_ADAM=0` keeps benchmark-selected GPU Adam synchronous.
+- `PARANAM_CPUGRAD_GPU_LEVEL=1` opts into GPU calculation of the level loss
+  for acoustic models without a trainable IR. The default uses the CPU
+  level calculation.
 - `PARANAM_CPUGRAD_REUSE_COMMANDS=0` disables reuse of acoustic GPU recordings.
 - `PARANAM_CPUGRAD_BALANCE=0` keeps the original multi-GPU batch partition.
 - `PARANAM_CPUGRAD_SPECTRA_CACHE=auto` compares cached and freshly computed

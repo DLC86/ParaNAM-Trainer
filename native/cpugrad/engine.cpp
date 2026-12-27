@@ -28,6 +28,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstring>
+#include <cstdlib>
 #include <list>
 #include <limits>
 #include <memory>
@@ -1643,7 +1644,7 @@ struct GpuSide : GpuSideBase {
     gpugrad::GpuTrainingContext context;
     gpugrad::GpuSpan<1> input, raw, output, dOutput, dRaw, dInput, scratch;
     std::unique_ptr<gpugrad::GpuMrStftLoss> mrStft;
-    uint32_t offsetsTable = 0;
+    uint32_t offsetsTable = 0, levelTargets = 0;
     uint32_t spectraTable = 0;
     uint32_t targetShift = 0;
     bool usingResidentOffsets = false;
@@ -1704,6 +1705,7 @@ struct GpuSide : GpuSideBase {
         arena.GetBuffer(dInput, inLen);
         arena.GetBuffer(scratch, frames);
         offsetsTable = arena.Allocate(2 * batch);
+        levelTargets = arena.Allocate(batch);
         spectraTable = arena.Allocate(batch);
         streamedOffsets.resize(2 * batch);
         for (int w = 0; w < batch; w++) {
@@ -1952,6 +1954,21 @@ struct GpuSide : GpuSideBase {
             context.Dispatch("waveform_loss", {}, esr, gpugrad::NumGroups(frames), uint32_t(batch));
         }
     }
+    bool useDeviceLevel(bool level) const {
+        const char* setting = std::getenv("PARANAM_CPUGRAD_GPU_LEVEL");
+        return level && !irTail && setting && std::strcmp(setting, "1") == 0;
+    }
+    void recordDeviceLevel(const float* coeffs) {
+        std::vector<float> targets(batch);
+        for (int w = 0; w < batch; ++w) targets[w] = coeffs[w * PNAM_COEFFS + 5];
+        context.RecordUpload(levelTargets, targets.data(), targets.size());
+        struct {
+            uint32_t outputOffset, outputStride, gradientOffset, gradientStride, targets, frames;
+            float scale;
+        } push = {output.GetOffset(), output.GetWindowStride(), dOutput.GetOffset(),
+                  dOutput.GetWindowStride(), levelTargets, uint32_t(frames), coeffs[4] * coeffs[6]};
+        context.Dispatch("level_loss", {}, push, 1, uint32_t(batch));
+    }
     void setMrStftTerm(const float* coeffs) {
         cpugrad::LossTerm term = cpugrad::ParseLossSpec(
             options.mrstft_spectral_convergence ? "mrstft:1:sc=1" : "mrstft:1:sc=0").front();
@@ -2041,11 +2058,11 @@ struct GpuSide : GpuSideBase {
         context.ZeroGradients();
         uploadData(inputs, targets);
         context.SelectRecording(0);
-        if (!level && !irTail) {
+        if ((!level || useDeviceLevel(level)) && !irTail) {
             // The recording includes the parameter upload. Refresh its host
             // staging and data each step, then reuse the same command buffer
             // while the loss constants and kernel configuration are unchanged.
-            if (!options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
+            if (!level && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.Resubmit();
                 if (outputsOrNull) context.Download(output, outputsOrNull);
@@ -2056,6 +2073,7 @@ struct GpuSide : GpuSideBase {
             context.Begin();
             recordForward();
             recordWaveform(coeffs);
+            if (level) recordDeviceLevel(coeffs);
             if (coeffs[3] != 0.f) {
                 setMrStftTerm(coeffs);
                 mrStft->Record(offsetsTable, 0, output, dOutput, targetShift,
@@ -2066,7 +2084,7 @@ struct GpuSide : GpuSideBase {
             context.RecordDownloadParameters();
             context.Submit();
             std::copy_n(coeffs, PNAM_COEFFS, stepRecordingCoeffs.begin());
-            stepRecordingValid = true;
+            stepRecordingValid = !level;
             if (outputsOrNull) context.Download(output, outputsOrNull);
             readGradient(gradient);
             return;
@@ -2104,8 +2122,8 @@ struct GpuSide : GpuSideBase {
         context.ZeroGradients();
         setResidentOffsets(offsets);
         context.SelectRecording(0);
-        if (!level && !irTail) {
-            if (!options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
+        if ((!level || useDeviceLevel(level)) && !irTail) {
+            if (!level && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.SetHostWords(offsetsTable, residentOffsets.data(), residentOffsets.size());
                 if (spectraCacheEnabled)
@@ -2119,6 +2137,7 @@ struct GpuSide : GpuSideBase {
             recordResidentOffsets();
             recordForward();
             recordWaveform(coeffs);
+            if (level) recordDeviceLevel(coeffs);
             if (coeffs[3] != 0.f) {
                 setMrStftTerm(coeffs);
                 mrStft->Record(offsetsTable, spectraCacheEnabled ? spectraTable : 0, output, dOutput, 0,
@@ -2129,7 +2148,7 @@ struct GpuSide : GpuSideBase {
             context.RecordDownloadParameters();
             context.Submit();
             std::copy_n(coeffs, PNAM_COEFFS, stepRecordingCoeffs.begin());
-            stepRecordingValid = true;
+            stepRecordingValid = !level;
             readGradient(gradient);
             return;
         }
@@ -2167,11 +2186,12 @@ struct GpuSide : GpuSideBase {
         std::copy_n(coeffs, PNAM_COEFFS, pendingCoeffs.begin());
         pendingTotal = totalBatch;
         pending = true;
-        if (!level && !irTail) {
+        if ((!level || useDeviceLevel(level)) && !irTail) {
             context.Begin();
             recordResidentOffsets();
             recordForward();
             recordWaveform(coeffs);
+            if (level) recordDeviceLevel(coeffs);
             setMrStftTerm(coeffs);
             mrStft->RecordNorms(offsetsTable, output, 0, 1.0 / totalBatch,
                                 spectraCacheEnabled ? spectraTable : 0);
@@ -2209,10 +2229,11 @@ struct GpuSide : GpuSideBase {
         std::copy_n(coeffs, PNAM_COEFFS, pendingCoeffs.begin());
         pendingTotal = totalBatch;
         pending = true;
-        if (!level && !irTail) {
+        if ((!level || useDeviceLevel(level)) && !irTail) {
             context.Begin();
             recordForward();
             recordWaveform(coeffs);
+            if (level) recordDeviceLevel(coeffs);
             setMrStftTerm(coeffs);
             mrStft->RecordNorms(offsetsTable, output, targetShift, 1.0 / totalBatch);
             context.Submit();

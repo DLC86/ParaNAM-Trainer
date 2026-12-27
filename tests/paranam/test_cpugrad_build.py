@@ -26,7 +26,7 @@ def script():
 
 def test_pin_is_the_pnam_revision(script):
     assert re.fullmatch(r"[0-9a-f]{40}", script.PIN)
-    assert script.PIN == "07de0ace9cb2a62e2796de6e2aa4231e4b162192"
+    assert script.PIN == "3682662d2fc3b91c763ff5a725f90b9dc945c6e6"
     assert script.URL == "https://github.com/DLC86/cpugrad-PNAM.git"
     assert script.BRANCH == "pnam"
     assert script.SOURCE == ROOT / "build" / "cpugrad-pnam"
