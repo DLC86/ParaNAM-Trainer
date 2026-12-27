@@ -7,6 +7,7 @@ and cloud jobs use defaults.
 """
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -111,7 +112,7 @@ def training_profile(preferences, deterministic=False):
     local = preferences.get("device") not in ("kaggle", "colab", "colab_auto")
     current = load("vulkan") if local and not deterministic else None
     if not current or current.get("engine") == "cpugrad":
-        with env({"PARANAM_CPUGRAD_TUNING": "1" if local and not deterministic else "0",
+        with env({"PARANAM_CPUGRAD_TUNING": os.environ.get("PARANAM_CPUGRAD_TUNING", "1") if local and not deterministic else "0",
                   ENV_CACHE: None, ENV_READONLY: None}):
             yield
         return
@@ -651,17 +652,20 @@ def _run_legacy(backend):
     return 0
 
 
-def run(backend="all"):
+def run(backend="all", *, frames=8192, batch=16):
     if backend not in ("all", "cpu", "vulkan"):
         raise ValueError("Invalid benchmark backend")
     from . import cpugrad_tuning
     devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",")
                if x.strip()] or None
+    if devices is None and (device := os.environ.get("PARANAM_VULKAN_DEVICE", "").strip()):
+        devices = [int(device)]
+    geometry = {"frames": frames, "batch": batch}
     if backend == "all":
         # The GPU tuner already measures and validates against the same CPU
         # step. Keep that CPU measurement as its profile instead of timing it
         # again in a separate run.
-        rows = cpugrad_tuning.run(True, devices, allow_missing_gpu=True)
+        rows = cpugrad_tuning.run(True, devices, allow_missing_gpu=True, **geometry)
         cpu_rows = {}
         for row in rows:
             shape = (row["channels"], row["frames"], row["batch"])
@@ -670,7 +674,7 @@ def run(backend="all"):
                  "cpu_validation_ms", "cpu_epoch_s")})
         _publish("cpu", list(cpu_rows.values()), engine="cpugrad")
     else:
-        rows = cpugrad_tuning.run(backend == "vulkan", devices)
+        rows = cpugrad_tuning.run(backend == "vulkan", devices, **geometry)
     if backend == "vulkan" or (backend == "all" and any(
             row.get("gpu_status") in ("measured", "numerical_mismatch") for row in rows)):
         # A generation directory keeps profile publication and editing atomic.
@@ -684,47 +688,66 @@ def run(backend="all"):
     return 0
 
 
-def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile=None):
-    """Only reuse a checked result for the exact GPU and training geometry."""
+def _cpugrad_gpu_rows(profile=None):
     if os.environ.get("PARANAM_CPUGRAD_TUNING") == "0":
-        return None
+        return ()
     if profile is None:
         profile = load("vulkan")
     if not profile or profile.get("engine") != "cpugrad":
-        return None
-    for r in profile.get("results", []):
-        if (r.get("gpu_status") == "measured" and r.get("frames") == frames
-                and r.get("batch") == batch and r.get("channels") == channels
-                and r.get("half") == bool(half) and r.get("device") == device_name
-                and r.get("device_index") == device_index
-                and type(r.get("max_sums")) is int and r["max_sums"] in (0, 32, 64, 128)
-                and type(r.get("uniform")) is bool):
-            return r["uniform"], r["max_sums"]
+        return ()
+    return [row for row in profile.get("results", []) if row.get("gpu_status") == "measured"]
+
+
+def _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile=None):
+    return next((row for row in _cpugrad_gpu_rows(profile) if
+                 row.get("frames") == frames and row.get("batch") == batch
+                 and row.get("channels") == channels and row.get("half") == bool(half)
+                 and row.get("device") == device_name and row.get("device_index") == device_index), {})
+
+
+def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile=None):
+    """Only reuse a checked result for the exact GPU and training geometry."""
+    row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile)
+    if (type(row.get("max_sums")) is int and row["max_sums"] in (0, 32, 64, 128)
+            and type(row.get("uniform")) is bool):
+        return row["uniform"], row["max_sums"]
     return None
 
 
-def gpu_step_options(frames, batch, channels, half, device_name, device_index):
-    if os.environ.get("PARANAM_CPUGRAD_TUNING") == "0":
+def gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile=None):
+    row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile)
+    choices = row.get("step_options")
+    if not isinstance(choices, dict):
+        return {}
+    return {name: enabled for name, enabled in choices.items() if type(enabled) is bool}
+
+
+def gpu_step_options(frames, batch, channels, half, device_name, device_index, profile=None):
+    choices = gpu_benchmark_options(frames, batch, channels, half, device_name, device_index, profile)
+    overrides = {name: os.environ.get(key) for name, key in (
+        ("level", "PARANAM_CPUGRAD_GPU_LEVEL"), ("reuse", "PARANAM_CPUGRAD_REUSE_COMMANDS"))}
+    if not choices and all(value not in ("0", "1") for value in overrides.values()):
         return None
-    profile = load("vulkan")
-    if not profile or profile.get("engine") != "cpugrad":
-        return None
-    for row in profile.get("results", []):
-        if (row.get("gpu_status") == "measured" and row.get("frames") == frames
-                and row.get("batch") == batch and row.get("channels") == channels
-                and row.get("half") == bool(half) and row.get("device") == device_name
-                and row.get("device_index") == device_index
-                and isinstance(row.get("step_options"), dict)):
-            choices = row["step_options"]
-            return {
-                name: (os.environ[key] == "1" if os.environ.get(key) in ("0", "1")
-                       else choices.get(name) is True if type(choices.get(name)) is bool else default)
-                for name, key, default in (
-                    ("level", "PARANAM_CPUGRAD_GPU_LEVEL", False),
-                    ("reuse", "PARANAM_CPUGRAD_REUSE_COMMANDS", True),
-                )
-            }
-    return None
+    return {name: overrides[name] == "1" if overrides[name] in ("0", "1") else choices.get(name, default)
+            for name, default in (("level", False), ("reuse", True))}
+
+
+def gpu_partition_rates(frames, batch, channels, half, devices):
+    """Estimate partition rates from the benchmark's full-batch measurements."""
+    rows = _cpugrad_gpu_rows()
+    rates = []
+    for device in devices:
+        times = []
+        for width in channels:
+            match = next((row for row in rows if row.get("frames") == frames
+                          and row.get("batch") == batch and row.get("channels") == width
+                          and row.get("half") == bool(half) and row.get("device_index") == device), {})
+            elapsed = match.get("gpu_step_ms")
+            if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
+                return None
+            times.append(elapsed)
+        rates.append(batch / max(times))
+    return rates
 
 
 def benchmark_device(preferences=None, device_name=None):

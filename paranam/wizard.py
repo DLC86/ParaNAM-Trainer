@@ -968,7 +968,8 @@ class WizardWindow(
         process.readyReadStandardOutput.connect(self._hardware_benchmark_read)
         process.finished.connect(self._hardware_benchmark_finished)
         process.errorOccurred.connect(self._hardware_benchmark_error)
-        args = ["--hardware-benchmark"]
+        args = ["--hardware-benchmark", "all", str(self.advanced_fields["ny"].value()),
+                str(self.batch_size.value())]
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam", *args]
         process.start(sys.executable, args)

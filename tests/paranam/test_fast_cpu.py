@@ -998,11 +998,8 @@ def test_removed_barrier_option_preserves_legacy_fingerprint(tmp_path):
     assert _matches_legacy_fingerprint(workspace, spec)
 
 
-@pytest.mark.parametrize("value, override, expected", [
-    (False, None, "1"), (True, None, "1"), (True, "0", "0"),
-    (False, "1", "1"), ("true", None, "1"), (None, None, "1"),
-])
-def test_double_buffer_environment_is_automatic(monkeypatch, value, override, expected):
+@pytest.mark.parametrize("value, override", [(False, None), (True, None), (True, "0"), (False, "1")])
+def test_double_buffer_environment_is_reserved_for_explicit_overrides(monkeypatch, value, override):
     import os
     from paranam.fast_cpu_training import _requested_residual_mrstft
     key = "PARANAM_VULKAN_DOUBLE_BUFFER"
@@ -1010,7 +1007,7 @@ def test_double_buffer_environment_is_automatic(monkeypatch, value, override, ex
     if override is not None:
         monkeypatch.setenv(key, override)
     with _requested_residual_mrstft({"fast_cpu_vulkan_double_buffer": value}):
-        assert os.environ.get(key) == expected
+        assert os.environ.get(key) == override
     assert os.environ.get(key) == override
 
 

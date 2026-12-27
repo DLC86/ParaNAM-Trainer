@@ -91,7 +91,7 @@ class CpuProbe:
         self.lock = threading.Lock()
         self.channels, self.frames = channels, frames
         self.train_kernels = [gpu.CpugradKernel(channels, frames, .01) for _ in range(batch)]
-        self.spectral = [gpu.CpugradSpectralState(frames) for _ in range(batch)]
+        self.spectral = [gpu.CpugradSpectralState(frames) for _ in range(batch)] if frames > 1024 else []
         for state in self.spectral:
             stack.callback(state.close)
         stack.callback(self.close)
@@ -123,8 +123,10 @@ class CpuProbe:
 
 
 def loss_gradient(pred, target, states, map_fn):
-    return (2. / target.size) * (pred - target) + .0005 * spectral_gradient(
-        pred, target, map_fn, states)
+    gradient = (2. / target.size) * (pred - target)
+    if states:
+        gradient += .0005 * spectral_gradient(pred, target, map_fn, states)
+    return gradient
 
 
 def gpu_step(engine, weights, x, y, states, map_fn):
@@ -155,7 +157,7 @@ def measure_limits(engine, step, channels):
     return choose_limit(times), times
 
 
-def benchmark_step_options(engine, weights, batches, tolerance, film=False):
+def benchmark_step_options(engine, weights, batches, tolerance, cpu_spectral_step, cpu_validation, validation):
     """Compare optional GPU paths using the same loss and input in each trial."""
     x, y = batches[0]
     coefficients = np.zeros((engine.batch, 8), np.float32)
@@ -198,6 +200,11 @@ def benchmark_step_options(engine, weights, batches, tolerance, film=False):
         coefficients[:, 4:6] = 0
         compare("reuse", lambda: stepped(False, False), lambda: stepped(False, True))
         engine.step_options(level=False, reuse=choices.get("reuse", True))
+
+    if engine.frames > 1024 and cpu_spectral_step is not None:
+        coefficients[:, 3] = .0005
+        compare("gpu_mrstft", cpu_spectral_step, streamed)
+        coefficients[:, 3] = 0
 
     if all(engine.lib.has(symbol) for symbol in ("pnam_gpu_set_training_data", "pnam_gpu_step_resident")):
         block = np.concatenate((x.ravel(), y.ravel()))
@@ -259,7 +266,7 @@ def benchmark_step_options(engine, weights, batches, tolerance, film=False):
         compare("double_buffer", lambda: np.concatenate(
             [engine.step(weights, samples, targets, coefficients) for samples, targets in inputs]),
             double_buffered)
-    if engine.batch >= 2 and engine.batch % 2 == 0:
+    if engine.frames <= 8192 and engine.batch >= 2 and engine.batch % 2 == 0:
         # batches() supplies consecutive views of the same capture. A joined
         # pair keeps the complete first window and the second window's tail.
         if np.array_equal(x[::2, engine.frames:], x[1::2, :-engine.frames]):
@@ -303,60 +310,81 @@ def benchmark_step_options(engine, weights, batches, tolerance, film=False):
                 compare("async_adam", device_adam, lambda: device_adam(True))
         except (RuntimeError, ValueError, MemoryError) as error:
             timings.setdefault("adam", {"status": "unavailable", "reason": str(error)})
-    name = "film" if film else "hyper"
-    if engine.lib.has("pnam_gpu_film_create" if film else "pnam_gpu_hyper_create"):
-        from .fast_cpu_model import Conditioner, HyperBranch
-        rng = np.random.default_rng(128)
-        size = min(128, weights.size)
-        base = weights[:size].copy()
-        dx = rng.normal(0, .1, size).astype(np.float32)
-        controls = rng.uniform(size=4).astype(np.float32)
-        outputs = 2 if film else size
-        shapes = [(16, 4), (16,), (outputs, 16), (outputs,)]
-        network = rng.normal(0, .04, sum(math.prod(shape) for shape in shapes)).astype(np.float32)
-        widths = [4, 16, outputs]
-        net = Conditioner(network, shapes, .01)
+    for film in (False, True):
+        name = "film" if film else "hyper"
+        if engine.lib.has("pnam_gpu_film_create" if film else "pnam_gpu_hyper_create"):
+            from .fast_cpu_model import Conditioner, HyperBranch
+            rng = np.random.default_rng(128)
+            size = min(128, weights.size)
+            base = weights[:size].copy()
+            dx = rng.normal(0, .1, size).astype(np.float32)
+            controls = rng.uniform(size=4).astype(np.float32)
+            outputs = 2 if film else size
+            shapes = [(16, 4), (16,), (outputs, 16), (outputs,)]
+            network = rng.normal(0, .04, sum(math.prod(shape) for shape in shapes)).astype(np.float32)
+            widths = [4, 16, outputs]
+            net = Conditioner(network, shapes, .01)
 
-        def pack(output, gradient_base, gradient_parameters):
-            return np.concatenate([output, gradient_base, *[g.ravel() for g in gradient_parameters]])
+            def pack(output, gradient_base, gradient_parameters):
+                return np.concatenate([output, gradient_base, *[g.ravel() for g in gradient_parameters]])
 
-        try:
-            if film:
-                indices = np.arange(size, dtype=np.int32)
-                engine.gpu_film_create(size, widths, .01, indices, np.zeros_like(indices),
-                                       indices, np.ones_like(indices))
+            conditioner = None
+            try:
+                conditioner = gpu._Engine(engine.lib, engine.channels, 64, 1, .01, "LeakyReLU",
+                                          engine.device_index, half=engine.half)
+                if film:
+                    indices = np.arange(size, dtype=np.int32)
+                    conditioner.gpu_film_create(size, widths, .01, indices, np.zeros_like(indices),
+                                                indices, np.ones_like(indices))
 
-                def cpu():
-                    gamma, beta = net.forward(controls)
-                    gradient = np.array([np.dot(dx, base), np.sum(dx)], np.float32)
-                    return pack(base * (1 + gamma) + beta, dx * (1 + gamma), net.backward(gradient))
-            else:
-                anchor = np.zeros(size, np.float32)
-                engine.gpu_hyper_create(size, widths, .01, anchor, [(0, 0, size, 0, 0, 0)])
-                branch = HyperBranch(base, Conditioner(np.concatenate((network, anchor)), shapes, .01),
-                                     [dict(mode="full", export_offset=0, numel=size)])
+                    def cpu():
+                        gamma, beta = net.forward(controls)
+                        gradient = np.array([np.dot(dx, base), np.sum(dx)], np.float32)
+                        return pack(base * (1 + gamma) + beta, dx * (1 + gamma), net.backward(gradient))
+                else:
+                    anchor = np.zeros(size, np.float32)
+                    conditioner.gpu_hyper_create(size, widths, .01, anchor, [(0, 0, size, 0, 0, 0)])
+                    branch = HyperBranch(base, Conditioner(np.concatenate((network, anchor)), shapes, .01),
+                                         [dict(mode="full", export_offset=0, numel=size)])
 
-                def cpu():
-                    output = branch.forward(controls)
-                    gradient_base, *gradient_parameters = branch.backward(dx)
-                    return pack(output, gradient_base, gradient_parameters)
+                    def cpu():
+                        output = branch.forward(controls)
+                        gradient_base, *gradient_parameters = branch.backward(dx)
+                        return pack(output, gradient_base, gradient_parameters)
 
-            def device():
-                output = engine.gpu_conditioner_forward(base, network, controls)
-                gradient_base, gradient_parameters = engine.gpu_conditioner_backward(dx, size, network.size)
-                return pack(output, gradient_base, [gradient_parameters])
+                def device():
+                    output = conditioner.gpu_conditioner_forward(base, network, controls)
+                    gradient_base, gradient_parameters = conditioner.gpu_conditioner_backward(dx, size, network.size)
+                    return pack(output, gradient_base, [gradient_parameters])
 
-            compare(name, cpu, device)
-        except (RuntimeError, ValueError, MemoryError) as error:
-            timings[name] = {"status": "unavailable", "reason": str(error)}
+                compare(name, cpu, device)
+            except (RuntimeError, ValueError, MemoryError) as error:
+                timings[name] = {"status": "unavailable", "reason": str(error)}
+            finally:
+                if conditioner is not None:
+                    conditioner.close()
+
+    if cpu_validation is not None:
+        def device_validation():
+            result = []
+            for start in range(0, len(validation), engine.batch):
+                windows = validation[start:start + engine.batch]
+                padded = np.zeros((engine.batch, validation.shape[1]), np.float32)
+                padded[:len(windows)] = windows
+                prediction, _ = engine.forward(weights, padded)
+                result.append(prediction[:len(windows)])
+            return np.concatenate(result)
+
+        compare("cpu_validation", device_validation, cpu_validation)
     return choices, timings
 
 
 def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
               frames=FRAMES, batch=BATCH, seconds=SECONDS):
-    from .hardware_optimization import _weights
+    from .hardware_optimization import _weights, relative_error
     rng = np.random.default_rng(123)
     weights = _weights(channels, gpu.weight_count(channels), rng)
+    validation_scale = max(1., math.ceil(VALIDATION_FRAMES / frames) / max(1, len(validation)))
     row = dict(channels=channels, frames=frames, batch=batch, threads=threads,
                recommended="cpu", uniform=False, max_sums=0)
     with ExitStack() as stack:
@@ -368,7 +396,7 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
         cpu_ms = timed_steps(cpu.step, data_batches, seconds)
         start = time.perf_counter()
         cpu.forward(validation, None)
-        val_ms = (time.perf_counter() - start) * 1000
+        val_ms = (time.perf_counter() - start) * 1000 * validation_scale
         row.update(cpu_step_ms=cpu_ms, cpu_validation_ms=val_ms,
                    cpu_epoch_s=epoch_seconds(cpu_ms, val_ms, threads, False, frames, batch))
         if not use_gpu:
@@ -389,45 +417,51 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
                     entry["weight_grad_us"] = limit_times
                     tolerance = .005 if half else .0001
                     engine.tuning(False, limit)
-                    if not acceptable(step(), reference, tolerance):
+                    plain_gradient = step()
+                    if limit and not acceptable(plain_gradient, reference, tolerance):
                         limit = 0
                         engine.tuning(False, 0)
-                    if not acceptable(step(), reference, tolerance):
-                        entry["gpu_status"] = "numerical_mismatch"
+                        plain_gradient = step()
+                    if not acceptable(plain_gradient, reference, tolerance):
+                        entry.update(gpu_status="numerical_mismatch",
+                                     gradient_error=relative_error(plain_gradient, reference))
                         continue
-                    # Check both modes against the same CPU gradient.
+                    # Keep the validated plain configuration if uniform fails its own check.
                     engine.tuning(True, limit)
-                    if not acceptable(step(), reference, tolerance):
-                        entry["gpu_status"] = "numerical_mismatch"
-                        continue
-                    timings = [[], []]
+                    uniform_gradient = step()
+                    uniform_ok = acceptable(uniform_gradient, reference, tolerance)
+                    modes = (False, True) if uniform_ok else (False,)
+                    timings = {mode: [] for mode in modes}
                     for _ in range(2):
-                        for uniform in (False, True):
-                            engine.tuning(uniform, limit)
-                            timings[int(uniform)].append(timed_steps(
+                        for mode in modes:
+                            engine.tuning(mode, limit)
+                            timings[mode].append(timed_steps(
                                 lambda a, b: gpu_step(engine, weights, a, b, cpu.spectral, cpu.pool.map),
                                 data_batches, seconds / 2))
-                    plain, uniform_ms = (min(t) for t in timings)
-                    uniform = choose_uniform(plain, uniform_ms)
-                    # Validation is performed on CPU with one thread reserved
-                    # for the GPU training loop, as in nam-cpu-trainer.
-                    if threads > 1:
-                        with ThreadPoolExecutor(threads - 1) as pool:
-                            start = time.perf_counter()
-                            list(pool.map(lambda a: cpu.kernel().forward(weights, a), validation))
-                            gpu_val_ms = (time.perf_counter() - start) * 1000
-                    else:
-                        gpu_val_ms = val_ms
-                    gpu_ms = uniform_ms if uniform else plain
-                    epoch = epoch_seconds(gpu_ms, gpu_val_ms, threads, True, frames, batch)
-                    entry.update(gpu_status="measured", uniform=uniform, max_sums=limit,
-                                 gpu_step_ms=gpu_ms, gpu_plain_ms=plain,
-                                 gpu_uniform_ms=uniform_ms, gpu_validation_ms=gpu_val_ms,
-                                 gpu_epoch_s=epoch,
-                                 recommended="gpu" if epoch < row["cpu_epoch_s"] else "cpu")
-                    engine.tuning(uniform, limit)
-                    entry["step_options"], entry["option_benchmarks"] = benchmark_step_options(
-                        engine, weights, data_batches, max(tolerance, .0003), film=half)
+                    plain = min(timings[False])
+                    uniform_ms = min(timings[True]) if uniform_ok else None
+                    uniform = uniform_ms is not None and choose_uniform(plain, uniform_ms)
+                    if not uniform_ok:
+                        entry["uniform_gradient_error"] = relative_error(uniform_gradient, reference)
+                    # Reserve one CPU thread for the GPU submission loop.
+                    with ThreadPoolExecutor(max(1, threads - 1)) as pool:
+                        def cpu_validation():
+                            return np.stack(list(pool.map(lambda a: cpu.kernel().forward(weights, a), validation)))
+
+                        start = time.perf_counter()
+                        cpu_validation()
+                        gpu_val_ms = (time.perf_counter() - start) * 1000 * validation_scale
+                        gpu_ms = uniform_ms if uniform else plain
+                        epoch = epoch_seconds(gpu_ms, gpu_val_ms, threads, True, frames, batch)
+                        entry.update(gpu_status="measured", uniform=uniform, max_sums=limit,
+                                     gpu_step_ms=gpu_ms, gpu_plain_ms=plain,
+                                     gpu_uniform_ms=uniform_ms, gpu_validation_ms=gpu_val_ms,
+                                     gpu_epoch_s=epoch,
+                                     recommended="gpu" if epoch < row["cpu_epoch_s"] else "cpu")
+                        engine.tuning(uniform, limit)
+                        options, timings = benchmark_step_options(
+                            engine, weights, data_batches, max(tolerance, .0003), step, cpu_validation, validation)
+                        entry.update(step_options=options, option_benchmarks=timings)
                 finally:
                     engine.close()
             except (RuntimeError, ValueError, OSError, MemoryError) as exc:
@@ -435,20 +469,25 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
         return results
 
 
-def run(use_gpu, devices=None, *, allow_missing_gpu=False):
+def run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=BATCH):
     devices = (devices or [None]) if use_gpu else [None]
+    if frames < 1 or batch < 1:
+        raise ValueError("Benchmark NY and batch size must be positive")
     # Train and validation regions are disjoint, as in a NAM capture.
-    count = TRAIN_WINDOWS + math.ceil(VALIDATION_FRAMES / FRAMES) + 1
-    data = signal(count * FRAMES + gpu.RECEPTIVE_FIELD)
-    train = batches(data, FRAMES, BATCH, TRAIN_WINDOWS)
-    start = TRAIN_WINDOWS * FRAMES
-    validation = np.stack([data[start+i*FRAMES:start+(i+1)*FRAMES+gpu.RECEPTIVE_FIELD]
-                           for i in range(math.ceil(VALIDATION_FRAMES / FRAMES))])
-    threads = min(BATCH, 32, max(1, available_cpu_workers()))
+    train_windows = min(max(2, math.ceil(TRAIN_WINDOWS / batch)), 5) * batch
+    # Very short windows would materialize hundreds of thousands of copies
+    # of the receptive field. Time a bounded subset and scale its epoch cost.
+    validation_windows = math.ceil(VALIDATION_FRAMES / max(1024, frames))
+    data = signal((train_windows + validation_windows) * frames + gpu.RECEPTIVE_FIELD)
+    train = batches(data, frames, batch, train_windows)
+    start = train_windows * frames
+    validation = np.stack([data[start+i*frames:start+(i+1)*frames+gpu.RECEPTIVE_FIELD]
+                           for i in range(validation_windows)])
+    threads = min(batch, 32, max(1, available_cpu_workers()))
     rows = []
     for device in devices:
         for channels in (3, 8):
-            cases = tune_size(channels, train, validation, threads, use_gpu, device)
+            cases = tune_size(channels, train, validation, threads, use_gpu, device, frames=frames, batch=batch)
             rows.extend(cases)
             for row in cases:
                 print(f"cpugrad {channels}ch: CPU {row['cpu_step_ms']:.2f} ms/step"

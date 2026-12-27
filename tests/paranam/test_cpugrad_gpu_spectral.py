@@ -269,15 +269,19 @@ def test_async_adam_matches_synchronous_update():
 
 @requires_gpu
 @pytest.mark.parametrize("kind", ["HyperA2", "neural"])
-def test_parametric_gpu_worker_benchmarks_conditioner_and_adam(kind, tmp_path, monkeypatch, capsys):
+def test_parametric_gpu_worker_applies_saved_choices_without_timing(kind, tmp_path, monkeypatch, capsys):
     from paranam.fast_cpu_training import read, run, save
     from tests.paranam.test_vulkan_a2 import _parametric_job
 
     monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
-    monkeypatch.setenv("PARANAM_CPUGRAD_CONDITIONER", "1")
-    monkeypatch.setenv("PARANAM_CPUGRAD_GPU_ADAM", "1")
-    monkeypatch.setenv("PARANAM_CPUGRAD_DOUBLE_BUFFER", "0")
-    monkeypatch.setenv("PARANAM_CPUGRAD_REUSE_ACTIVATIONS", "0")
+    def unexpected_tuning(*args, **kwargs):
+        pytest.fail("The training worker must not measure candidate configurations")
+
+    monkeypatch.setattr("paranam.native_autotune.choose", unexpected_tuning)
+    monkeypatch.setattr("paranam.native_autotune.measure", unexpected_tuning)
+    monkeypatch.setattr("paranam.hardware_optimization.gpu_benchmark_options",
+                        lambda *args, **kwargs: {"hyper": True, "film": True, "adam": True,
+                                                "activation_reuse": True, "prefetch": False})
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=1, vulkan=True, kind=kind)
     spec = read(job / "spec.json")
@@ -287,8 +291,9 @@ def test_parametric_gpu_worker_benchmarks_conditioner_and_adam(kind, tmp_path, m
 
     run(job, require_vulkan=True)
     log = capsys.readouterr().out
-    assert "cpugrad conditioner benchmark" in log
-    assert "cpugrad GPU Adam auto:" in log
+    assert "cpugrad GPU HyperA2/FiLM conditioner enabled" in log
+    assert "cpugrad GPU Adam enabled" in log
+    assert "asynchronous batch preparation" not in log
     with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
         assert int(checkpoint["step"]) > 0
         assert np.isfinite(checkpoint["w0"]).all()

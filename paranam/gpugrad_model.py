@@ -1015,7 +1015,7 @@ class GpugradPair:
     """
 
     backend = "cpugrad"
-    capabilities = {"resident": False, "autotune": False, "joined": True, "balance": True,
+    capabilities = {"resident": False, "autotune": False, "joined": True, "balance": False,
                     "prefetch": False, "partial_step": False,
                     "hardware_profile": False, "multi_device": True, "conditioner": False,
                     "gpu_adam": False, "gpu_adam_async": False}
@@ -1047,7 +1047,6 @@ class GpugradPair:
                 f"({self.lib.version()}); the GPU backend (gpugrad/Vulkan) is absent")
         self.frames, self.batch = frames, batch
         self.capabilities = dict(type(self).capabilities)
-        self.capabilities["balance"] = os.environ.get("PARANAM_CPUGRAD_BALANCE") != "0"
         self.active_sides = tuple(active_sides)
         self.scales, self.activation = tuple(scales), activation
         self.ir_taps = int(ir_taps or 0)
@@ -1118,19 +1117,36 @@ class GpugradPair:
                 "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
-            if not deterministic:
-                from .hardware_optimization import gpu_tuning, gpu_step_options
-                for side in self.active_sides:
-                    for engine in self.parts[side]:
-                        choice = gpu_tuning(self.engine_frames, engine.batch, self.channels[side],
-                                            half, engine.device, engine.device_index)
+            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, load
+            profile = (load("vulkan") or {}) if not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0" else {}
+            benchmark_options = []
+            for side in self.active_sides:
+                for engine in self.parts[side]:
+                    geometry = (self.engine_frames, engine.batch, self.channels[side],
+                                half, engine.device, engine.device_index)
+                    if not deterministic:
+                        choice = gpu_tuning(*geometry, profile=profile)
                         if choice is not None:
                             engine.tuning(*choice)
-                        if self.lib.has("pnam_gpu_step_options"):
-                            options = gpu_step_options(self.engine_frames, engine.batch, self.channels[side],
-                                                       half, engine.device, engine.device_index)
-                            if options is not None:
-                                engine.step_options(**options)
+                        measured = gpu_benchmark_options(*geometry, profile=profile)
+                        if not measured and self.devices:
+                            # The offline tuner measures each GPU at the full job
+                            # batch. Its feature choices can guide the partition,
+                            # while kernel launch parameters require an exact match.
+                            measured = gpu_benchmark_options(
+                                self.engine_frames, self.batch, self.channels[side],
+                                half, engine.device, engine.device_index, profile=profile)
+                        benchmark_options.append(measured)
+                    if self.lib.has("pnam_gpu_step_options"):
+                        options = gpu_step_options(*geometry, profile=profile)
+                        if options is not None:
+                            engine.step_options(**options)
+            # Enable pair-wide optimizations only when every participating engine measured them.
+            self.benchmark_options = {
+                name: all(options[name] for options in benchmark_options)
+                for name in (benchmark_options[0] if benchmark_options else ())
+                if all(name in options for options in benchmark_options)
+            }
             names = [e.device for e in self.parts[self.active_sides[0]]]
             self.device = " + ".join(names) if len(set(names)) > 1 else \
                 (f"{len(names)} x {names[0]}" if len(names) > 1 else names[0])
