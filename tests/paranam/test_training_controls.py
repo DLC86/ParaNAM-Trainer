@@ -685,10 +685,10 @@ def test_cpu_advanced_options_visibility_persistence_and_reset(window, workspace
 
 @pytest.mark.parametrize("device", ["gpu", "cpu", "kaggle", "colab_auto"])
 def test_four_device_menu_persists_and_uses_correct_options(window, workspace, monkeypatch, device):
-    from paranam import fast_cpu_model, vulkan_model, fast_cpu_options
+    from paranam import fast_cpu_model, gpugrad_model, fast_cpu_options
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(gpugrad_model, "gpu_available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
     monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     workspace.preferences["device"] = device
@@ -710,9 +710,9 @@ def test_four_device_menu_persists_and_uses_correct_options(window, workspace, m
 
 
 def test_unavailable_gpu_device_is_disabled_and_auto_resolves(window, workspace, monkeypatch):
-    from paranam import gpugrad_model, vulkan_model, fast_cpu_options
+    from paranam import gpugrad_model, fast_cpu_options
     from paranam.queue_controller import QueueController
-    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: False)
+    monkeypatch.setattr(gpugrad_model, "gpu_available", lambda: False)
     monkeypatch.setattr(gpugrad_model, "available", lambda: False)
     monkeypatch.setattr(gpugrad_model, "cpu_available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: False))
@@ -770,10 +770,10 @@ def test_decay_factor_selectors_fit_longest_current_value(window):
 @pytest.mark.parametrize("key", ["fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                                    "fast_cpu_vulkan_async_validation"])
 def test_gpu_option_default_and_visible_for_gpu(window, workspace, monkeypatch, key):
-    from paranam import fast_cpu_model, vulkan_model, cloud_vulkan, fast_cpu_options
+    from paranam import fast_cpu_model, gpugrad_model, cloud_vulkan, fast_cpu_options
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    monkeypatch.setattr(vulkan_model, "training_device_available", lambda: True)
+    monkeypatch.setattr(gpugrad_model, "gpu_available", lambda: True)
     monkeypatch.setattr(cloud_vulkan, "available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
     monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
