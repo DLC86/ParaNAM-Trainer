@@ -2565,8 +2565,9 @@ struct PNAM_HIDDEN PnamGpuEngine {
     std::unique_ptr<gpugrad::GpuConditioner> gpuConditioner;
     int residentSide = -1, residentLite = -1;
     bool packed = false;
-    bool packedResident = false;
-    std::array<float, PNAM_COEFFS> packedCoeffs{};
+    struct PackedRecording { bool resident; std::array<float, PNAM_COEFFS> coeffs; };
+    std::vector<PackedRecording> packedRecordings;
+    size_t nextPackedRecording = 0;
 #endif
     std::vector<std::vector<float>> storedWeights;
     // Last forward belongs to the acoustic model, not to the Vulkan context.
@@ -3337,13 +3338,40 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
             lite.uploadData(inputs, targets);
             full.selectStreamedOffsets();
         }
-        // Separate slots isolate independent side operations from the joint step.
-        context.SelectRecording(3);
+        // Cache recordings for different capture/loss constants, like Bolt.
+        // Changes to the shared context, or independent side operations,
+        // invalidate the entire cache before any slot may be replayed.
         const bool reuse = !level && !lite.options.disable_recording_reuse &&
             !full.options.disable_recording_reuse;
-        if (reuse && lite.packedValid && full.packedValid &&
-            e->packedResident == (offsets != nullptr) && context.CanResubmit() &&
-            std::equal(e->packedCoeffs.begin(), e->packedCoeffs.end(), coeffs)) {
+        if (!lite.packedValid || !full.packedValid || !reuse) {
+            e->packedRecordings.clear();
+            e->nextPackedRecording = 0;
+        }
+        size_t slot = 0;
+        bool found = false;
+        if (reuse) {
+            for (; slot < e->packedRecordings.size(); ++slot) {
+                const auto& key = e->packedRecordings[slot];
+                if (key.resident == (offsets != nullptr) &&
+                    std::equal(key.coeffs.begin(), key.coeffs.end(), coeffs)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                PnamGpuEngine::PackedRecording key{offsets != nullptr, {}};
+                std::copy_n(coeffs, PNAM_COEFFS, key.coeffs.begin());
+                if (e->packedRecordings.size() < 16) {
+                    slot = e->packedRecordings.size();
+                    e->packedRecordings.push_back(key);
+                } else {
+                    slot = e->nextPackedRecording++ % e->packedRecordings.size();
+                    e->packedRecordings[slot] = key;
+                }
+            }
+        }
+        context.SelectRecording(3 + slot);
+        if (found && context.CanResubmit()) {
             if (offsets) {
                 context.SetHostWords(lite.offsetsTable, lite.residentOffsets.data(), lite.residentOffsets.size());
                 context.SetHostWords(full.offsetsTable, full.residentOffsets.data(), full.residentOffsets.size());
@@ -3359,8 +3387,6 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
             full.recordPacked(coeffs, offsets != nullptr);
             context.RecordDownloadParameters();
             context.Submit();
-            e->packedResident = offsets != nullptr;
-            std::copy_n(coeffs, PNAM_COEFFS, e->packedCoeffs.begin());
             lite.packedValid = full.packedValid = reuse;
         }
         lite.readGradient(liteGrad);

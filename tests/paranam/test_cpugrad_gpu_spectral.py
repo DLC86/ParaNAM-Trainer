@@ -585,8 +585,11 @@ def test_shared_packed_matches_separate_contexts(half):
         for pair in (packed, separate):
             assert pair.attach_data(data, offsets[:,1]) == batch
             pair.use_target_spectra(True)
-        for positions in (offsets, offsets[::-1].copy(), offsets):
-            check(packed.step_resident(weights, positions, co), separate.step_resident(weights, positions, co))
+        altered = co.copy()
+        altered[:, 0] *= .73
+        for positions, coefficients in ((offsets, co), (offsets[::-1].copy(), altered), (offsets, co)):
+            check(packed.step_resident(weights, positions, coefficients),
+                  separate.step_resident(weights, positions, coefficients))
         check(packed.forward(weights, x), separate.forward(weights, x))
         errors = [rng.normal(0, .01, y.shape).astype(np.float32) for _ in (0,1)]
         check(packed.backward(errors, summed=True), separate.backward(errors, summed=True))

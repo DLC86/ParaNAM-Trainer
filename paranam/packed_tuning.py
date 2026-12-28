@@ -5,8 +5,10 @@ are timed; a profile never changes the user's model, optimizer or loss.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import lru_cache
 from statistics import median
 from types import SimpleNamespace
+import ctypes
 import math
 import os
 import time
@@ -322,14 +324,57 @@ def timed_block(trial, duration):
     return (time.perf_counter() - start) * 1000 / n
 
 
-def warmup(trial, minimum=2., maximum=5.):
+@lru_cache(maxsize=16)
+def gpu_clock_probe(device_name):
+    """Optional read-only NVML telemetry. Never change clocks or power limits."""
+    if not device_name or "nvidia" not in device_name.lower():
+        return None
+    try:
+        lib = ctypes.CDLL("nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1")
+        if lib.nvmlInit_v2() != 0:
+            return None
+        count = ctypes.c_uint()
+        if lib.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+            return None
+        matches = []
+        for i in range(count.value):
+            handle = ctypes.c_void_p()
+            name = ctypes.create_string_buffer(128)
+            if (lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(handle)) == 0
+                    and lib.nvmlDeviceGetName(handle, name, len(name)) == 0
+                    and name.value.decode(errors="replace").casefold() == device_name.casefold()):
+                matches.append(handle)
+        if len(matches) != 1:
+            return None  # Vulkan and NVML indices need not match
+        handle = matches[0]
+        def read():
+            values = []
+            for clock_type in (1, 2):  # SM, memory
+                value = ctypes.c_uint()
+                if lib.nvmlDeviceGetClockInfo(handle, clock_type, ctypes.byref(value)) != 0:
+                    return None
+                values.append(value.value)
+            return tuple(values)
+        return read
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def warmup(trial, minimum=2., maximum=5., read_clocks=None):
     """Heat the actual CPU/GPU training workload and wait for throughput to plateau."""
     started = time.perf_counter()
-    rates = []
+    rates, clocks = [], []
     while True:
         rates.append(timed_block(trial, .25))
+        if read_clocks is not None:
+            clock = read_clocks()
+            if clock is not None:
+                clocks.append(clock)
         elapsed = time.perf_counter() - started
         stable = len(rates) >= 3 and max(rates[-3:]) <= 1.06 * min(rates[-3:])
+        if read_clocks is not None and clocks:
+            stable = stable and len(clocks) >= 3 and all(
+                min(values[-3:]) >= .95 * max(values) for values in zip(*clocks))
         if elapsed >= minimum and stable:
             return True
         if elapsed >= maximum:
@@ -349,7 +394,9 @@ def measure(work, cfg, device=None, half=None, *, duration=.25, blocks=3, valida
             initial = trial.state()
             if not all(np.isfinite(v).all() for v in initial):
                 raise ValueError("nonfinite training state")
-            warmed = warmup(trial, minimum=warm_seconds, maximum=max(5., warm_seconds))
+            clock_read = gpu_clock_probe(trial.device) if half is not None else None
+            warmed = warmup(trial, minimum=warm_seconds, maximum=max(5., warm_seconds),
+                            read_clocks=clock_read)
             samples = [timed_block(trial, duration) for _ in range(blocks)]
             trial.drain()
             step_ms = median(samples)
