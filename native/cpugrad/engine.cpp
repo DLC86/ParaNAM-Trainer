@@ -1670,6 +1670,7 @@ struct GpuSide : GpuSideBase {
     std::vector<uint32_t> residentSpectra;
     std::unordered_map<uint32_t, uint32_t> targetSpectra;
     bool spectraCacheEnabled = false;
+    bool residentSpectraComplete = false;
     bool deviceLevel = false;
     bool deviceFir = false;
     uint32_t residentWeightTable = 0, residentWeightValues = 0;
@@ -1897,23 +1898,28 @@ struct GpuSide : GpuSideBase {
         residentSamples = 0;
         residentHalf = halfData != nullptr;
         spectraCacheEnabled = false;
+        residentSpectraComplete = false;
         targetSpectra.clear();
         const size_t spectraPerWindow = mrStft->GetSpectraFloatsPerWindow();
         const size_t words = halfData ? (count + 1) / 2 : count;
         const size_t start = streamedSamples() + words;
         const auto heap = context.GetDevice().GetInfo().MemoryBytes;
-        const auto cacheBudget = std::min<uint64_t>(128ull << 20, heap / 32);
+        // Match the upstream cached-target path when VRAM permits. Leave room
+        // for the acoustic arena and driver; shrink only on allocation failure.
+        const auto cacheBudget = heap / 4;
         size_t cacheCount = 0;
         if (targets && numTargets && frames > 1024) {
             cacheCount = std::min({numTargets, size_t(cacheBudget / sizeof(float)) / spectraPerWindow,
                                    size_t(addressLimit - start - 1) / spectraPerWindow});
         }
-        try {
-            context.CreateData(start + cacheCount * spectraPerWindow);
-        } catch (const std::runtime_error&) {
-            if (!cacheCount) throw;
-            cacheCount = 0;
-            context.CreateData(start);
+        for (;;) {
+            try {
+                context.CreateData(start + cacheCount * spectraPerWindow);
+                break;
+            } catch (const std::runtime_error&) {
+                if (!cacheCount) throw;
+                cacheCount /= 2;
+            }
         }
         if (halfData) {
             std::vector<float> packed(words, 0.f);
@@ -1944,6 +1950,7 @@ struct GpuSide : GpuSideBase {
     }
     void useTargetSpectra(bool enabled) override {
         spectraCacheEnabled = enabled && !targetSpectra.empty();
+        residentSpectraComplete = false;
         stepRecordingValid = false; packedValid = false;
     }
     void setResidentOffsets(const uint32_t* offsets) {
@@ -1961,14 +1968,24 @@ struct GpuSide : GpuSideBase {
             residentOffsets[i] = residentHalf
                 ? (0x80000000u | uint32_t(2 * streamedSamples() + offsets[i]))
                 : uint32_t(streamedSamples() + offsets[i]);
+        bool allCached = spectraCacheEnabled;
         if (spectraCacheEnabled) {
             residentSpectra.resize(batch);
             for (int w = 0; w < batch; ++w) {
                 auto it = targetSpectra.find(offsets[2 * w + 1]);
                 residentSpectra[w] = it == targetSpectra.end() ? 0u : it->second;
+                allCached = allCached && it != targetSpectra.end();
             }
         }
+        if (residentSpectraComplete != allCached) stepRecordingValid = false;
+        residentSpectraComplete = allCached;
         targetShift = 0;
+    }
+    // The upstream fused log-MRSTFT kernel requires every target FFT.
+    // Streamed batches and partial caches keep the general split path.
+    bool useFullSpectra() const {
+        return !options.mrstft_spectral_convergence &&
+               !(usingResidentOffsets && spectraCacheEnabled && residentSpectraComplete);
     }
     void recordResidentOffsets() {
         context.RecordUpload(offsetsTable, residentOffsets.data(), residentOffsets.size());
@@ -2023,7 +2040,7 @@ struct GpuSide : GpuSideBase {
             }
             setMrStftTerm(coeffs);
             mrStft->Record(offsetsTable, offsets && spectraCacheEnabled ? spectraTable : 0, output, dOutput, targetShift,
-                           batch, 1.0 / batch, !options.mrstft_spectral_convergence);
+                           batch, 1.0 / batch, useFullSpectra());
         }
         // configureResident requires no IR tail: dRaw aliases dOutput.
         model.Backward(input, dRaw, dInput);
@@ -2085,7 +2102,7 @@ struct GpuSide : GpuSideBase {
     void recordForward(uint32_t table = 0) {
         struct { uint32_t offsets, dstOffset, dstStride, numCols; } gather = {
             table ? table : offsetsTable, input.GetOffset(), input.GetWindowStride(), uint32_t(inLen)};
-        context.Dispatch("gather_windows", {}, gather, gpugrad::NumGroups(inLen), uint32_t(batch));
+        context.Dispatch("gather_windows", {uint32_t(residentHalf && (table || usingResidentOffsets))}, gather, gpugrad::NumGroups(inLen), uint32_t(batch));
         raw.SetZero();
         model.Forward(input, raw);
         if (deviceFir) {
@@ -2116,11 +2133,11 @@ struct GpuSide : GpuSideBase {
                   dOutput.GetOffset(), dOutput.GetWindowStride(), uint32_t(frames),
                   targetShift, uint32_t(batch), float(coeffs[0] * whole)};
         if (coeffs[1] == 0.f) {
-            context.Dispatch("mse_loss", {}, push, gpugrad::NumGroups(frames), uint32_t(batch));
+            context.Dispatch("mse_loss", {uint32_t(residentHalf && usingResidentOffsets)}, push, gpugrad::NumGroups(frames), uint32_t(batch));
         } else {
             struct { decltype(push) base; float emphScale, pre; } esr = {
                 push, float(coeffs[1] * whole), coeffs[2]};
-            context.Dispatch("waveform_loss", {}, esr, gpugrad::NumGroups(frames), uint32_t(batch));
+            context.Dispatch("waveform_loss", {uint32_t(residentHalf && usingResidentOffsets)}, esr, gpugrad::NumGroups(frames), uint32_t(batch));
         }
     }
     bool useDeviceLevel(bool level) const {
@@ -2148,6 +2165,7 @@ struct GpuSide : GpuSideBase {
             options.mrstft_spectral_convergence ? "mrstft:1:sc=1" : "mrstft:1:sc=0").front();
         term.Weight = double(coeffs[3]) * coeffs[6];
         term.Params["floor"] = options.mrstft_floor_dbfs;
+        mrStft->SetHalfAudio(residentHalf && usingResidentOffsets);
         mrStft->SetTerm(term);
     }
     bool levelActive(const float* coeffs) const {
@@ -2259,7 +2277,7 @@ struct GpuSide : GpuSideBase {
             }
             mrStft->Record(offsetsTable, resident && spectraCacheEnabled ? spectraTable : 0,
                            output, dOutput, targetShift, batch, 1.0 / batch,
-                           !options.mrstft_spectral_convergence);
+                           useFullSpectra());
         }
         recordAcousticBackward(false);
     }
@@ -2294,7 +2312,7 @@ struct GpuSide : GpuSideBase {
                     spectralReady = true;
                 }
                 mrStft->Record(offsetsTable, 0, output, dOutput, targetShift,
-                               batch, 1.0 / batch, !options.mrstft_spectral_convergence);
+                               batch, 1.0 / batch, useFullSpectra());
             }
             recordAcousticBackward();
             context.Submit();
@@ -2322,7 +2340,7 @@ struct GpuSide : GpuSideBase {
                 spectralReady = true;
             }
             mrStft->Record(offsetsTable, 0, output, dOutput, targetShift,
-                           batch, 1.0 / batch, !options.mrstft_spectral_convergence);
+                           batch, 1.0 / batch, useFullSpectra());
         }
         context.Submit();
         backwardFromDOutput(gradient);
@@ -2359,7 +2377,7 @@ struct GpuSide : GpuSideBase {
                     spectralReady = true;
                 }
                 mrStft->Record(offsetsTable, spectraCacheEnabled ? spectraTable : 0, output, dOutput, 0,
-                               batch, 1.0 / batch, !options.mrstft_spectral_convergence);
+                               batch, 1.0 / batch, useFullSpectra());
             }
             recordAcousticBackward();
             context.Submit();
@@ -2386,7 +2404,7 @@ struct GpuSide : GpuSideBase {
                 spectralReady = true;
             }
             mrStft->Record(offsetsTable, spectraCacheEnabled ? spectraTable : 0, output, dOutput, 0,
-                           batch, 1.0 / batch, !options.mrstft_spectral_convergence);
+                           batch, 1.0 / batch, useFullSpectra());
         }
         context.Submit();
         backwardFromDOutput(gradient);
@@ -2629,7 +2647,7 @@ struct PNAM_HIDDEN PnamGpuEngine {
     int residentSide = -1, residentLite = -1;
     int alternateResidentSide = -1, alternateResidentLite = -1;
     bool packed = false;
-    struct PackedRecording { bool resident; std::array<float, PNAM_COEFFS> coeffs; };
+    struct PackedRecording { bool resident, liteFullSpectra, fullFullSpectra; std::array<float, PNAM_COEFFS> coeffs; };
     std::vector<PackedRecording> packedRecordings;
     size_t nextPackedRecording = 0, packedRecordingLimit = 16;
 #endif
@@ -3475,13 +3493,14 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
             for (; slot < e->packedRecordings.size(); ++slot) {
                 const auto& key = e->packedRecordings[slot];
                 if (key.resident == (offsets != nullptr) &&
+                    key.liteFullSpectra == lite.useFullSpectra() && key.fullFullSpectra == full.useFullSpectra() &&
                     std::equal(key.coeffs.begin(), key.coeffs.end(), coeffs)) {
                     found = true;
                     break;
                 }
             }
             if (!found) {
-                PnamGpuEngine::PackedRecording key{offsets != nullptr, {}};
+                PnamGpuEngine::PackedRecording key{offsets != nullptr, lite.useFullSpectra(), full.useFullSpectra(), {}};
                 std::copy_n(coeffs, PNAM_COEFFS, key.coeffs.begin());
                 if (e->packedRecordings.size() < e->packedRecordingLimit) {
                     slot = e->packedRecordings.size();

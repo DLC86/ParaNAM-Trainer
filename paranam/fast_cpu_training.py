@@ -1007,6 +1007,37 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             by_side = audio.gpu.step(weights, samples, side_loss, summed=True)
         return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     report_mrstft_route("CPU FFT")
+    # Upstream static training keeps a complete independent window on one
+    # worker. For log-MRSTFT without global convergence, no batch-wide
+    # forward/loss barrier is necessary. Preserve the existing joined,
+    # deterministic and multi-side paths.
+    if (audio.gpu is None and getattr(getattr(audio, "model", None), "static", False)
+            and len(audio.active_sides) == 1 and count and spectral_weight and not synthetic
+            and settings.get("waveform_loss", "mse") == "mse"
+            and not getattr(audio, "mrstft_spectral_convergence", True)
+            and not getattr(audio, "deterministic", False)
+            and os.environ.get("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "auto") == "0"):
+        states = audio.spectral_states(count)
+        if states is not None:
+            side = audio.active_sides[0]
+            sizes = count * states[0].counts
+            frames = len(targets[0])
+            waveform_scale = 2*mse_batch_scale(settings, energies, synthetic, mse_scale)/(count*frames)
+            def window_step(i):
+                kernel = audio.window_kernel(side, frames)
+                pred = kernel.forward(weights[side], samples[i])
+                gradient = (pred - targets[i]) * waveform_scale
+                state = states[i]
+                norms = np.sqrt(state.forward(pred, targets[i]))
+                norms[0::2] = 0.
+                spectral = np.zeros(frames, np.float32)
+                state.backward(norms, sizes, spectral)
+                spectral /= len(sizes)
+                gradient += spectral_weight*spectral_scale*spectral
+                return kernel.backward(np.ascontiguousarray(gradient * reduction))
+            with timer("native complete window"):
+                summed = np.sum(list(pool.map(window_step, range(count))), axis=0)
+            return [summed if i == side else np.zeros_like(weights[i]) for i in range(2)]
     groups = [(i,) for i in range(count)]
     group_kernels = None
     if audio.gpu is None:

@@ -1410,3 +1410,31 @@ def test_autotune_default_and_resume_compatibility(tmp_path, device):
     assert workspace.fingerprint()==fingerprint
     advanced["fast_cpu_autotune"]="false"
     assert workspace.training_options()["fast_cpu_autotune"] is True
+
+
+def test_static_complete_window_worker_matches_separate_phases(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from paranam.fast_cpu_training import Audio, parametric_gradients
+    rng = np.random.default_rng(413)
+    frames = 1153
+    audio = Audio(SimpleNamespace(scales=[.01, .01], static=True), frames)
+    audio.active_sides = (0,)
+    audio.mrstft_spectral_convergence = False
+    weights = [rng.normal(0, .015, Kernel(c, frames, .01).count).astype(np.float32)
+               for c in (3, 8)]
+    samples = rng.normal(0, .1, (4, 6346+frames)).astype(np.float32)
+    targets = rng.normal(0, .1, (4, frames)).astype(np.float32)
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "native-audiofft")
+    monkeypatch.setenv("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "0")
+    if audio.spectral_states(len(samples)) is None:
+        pytest.skip("native MRSTFT unavailable")
+    args = (audio, weights, samples, targets, {"waveform_loss": "mse"},
+            None, False, .8, .0005, .75)
+    with ThreadPoolExecutor(2) as pool:
+        audio.deterministic = True
+        expected = parametric_gradients(pool, *args)
+        audio.deterministic = False
+        actual = parametric_gradients(pool, *args)
+    assert np.linalg.norm(actual[0]-expected[0]) <= 1e-5*max(np.linalg.norm(expected[0]), 1e-12)
+    np.testing.assert_array_equal(actual[1], expected[1])
