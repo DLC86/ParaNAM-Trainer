@@ -1955,6 +1955,10 @@ class GpugradPair:
         """Fused native waveform loss for a full batch with shared weights."""
         self._last_timed = False
         self._last_partial = len(samples) < self.batch
+        if 0 < len(samples) < self.batch:
+            partial = self._partial_pair(len(samples))
+            if partial is not None:
+                return partial.waveform_step(weights, samples, targets, coefficients)
         if (len(samples) != self.batch
                 or not self.lib.has("pnam_gpu_step")
                 or any(np.ndim(weights[s]) != 1 for s in self.active_sides)):

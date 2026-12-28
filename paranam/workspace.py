@@ -1373,6 +1373,7 @@ class Workspace:
             a2_activation="LeakyReLU",
             trainable_ir_taps=0,
             synthetic_mute_reference_rms=False,
+            synthetic_mute_loss_weight=1.0,
         )
         # Static validation is a single ESR split on an epoch snapshot;
         # overlapping it with the next GPU epoch is the default there.
@@ -1587,6 +1588,8 @@ class Workspace:
             if not options["synthetic_mute_reference_rms"]:
                 options.pop("synthetic_mute_reference_rms", None)
             static = self.project.capture_type == "static"
+            if static or options.get("synthetic_mute_loss_weight", 1.0) == 1.0 or not any(e.synthetic_mute for e in self.project.entries):
+                options.pop("synthetic_mute_loss_weight", None)
             # Default depth/width preserve fingerprints of existing jobs.
             # FiLM uses its fixed conditioner; static models have no hypernetwork.
             from .recipes import FILM_PRESETS

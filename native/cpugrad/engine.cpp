@@ -114,7 +114,8 @@ void waveform_gradient(const float* pred, const float* target, size_t frames,
         if (c1 != 0.f) {
             // h[i] = e[i] - pre*e[i-1]; dOut += c1 * (h[i] - pre*h[i+1])
             float h = e - (i ? pre * (pred[i - 1] - target[i - 1]) : 0.f);
-            float term = h;
+            // Pre-emphasis has frames-1 samples: h[0] is not in the loss.
+            float term = i ? h : 0.f;
             if (i + 1 < frames) {
                 const float eNext = pred[i + 1] - target[i + 1];
                 term -= pre * (eNext - pre * e);

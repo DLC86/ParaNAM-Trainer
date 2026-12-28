@@ -524,3 +524,29 @@ def test_resident_nonfinite_batch_preserves_parameters_and_moments(workload):
         assert all(np.count_nonzero(value) == 0 for pair in moments for value in pair)
     finally:
         pair.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("half", [False, True])
+def test_gpu_mute_waveform_matches_host(half):
+    from paranam.fast_cpu_loss import waveform_gradient, waveform_coefficients
+    from paranam.hardware_optimization import _weights
+    rng = np.random.default_rng(47)
+    frames, batch = 2048, 2
+    pair = gm.GpugradPair(frames, batch, (.01, .01), active_sides=(0,),
+                          devices=[0], half=half, spectral=False, use_profile=False)
+    try:
+        weights = [_weights(3, gm.weight_count(3), rng), None]
+        samples = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
+        targets = np.zeros((batch, frames), np.float32)
+        settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85,
+                        synthetic_mute_loss_weight=.7, waveform_loss_scale=.5)
+        reference = (.02, .03)
+        co = waveform_coefficients(targets, settings, reference, True)
+        expected = pair.step(weights, samples, lambda side, pred:
+                             waveform_gradient(pred, targets, settings, reference, True), summed=True)[0]
+        actual = pair.waveform_step(weights, samples, targets, co)[0]
+        np.testing.assert_allclose(actual, expected, rtol=.03 if half else .003, atol=2e-5)
+        assert np.linalg.norm(actual - expected) <= (.02 if half else .003)*np.linalg.norm(expected)
+    finally:
+        pair.close()

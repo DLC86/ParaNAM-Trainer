@@ -33,3 +33,16 @@ def mrstft_floor_dbfs(settings):
             or not isfinite(value) or not MRSTFT_FLOOR_OFF_DBFS <= value <= 0):
         raise ValueError("MRSTFT soft floor must be between -300 and 0 dBFS")
     return float(value)
+
+
+DEFAULT_SYNTHETIC_MUTE_LOSS_WEIGHT = 1.0
+SYNTHETIC_MUTE_LOSS_WEIGHT_RANGE = (0., 100.)
+
+
+def synthetic_mute_loss_weight(settings):
+    value = settings.get("synthetic_mute_loss_weight", DEFAULT_SYNTHETIC_MUTE_LOSS_WEIGHT)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or not SYNTHETIC_MUTE_LOSS_WEIGHT_RANGE[0] <= value <= SYNTHETIC_MUTE_LOSS_WEIGHT_RANGE[1]:
+        raise ValueError("Synthetic Mute Loss Weight must be between 0 and 100")
+    return float(value)
+
+

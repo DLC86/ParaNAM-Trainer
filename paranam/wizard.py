@@ -1767,13 +1767,22 @@ class WizardWindow(
         waveform_scale.setValue(DEFAULT_WAVEFORM_LOSS_SCALE)
         waveform_scale.setFixedWidth(260)
         waveform_scale.setToolTip(
-            "Multiply the real-capture Dual File ESR term only. 1 = original objective. "
+            "Multiply the Dual File ESR waveform term, including reference-normalized synthetic mutes on native training. 1 = default. "
             "0.007924466 approximately matches the old -18 dBFS RMS-normalized MSE "
             "when pre-emphasis is 0, raw weight is 1 and neither energy floor is active. "
-            "Does not scale MRSTFT, RMS level loss, synthetic mutes or reported ESR."
+            "Does not scale MRSTFT, RMS level loss or reported ESR."
         )
         self.advanced_fields["waveform_loss_scale"] = waveform_scale
         advanced_form.addRow("Waveform Loss Scale", waveform_scale)
+        mute_weight = QDoubleSpinBox()
+        mute_weight.setDecimals(4)
+        mute_weight.setRange(0., 100.)
+        mute_weight.setSingleStep(.1)
+        mute_weight.setValue(1.)
+        mute_weight.setFixedWidth(260)
+        mute_weight.setToolTip("Relative weight of synthetic Mute captures only. ESR modes use the median real capture energy; Dual File ESR also uses the normalized pre-emphasis term. 0 disables their waveform penalty.")
+        self.advanced_fields["synthetic_mute_loss_weight"] = mute_weight
+        advanced_form.addRow("Synthetic Mute Loss Weight", mute_weight)
         level_weight = QDoubleSpinBox()
         level_weight.setDecimals(4)
         level_weight.setRange(*RMS_LEVEL_WEIGHT_RANGE)
@@ -2519,6 +2528,9 @@ class WizardWindow(
         form.setRowVisible(rms, not (esr or dual))
         form.setRowVisible(exponent, capture_rms)
         form.setRowVisible(mute_reference, capture_rms)
+        mute_weight = self.advanced_fields["synthetic_mute_loss_weight"]
+        form.setRowVisible(mute_weight, parametric)
+        mute_weight.setEnabled(parametric)
         threshold.setEnabled(esr)
         rms.setEnabled(capture_rms)
         mute_reference.setEnabled(capture_rms)

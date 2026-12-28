@@ -75,6 +75,7 @@ def test_synthetic_mute_job_contains_normal_dataset_and_no_anchor(workspace):
     assert "mute_anchor" not in spec["model"]["loss"]
     assert spec["learning"]["synthetic_mute_train_indices"]
     assert spec["learning"]["synthetic_mute_reference_rms"] is False
+    assert spec["learning"]["synthetic_mute_loss_weight"] == 1.0
     assert spec["learning"]["rms_loss_normalization"] is True
     assert spec["learning"]["snr_weighted_loss_normalization"] is False
     assert len(spec["data"]["train"]) > len(spec["learning"]["synthetic_mute_train_indices"])
@@ -147,6 +148,10 @@ def test_synthetic_mute_visible_as_captured_and_blue_tag(window, workspace):
     assert not field.isChecked()
     field.setChecked(True)
     assert workspace.training_options()["synthetic_mute_reference_rms"] is True
+    weight = window.advanced_fields["synthetic_mute_loss_weight"]
+    assert weight.value() == 1.0
+    weight.setValue(2.5)
+    assert workspace.training_options()["synthetic_mute_loss_weight"] == 2.5
 
 
 @pytest.mark.parametrize(

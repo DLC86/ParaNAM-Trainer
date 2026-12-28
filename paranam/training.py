@@ -16,7 +16,7 @@ import uuid
 from copy import copy
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY, waveform_loss_scale
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, synthetic_mute_loss_weight, waveform_loss_scale
 from nam.capture.project import atomic_write_json, replace_file
 from nam.models.losses import (
     DUAL_FILE_ESR_MODES,
@@ -283,6 +283,8 @@ def job_can_resume(workspace, job):
         has_synthetic_mutes = any(
             entry.synthetic_mute for entry in workspace.project.entries
         )
+        if has_synthetic_mutes and synthetic_mute_loss_weight(saved_learning) != synthetic_mute_loss_weight(options):
+            return False
         if (has_synthetic_mutes and not spec.get("model", {}).get("loss", {}).get(
                 "synthetic_mute"
         )):
@@ -825,6 +827,7 @@ def make_job(workspace, resume=False, job_directory=None):
             raise ValueError("snr_weighted_loss_normalization must be a boolean")
         learning["snr_weighted_loss_normalization"] = snr_weighted
         if synthetic:
+            learning["synthetic_mute_loss_weight"] = synthetic_mute_loss_weight(options)
             paths = {
                 e.y_path: e for e in workspace.project.entries if e.synthetic_mute
             }

@@ -35,7 +35,7 @@ def test_waveform_loss_scale_rejects_invalid_values(value):
         waveform_loss_scale({"waveform_loss_scale": value})
 
 
-def test_waveform_loss_scale_leaves_mutes_and_auxiliary_level_term_unchanged():
+def test_waveform_loss_scale_leaves_auxiliary_level_term_unchanged():
     from nam.models.losses import dual_file_esr, rms_level_loss
     target = np.full((2, 8), .1, dtype=np.float32)
     pred = target * 1.4
@@ -50,8 +50,53 @@ def test_waveform_loss_scale_leaves_mutes_and_auxiliary_level_term_unchanged():
     loss.backward()
     np.testing.assert_allclose(waveform_gradient(pred, target, settings, energies),
                                ref.grad.numpy(), rtol=.0005, atol=1e-7)
-    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), settings, synthetic=True),
-                               2*pred/pred.size, rtol=1e-6)
+    # The normalized Mute waveform term scales with the corresponding real-capture term.
+    ref = torch.tensor(pred, requires_grad=True)
+    (scale*dual_file_esr(ref, torch.zeros_like(ref), energies, 0., 1.)).backward()
+    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), settings, energies, synthetic=True),
+                               ref.grad.numpy(), rtol=1e-6)
+
+
+@pytest.mark.parametrize("weight", [0., .5, 1., 3.])
+@pytest.mark.parametrize("mode", ["mse", "segment_esr", "dual_file_esr", "dual_file_esr_level"])
+def test_synthetic_mute_normalized_gradient_and_gpu_coefficients(mode, weight):
+    from paranam.fast_cpu_loss import file_energies, waveform_coefficients, pre_emphasis
+    rng = np.random.default_rng(42)
+    captures = [rng.normal(0, rms, 101).astype(np.float32) for rms in (.01, .1, .2)]
+    captures.insert(1, np.zeros(101, np.float32))
+    pre = .85
+    energies = file_energies(captures, {1}, pre, 30.)
+    expected = tuple(np.median(v) for v in zip(*[(np.mean(y*y), np.mean(pre_emphasis(y, pre)**2)) for i, y in enumerate(captures) if i != 1]))
+    np.testing.assert_allclose(energies[1], expected, rtol=1e-6)
+    target = np.zeros((2, 23), np.float32)
+    pred = rng.normal(0, .1, target.shape).astype(np.float32)
+    settings = dict(waveform_loss=mode, synthetic_mute_loss_weight=weight, dual_pre_emphasis=pre,
+                    dual_raw_weight=.7, waveform_loss_scale=.5, rms_level_weight=.2)
+    ref = torch.tensor(pred, requires_grad=True)
+    if mode.startswith("dual_file"):
+        loss = .5*weight*(.7*ref.square().mean()/energies[1][0]
+                          + (ref[:, 1:]-pre*ref[:, :-1]).square().mean()/energies[1][1])
+    elif mode == "segment_esr":
+        loss = weight*ref.square().mean()/energies[1][0]
+    else:
+        loss = weight*2.*ref.square().mean()
+    loss.backward()
+    grad = waveform_gradient(pred, target, settings, energies[1], True, 2.)
+    co = waveform_coefficients(target, settings, energies[1], True, 2.)
+    gpu = pred*co[:, 0:1]
+    hp = (pred[:, 1:]-co[:, 2:3]*pred[:, :-1])*co[:, 1:2]
+    gpu[:, 1:] += hp
+    gpu[:, :-1] -= co[:, 2:3]*hp
+    np.testing.assert_allclose(grad, ref.grad.numpy(), rtol=2e-6, atol=1e-8)
+    np.testing.assert_allclose(gpu, grad, rtol=2e-6, atol=1e-8)
+    assert np.all(co[:, 3:6] == 0)
+
+
+@pytest.mark.parametrize("value", [-1, True, "1", None, float("nan"), float("inf"), 101])
+def test_synthetic_mute_weight_rejects_invalid_values(value):
+    from nam._training_defaults import synthetic_mute_loss_weight
+    with pytest.raises(ValueError, match="Synthetic Mute Loss Weight"):
+        synthetic_mute_loss_weight({"synthetic_mute_loss_weight": value})
 
 
 def _batch_spectral_gradient(pred, target):

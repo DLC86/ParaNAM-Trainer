@@ -21,7 +21,7 @@ from .fast_cpu_options import (CLOUD_TRAINING_DEVICES, MAC_VULKAN_DEVICES,
                                VULKAN_TRAINING_DEVICES, canonical_device,
                                migrate_preferences, resolve_automatic_device)
 from .fast_cpu_profile import PhaseTimer
-from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
+from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, mse_batch_scale, synthetic_mute_loss_weight, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
 from .model_names import model_basename
 from .batch_timing import BatchTiming
 from .training_log import epoch_line
@@ -910,6 +910,14 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         if result is not None:
             report_mrstft_route("fused GPU")
             return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
+    if (synthetic and audio.gpu is not None and device_offsets is None
+            and hasattr(audio.gpu, "waveform_step")):
+        coefficients = waveform_coefficients(targets, settings, energies, True, mse_scale)
+        coefficients[:, 6] = reduction
+        with timer("native mute waveform step"):
+            result = audio.gpu.waveform_step(weights, samples, targets, coefficients)
+        if result is not None:
+            return [result[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
     if (audio.gpu is not None and audio.gpu_spectral is not None and device_offsets is None
             and gpu_capability(audio.gpu, "joined")
             and not round_streamed_audio and hasattr(audio, "joined_vulkan_gradients")
@@ -920,7 +928,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         if joined is not None:
             report_mrstft_route("separate FFT with activation reuse")
             return [joined[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
-    if (audio.gpu is not None and (not spectral_weight or synthetic)
+    if (audio.gpu is not None and not synthetic and not spectral_weight
             and hasattr(audio.gpu, "waveform_step") and device_offsets is None):
         coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
         coefficients[:, 6] = reduction
@@ -942,7 +950,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             report_mrstft_route("fused GPU with resident audio")
             return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
         device_offsets = None
-    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
+    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight and not synthetic
             and count < audio.gpu.batch and hasattr(audio, "partial_vulkan_step")):
         coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
         if not synthetic:
@@ -953,7 +961,7 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
         if partial is not None:
             report_mrstft_route("fused partial GPU")
             return [partial[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
-    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight
+    if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight and not synthetic
             and (audio.gpu.single_submit or getattr(audio.gpu, "split_submit", False)) and count == audio.gpu.batch):
         coefficients = prepared_coefficients
         if coefficients is None:
@@ -1239,8 +1247,8 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 def cpugrad_probe():
                     weights = model.forward(controls)
                     synthetic = idx in synthetic_indices
-                    if modern and (waveform == "mse" or synthetic) and (not spectral_weight or synthetic):
-                        scale = (1. if synthetic and waveform != "mse" else scales[idx]) * reduction
+                    if modern and (waveform == "mse" or (synthetic and waveform == "segment_esr")) and (not spectral_weight or synthetic):
+                        scale = mse_batch_scale(learning, energies[idx], synthetic, scales[idx]) * reduction
                         return probe.gpu_mse_gradients(weights, x, y, scale, pool)
                     if use_recipe:
                         return parametric_gradients(pool, probe, weights, x, y, learning, energies[idx],
@@ -1272,8 +1280,8 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 synthetic = idx in synthetic_indices
                 def call():
                     weights = film_net.forward(controls) if film_net is not None else model.forward(controls)
-                    if modern and (waveform == "mse" or synthetic) and (not spectral_weight or synthetic):
-                        scale = (1. if synthetic and waveform != "mse" else scales[idx]) * reduction
+                    if modern and (waveform == "mse" or (synthetic and waveform == "segment_esr")) and (not spectral_weight or synthetic):
+                        scale = mse_batch_scale(learning, energies[idx], synthetic, scales[idx]) * reduction
                         acoustic = probe.gpu_mse_gradients(weights,x,y,scale,pool)
                     elif use_recipe:
                         acoustic = parametric_gradients(pool,probe,weights,x,y,learning,energies[idx],
@@ -1297,12 +1305,12 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 return lambda:gpu.step_split(weights,x,y,co)
             if co is not None and gpu.single_submit:
                 return lambda:gpu.step_single(weights,x,y,co)
-            if not spectral_weight and use_recipe and waveform!="mse" and idx not in synthetic_indices:
-                co=waveform_coefficients(y,learning,energies[idx],False,scales[idx])
+            if use_recipe and waveform!="mse" and (not spectral_weight or idx in synthetic_indices):
+                co=waveform_coefficients(y,learning,energies[idx],idx in synthetic_indices,scales[idx])
                 co[:,6]=reduction
                 return lambda:gpu.waveform_step(weights,x,y,co)
             if not spectral_weight or idx in synthetic_indices:
-                return lambda:gpu.mse_step(weights,x,y,scales[idx]*reduction if modern else 1.)
+                return lambda:gpu.mse_step(weights,x,y,mse_batch_scale(learning, energies[idx], idx in synthetic_indices, scales[idx])*reduction if modern else 1.)
             raise RuntimeError("no complete fused step to compare")
         setup_seconds=time.perf_counter()-setup_started
         use_batches=probe_batches or [windows]
@@ -2137,6 +2145,18 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         energies = (file_energies([y for _, y, _ in train], synthetic_indices,
                                   learning.get("dual_pre_emphasis", .85), learning.get("dual_floor_db", 30.))
                     if waveform.startswith("dual_file_esr") else [None]*len(train))
+        if synthetic_indices and waveform == "segment_esr":
+            powers = [mean_power(y) for i, (_, y, _) in enumerate(train) if i not in synthetic_indices]
+            positive = [p for p in powers if np.isfinite(p) and p > 0]
+            if not positive:
+                raise ValueError("Synthetic Mute ESR needs positive reference energy")
+            reference = float(np.median(positive))
+            for i in synthetic_indices:
+                energies[i] = (reference, reference)
+        if synthetic_indices:
+            weight = synthetic_mute_loss_weight(learning)
+            if waveform != "mse":
+                print(f"Synthetic Mute loss: reference={energies[min(synthetic_indices)]}, weight={weight:g}", flush=True)
         scales = [1.]*len(train)
         spectral_scales = [1.]*len(train)
         if modern and not capture:
@@ -2824,12 +2844,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 weights = film_net.forward(p) if film_net is not None else model.forward(p)
                         else:
                             weights = film_net.forward(p) if film_net is not None else model.forward(p)
-                    if modern and (waveform == "mse" or index in synthetic_indices) and (
+                    if modern and (waveform == "mse" or (index in synthetic_indices and waveform == "segment_esr")) and (
                         not spectral_weight or index in synthetic_indices
                     ):
                         # MSE has a local per-window gradient; avoid a second
                         # native forward when no batch spectral objective is needed.
-                        scale = (1. if index in synthetic_indices and waveform != "mse" else scales[index]) * reduction
+                        scale = mse_batch_scale(learning, energies[index], index in synthetic_indices, scales[index]) * reduction
                         with timer("native forward + backward (mse)"):
                             if audio.gpu is not None:
                                 acoustic = audio.gpu_mse_gradients(weights, samples, targets,
