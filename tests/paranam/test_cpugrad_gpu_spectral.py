@@ -763,3 +763,41 @@ def test_resident_dual_esr_defers_host_targets_without_changing_loss(monkeypatch
         for a, b in zip(result, expected):
             np.testing.assert_array_equal(a, b)
     assert calls == ["resident", "streamed"]
+
+
+@requires_gpu
+@pytest.mark.parametrize("sides", [(0,), (1,), (0, 1)])
+def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
+    frames, batch = 1153, 2
+    rng = np.random.default_rng(43)
+    pair = gm.GpugradPair(frames, batch, (1., 1.), active_sides=sides, half=False,
+                          use_profile=False, shared_packed=True, spectral_convergence=True)
+    try:
+        if not pair.lib.has("pnam_gpu_step_times"):
+            pytest.skip("reference shader ABI unavailable")
+        pair.attach_spectral(-300., spectral_convergence=True)
+        pair.set_packed_cache_limit(16)
+        for engine in pair.engines:
+            if engine is not None:
+                engine.step_options(reuse=True)
+        n = gm.RECEPTIVE_FIELD + 4*frames
+        data = rng.normal(0, .1, 3*n).astype(np.float32)
+        pair.attach_data(data)
+        weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3, 8)]
+        starts = np.array([0, frames], np.uint32)
+        offsets = [np.column_stack((starts, starts+j*n+gm.RECEPTIVE_FIELD)).astype(np.uint32)
+                   for j in (1, 2)]
+        co = np.zeros((batch, 8), np.float32)
+        co[:, 0], co[:, 1], co[:, 2], co[:, 3], co[:, 6] = .001, .0005, .85, .0005, 1.
+        monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "0")
+        expected = [pair.step_resident(weights, o, co) for o in offsets]
+        monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "1")
+        pair.native_step_times(reset=True)
+        for i in (0, 1, 0, 1):
+            actual = pair.step_resident(weights, offsets[i], co)
+            for side in sides:
+                np.testing.assert_allclose(actual[side], expected[i][side], rtol=2e-3, atol=2e-5)
+        timings = pair.native_step_times(reset=True)
+        assert timings and all(row["reused"] >= 2 for row in timings)
+    finally:
+        pair.close()

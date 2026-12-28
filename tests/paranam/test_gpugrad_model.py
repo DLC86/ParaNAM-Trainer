@@ -1,803 +1,827 @@
-from types import SimpleNamespace
-from concurrent.futures import ThreadPoolExecutor
+"""cpugrad backend integration: loader, routing, capability gating, cloud.
+
+A fake DSO stands in for paranam_cpugrad: linear A2 (output = input
+segment * first weight), placeholder MRSTFT gradient, recorded calls.
+No GPU and no native library are needed.
+"""
+import ctypes
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+import zipfile
 
 import numpy as np
 import pytest
 
 from paranam import gpugrad_model as gm
 
-requires_gpu = pytest.mark.skipif(os.environ.get("PARANAM_TEST_CPUGRAD_GPU") != "1",
-                                  reason="requires the cpugrad Vulkan build")
 
-def test_balance_requires_measurements_and_predicts_improvement():
-    pair = gm.GpugradPair.__new__(gm.GpugradPair)
-    pair.devices, pair.batch, pair.sizes = [0, 1], 16, [8, 8]
-    pair.active_sides = (0,)
-    pair.parts = [[SimpleNamespace(last_step_ms=8.), SimpleNamespace(last_step_ms=16.)], None]
-    pair._balance_samples, pair._last_timed = [], True
-    assert pair.balance_proposal() is None
-    for _ in range(8):
-        pair.record_balance_sample()
-    proposed = pair.balance_proposal()
-    assert sum(proposed) == 16 and proposed[0] > proposed[1]
-    pair.parts = [None, None]
+class FakeFn:
+    def __init__(self, fn):
+        self.fn = fn
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args):
+        return self.fn(*args)
 
 
-def test_short_batch_reuses_exact_size_and_falls_back_on_allocation_error(monkeypatch):
-    pair = gm.GpugradPair.__new__(gm.GpugradPair)
-    pair.batch, pair.ir_taps, pair.residual_requested = 4, 0, False
-    pair.lib = SimpleNamespace(capabilities=lambda: gm.CAP_GPU_DIRECT_MRSTFT)
-    pair.frames, pair.scales, pair.active_sides = 2048, (1., 1.), (0,)
-    pair.devices, pair.device_index = None, 0
-    pair.activation, pair.channels = "LeakyReLU", (3, 8)
-    pair.half, pair.deterministic, pair.floor_dbfs = False, False, -300.
-    pair.spectral_convergence, pair._profiling = True, False
-    pair._partial, pair._partial_rejected = None, set()
-    class Partial:
-        def __init__(self, frames, count, *args, **kwargs):
-            if count == 2:
-                raise MemoryError()
-            self.batch = count
-        def close(self):
-            pass
-    monkeypatch.setattr(gm, "GpugradPair", Partial)
-    assert pair._partial_pair(3) is pair._partial_pair(3)
-    assert pair._partial_pair(2) is None
-    assert pair._partial_pair(2) is None
-    pair._partial = None
-    pair.parts = [None, None]
+class FakeLib:
+    """Minimal cpugrad DSO with the exact native/cpugrad/engine.h ABI.
+
+    Options: omit=set(names), fail_create=True, cpu_residual=False (the
+    mrstft_* states refuse residual), has_gpu=False (CPU-only build)."""
+
+    def __init__(self, omit=(), fail_create=False, cpu_residual=True,
+                 has_gpu=True):
+        self.omit = set(omit)
+        self.fail_create = fail_create
+        self.cpu_residual = cpu_residual
+        self.has_gpu = has_gpu
+        self.calls = []
+        self.engines = {}
+        self.cpu = {}
+        self.mrstft = {}
+        self._next = 1
+        symbols = {
+            "pnam_cpugrad_version": lambda: b"paranam-cpugrad 1 (fake)",
+            "pnam_last_error": lambda: b"fake native error",
+            "pnam_capabilities": lambda: 1 | (2 | 4 if self.has_gpu else 0) | 8 | 16,
+            "pnam_cpugrad_has_gpu": lambda: int(self.has_gpu),
+            "pnam_gpu_create": lambda batch, frames, half, device:
+                self._gpu_create(batch, frames, half, device, 0, -300.0, 0),
+            "pnam_gpu_create_ex": self._gpu_create_ex,
+            "pnam_gpu_destroy": lambda h: self.engines.pop(h, None),
+            "pnam_gpu_device_name": lambda h: b"Fake GPU",
+            "pnam_gpu_add_side": self._gpu_add_side,
+            "pnam_gpu_side_count": lambda h, side:
+                gm.weight_count(self.engines[h]["sides"][side]["channels"]),
+            "pnam_gpu_side_channels": lambda h, side:
+                self.engines[h]["sides"][side]["channels"],
+            "pnam_gpu_set_weights": lambda h, side, w: 0,
+            "pnam_gpu_forward": lambda h, side, w, x, t, y, e:
+                self._gpu_forward(h, side, w, x, t, y, e, per_window=False),
+            "pnam_gpu_forward_per_window": lambda h, side, w, x, t, y, e:
+                self._gpu_forward(h, side, w, x, t, y, e, per_window=True),
+            "pnam_gpu_backward": lambda h, side, error, grad:
+                self._gpu_backward(h, side, error, grad, per_window=False),
+            "pnam_gpu_backward_per_window": lambda h, side, error, grad:
+                self._gpu_backward(h, side, error, grad, per_window=True),
+            "pnam_gpu_step": self._gpu_step,
+            "a2_create": lambda c, f, s: self._cpu_create(c, f, s, 0),
+            "a2_create_activation": lambda c, f, s, a: self._cpu_create(c, f, s, a),
+            "a2_destroy": lambda h: self.cpu.pop(h, None),
+            "a2_count": lambda h: gm.weight_count(self.cpu[h]["channels"]),
+            "a2_forward": self._cpu_forward,
+            "a2_backward": self._cpu_backward,
+            "a2_mse": self._cpu_mse,
+            "mrstft_create": lambda n, fast: self._mrstft_create(n, fast, -300.0),
+            "mrstft_create_floor": lambda n, fast, floor: self._mrstft_create(n, fast, floor),
+            "mrstft_destroy": lambda h: self.mrstft.pop(h, None),
+            "mrstft_count": lambda h, r: (10, 20, 30)[r],
+            "mrstft_forward": self._mrstft_forward,
+            "mrstft_backward": self._mrstft_backward,
+            "mrstft_enable_residual": self._mrstft_residual,
+            "adam_update": self._adam,
+        }
+        self.symbols = {name: FakeFn(fn) for name, fn in symbols.items()
+                        if name not in self.omit}
+
+    def __getattr__(self, name):
+        symbols = self.__dict__.get("symbols", {})
+        if name in symbols:
+            return symbols[name]
+        raise AttributeError(name)
+
+    def _handle(self, table, state):
+        handle = self._next
+        self._next += 1
+        table[handle] = state
+        return handle
+
+    # GPU engine (engine.h): pred = input segment * first weight.
+    def _gpu_create_ex(self, options_ptr):
+        o = ctypes.cast(options_ptr, ctypes.POINTER(gm._GpuOptions)).contents
+        return self._gpu_create(o.batch, o.frames, o.half, o.device_index,
+                                o.deterministic, o.mrstft_floor_dbfs,
+                                o.mrstft_residual)
+
+    def _gpu_create(self, batch, frames, half, device, deterministic,
+                    floor_dbfs, residual):
+        self.calls.append(("gpu_create", batch, frames, half, device,
+                           deterministic, floor_dbfs, residual))
+        if self.fail_create or not self.has_gpu:
+            return None
+        return self._handle(self.engines, dict(
+            batch=batch, frames=frames, half=half, device=device,
+            deterministic=deterministic, floor_dbfs=floor_dbfs,
+            residual=residual, sides=[], last=None))
+
+    def _gpu_add_side(self, handle, channels, scale, activation, ir_taps):
+        self.calls.append(("gpu_add_side", channels, scale, activation, ir_taps))
+        self.engines[handle]["sides"].append(dict(
+            channels=channels, scale=scale, activation=activation,
+            ir_taps=ir_taps))
+        return len(self.engines[handle]["sides"]) - 1
+
+    def _segment(self, state, inputs):
+        return inputs[:, gm.RECEPTIVE_FIELD:gm.RECEPTIVE_FIELD + state["frames"]]
+
+    def _gpu_forward(self, handle, side, weights, inputs, targets_ptr,
+                     output, errors_ptr, per_window):
+        state = self.engines[handle]
+        weights = np.array(weights)
+        first = weights[:, :1] if per_window else weights[:1]
+        state["last"] = (weights, np.array(inputs), per_window)
+        output[:] = self._segment(state, inputs) * first
+        if targets_ptr:
+            targets = (ctypes.c_float * (state["batch"] * state["frames"])
+                       ).from_address(targets_ptr)
+            targets = np.ctypeslib.as_array(targets).reshape(
+                state["batch"], state["frames"])
+            errors = (ctypes.c_double * (state["batch"] * 2)).from_address(errors_ptr)
+            errors = np.ctypeslib.as_array(errors).reshape(state["batch"], 2)
+            errors[:, 0] = np.mean((output - targets) ** 2, axis=1)
+            errors[:, 1] = np.mean(targets ** 2, axis=1)
+        return 0
+
+    def _gpu_backward(self, handle, side, error, gradient, per_window):
+        state = self.engines[handle]
+        _, inputs, last_per_window = state["last"]
+        assert per_window == last_per_window, "backward must match forward kind"
+        per = np.zeros((state["batch"], gradient.shape[-1]), np.float32)
+        per[:, 0] = np.sum(error * self._segment(state, inputs), axis=1)
+        gradient[:] = per if per_window else per.sum(axis=0)
+        return 0
+
+    def _gpu_step(self, handle, side, weights, inputs, targets,
+                  coefficients, gradient, stats_ptr):
+        state = self.engines[handle]
+        assert np.all(coefficients[:, 3] == 0), "spectral column must stay zero"
+        # Native coefficients must be homogeneous outside column 5.
+        assert np.all(coefficients[:, [0, 1, 2, 3, 4, 6]] ==
+                      coefficients[0, [0, 1, 2, 3, 4, 6]])
+        segment = self._segment(state, inputs)
+        pred = segment * weights[0]
+        error = coefficients[:, 6:7] * coefficients[:, 0:1] * (pred - targets)
+        gradient[:] = 0
+        gradient[0] = np.sum(error * segment)
+        self.calls.append(("gpu_step", np.array(coefficients)))
+        return 0
+
+    # CPU A2 / MRSTFT
+    def _cpu_create(self, channels, frames, scale, activation):
+        self.calls.append(("a2_create", channels, frames, scale, activation))
+        return self._handle(self.cpu, dict(channels=channels, frames=frames,
+                                           scale=scale, activation=activation, last=None))
+
+    def _cpu_forward(self, handle, w, x, y):
+        state = self.cpu[handle]
+        state["last"] = np.array(x)
+        y[:] = x[gm.RECEPTIVE_FIELD:] * w[0]
+        return 0
+
+    def _cpu_backward(self, handle, error, gradient):
+        state = self.cpu[handle]
+        gradient[:] = 0
+        gradient[0] = np.sum(error * state["last"][gm.RECEPTIVE_FIELD:])
+        return 0
+
+    def _cpu_mse(self, handle, w, x, target, factor, gradient):
+        state = self.cpu[handle]
+        segment = x[gm.RECEPTIVE_FIELD:]
+        gradient[:] = 0
+        gradient[0] = np.sum(factor * (segment * w[0] - target) * segment)
+        return 0
+
+    def _mrstft_create(self, samples, fast, floor_dbfs):
+        self.calls.append(("mrstft_create", samples, fast, floor_dbfs))
+        return self._handle(self.mrstft, dict(samples=samples, fast=fast,
+                                              floor=floor_dbfs, residual=False, last=None))
+
+    def _mrstft_residual(self, handle):
+        if not self.cpu_residual:
+            return 1
+        self.mrstft[handle]["residual"] = True
+        return 0
+
+    def _mrstft_forward(self, handle, pred, target, sums):
+        self.mrstft[handle]["last"] = (np.array(pred), np.array(target))
+        sums[:] = [np.sum((pred - target) ** 2), np.sum(target ** 2)] * 3
+        return 0
+
+    def _mrstft_backward(self, handle, norms, sizes, grad):
+        pred, target = self.mrstft[handle]["last"]
+        grad[:] += (pred - target) * 0.01
+        return 0
+
+    def _adam(self, w, g, m, v, size, factor, wide, mode, decay, keep, lr, bias2):
+        self.calls.append(("adam_update", size, mode))
+        weights = (ctypes.c_float * size).from_address(w)
+        grads = (ctypes.c_float * size).from_address(g)
+        for i in range(size):
+            weights[i] -= 0.001 * grads[i]
 
 
-def test_cpu_spectral_window_pool_matches_serial():
-    class State:
-        samples = 2048
-        counts = np.array([3, 4, 5], np.float64)
-
-        def forward(self, pred, target):
-            self.value = float(pred[0] - target[0])
-            return np.array([self.value ** 2, 1.] * 3)
-
-        def backward(self, norms, sizes, grad):
-            grad[:] += self.value * (1 + norms[0]) / sizes[0]
-
-    spectral = gm.GpugradSpectral.__new__(gm.GpugradSpectral)
-    spectral.samples, spectral.batch = 2048, 4
-    spectral.floor_dbfs, spectral.spectral_convergence = -300., True
-    spectral.states = [State() for _ in range(4)]
-    pred = np.repeat(np.arange(4, dtype=np.float32)[:, None], 2048, axis=1)
-    target = np.zeros_like(pred)
-    expected = spectral.gradient(pred, target)
-    with ThreadPoolExecutor(4) as workers:
-        actual = spectral.gradient(pred, target, workers.map)
-    np.testing.assert_array_equal(actual, expected)
+@pytest.fixture
+def fake_lib(tmp_path, monkeypatch):
+    lib = FakeLib()
+    path = tmp_path / "libparanam_cpugrad.so"
+    path.write_bytes(b"fake")
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))
+    monkeypatch.setattr(gm, "_cdll", lambda p: lib)
+    gm.reset_library_cache()
+    yield lib
+    gm.reset_library_cache()
 
 
-def test_split_spectral_combines_device_norms():
-    pair = gm.GpugradPair.__new__(gm.GpugradPair)
-    pair.batch, pair.frames, pair.engine_frames = 2, 4, 4
-    pair.ir_taps, pair.residual_requested = 0, False
-    pair.active_sides = (0,)
-    pair._chains = None
-    pair.bounds = [(0, 1), (1, 2)]
-    pair.lib = SimpleNamespace(capabilities=lambda: gm.CAP_GPU_DIRECT_MRSTFT,
-                               has=lambda name: True)
-    received = []
+def make_pair(fake_lib, frames=2048, batch=4, **kwargs):
+    kwargs.setdefault("spectral", True)
+    return gm.GpugradPair(frames, batch, (0.01, 0.02), **kwargs)
 
-    class Part:
-        def __init__(self, value):
-            self.value = value
 
-        def spectral_begin(self, weights, inputs, targets, coefficients, total):
-            assert total == 2 and len(inputs) == len(targets) == 1
-            return np.full(6, self.value, np.float32)
+def batch_data(frames=2048, batch=4, seed=1):
+    rng = np.random.default_rng(seed)
+    samples = [rng.normal(0, 0.1, frames + gm.RECEPTIVE_FIELD).astype(np.float32)
+               for _ in range(batch)]
+    targets = rng.normal(0, 0.1, (batch, frames)).astype(np.float32)
+    weights = [np.full(gm.weight_count(3), 0.5, np.float32),
+               np.full(gm.weight_count(8), 0.25, np.float32)]
+    return weights, samples, targets
 
-        def spectral_finish(self, norms):
-            received.append(norms.copy())
-            return np.array([self.value], np.float32)
 
-    pair.parts = [[Part(3), Part(4)], None]
+# ---------------------------------------------------------------- loader
+
+def test_library_filenames_and_env_override(tmp_path, monkeypatch):
+    assert gm.library_filename("win32") == "paranam_cpugrad.dll"
+    assert gm.library_filename("darwin") == "libparanam_cpugrad.dylib"
+    assert gm.library_filename("linux") == "libparanam_cpugrad.so"
+    monkeypatch.delenv("PARANAM_CPUGRAD_LIBRARY", raising=False)
+    assert gm.library_path().name == gm.library_filename()
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(tmp_path / "x.so"))
+    assert gm.library_path() == tmp_path / "x.so"
+    assert not gm.available()
+
+
+def test_missing_library_and_symbols_are_named(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(tmp_path / "absent.so"))
+    gm.reset_library_cache()
+    with pytest.raises(gm.CpugradUnavailable, match="not installed"):
+        gm._library()
+    path = tmp_path / "lib.so"
+    path.write_bytes(b"x")
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))
+    monkeypatch.setattr(gm, "_cdll",
+                        lambda p: FakeLib(omit={"pnam_gpu_forward", "pnam_gpu_create_ex"}))
+    gm.reset_library_cache()
+    assert not gm.gpu_available()
+    with pytest.raises(gm.CpugradUnavailable, match="pnam_gpu_create_ex"):
+        make_pair(None)
+    gm.reset_library_cache()
+
+
+def test_version_and_last_error(fake_lib):
+    assert gm.version() == "paranam-cpugrad 1 (fake)"
+    assert gm.has_gpu() is True
+    assert gm._library().last_error() == "fake native error"
+
+
+# ------------------------------------------------------------------- pair
+
+def test_pair_surface_forward_backward_errors(fake_lib):
+    pair = make_pair(fake_lib)
     try:
-        result = pair.spectral_step([np.ones(1), None], [np.zeros(1)] * 2,
-                                    np.zeros((2, 4)), np.ones((2, 8)))
-        np.testing.assert_array_equal(result[0], [7])
-        for norms in received:
-            np.testing.assert_array_equal(norms, np.full(6, 5))
-        pair.residual_requested = True
-        assert pair.spectral_step([np.ones(1), None], [np.zeros(1)] * 2,
-                                  np.zeros((2, 4)), np.ones((2, 8))) is None
-    finally:
-        # This test constructs the pair without native resources.
-        pair.parts = [None, None]
-
-
-@requires_gpu
-@pytest.mark.parametrize("convergence", [False, True])
-@pytest.mark.parametrize("residual", [False, True])
-def test_gpu_spectral_matches_host(convergence, residual):
-    rng = np.random.default_rng(42)
-    frames, batch = 2048, 2
-    pair = gm.GpugradPair(frames, batch, (1., 1.), active_sides=(0,), devices=[0],
-                          deterministic=True, spectral=True, residual=residual,
-                          spectral_convergence=convergence)
-    try:
-        weights = [rng.normal(0, .03, gm.weight_count(3)).astype(np.float32), None]
-        samples = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-        targets = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-        co = np.zeros((batch, 8), np.float32)
-        co[:, 0], co[:, 3], co[:, 6] = 2 / targets.size, .0005, 1
-
-        def loss(side, prediction):
-            return (co[0, 0] * (prediction - targets)
-                    + co[0, 3] * pair.spectral[side].gradient(prediction, targets))
-
-        expected = pair.step(weights, samples, loss, summed=True)[0]
-        actual = pair.spectral_step(weights, samples, targets, co)[0]
-        np.testing.assert_allclose(actual, expected, rtol=.03, atol=2e-5)
-        assert np.linalg.norm(actual - expected) < .02 * np.linalg.norm(expected)
-        # A second step must refresh both weights and audio on resubmission.
-        weights[0] *= .97
-        samples *= .91
-        targets *= 1.03
-        actual = pair.spectral_step(weights, samples, targets, co)[0]
-        expected = pair.step(weights, samples, loss, summed=True)[0]
-        np.testing.assert_allclose(actual, expected, rtol=.03, atol=2e-5)
-        # Mix a cached target FFT and one computed live in the same step.
-        data = np.concatenate((samples.ravel(), targets.ravel()))
-        offsets = np.column_stack((np.arange(batch) * samples.shape[1],
-                                   samples.size + np.arange(batch) * frames)).astype(np.uint32)
-        assert pair.attach_data(data, offsets[:1, 1]) == 1
-        uncached = pair.step_resident(weights, offsets, co)[0]
-        pair.use_target_spectra(True)
-        cached = pair.step_resident(weights, offsets, co)[0]
-        # Exercise the stored commands and the refreshed spectra offsets.
-        repeated = pair.step_resident(weights, offsets[::-1].copy(), co)[0]
-        np.testing.assert_allclose(cached, uncached, rtol=.003, atol=2e-6)
-        np.testing.assert_allclose(repeated, cached, rtol=.003, atol=2e-6)
-        # Switch between all-cached and mixed batches without rebuilding the
-        # context. The former can use the upstream fused log-MRSTFT kernel;
-        # the latter must never replay it with an uncached target offset.
-        all_cached = np.repeat(offsets[:1], batch, axis=0)
-        pair.use_target_spectra(False)
-        cached_reference = pair.step_resident(weights, all_cached, co)[0]
-        pair.use_target_spectra(True)
-        for positions, reference in ((all_cached, cached_reference), (offsets, uncached),
-                                     (all_cached, cached_reference)):
-            result = pair.step_resident(weights, positions, co)[0]
-            np.testing.assert_allclose(result, reference, rtol=.03, atol=2e-5)
-            assert np.linalg.norm(result-reference) < .02*np.linalg.norm(reference)
-    finally:
-        pair.close()
-
-
-@requires_gpu
-@pytest.mark.parametrize("film", [False, True])
-@pytest.mark.parametrize('packed', [False, True])
-def test_gpu_conditioner_reuses_recordings(film, packed):
-    from paranam.fast_cpu_model import Conditioner, HyperBranch
-
-    rng = np.random.default_rng(591)
-    engine = gm._Engine(gm._library(), 3, 384, 1, .01, "LeakyReLU", None,
-                        packed_scales=(.01, .01) if packed else None)
-    other = engine.packed_view() if packed else None
-    base = rng.normal(0, .1, 12).astype(np.float32)
-    try:
-        if film:
-            widths = [2, 4, 3]
-            ix, slots = np.array([3, 7]), np.array([0, 1])
-            bias_ix, bias_slot = np.array([3]), np.array([2])
-            engine.gpu_film_create(base.size, widths, .01, ix, slots, bias_ix, bias_slot)
-            if other:
-                other.gpu_film_create(base.size, widths, .01, ix, slots, bias_ix, bias_slot)
-        else:
-            widths = [2, 4, 13]
-            table = [(0, 0, 3, 0, 0, 0), (1, 4, 6, 2, 2, 3)]
-            anchor = rng.normal(0, .1, widths[-1]).astype(np.float32)
-            engine.gpu_hyper_create(base.size, widths, .01, anchor, table)
-            if other:
-                other.gpu_hyper_create(base.size, widths, .01, anchor, table)
-        shapes = [shape for a, b in zip(widths, widths[1:]) for shape in ((b, a), (b,))]
-        count = sum(int(np.prod(shape)) for shape in shapes)
-        for _ in range(3):
-            flat = rng.normal(0, .1, count).astype(np.float32)
-            controls = rng.normal(0, .3, widths[0]).astype(np.float32)
-            acoustic = rng.normal(0, .1, base.size).astype(np.float32)
-            if film:
-                net = Conditioner(flat, shapes, .01)
-                coefficients = net.forward(controls)
-                expected = base.copy()
-                expected[ix] *= 1 + coefficients[slots]
-                expected[bias_ix] += coefficients[bias_slot]
-                expected_base = acoustic.copy()
-                expected_base[ix] *= 1 + coefficients[slots]
-                dcoeff = np.zeros_like(coefficients)
-                dcoeff[slots] = acoustic[ix] * base[ix]
-                dcoeff[bias_slot] = acoustic[bias_ix]
-                expected_net = net.backward(dcoeff)
-            else:
-                targets = [dict(mode="full", export_offset=0, numel=3),
-                           dict(mode="rank", export_offset=4, numel=6,
-                                out_features=2, rank=2, rest_features=3)]
-                branch = HyperBranch(base, Conditioner(np.concatenate((flat, anchor)), shapes, .01), targets)
-                expected = branch.forward(controls)
-                expected_base, *expected_net = branch.backward(acoustic)
-            actual = engine.gpu_conditioner_forward(base, flat, controls)
-            if other:
-                other.gpu_conditioner_forward(base, flat * .5, controls * -.3)
-            actual_base, actual_net = engine.gpu_conditioner_backward(acoustic, base.size, count)
-            np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
-            np.testing.assert_allclose(actual_base, expected_base, rtol=2e-5, atol=2e-6)
-            np.testing.assert_allclose(actual_net, np.concatenate([g.ravel() for g in expected_net]),
-                                       rtol=2e-5, atol=2e-6)
-    finally:
-        if other:
-            other.close()
-        engine.close()
-
-
-@requires_gpu
-def test_streamed_batches_preserve_resident_audio():
-    rng = np.random.default_rng(911)
-    frames, batch = 384, 2
-    pair = gm.GpugradPair(frames, batch, (.01, .01), active_sides=(0,), prefetch=True)
-    try:
-        weights = [rng.normal(0, .03, gm.weight_count(3)).astype(np.float32), None]
-        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-        coefficients = np.zeros((batch, 8), np.float32)
-        coefficients[:, 0], coefficients[:, 6] = 2 / y.size, 1.
-        pair.attach_data(np.concatenate((x.ravel(), y.ravel())))
-        offsets = np.column_stack((np.arange(batch) * x.shape[1],
-                                   x.size + np.arange(batch) * frames)).astype(np.uint32)
-        reference = pair.waveform_step(weights, x, y, coefficients)[0]
-        np.testing.assert_allclose(pair.step_resident(weights, offsets, coefficients)[0],
-                                   reference, rtol=2e-5, atol=2e-6)
-        other_x, other_y = np.ascontiguousarray(x * .5), np.ascontiguousarray(y * .3)
-        streamed = pair.waveform_step(weights, other_x, other_y, coefficients)[0]
-        if pair.enable_batch_uploads():
-            batches = [(other_x, other_y), (x, y)]
-            tickets = [pair.prefetch_batch(*values, i) for i, values in enumerate(batches)]
-            assert all(tickets)
-            for ticket, values, expected in zip(tickets, batches, (streamed, reference)):
-                pair.select_batch_uploads(ticket)
-                candidate = pair.waveform_step(weights, *values, coefficients)[0]
-                pair.release_batch_uploads(ticket)
-                np.testing.assert_allclose(candidate, expected, rtol=2e-5, atol=2e-6)
-        np.testing.assert_allclose(pair.step_resident(weights, offsets, coefficients)[0],
-                                   reference, rtol=2e-5, atol=2e-6)
-    finally:
-        pair.close()
-
-
-@requires_gpu
-def test_async_adam_matches_synchronous_update():
-    rng = np.random.default_rng(512)
-    engine = gm._Engine(gm._library(), 3, 384, 1, .01, "LeakyReLU", None)
-    try:
-        weights = rng.normal(0, .1, 17).astype(np.float32)
-        gradient = rng.normal(0, .1, 17).astype(np.float32)
-        scales = np.array([1., .3], np.float32)
-        moments = np.zeros(2 * weights.size, np.float32)
-        engine.gpu_adam_create((10, 7), scales)
-        engine.gpu_adam_set_state(moments)
-        expected = engine.gpu_adam_update(weights, gradient, scales, 1, .001, 1., .0001)
-        expected_state = engine.gpu_adam_get_state(moments.size)
-        engine.gpu_adam_set_state(moments)
-        engine.gpu_adam_update(weights, gradient, scales, 1, .001, 1., .0001, defer=True)
-        np.testing.assert_array_equal(engine.gpu_adam_finish(weights.size), expected)
-        np.testing.assert_array_equal(engine.gpu_adam_get_state(moments.size), expected_state)
-    finally:
-        engine.close()
-
-
-@requires_gpu
-@pytest.mark.parametrize("kind", ["Adam", "AdamW"])
-@pytest.mark.parametrize("defer", [False, True])
-def test_gpu_adam_coupled_and_decoupled_weight_decay(kind, defer):
-    from paranam.fast_cpu_training import optimize
-    lib = gm._library()
-    if not lib.has("pnam_gpu_adam_update_mode"):
-        pytest.skip("requires native coupled Adam")
-    rng = np.random.default_rng(413)
-    pair = gm.GpugradPair(384, 1, (.01,.01), active_sides=(0,), use_profile=False)
-    try:
-        initial = [rng.normal(0,.1,n).astype(np.float32) for n in (10,7)]
-        expected = [v.copy() for v in initial]
-        actual = [v.copy() for v in initial]
-        ref_moments = [(np.zeros_like(v),np.zeros_like(v)) for v in initial]
-        moments = [(np.zeros_like(v),np.zeros_like(v)) for v in initial]
-        optimizer = {"class":kind,"weight_decay":.1}
-        rates = [.001,.0003]
-        for step in range(1,5):
-            gradients = [rng.normal(0,.2,v.shape).astype(np.float32) for v in initial]
-            optimize(expected, gradients, ref_moments, step, rates, optimizer, .05)
-            pair.update_gpu_adam(actual, gradients, moments, rates, step, .05, optimizer, defer=defer)
-            pair.finish_gpu_adam(actual)
-            pair.get_gpu_adam_state(moments)
-            for x,y in zip(actual,expected):
-                np.testing.assert_allclose(x,y,rtol=3e-5,atol=2e-7)
-            for a,b in zip(moments,ref_moments):
-                for x,y in zip(a,b):
-                    np.testing.assert_allclose(x,y,rtol=4e-4,atol=2e-8)
+        assert pair.device == "Fake GPU" and pair.driver == ""  # no driver query in engine.h
+        assert pair.devices is None and pair.batch == 4 and pair.channels == (3, 8)
+        assert pair.activation == "LeakyReLU" and pair.active_sides == (0, 1)
+        assert pair.capabilities["resident"] is False
+        assert pair.capabilities["autotune"] is False
+        assert pair.capabilities["joined"] is True
+        assert pair.single_submit is False and pair.split_submit is False
+        weights, samples, targets = batch_data()
+        outputs = pair.forward(weights, samples)
+        assert outputs[0].shape == outputs[1].shape == (4, 2048)
+        per_window = pair.backward([np.ones((4, 2048), np.float32)] * 2)
+        assert per_window[0].shape == (4, gm.weight_count(3))
+        summed = pair.backward([np.ones((4, 2048), np.float32)] * 2, summed=True)
+        np.testing.assert_allclose(summed[1], per_window[1].sum(axis=0), rtol=1e-5)
+        # errors() with per-window weights
+        stacked = [np.stack([weights[0]] * 4), np.stack([weights[1]] * 4)]
+        errors = pair.errors(stacked, samples, list(targets))
+        expected = np.sum((outputs[0] - targets) ** 2, axis=1)
+        np.testing.assert_allclose(errors[:, 0], expected, rtol=1e-4)
+        report = pair.precision_report()
+        assert [r["width"] for r in report] == ["Lite", "Full"]
+        assert report[0]["storage16"] is False and report[0]["backend"] == "cpugrad"
+        assert pair.spectral[0].gradient(outputs[0], targets).shape == (4, 2048)
+        assert pair.start_spectral(0, outputs[0], targets).result().shape == (4, 2048)
     finally:
         pair.close()
 
 
-@requires_gpu
-@pytest.mark.parametrize("kind", ["HyperA2", "neural"])
-def test_parametric_gpu_worker_applies_saved_choices_without_timing(kind, tmp_path, monkeypatch, capsys):
-    from paranam.fast_cpu_training import read, run, save
-    from tests.paranam.test_vulkan_a2 import _parametric_job
-
-    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
-    def unexpected_tuning(*args, **kwargs):
-        pytest.fail("The training worker must not measure candidate configurations")
-
-    monkeypatch.setattr("paranam.native_autotune.choose", unexpected_tuning)
-    monkeypatch.setattr("paranam.native_autotune.measure", unexpected_tuning)
-    monkeypatch.setattr("paranam.hardware_optimization.gpu_benchmark_options",
-                        lambda *args, **kwargs: {"hyper": True, "film": True, "adam": True,
-                                                "activation_reuse": True, "prefetch": False})
-    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
-    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=1, vulkan=True, kind=kind)
-    spec = read(job / "spec.json")
-    spec["model"]["optimizer"] = {"class": "AdamW", "weight_decay": 0.}
-    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_16bit"] = False
-    save(job / "spec.json", spec)
-
-    run(job, require_vulkan=True)
-    log = capsys.readouterr().out
-    assert "cpugrad GPU HyperA2/FiLM conditioner enabled" in log
-    assert "cpugrad GPU Adam enabled" in log
-    assert "asynchronous batch preparation" not in log
-    with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
-        assert int(checkpoint["step"]) > 0
-        assert np.isfinite(checkpoint["w0"]).all()
-
-
-@requires_gpu
-@pytest.mark.parametrize("spectral, convergence", [(False, True), (True, True), (True, False)])
-def test_gpu_fir_and_level_match_host_fir_and_level(spectral, convergence):
-    library = gm._library()
-    if not library.has("pnam_gpu_ir_mode"):
-        pytest.skip("requires native GPU FIR")
-    frames, batch, taps = 1153, 2, 32
-    rng = np.random.default_rng(128)
-    from paranam.hardware_optimization import _weights
-    base = _weights(3, gm.weight_count(3), rng)
-    weights = np.concatenate((base, rng.normal(0, .003, taps - 1).astype(np.float32)))
-    x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD + taps - 1)).astype(np.float32)
-    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-    coefficients = np.zeros((batch, 8), np.float32)
-    coefficients[:, 0] = 2. / y.size
-    coefficients[:, 3] = .0005 if spectral else 0
-    coefficients[:, 4] = .00001
-    coefficients[:, 5] = 10 * np.log10(np.mean(y * y, axis=1))
-    coefficients[:, 6] = 1.
-    engine = gm._Engine(library, 3, frames, batch, .01, "LeakyReLU", None,
-                        ir_taps=taps, spectral_convergence=convergence)
+def test_pair_step_and_mse_step(fake_lib):
+    pair = make_pair(fake_lib)
     try:
-        engine.step_options(level=False)
-        host = engine.step(weights, x, y, coefficients)
-        engine.ir_mode(True)
-        engine.step_options(level=True)
-        device = engine.step(weights, x, y, coefficients)
-        for actual, expected in ((device[:-taps+1], host[:-taps+1]), (device[-taps+1:], host[-taps+1:])):
-            assert np.linalg.norm(actual - expected) <= .0003 * np.linalg.norm(expected)
-    finally:
-        engine.close()
-
-
-@requires_gpu
-@pytest.mark.parametrize("channels,mode", [(8, 1), (8, 2), (3, 2), (8, 3)])
-def test_packed_gpu_arithmetic_executes_forward_and_backward(channels, mode):
-    from paranam.hardware_optimization import _weights, relative_error
-
-    frames, batch = 1024, 2
-    lib = gm._library()
-    engine = gm._Engine(lib, channels, frames, batch, .01, "LeakyReLU", None, half=True)
-    try:
-        if not engine.arithmetic_modes() & (1 << mode):
-            pytest.skip("requires the selected FP16 arithmetic mode")
-        rng = np.random.default_rng(128)
-        w = _weights(channels, gm.weight_count(channels), rng)
-        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-        co = np.zeros((batch, 8), np.float32)
-        co[:, 0], co[:, 6] = 2 / y.size, 1
-        ref = engine.step(w, x, y, co)
-        ref_out, _ = engine.forward(w, x)
-        engine.arithmetic(mode)
-        gradient = engine.step(w, x, y, co)
-        output, _ = engine.forward(w, x)
-        for actual, expected in ((gradient, ref), (output, ref_out)):
-            error = relative_error(actual, expected)
-            assert error is not None and error < .02
-        engine.arithmetic(0)
-        np.testing.assert_array_equal(engine.step(w, x, y, co), ref)
-    finally:
-        engine.close()
-
-
-@requires_gpu
-@pytest.mark.parametrize("workload", ["hyper", "film"])
-@pytest.mark.parametrize("spectral", [False, True])
-@pytest.mark.parametrize("clip", [None, .0001])
-@pytest.mark.parametrize("kind", ["Adam", "AdamW"])
-@pytest.mark.parametrize("resident_audio", [False, True])
-@pytest.mark.parametrize("arithmetic", [0, 1, 2, 3])
-def test_resident_parametric_updates_match_regular_gpu_training(workload, spectral, clip, kind, resident_audio, arithmetic):
-    from copy import deepcopy
-    from paranam.cpugrad_tuning import ParametricProbe
-    from paranam.fast_cpu_training import optimize
-    from paranam.hardware_optimization import relative_error
-
-    lib = gm._library()
-    if not lib.has("pnam_gpu_resident_init"):
-        pytest.skip("requires native resident parametric API")
-    source = ParametricProbe(workload, 8)
-    model = source.model
-    resident_model = deepcopy(model)
-    frames, batch = 1153, 2
-    rng = np.random.default_rng(128)
-    x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-    co = np.zeros((batch, 8), np.float32)
-    co[:, 0], co[:, 3], co[:, 6] = 2 / y.size, .0005 if spectral else 0., 1.
-    moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
-    resident_moments = [(np.zeros_like(p), np.zeros_like(p)) for p in resident_model.params]
-    rates = [rate for group in model.groups for rate in [.001] + [.0003] * (len(group) - 1)]
-    optimizer = {"class": kind, "weight_decay": .0001}
-    reference = gm.GpugradPair(frames, batch, model.scales, spectral=spectral, use_profile=False, half=arithmetic != 0)
-    actual = gm.GpugradPair(frames, batch, resident_model.scales, spectral=spectral, use_profile=False, half=arithmetic != 0)
-    try:
-        if arithmetic:
-            if not any(engine.arithmetic_modes() & (1 << arithmetic) for engine in actual.engines):
-                pytest.skip("requires this arithmetic mode for an acoustic width")
-            for engine in (*reference.engines, *actual.engines):
-                if engine.arithmetic_modes() & (1 << arithmetic):
-                    engine.arithmetic(arithmetic)
-        for engine in (*reference.engines, *actual.engines):
-            engine.tuning(True, 32)
-        if arithmetic:
-            # Keep conditioner arithmetic identical before FP16 quantization;
-            # this comparison isolates residency and optimizer transfers.
-            assert reference.configure_conditioner(model)
-        resident = gm.ResidentParametric(actual, resident_model, resident_moments)
-        offsets = None
-        if resident_audio:
-            actual.attach_data(np.concatenate((x.ravel(), y.ravel())))
-            offsets = np.column_stack((np.arange(batch) * x.shape[1],
-                                       x.size + np.arange(batch) * frames)).astype(np.uint32)
-        for step in (1, 2):
-            controls = source.controls.copy()
-            controls[0] += .1 * step
-            weights = reference.conditioner_forward(model, controls) if arithmetic else model.forward(controls)
-            acoustic = reference.step_single(weights, x, y, co)
-            gradients = reference.conditioner_backward(model, acoustic) if arithmetic else model.backward(acoustic)
-            optimize(model.params, gradients, moments, step, rates, optimizer, clip)
-            assert resident.step(controls, x, y, co, step, .001, .0003, .0001, clip, kind == "AdamW", offsets)
-        resident.sync()
-        # Adam rounding differences can cross FP16 quantization boundaries on
-        # the next step. Use the same 2% limit as the packed acoustic kernels.
-        tolerance = .02 if arithmetic else .001
-        for result, expected in zip(resident_model.params, model.params):
-            assert relative_error(result, expected) < tolerance
-        for result, expected in zip(resident_moments, moments):
-            for value, reference_value in zip(result, expected):
-                assert relative_error(value, reference_value) < (.03 if arithmetic else .003)
-    finally:
-        reference.close()
-        actual.close()
-
-
-@requires_gpu
-@pytest.mark.parametrize("kind", ["HyperA2", "neural"])
-def test_worker_uses_resident_parameters_and_writes_complete_checkpoint(kind, tmp_path, monkeypatch, capsys):
-    from paranam.fast_cpu_training import read, run, save
-    from tests.paranam.test_vulkan_a2 import _parametric_job
-
-    if not gm._library().has("pnam_gpu_resident_prepare"):
-        pytest.skip("requires native resident parametric API")
-    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
-    monkeypatch.setenv("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", "1")
-    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
-    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=1, vulkan=True, kind=kind)
-    spec = read(job / "spec.json")
-    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_16bit"] = False
-    save(job / "spec.json", spec)
-    run(job, require_vulkan=True)
-    assert "parameters, gradients and Adam resident on GPU" in capsys.readouterr().out
-    with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
-        previous_step = int(checkpoint["step"])
-        assert previous_step > 0
-        assert np.isfinite(checkpoint["w0"]).all()
-        assert np.isfinite(checkpoint["m0"]).all()
-    save(job / "epoch-target.json", {"epochs": 2})
-    run(job, require_vulkan=True)
-    with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
-        assert int(checkpoint["epoch"]) == 2
-        assert int(checkpoint["step"]) > previous_step
-        assert np.isfinite(checkpoint["w0"]).all()
-        assert np.isfinite(checkpoint["m0"]).all()
-
-
-@requires_gpu
-@pytest.mark.parametrize("workload", ["hyper", "film"])
-def test_resident_nonfinite_batch_preserves_parameters_and_moments(workload):
-    from paranam.cpugrad_tuning import ParametricProbe
-
-    if not gm._library().has("pnam_gpu_resident_prepare"):
-        pytest.skip("requires native resident parametric API")
-    probe = ParametricProbe(workload, 8)
-    model = probe.model
-    moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
-    initial = [p.copy() for p in model.params]
-    pair = gm.GpugradPair(512, 1, model.scales, use_profile=False)
-    try:
-        resident = gm.ResidentParametric(pair, model, moments)
-        x = np.full((1, 512 + gm.RECEPTIVE_FIELD), np.nan, np.float32)
-        y = np.zeros((1, 512), np.float32)
-        coefficients = np.zeros((1, 8), np.float32)
-        coefficients[:, 0], coefficients[:, 6] = 2 / 512, 1.
-        assert not resident.step(probe.controls, x, y, coefficients, 1, .001, .0003, 0., 1.)
-        resident.sync()
-        for actual, expected in zip(model.params, initial):
-            np.testing.assert_array_equal(actual, expected)
-        assert all(np.count_nonzero(value) == 0 for pair in moments for value in pair)
+        weights, samples, targets = batch_data()
+        grads = pair.step(weights, samples,
+                          lambda side, pred: (pred - targets) * 0.001, summed=True)
+        assert grads[0].shape == (gm.weight_count(3),)
+        assert np.isfinite(grads[1]).all()
+        mse = pair.mse_step(weights, samples, targets, 2.0)
+        assert any(call[0] == "gpu_step" for call in fake_lib.calls)
+        # Native fused MSE equals the generic forward/backward objective.
+        outputs = pair.forward(weights, samples)
+        factor = 2 * 2.0 / (4 * 2048)
+        generic = pair.backward([(outputs[0] - targets) * factor,
+                                 (outputs[1] - targets) * factor], summed=True)
+        np.testing.assert_allclose(mse[0], generic[0], rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(mse[1], generic[1], rtol=1e-4, atol=1e-6)
+        # Short final batch: homogeneous native coefficients cannot
+        # zero-weight padded windows, so the generic path runs.
+        short = pair.mse_step(weights, samples[:3], targets[:3], 1.0)
+        assert np.isfinite(short[0]).all()
     finally:
         pair.close()
 
 
-@requires_gpu
-@pytest.mark.parametrize("half", [False, True])
-def test_gpu_mute_waveform_matches_host(half):
-    from paranam.fast_cpu_loss import waveform_gradient, waveform_coefficients
-    from paranam.hardware_optimization import _weights
-    rng = np.random.default_rng(47)
-    frames, batch = 2048, 2
-    pair = gm.GpugradPair(frames, batch, (.01, .01), active_sides=(0,),
-                          devices=[0], half=half, spectral=False, use_profile=False)
+def test_mse_step_without_native_step_symbol(tmp_path, monkeypatch):
+    lib = FakeLib(omit={"pnam_gpu_step"})
+    path = tmp_path / "lib.so"
+    path.write_bytes(b"x")
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))
+    monkeypatch.setattr(gm, "_cdll", lambda p: lib)
+    gm.reset_library_cache()
+    pair = make_pair(lib)
     try:
-        weights = [_weights(3, gm.weight_count(3), rng), None]
-        samples = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-        targets = np.zeros((batch, frames), np.float32)
-        settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85,
-                        synthetic_mute_loss_weight=.7, waveform_loss_scale=.5)
-        reference = (.02, .03)
-        co = waveform_coefficients(targets, settings, reference, True)
-        expected = pair.step(weights, samples, lambda side, pred:
-                             waveform_gradient(pred, targets, settings, reference, True), summed=True)[0]
-        actual = pair.waveform_step(weights, samples, targets, co)[0]
-        np.testing.assert_allclose(actual, expected, rtol=.03 if half else .003, atol=2e-5)
-        assert np.linalg.norm(actual - expected) <= (.02 if half else .003)*np.linalg.norm(expected)
+        weights, samples, targets = batch_data()
+        mse = pair.mse_step(weights, samples, targets, 1.0)
+        assert np.isfinite(mse[0]).all() and np.isfinite(mse[1]).all()
+    finally:
+        pair.close()
+        gm.reset_library_cache()
+
+
+def test_pair_single_side_ir_fasttanh_half_deterministic(fake_lib):
+    pair = gm.GpugradPair(1024, 2, (0.01, 0.02), active_sides=(1,),
+                          activation="Fasttanh", ir_taps=16, half=True,
+                          deterministic=True, spectral=False)
+    try:
+        creates = [c for c in fake_lib.calls if c[0] == "gpu_create"]
+        # pnam_gpu_create_ex(batch, frames, half, device, deterministic, ...)
+        assert creates[0][1] == 2 and creates[0][2] == 1024 + 15  # frames incl. IR tail
+        assert creates[0][3] == 1 and creates[0][5] == 1  # half, deterministic
+        sides = [c for c in fake_lib.calls if c[0] == "gpu_add_side"]
+        assert sides[0][1] == 8 and sides[0][3] == 1  # Full, Fasttanh
+        weights = [None, np.full(gm.weight_count(8) + 15, 0.1, np.float32)]
+        samples = [np.random.default_rng(2).normal(
+            0, 0.1, 1024 + 15 + gm.RECEPTIVE_FIELD).astype(np.float32)] * 2
+        outputs = pair.forward(weights, samples)
+        assert outputs[0] is None and outputs[1].shape == (2, 1024)
+        grads = pair.step(weights, samples,
+                          lambda side, pred: pred * 0.001, summed=True)
+        assert grads[0] is None
+        assert grads[1].shape == (gm.weight_count(8) + 15,)
+        mse = pair.mse_step(weights, samples, np.zeros((2, 1024), np.float32), 1.0)
+        assert mse[1].shape == grads[1].shape
+        stacked = [None, np.stack([weights[1]] * 2)]
+        errors = pair.errors(stacked, samples, [np.zeros(1024, np.float32)] * 2)
+        np.testing.assert_allclose(errors[:, 0], errors[:, 1])  # inactive copies active
+        # Deterministic forces half memory off in the engine.
+        assert pair.precision_report()[0]["storage16"] is False
     finally:
         pair.close()
 
 
-@requires_gpu
-@pytest.mark.parametrize("half", [False, True])
-def test_shared_packed_matches_separate_contexts(half):
-    rng = np.random.default_rng(814)
-    frames, batch = 2048, 2
-    kwargs = dict(half=half, spectral=True, use_profile=False)
-    packed = gm.GpugradPair(frames, batch, (1., 1.), shared_packed=True, **kwargs)
-    separate = gm.GpugradPair(frames, batch, (1., 1.), shared_packed=False, **kwargs)
+def test_pair_multi_device_split(fake_lib):
+    pair = make_pair(fake_lib, batch=5, devices=[0, 1])
     try:
-        assert packed.shared_packed
-        assert packed.engines[0].handle == packed.engines[1].handle
-        # One shared data buffer gets the same budget as one separate buffer,
-        # not half merely because the native packed handle has two models.
-        assert packed.data_budget_bytes == separate.data_budget_bytes
-        weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3,8)]
-        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-        co = np.zeros((batch, 8), np.float32)
-        co[:, 0], co[:, 3], co[:, 6] = 2/y.size, .0005, 1
-        for pair in (packed, separate):
-            for engine in pair.engines:
-                engine.step_options(reuse=True)
-        def check(actual, expected):
-            for a, b in zip(actual, expected):
-                np.testing.assert_allclose(a, b, rtol=.03 if half else .003, atol=2e-5)
-                assert np.linalg.norm(a-b) <= (.03 if half else .003)*np.linalg.norm(b) + 1e-8
-        for _ in range(3):
-            check(packed.spectral_step(weights, x, y, co), separate.spectral_step(weights, x, y, co))
-            for w in weights:
-                w *= .97
-            x *= .95
-        data = np.concatenate((x.ravel(), y.ravel()))
-        offsets = np.column_stack((np.arange(batch)*x.shape[1], x.size+np.arange(batch)*frames)).astype(np.uint32)
-        for pair in (packed, separate):
-            assert pair.attach_data(data, offsets[:,1]) == batch
-            pair.use_target_spectra(True)
-        altered = co.copy()
-        altered[:, 0] *= .73
-        for positions, coefficients in ((offsets, co), (offsets[::-1].copy(), altered), (offsets, co)):
-            check(packed.step_resident(weights, positions, coefficients),
-                  separate.step_resident(weights, positions, coefficients))
-        check(packed.forward(weights, x), separate.forward(weights, x))
-        errors = [rng.normal(0, .01, y.shape).astype(np.float32) for _ in (0,1)]
-        check(packed.backward(errors, summed=True), separate.backward(errors, summed=True))
+        assert pair.devices == [0, 1] and pair.sizes == [3, 2]
+        assert pair.device == "2 x Fake GPU"
+        weights, samples, targets = batch_data(batch=5)
+        outputs = pair.forward(weights, samples)
+        assert outputs[0].shape == (5, 2048)
+        grads = pair.step(weights, samples,
+                          lambda side, pred: (pred - targets) * 0.001, summed=True)
+        assert np.isfinite(grads[0]).all()
+        mse = pair.mse_step(weights, samples, targets, 1.0)
+        assert np.isfinite(mse[1]).all()
+        # Spectral norms span the whole batch on one spectral engine.
+        assert pair.spectral[0].batch == 5
     finally:
-        packed.close()
-        separate.close()
+        pair.close()
 
 
-@requires_gpu
-@pytest.mark.parametrize("workload", ["hyper", "film"])
-@pytest.mark.parametrize("half_audio", [False, True])
-def test_shared_resident_parametric_matches_separate(workload, half_audio):
-    from copy import deepcopy
-    from paranam.cpugrad_tuning import ParametricProbe
-    from paranam.hardware_optimization import relative_error
+def test_residual_checkbox_is_authoritative(tmp_path, monkeypatch):
+    """Residual off = direct mrstft_* states; on = residual states or refusal.
 
-    probe = ParametricProbe(workload, 8)
-    models = [probe.model, deepcopy(probe.model)]
-    frames, batch = 1153, 2
-    pairs = [gm.GpugradPair(frames, batch, model.scales, spectral=True, use_profile=False,
-                           shared_packed=shared) for model, shared in zip(models, (False, True))]
-    try:
-        assert pairs[1].shared_packed
-        moments = [[(np.zeros_like(p), np.zeros_like(p)) for p in model.params] for model in models]
-        residents = [gm.ResidentParametric(pair, model, state) for pair, model, state in zip(pairs, models, moments)]
-        rng = np.random.default_rng(128)
-        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-        # Odd starting offset and odd-length data exercise both half lanes.
-        data = np.concatenate(([0.], x.ravel(), y.ravel())).astype(np.float16 if half_audio else np.float32)
-        x = data[1:1+x.size].astype(np.float32).reshape(x.shape)
-        y = data[1+x.size:].astype(np.float32).reshape(y.shape)
-        offsets = np.column_stack((1+np.arange(batch)*x.shape[1], 1+x.size+np.arange(batch)*frames)).astype(np.uint32)
-        co = np.zeros((batch, 8), np.float32)
-        co[:, 0], co[:, 3], co[:, 6] = 2/y.size, .0005, 1
-        # The reference stores the same rounded audio as FP32, to isolate storage.
-        assert pairs[0].attach_data(data.astype(np.float32), offsets[:, 1]) == batch
-        assert pairs[1].attach_data(data, offsets[:, 1]) == batch
-        for pair in pairs:
-            pair.use_target_spectra(True)
-        for step, positions in enumerate((offsets, None, offsets), 1):
-            controls = probe.controls.copy()
-            controls[0] += .1*step
-            for resident in residents:
-                assert resident.step(controls, x, y, co, step, .001, .0003, .0001, .01, True, positions)
-        for resident in residents:
-            resident.sync()
-        for a, b in zip(models[0].params, models[1].params):
-            assert relative_error(a, b) < .001
-        for a, b in zip(moments[0], moments[1]):
-            for x, y in zip(a, b):
-                assert relative_error(x, y) < .003
-    finally:
-        for pair in pairs:
+    The fake library exposes neither GPU spectral formulation, so the
+    requested CPU loss must retain the user's FFT selection."""
+    path = tmp_path / "lib.so"
+    path.write_bytes(b"x")
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))
+    for residual, cpu_residual, ok in ((False, True, True), (True, True, True),
+                                       (True, False, False)):
+        lib = FakeLib(cpu_residual=cpu_residual)
+        monkeypatch.setattr(gm, "_cdll", lambda p, lib=lib: lib)
+        gm.reset_library_cache()
+        if ok:
+            pair = make_pair(lib, residual=residual)
+            assert pair.spectral[0].residual_enabled is residual
+            assert all(state.residual is residual
+                       for state in pair.spectral[0].states)
+            creates = [c for c in lib.calls if c[0] == "gpu_create"]
+            assert creates[0][7] == int(residual)  # options.mrstft_residual
             pair.close()
+        else:
+            with pytest.raises(gm.CpugradUnavailable, match="residual"):
+                make_pair(lib, residual=residual)
+    gm.reset_library_cache()
 
 
-@requires_gpu
-@pytest.mark.parametrize("half_audio", [False, True])
-def test_resident_validation_preserves_capture_recordings(half_audio):
-    frames, batch = 1153, 2
-    rng = np.random.default_rng(42)
-    pair = gm.GpugradPair(frames, batch, (1., 1.), use_profile=False, shared_packed=True)
-    reference = gm.GpugradPair(frames, batch, (1., 1.), use_profile=False, shared_packed=False)
+def test_cpu_only_library_refuses_gpu(tmp_path, monkeypatch):
+    lib = FakeLib(has_gpu=False)
+    path = tmp_path / "lib.so"
+    path.write_bytes(b"x")
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))
+    monkeypatch.setattr(gm, "_cdll", lambda p: lib)
+    gm.reset_library_cache()
+    assert gm.has_gpu() is False and not gm.gpu_available()
+    assert gm.cpu_available()
+    with pytest.raises(gm.CpugradUnavailable, match="CPU-only"):
+        make_pair(lib)
+    gm.reset_library_cache()
+
+
+def test_spectral_floor(tmp_path, monkeypatch):
+    lib = FakeLib()
+    path = tmp_path / "lib.so"
+    path.write_bytes(b"x")
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))
+    monkeypatch.setattr(gm, "_cdll", lambda p: lib)
+    gm.reset_library_cache()
+    pair = make_pair(lib, floor_dbfs=-80.0, residual=True)
     try:
-        assert pair.shared_packed
-        assert pair.supports_evaluation_prediction
-        pair.set_packed_cache_limit(24)
-        for engine in pair.engines:
-            engine.step_options(reuse=True)
-        weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3, 8)]
-        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
-        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
-        data = np.concatenate(([0.], x.ravel(), y.ravel())).astype(np.float16 if half_audio else np.float32)
-        x = data[1:1+x.size].astype(np.float32).reshape(x.shape)
-        y = data[1+x.size:].astype(np.float32).reshape(y.shape)
-        starts = 1 + np.arange(batch)*x.shape[1]
-        offsets = np.column_stack((starts, 1+x.size+np.arange(batch)*frames)).astype(np.uint32)
-        pair.attach_data(data)
-        co = np.zeros((batch, 8), np.float32)
-        co[:, 6] = 1
-        first = None
-        for i in range(20):
-            co[:, 0] = (i+1)/y.size
-            result = pair.step_resident(weights, offsets, co)
-            if i == 0:
-                first = result
-        recording_count = pair.lib.symbols["pnam_gpu_packed_recording_count"]
-        assert recording_count(pair.engines[0].handle) == 20
-        expected = np.stack([np.sum((v.astype(np.float64)-y)**2, axis=1)
-                             for v in reference.forward(weights, x)], axis=1)
-        np.testing.assert_allclose(pair.evaluation_errors(weights, x, y, starts), expected, rtol=1e-4, atol=1e-6)
-        np.testing.assert_allclose(pair.evaluation_errors(weights, x, y), expected, rtol=1e-4, atol=1e-6)
-        assert recording_count(pair.engines[0].handle) == 20
-        co[:, 0] = 1/y.size
-        for actual, expected_grad in zip(pair.step_resident(weights, offsets, co), first):
-            np.testing.assert_allclose(actual, expected_grad, rtol=1e-4, atol=1e-6)
-        assert recording_count(pair.engines[0].handle) == 20
+        creates = [c for c in lib.calls if c[0] == "mrstft_create"]
+        assert creates and creates[0][3] == -80.0
+        weights, samples, targets = batch_data()
+        outputs = pair.forward(weights, samples)
+        grad = pair.spectral[0].gradient(outputs[0], targets)
+        assert grad.shape == (4, 2048) and np.isfinite(grad).all()
     finally:
         pair.close()
-        reference.close()
+        gm.reset_library_cache()
 
 
-def test_resident_dual_esr_defers_host_targets_without_changing_loss(monkeypatch):
-    from paranam.fast_cpu_training import prepare_training_batch, parametric_gradients
+# ------------------------------------------------------------- CPU surface
 
-    frames, batch, context = 8, 2, 3
-    x = np.arange(30, dtype=np.float32) / 30
-    y = -x.copy()
-    p = np.zeros(3, np.float32)
-    windows = [(0, 0), (0, 8)]
-    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85)
-    expected = [np.array([.25], np.float32), np.array([.5], np.float32)]
+def test_cpu_kernel_spectral_adam(fake_lib):
+    kernel = gm.CpugradKernel(3, 512, 0.01, "Fasttanh")
+    assert kernel.count == gm.weight_count(3)
+    w = np.full(kernel.count, 0.5, np.float32)
+    x = np.random.default_rng(3).normal(0, 0.1, 512 + gm.RECEPTIVE_FIELD).astype(np.float32)
+    y = kernel.forward(w, x)
+    assert y.shape == (512,)
+    assert kernel.backward(np.ones(512, np.float32)).shape == (kernel.count,)
+    assert kernel.mse(w, x, np.zeros(512, np.float32)).shape == (kernel.count,)
+    kernel.close()
+    state = gm.CpugradSpectralState(2048, True, -80.0, residual=True)
+    assert state.residual is True
+    sums = state.forward(np.zeros(2048, np.float32), np.ones(2048, np.float32))
+    assert sums.shape == (6,)
+    grad = np.zeros(2048, np.float32)
+    state.backward(np.ones(6), np.ones(6), grad)
+    state.close()
+    assert gm.adam_update() is not None
+    assert gm.cpu_available() and gm.cpu_mrstft_available() and gm.gpu_available()
+
+
+def test_audio_cpu_routing_prefers_cpugrad(fake_lib, monkeypatch):
+    from paranam import fast_cpu_training as native
+    audio = native.Audio.__new__(native.Audio)
+    audio.model = SimpleNamespace(scales=(0.01, 0.02), channels=(3, 8),
+                                  activation="LeakyReLU", ir_taps=0)
+    audio.frames = 2048
+    audio.spectral = []
+    audio.spectral_cache = None
+    audio.mrstft_backend = "native-audiofft"
+    audio.mrstft_floor_dbfs = -300.0
+    assert isinstance(audio.kernel(3, 2048, 0.01), gm.CpugradKernel)
+    monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT_RESIDUAL", raising=False)
+    states = audio.spectral_states(2)
+    assert all(isinstance(s, gm.CpugradSpectralState) for s in states)
+    assert not any(s.residual for s in states)  # never on by default
+    monkeypatch.setattr(native, "_adam", None)
+    assert native.native_adam() is not None
+    assert any(c[0] == "adam_update" for c in fake_lib.calls) is False  # not called yet
+    params = [np.ones(4, np.float32)]
+    native.optimize(params, [np.ones(4, np.float32)],
+                    [(np.zeros(4, np.float32), np.zeros(4, np.float32))],
+                    1, [0.001], {"class": "Adam", "weight_decay": 0.0}, None)
+    assert any(c[0] == "adam_update" for c in fake_lib.calls)
+
+
+# ---------------------------------------------------------------- routing
+
+def fake_audio():
+    return SimpleNamespace(
+        gpu=None, gpu_spectral=None, active_sides=(0, 1), deterministic=False,
+        mrstft_floor_dbfs=-300.0,
+        model=SimpleNamespace(scales=(0.01, 0.02), channels=(3, 8),
+                              activation="LeakyReLU", ir_taps=0))
+
+
+def test_attach_gpugrad_required_and_auto(fake_lib, monkeypatch, capsys):
+    from paranam import fast_cpu_training as native
+    audio = fake_audio()
+    assert native.attach_gpugrad(audio, 2048, 4, 0.0005, True, required=True, half=True)
+    assert isinstance(audio.gpu, gm.GpugradPair)
+    assert audio.gpu_spectral is audio.gpu.spectral
+    assert "cpugrad" in capsys.readouterr().out
+    audio.gpu.close()
+    # Residual follows the checkbox env exactly.
+    monkeypatch.setenv("PARANAM_VULKAN_MRSTFT_RESIDUAL", "1")
+    audio = fake_audio()
+    assert native.attach_gpugrad(audio, 2048, 4, 0.0005, True, required=True)
+    assert audio.gpu.spectral[0].residual_enabled is True
+    audio.gpu.close()
+    # At MRSTFT weight 0 no spectral state is attached, but both MRSTFT
+    # contracts are still logged: residual off (even with the checkbox
+    # env set, there is no MRSTFT term to apply it to) and spectral
+    # convergence on by default, off only when explicitly disabled.
+    capsys.readouterr()
+    audio = fake_audio()
+    assert native.attach_gpugrad(audio, 2048, 4, 0.0, True, required=True)
+    assert audio.gpu_spectral is None
+    out = capsys.readouterr().out
+    assert "MRSTFT residual FFT: off" in out
+    assert "MRSTFT spectral convergence: on" in out
+    audio.gpu.close()
+    audio = fake_audio()
+    audio.mrstft_spectral_convergence = False
+    assert native.attach_gpugrad(audio, 2048, 4, 0.0, True, required=True)
+    out = capsys.readouterr().out
+    assert "MRSTFT residual FFT: off" in out
+    assert "MRSTFT spectral convergence: off (log-magnitude only)" in out
+    audio.gpu.close()
+
+
+def test_attach_gpugrad_unavailable_semantics(tmp_path, monkeypatch, capsys):
+    from paranam import fast_cpu_training as native
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(tmp_path / "absent.so"))
+    gm.reset_library_cache()
+    audio = fake_audio()
+    assert not native.attach_gpugrad(audio, 2048, 4, 0.0005, True)  # auto falls back
+    assert audio.gpu is None
+    with pytest.raises(native.VulkanUnavailable):
+        native.attach_gpugrad(audio, 2048, 4, 0.0005, True, required=True)
+    gm.reset_library_cache()
+
+
+def test_attach_training_gpu_routing(fake_lib, monkeypatch):
+    from paranam import fast_cpu_training as native
+    legacy = []
+    monkeypatch.setattr(native, "attach_vulkan",
+                        lambda *a, **k: legacy.append(k) or True, raising=False)
+    audio = fake_audio()
+    assert native.attach_training_gpu(audio, 2048, 4, 0.0005, True, required=True)
+    assert isinstance(audio.gpu, gm.GpugradPair) and not legacy
+    audio.gpu.close()
+    # Legacy mac driver devices migrate to cpugrad GPU (system driver),
+    # never to the legacy Vulkan engine.
+    audio = fake_audio()
+    assert native.attach_training_gpu(audio, 2048, 4, 0.0005, True,
+                                      required=True, requested_driver="moltenvk")
+    assert isinstance(audio.gpu, gm.GpugradPair) and not legacy
+    audio.gpu.close()
+
+
+def test_attach_training_gpu_no_legacy_fallback(tmp_path, monkeypatch):
+    from paranam import fast_cpu_training as native
+    legacy = []
+    monkeypatch.setattr(native, "attach_vulkan",
+                        lambda *a, **k: legacy.append(k) or True, raising=False)
+    # DSO absent: explicit GPU hard-fails; non-explicit falls back to CPU
+    # (returns False), never to the legacy Vulkan engine.
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(tmp_path / "absent.so"))
+    gm.reset_library_cache()
+    with pytest.raises(native.VulkanUnavailable):
+        native.attach_training_gpu(fake_audio(), 2048, 4, 0.0005, True, required=True)
+    assert not native.attach_training_gpu(fake_audio(), 2048, 4, 0.0005, True)
+    assert not legacy
+    # DSO present but GPU creation fails: same semantics.
+    path = tmp_path / "lib.so"
+    path.write_bytes(b"x")
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(path))
+    monkeypatch.setattr(gm, "_cdll", lambda p: FakeLib(fail_create=True))
+    gm.reset_library_cache()
+    with pytest.raises(native.VulkanUnavailable):
+        native.attach_training_gpu(fake_audio(), 2048, 4, 0.0005, True, required=True)
+    assert not native.attach_training_gpu(fake_audio(), 2048, 4, 0.0005, True)
+    assert not legacy
+    gm.reset_library_cache()
+
+
+def test_capability_gating(fake_lib):
+    from paranam import fast_cpu_training as native
+    pair = make_pair(fake_lib)
+    try:
+        assert native.gpu_capability(pair, "joined") is True
+        assert native.gpu_capability(pair, "resident") is False
+        assert native.gpu_capability(pair, "autotune") is False
+        assert native.gpu_capability(pair, "prefetch") is False
+        assert native.gpu_capability(SimpleNamespace(), "joined") is True  # legacy
+        audio = native.Audio(fake_audio().model, 2048)
+        audio.gpu = pair
+        weights, samples, targets = batch_data()
+        with ThreadPoolExecutor(2) as pool:
+            assert native.Audio._joined_vulkan(audio, samples, targets, pool) is None
+            assert native.Audio.partial_vulkan_step(
+                audio, weights, samples, targets, np.zeros((4, 8), np.float32)) is None
+    finally:
+        pair.close()
+
+
+def test_parametric_gradients_all_waveform_losses(fake_lib):
+    """Every waveform-loss advanced setting goes through the Python loss."""
+    from paranam import fast_cpu_training as native
+    pair = make_pair(fake_lib)
+    try:
+        audio = fake_audio()
+        audio.gpu = pair
+        audio.gpu_spectral = pair.spectral
+        audio.frames = 2048
+        weights, samples, targets = batch_data()
+        cases = [
+            {"waveform_loss": "mse"},
+            {"waveform_loss": "segment_esr", "segment_esr_min_rms_dbfs": -60.0},
+            {"waveform_loss": "dual_file_esr", "dual_pre_emphasis": 0.85,
+             "dual_raw_weight": 1.0, "dual_floor_db": 30.0, "waveform_loss_scale": 0.5},
+            {"waveform_loss": "dual_file_esr_level", "dual_pre_emphasis": 0.0,
+             "dual_raw_weight": 1.0, "dual_floor_db": 80.0,
+             "rms_level_weight": 0.1, "rms_level_min_rms_dbfs": -60.0},
+        ]
+        with ThreadPoolExecutor(2) as pool:
+            for settings in cases:
+                for synthetic in (False, True):
+                    grads = native.parametric_gradients(
+                        pool, audio, weights, samples, targets, settings,
+                        (0.01, 0.01), synthetic, 1.0, 0.0005, 1.0)
+                    assert np.isfinite(grads[0]).all() and np.isfinite(grads[1]).all()
+            # Branch-loss reduction (mean = 0.5) scales the gradient.
+            full = native.parametric_gradients(
+                pool, audio, weights, samples, targets, cases[0], None,
+                False, 1.0, 0.0, 1.0)
+            half = native.parametric_gradients(
+                pool, audio, weights, samples, targets, cases[0], None,
+                False, 1.0, 0.0, 0.5)
+            np.testing.assert_allclose(half[0], full[0] * 0.5, rtol=1e-5, atol=1e-8)
+    finally:
+        pair.close()
+
+
+def test_parametric_mrstft_prefers_fused_gpu_step_over_joined_windows(monkeypatch):
+    from paranam.fast_cpu_training import parametric_gradients
+
+    weights, samples, targets = batch_data()
     calls = []
 
-    def resident(weights, offsets, coefficients):
-        calls.append("resident")
-        return expected
+    def spectral_step(*args):
+        calls.append("fused")
+        return [np.zeros_like(w) for w in weights]
 
-    def streamed(weights, samples, targets, coefficients):
-        calls.append("streamed")
-        np.testing.assert_array_equal(targets, reference[3])
-        np.testing.assert_array_equal(coefficients, reference[5])
-        return expected
+    def joined(*args):
+        pytest.fail("A compatible fused MRSTFT batch should not use the joined host path")
 
-    gpu = SimpleNamespace(backend="cpugrad", single_submit=True, split_submit=False,
-                          spectral_on_device=True, batch=batch, joined=False,
-                          step_resident=resident, spectral_step=streamed)
-    kwargs = dict(gpu=gpu, gpu_spectral=True, hyper_data=None, device_hyper=False,
-                  resident_data=([0], [30]), use_recipe=True, modern=True,
-                  waveform="dual_file_esr", spectral_weight=.0005, synthetic_indices=set(),
-                  learning=settings, energies=[(.5, .25)], scales=[1.],
-                  spectral_scales=[1.], reduction=1.)
-    reference = prepare_training_batch(windows, [(x, y, p)], context, frames, batch, **kwargs)
-    lazy = prepare_training_batch(windows, [(x, y, p)], context, frames, batch,
-                                  defer_resident_targets=True, **kwargs)
-    assert isinstance(lazy[3], list) and all(np.shares_memory(a, y) for a in lazy[3])
-    np.testing.assert_array_equal(lazy[3], reference[3])
-    np.testing.assert_array_equal(lazy[5], reference[5])
-    audio = SimpleNamespace(gpu=gpu, gpu_spectral=True, active_sides=(0, 1))
-    for weights in (expected, [w[None, :] for w in expected]):
-        result = parametric_gradients(None, audio, weights, lazy[2], lazy[3], settings,
-                                      (.5, .25), False, 1., .0005, 1.,
-                                      device_offsets=lazy[4], prepared_coefficients=lazy[5])
-        for a, b in zip(result, expected):
-            np.testing.assert_array_equal(a, b)
-    assert calls == ["resident", "streamed"]
+    audio = SimpleNamespace(
+        gpu=SimpleNamespace(batch=len(samples), spectral_step=spectral_step, backend="cpugrad",
+                            benchmark_options={"activation_reuse": True}),
+        gpu_spectral=True, active_sides=(0, 1), joined_vulkan_gradients=joined,
+    )
+    parametric_gradients(None, audio, weights, list(samples), targets,
+                         {"waveform_loss": "mse"}, None, False, 1., .0005, 1.)
+    assert calls == ["fused"]
 
 
-@requires_gpu
-@pytest.mark.parametrize("sides", [(0,), (1,), (0, 1)])
-def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
-    frames, batch = 1153, 2
-    rng = np.random.default_rng(43)
-    pair = gm.GpugradPair(frames, batch, (1., 1.), active_sides=sides, half=False,
-                          use_profile=False, shared_packed=True, spectral_convergence=True)
-    try:
-        if not pair.lib.has("pnam_gpu_step_times"):
-            pytest.skip("reference shader ABI unavailable")
-        pair.attach_spectral(-300., spectral_convergence=True)
-        pair.set_packed_cache_limit(16)
-        for engine in pair.engines:
-            if engine is not None:
-                engine.step_options(reuse=True)
-        n = gm.RECEPTIVE_FIELD + 4*frames
-        data = rng.normal(0, .1, 3*n).astype(np.float32)
-        pair.attach_data(data)
-        weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3, 8)]
-        starts = np.array([0, frames], np.uint32)
-        offsets = [np.column_stack((starts, starts+j*n+gm.RECEPTIVE_FIELD)).astype(np.uint32)
-                   for j in (1, 2)]
-        co = np.zeros((batch, 8), np.float32)
-        co[:, 0], co[:, 1], co[:, 2], co[:, 3], co[:, 6] = .001, .0005, .85, .0005, 1.
-        monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "0")
-        expected = [pair.step_resident(weights, o, co) for o in offsets]
-        monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "1")
-        pair.native_step_times(reset=True)
-        for i in (0, 1, 0, 1):
-            actual = pair.step_resident(weights, offsets[i], co)
-            for side in sides:
-                np.testing.assert_allclose(actual[side], expected[i][side], rtol=2e-3, atol=2e-5)
-        timings = pair.native_step_times(reset=True)
-        assert timings and all(row["reused"] >= 2 for row in timings)
-    finally:
-        pair.close()
+# ------------------------------------------------------------ device model
+
+def test_four_device_model_and_legacy_mapping(monkeypatch):
+    from paranam.fast_cpu_options import (DEVICE_LABELS, TRAINING_DEVICES,
+                                          canonical_device, migrate_preferences,
+                                          uses_cloud_vulkan, uses_native_training)
+    assert TRAINING_DEVICES == ("auto", "gpu", "cpu", "kaggle", "colab_auto")
+    assert [DEVICE_LABELS[d] for d in TRAINING_DEVICES] == \
+        ["Auto", "GPU", "CPU", "Kaggle", "Colab"]
+    mapping = {"vulkan": "gpu", "kosmickrisp": "gpu", "moltenvk": "gpu",
+               "gpu": "gpu", "cuda": "gpu", "mps": "gpu",
+               "fast_cpu": "cpu", "cpu": "cpu",
+               "kaggle": "kaggle", "colab": "colab_auto", "colab_auto": "colab_auto"}
+    for legacy, canonical in mapping.items():
+        assert canonical_device(legacy)[0] == canonical
+    assert canonical_device("vulkan")[1]  # migration is never silent
+    assert canonical_device("gpu")[1] is None
+    prefs = {"device": "fast_cpu", "advanced_training": {"fast_cpu_vulkan": True},
+             "cloud_training_engine": "pytorch"}
+    notes = migrate_preferences(prefs)
+    assert prefs["device"] == "gpu" and prefs["cloud_training_engine"] == "vulkan"
+    assert len(notes) == 3
+    # Automatic keys on the GPU backend being built in, not on the DSO
+    # merely being present (a CPU-only build resolves to CPU).
+    monkeypatch.setattr("paranam.fast_cpu_options._automatic_gpu_name", lambda: "Test GPU")
+    prefs = {"device": "auto"}
+    notes = migrate_preferences(prefs)
+    assert prefs["device"] == "gpu" and "Automatic" in notes[0]
+    monkeypatch.setattr("paranam.fast_cpu_options._automatic_gpu_name", lambda: None)
+    prefs = {"device": "auto"}
+    migrate_preferences(prefs)
+    assert prefs["device"] == "cpu"
+    assert uses_cloud_vulkan({"device": "colab", "cloud_training_engine": "pytorch"})
+    assert uses_native_training({"device": "vulkan"})
+    with pytest.raises(ValueError):
+        canonical_device("tpu")
+
+
+def test_effective_engine_device_mapping(fake_lib, monkeypatch):
+    from paranam import fast_cpu_options
+    from paranam.fast_cpu_training import effective_engine
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
+    monkeypatch.delenv("PARANAM_FAST_CPU_ENGINE", raising=False)
+    assert effective_engine({}, "gpu") == "vulkan"
+    assert effective_engine({}, "cpu") == "cpu"
+    assert effective_engine({}, "kaggle") == "vulkan"
+    assert effective_engine({}, "colab") == "vulkan"
+    assert effective_engine({}, "vulkan") == "vulkan"
+    assert effective_engine({}, "fast_cpu") == "cpu"
+    assert effective_engine({"fast_cpu_vulkan": True}, "cpu") == "vulkan"
+    assert effective_engine({}, "auto") == "vulkan"  # fake DSO present
+
+
+def test_wizard_menu_includes_auto():
+    source = (os.path.join(os.path.dirname(__file__), "..", "..",
+                           "paranam", "wizard.py"))
+    text = open(source, encoding="utf-8").read()
+    menu = text[text.index("self.accelerator = QComboBox()"):]
+    menu = menu[:menu.index("form.addRow(\"Epochs per model")]
+    items = [line for line in menu.splitlines() if "accelerator.addItem" in line]
+    assert items == ['        self.accelerator.addItem("Auto", "auto")',
+                     '        self.accelerator.addItem("GPU", "gpu")',
+                     '        self.accelerator.addItem("CPU", "cpu")',
+                     '        self.accelerator.addItem("Kaggle", "kaggle")',
+                     '        self.accelerator.addItem("Colab", "colab_auto")']
+
+
+# ------------------------------------------------------------------- cloud
+
+def test_cloud_library_bundle_includes_cpugrad(tmp_path):
+    from paranam import cloud_vulkan
+    folder = tmp_path / "build" / "cloud-vulkan"
+    folder.mkdir(parents=True)
+    # Only the cpugrad library ships to cloud workers now.
+    assert cloud_vulkan.LIBRARIES == (cloud_vulkan.CPUGRAD_LIBRARY,)
+    for name in cloud_vulkan.LIBRARIES:
+        (folder / name).write_bytes(b"x")
+    files = cloud_vulkan.library_files(tmp_path)
+    assert [f.name for f in files] == list(cloud_vulkan.LIBRARIES)
+    bundle = tmp_path / "source.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr(f"paranam/{cloud_vulkan.CPUGRAD_LIBRARY}", b"x")
+    assert cloud_vulkan.bundle_has_cpugrad(bundle)
+    assert cloud_vulkan.bundle_has_libraries(bundle)
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr("paranam/libparanam_vulkan_a2.so", b"x")
+        archive.writestr("paranam/libparanam_fast_cpu.so", b"x")
+    assert not cloud_vulkan.bundle_has_cpugrad(bundle)  # legacy bundle refused
+
+
+def test_cloud_probe_uses_cpugrad(fake_lib, monkeypatch, capsys):
+    from paranam import cloud_vulkan
+    monkeypatch.setenv("PARANAM_VULKAN_DEVICES", "0,1")
+    cloud_vulkan.probe_compute()
+    assert "cpugrad GPU forward/backward probe passed" in capsys.readouterr().out
+    creates = [c for c in fake_lib.calls if c[0] == "gpu_create"]
+    assert [c[4] for c in creates] == [0, 1]  # device_index per probe
+
+
+def test_cloud_runtime_environment_points_at_cpugrad(tmp_path, monkeypatch):
+    from paranam import cloud_vulkan
+    monkeypatch.delenv("PARANAM_CPUGRAD_LIBRARY", raising=False)
+    driver_dir = tmp_path / "nvidia"
+    driver_dir.mkdir()
+    (driver_dir / "libEGL_nvidia.so.0").write_bytes(b"x")
+    monkeypatch.setattr(cloud_vulkan, "NVIDIA_LIBRARIES", (driver_dir,))
+    monkeypatch.setattr(cloud_vulkan.shutil, "which", lambda _: "/usr/bin/vulkaninfo")
+    monkeypatch.setattr(cloud_vulkan.ctypes.util, "find_library",
+                        lambda _: "libvulkan.so.1")
+    monkeypatch.setattr(cloud_vulkan.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="deviceName = Fake GPU\ndeviceName = Fake GPU\n", stderr=""))
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "spec.json").write_text(json.dumps(
+        {"preferences": {"device": "kaggle", "batch_size": 16}}))
+    env = cloud_vulkan.runtime_environment(job)
+    assert "PARANAM_FAST_CPU_ENGINE" not in env  # cpugrad is the only cloud engine
+    assert env["PARANAM_VULKAN_DEVICES"] == "0,1"  # homogeneous notebook GPUs
+    # The bundled DSO beside the package is advertised when present.
+    bundled = os.path.join(os.path.dirname(cloud_vulkan.__file__),
+                           cloud_vulkan.CPUGRAD_LIBRARY)
+    assert ("PARANAM_CPUGRAD_LIBRARY" in env) == os.path.isfile(bundled)
