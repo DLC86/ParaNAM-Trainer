@@ -361,3 +361,133 @@ def test_packed_gpu_arithmetic_executes_forward_and_backward(channels, mode):
         np.testing.assert_array_equal(engine.step(w, x, y, co), ref)
     finally:
         engine.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("workload", ["hyper", "film"])
+@pytest.mark.parametrize("spectral", [False, True])
+@pytest.mark.parametrize("clip", [None, .0001])
+@pytest.mark.parametrize("kind", ["Adam", "AdamW"])
+@pytest.mark.parametrize("resident_audio", [False, True])
+@pytest.mark.parametrize("arithmetic", [0, 1, 2, 3])
+def test_resident_parametric_updates_match_regular_gpu_training(workload, spectral, clip, kind, resident_audio, arithmetic):
+    from copy import deepcopy
+    from paranam.cpugrad_tuning import ParametricProbe
+    from paranam.fast_cpu_training import optimize
+    from paranam.hardware_optimization import relative_error
+
+    lib = gm._library()
+    if not lib.has("pnam_gpu_resident_init"):
+        pytest.skip("requires native resident parametric API")
+    source = ParametricProbe(workload, 8)
+    model = source.model
+    resident_model = deepcopy(model)
+    frames, batch = 1153, 2
+    rng = np.random.default_rng(128)
+    x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
+    y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+    co = np.zeros((batch, 8), np.float32)
+    co[:, 0], co[:, 3], co[:, 6] = 2 / y.size, .0005 if spectral else 0., 1.
+    moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+    resident_moments = [(np.zeros_like(p), np.zeros_like(p)) for p in resident_model.params]
+    rates = [rate for group in model.groups for rate in [.001] + [.0003] * (len(group) - 1)]
+    optimizer = {"class": kind, "weight_decay": .0001}
+    reference = gm.GpugradPair(frames, batch, model.scales, spectral=spectral, use_profile=False, half=arithmetic != 0)
+    actual = gm.GpugradPair(frames, batch, resident_model.scales, spectral=spectral, use_profile=False, half=arithmetic != 0)
+    try:
+        if arithmetic:
+            if not any(engine.arithmetic_modes() & (1 << arithmetic) for engine in actual.engines):
+                pytest.skip("requires this arithmetic mode for an acoustic width")
+            for engine in (*reference.engines, *actual.engines):
+                if engine.arithmetic_modes() & (1 << arithmetic):
+                    engine.arithmetic(arithmetic)
+        for engine in (*reference.engines, *actual.engines):
+            engine.tuning(True, 32)
+        if arithmetic:
+            # Keep conditioner arithmetic identical before FP16 quantization;
+            # this comparison isolates residency and optimizer transfers.
+            assert reference.configure_conditioner(model)
+        resident = gm.ResidentParametric(actual, resident_model, resident_moments)
+        offsets = None
+        if resident_audio:
+            actual.attach_data(np.concatenate((x.ravel(), y.ravel())))
+            offsets = np.column_stack((np.arange(batch) * x.shape[1],
+                                       x.size + np.arange(batch) * frames)).astype(np.uint32)
+        for step in (1, 2):
+            controls = source.controls.copy()
+            controls[0] += .1 * step
+            weights = reference.conditioner_forward(model, controls) if arithmetic else model.forward(controls)
+            acoustic = reference.step_single(weights, x, y, co)
+            gradients = reference.conditioner_backward(model, acoustic) if arithmetic else model.backward(acoustic)
+            optimize(model.params, gradients, moments, step, rates, optimizer, clip)
+            assert resident.step(controls, x, y, co, step, .001, .0003, .0001, clip, kind == "AdamW", offsets)
+        resident.sync()
+        # Adam rounding differences can cross FP16 quantization boundaries on
+        # the next step. Use the same 2% limit as the packed acoustic kernels.
+        tolerance = .02 if arithmetic else .001
+        for result, expected in zip(resident_model.params, model.params):
+            assert relative_error(result, expected) < tolerance
+        for result, expected in zip(resident_moments, moments):
+            for value, reference_value in zip(result, expected):
+                assert relative_error(value, reference_value) < (.03 if arithmetic else .003)
+    finally:
+        reference.close()
+        actual.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("kind", ["HyperA2", "neural"])
+def test_worker_uses_resident_parameters_and_writes_complete_checkpoint(kind, tmp_path, monkeypatch, capsys):
+    from paranam.fast_cpu_training import read, run, save
+    from tests.paranam.test_vulkan_a2 import _parametric_job
+
+    if not gm._library().has("pnam_gpu_resident_prepare"):
+        pytest.skip("requires native resident parametric API")
+    monkeypatch.setattr("paranam.workspace.Workspace", lambda _: SimpleNamespace(fingerprint=lambda: "test"))
+    monkeypatch.setenv("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", "1")
+    monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
+    job = _parametric_job(tmp_path, ny=2048, batch=2, epochs=1, vulkan=True, kind=kind)
+    spec = read(job / "spec.json")
+    spec["preferences"]["advanced_training"]["fast_cpu_vulkan_16bit"] = False
+    save(job / "spec.json", spec)
+    run(job, require_vulkan=True)
+    assert "parameters, gradients and Adam resident on GPU" in capsys.readouterr().out
+    with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
+        previous_step = int(checkpoint["step"])
+        assert previous_step > 0
+        assert np.isfinite(checkpoint["w0"]).all()
+        assert np.isfinite(checkpoint["m0"]).all()
+    save(job / "epoch-target.json", {"epochs": 2})
+    run(job, require_vulkan=True)
+    with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
+        assert int(checkpoint["epoch"]) == 2
+        assert int(checkpoint["step"]) > previous_step
+        assert np.isfinite(checkpoint["w0"]).all()
+        assert np.isfinite(checkpoint["m0"]).all()
+
+
+@requires_gpu
+@pytest.mark.parametrize("workload", ["hyper", "film"])
+def test_resident_nonfinite_batch_preserves_parameters_and_moments(workload):
+    from paranam.cpugrad_tuning import ParametricProbe
+
+    if not gm._library().has("pnam_gpu_resident_prepare"):
+        pytest.skip("requires native resident parametric API")
+    probe = ParametricProbe(workload, 8)
+    model = probe.model
+    moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+    initial = [p.copy() for p in model.params]
+    pair = gm.GpugradPair(512, 1, model.scales, use_profile=False)
+    try:
+        resident = gm.ResidentParametric(pair, model, moments)
+        x = np.full((1, 512 + gm.RECEPTIVE_FIELD), np.nan, np.float32)
+        y = np.zeros((1, 512), np.float32)
+        coefficients = np.zeros((1, 8), np.float32)
+        coefficients[:, 0], coefficients[:, 6] = 2 / 512, 1.
+        assert not resident.step(probe.controls, x, y, coefficients, 1, .001, .0003, 0., 1.)
+        resident.sync()
+        for actual, expected in zip(model.params, initial):
+            np.testing.assert_array_equal(actual, expected)
+        assert all(np.count_nonzero(value) == 0 for pair in moments for value in pair)
+    finally:
+        pair.close()

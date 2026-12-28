@@ -153,6 +153,7 @@ CPUGRAD_WORKLOAD_LABELS = {
 }
 
 CPUGRAD_GPU_OPTIONS = {
+    "parametric_resident": "Resident parametric training",
     "level": "GPU level loss", "reuse": "Command reuse", "gpu_mrstft": "GPU MRSTFT",
     "resident": "Resident audio", "spectra_cache": "Target FFT cache", "prefetch": "Host prefetch",
     "double_buffer": "Double buffer", "activation_reuse": "Activation reuse",
@@ -183,6 +184,24 @@ def cpu_choices(preferences, frames, batch, workers, backend, options, determini
             n = rows[0].get("threads")
             if type(n) is int and 1 <= n <= min(batch, 32):
                 workers = n
+        isa = next((r.get("cpu_isa") for r in rows if r.get("cpu_isa") in
+                    ("baseline", "avx512", "sve", "sve2")), None)
+        measured = [r.get("cpu_isa_ms") or {} for r in rows]
+        # A unanimous saved selection includes edits made in the profile UI.
+        # Only reconcile timings when the two acoustic widths chose differently.
+        selections = {r.get("cpu_isa", "baseline") for r in rows}
+        if len(selections) > 1 and measured and all(measured):
+            candidates = set.intersection(*(set(times) for times in measured))
+            candidates = {name for name in candidates if name in ("baseline", "avx512", "sve", "sve2")
+                          and all(type(times[name]) in (int, float) and 0 < times[name] < float("inf")
+                                  for times in measured)}
+            if candidates:
+                isa = min(candidates, key=lambda name: sum(times[name] for times in measured))
+        if (isa and not os.environ.get("PARANAM_CPUGRAD_CPU_ISA")
+                and os.environ.get("PARANAM_FAST_CPU_ISA", "auto") == "auto"):
+            os.environ["PARANAM_CPUGRAD_CPU_ISA"] = isa
+        if rows and not any(key in os.environ for key in ("PARANAM_CPUGRAD_CPU_AMX", "PARANAM_FAST_CPU_AMX")):
+            os.environ["PARANAM_CPUGRAD_CPU_AMX"] = "1" if all(r.get("cpu_amx") is True for r in rows) else "0"
         return workers, backend
     # Exact shape: no extrapolation across different transform sizes.
     rows = [r for r in profile.get("results", []) if r.get("frames") == frames
@@ -698,7 +717,9 @@ def run(backend="all", *, frames=8192, batch=16, ir_taps=32):
             shape = (workload, row["channels"], row["frames"], row["batch"])
             cpu_rows.setdefault(shape, dict({key: row[key] for key in
                 ("channels", "frames", "batch", "threads", "cpu_step_ms",
-                 "cpu_validation_ms", "cpu_epoch_s")}, workload=workload))
+                 "cpu_validation_ms", "cpu_epoch_s")}, workload=workload,
+                 cpu_isa=row.get("cpu_isa", "baseline"), cpu_isa_ms=row.get("cpu_isa_ms", {}), cpu_amx=row.get("cpu_amx", False),
+                 cpu_amx_benchmark=row.get("cpu_amx_benchmark", {})))
         _publish("cpu", list(cpu_rows.values()), engine="cpugrad")
     else:
         rows = cpugrad_tuning.run(backend == "vulkan", devices, **geometry)

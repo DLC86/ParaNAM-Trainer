@@ -92,6 +92,7 @@ class CpuProbe:
         self.lock = threading.Lock()
         self.channels, self.frames, self.scale = channels, frames, scale
         self.train_kernels = [gpu.CpugradKernel(channels, frames, scale) for _ in range(batch)]
+        self.library = self.train_kernels[0].lib
         self.spectral = [gpu.CpugradSpectralState(frames) for _ in range(batch)] if frames > 1024 else []
         for state in self.spectral:
             stack.callback(state.close)
@@ -105,7 +106,7 @@ class CpuProbe:
 
     def kernel(self):
         if not hasattr(self.local, "kernel"):
-            self.local.kernel = gpu.CpugradKernel(self.channels, self.frames, self.scale)
+            self.local.kernel = gpu.CpugradKernel(self.channels, self.frames, self.scale, library=self.library)
             with self.lock:
                 self.kernels.append(self.local.kernel)
         return self.local.kernel
@@ -473,6 +474,70 @@ def _tune_arithmetic(engine, weights, samples, step):
     return selected, timings
 
 
+def _tune_cpu_isa(channels, frames, batch, threads, weights, data_batches, stack, scale):
+    from .hardware_optimization import env, KERNEL_STEP_TOLERANCE
+
+    def create(isa):
+        with env({"PARANAM_CPUGRAD_CPU_ISA": isa, "PARANAM_CPUGRAD_CPU_AMX": "0"}):
+            return CpuProbe(channels, frames, batch, threads, weights, stack, scale)
+
+    baseline = create("baseline")
+    candidates = {"baseline": baseline}
+    baseline_path = gpu.cpu_library_path("baseline")
+    for isa in ("avx512", "sve", "sve2"):
+        if gpu.cpu_library_path(isa) != baseline_path:
+            candidates[isa] = create(isa)
+    if len(candidates) == 1:
+        return baseline, "baseline", {}
+    x, y = data_batches[0]
+    reference = baseline.step(x, y)
+    times = {}
+    for isa, candidate in candidates.items():
+        if acceptable(candidate.step(x, y), reference, KERNEL_STEP_TOLERANCE):
+            times[isa] = timed_steps(candidate.step, data_batches, .15)
+    winner = min(times, key=times.get) if times else "baseline"
+    if winner != "baseline":
+        confirmed = timed_steps(candidates[winner].step, data_batches, .15)
+        default = timed_steps(baseline.step, data_batches, .15)
+        if confirmed >= default * .99:
+            winner = "baseline"
+    return candidates[winner], winner, times
+
+
+def _tune_cpu_amx(cpu, data_batches):
+    from .hardware_optimization import env, KERNEL_STEP_TOLERANCE
+
+    if not cpu.train_kernels[0].lib.has("paranam_amx_outer"):
+        return False, {}
+    import ctypes
+    function = cpu.train_kernels[0].lib.symbols["paranam_amx_outer"]
+    function.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_size_t, ctypes.c_int, ctypes.c_int]
+    function.restype = ctypes.c_int
+    values = np.zeros((256, 8), np.float32)
+    result = np.zeros((8, 8), np.float32)
+    with env({"PARANAM_CPUGRAD_CPU_AMX": "1"}):
+        if not function(values.ctypes.data, values.ctypes.data, result.ctypes.data, 256, 8, 8):
+            return False, {"status": "unavailable", "reason": "AMX CPU or OS permission unavailable"}
+    x, y = data_batches[0]
+    with env({"PARANAM_CPUGRAD_CPU_AMX": "0"}):
+        reference = cpu.step(x, y)
+        baseline = timed_steps(cpu.step, data_batches, .15)
+    with env({"PARANAM_CPUGRAD_CPU_AMX": "1"}):
+        candidate = cpu.step(x, y)
+        if not acceptable(candidate, reference, KERNEL_STEP_TOLERANCE):
+            return False, {"status": "numerical_mismatch"}
+        measured = timed_steps(cpu.step, data_batches, .15)
+    enabled = measured < baseline * .99
+    if enabled:
+        with env({"PARANAM_CPUGRAD_CPU_AMX": "0"}):
+            baseline = timed_steps(cpu.step, data_batches, .15)
+        with env({"PARANAM_CPUGRAD_CPU_AMX": "1"}):
+            measured = timed_steps(cpu.step, data_batches, .15)
+        enabled = measured < baseline * .99
+    return enabled, {"status": "measured", "baseline_ms": baseline, "candidate_ms": measured}
+
+
 def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
               frames=FRAMES, batch=BATCH, seconds=SECONDS, *, workload="static", half_modes=(False, True), ir_taps=32):
     from .hardware_optimization import _weights, relative_error, KERNEL_STEP_TOLERANCE, STEP_MARGIN
@@ -484,7 +549,13 @@ def tune_size(channels, data_batches, validation, threads, use_gpu, device=None,
                recommended="cpu", uniform=False, max_sums=0)
     with ExitStack() as stack:
         scale = .01 if probe is None else probe.model.scales[probe.side]
-        cpu = CpuProbe(channels, frames, batch, threads, weights, stack, scale)
+        cpu, isa, isa_times = _tune_cpu_isa(
+            channels, frames, batch, threads, weights, data_batches, stack, scale)
+        row.update(cpu_isa=isa, cpu_isa_ms=isa_times)
+        amx, amx_times = _tune_cpu_amx(cpu, data_batches)
+        from .hardware_optimization import env
+        stack.enter_context(env({"PARANAM_CPUGRAD_CPU_AMX": "1" if amx else "0"}))
+        row.update(cpu_amx=amx, cpu_amx_benchmark=amx_times)
         x, y = data_batches[0]
         def cpu_step(samples, targets, *, spectral=True):
             if probe is None:
@@ -765,6 +836,149 @@ def _benchmark_parametric_passes(rows):
         row.setdefault("option_benchmarks", {}).update(timings)
 
 
+def _benchmark_resident_parametric(rows):
+    from copy import deepcopy
+    from statistics import median
+    from .fast_cpu_training import optimize
+    from .hardware_optimization import compare_vulkan_step, GPU_ARITHMETIC_MODES
+
+    completed = {}
+    for row in rows:
+        if row["workload"] == "static" or row.get("gpu_status") != "measured":
+            continue
+        key = tuple(row[name] for name in ("workload", "frames", "batch", "half", "device_index"))
+        if key in completed:
+            selected, report = completed[key]
+        else:
+            workload, frames, batch, half, device = key
+            selected, report = False, {"status": "unavailable"}
+            reference_pair = actual_pair = None
+            try:
+                probe = ParametricProbe(workload, 8)
+                source = probe.model
+                model = deepcopy(source)
+                x, y = _geometry_inputs(frames, batch)[0][0]
+                coefficients = np.zeros((batch, 8), np.float32)
+                coefficients[:, 0], coefficients[:, 3], coefficients[:, 6] = 2 / y.size, .0005 if frames > 1024 else 0., 1.
+                devices = None if device is None else [device]
+                reference_pair = gpu.GpugradPair(frames, batch, model.scales, devices=devices,
+                                                 half=half, spectral=frames > 1024, use_profile=False)
+                def apply_acoustic_tuning(pair):
+                    for side in pair.active_sides:
+                        tuning = next((r for r in rows if r.get("workload") == workload
+                                       and r.get("frames") == frames and r.get("batch") == batch
+                                       and r.get("half") == half and r.get("device_index") == device
+                                       and r.get("channels") == model.channels[side]
+                                       and r.get("gpu_status") == "measured"), {})
+                        engine = pair.engines[side]
+                        engine.tuning(tuning.get("uniform", False), tuning.get("max_sums", 0))
+                        mode = GPU_ARITHMETIC_MODES.get(tuning.get("arithmetic", "conventional"), 0)
+                        if mode and engine.arithmetic_modes() & (1 << mode):
+                            engine.arithmetic(mode)
+                apply_acoustic_tuning(reference_pair)
+                moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+                rates = [rate for group in model.groups for rate in [.001] + [.0003] * (len(group) - 1)]
+                optimizer = {"class": "AdamW", "weight_decay": 0.}
+                matching = [r for r in rows if all(r.get(name) == value for name, value in
+                            zip(("workload", "frames", "batch", "half", "device_index"), key))
+                            and r.get("gpu_status") == "measured"]
+                def selected_option(name):
+                    return bool(matching) and all((r.get("step_options") or {}).get(name) is True for r in matching)
+                device_conditioner = selected_option(workload) and reference_pair.configure_conditioner(model)
+                device_adam = selected_option("adam") and reference_pair.capabilities["gpu_adam"]
+                if device_adam:
+                    reference_pair.configure_gpu_adam(model.params, moments)
+                resident = None
+                step = 0
+
+                def reset(call):
+                    nonlocal actual_pair, resident, step
+                    step = 0
+                    for parameter, initial in zip(model.params, source.params):
+                        parameter[:] = initial
+                    for first, second in moments:
+                        first.fill(0)
+                        second.fill(0)
+                    if call is baseline and device_adam:
+                        reference_pair.set_gpu_adam_state(moments)
+                    if actual_pair is not None:
+                        actual_pair.close()
+                        actual_pair = None
+                    if call is candidate:
+                        actual_pair = gpu.GpugradPair(frames, batch, model.scales, devices=devices,
+                                                      half=half, spectral=frames > 1024, use_profile=False)
+                        apply_acoustic_tuning(actual_pair)
+                        resident = gpu.ResidentParametric(actual_pair, model, moments)
+
+                def output():
+                    return np.concatenate([p.ravel() for p in model.params] +
+                                          [value.ravel() for pair in moments for value in pair])
+
+                def baseline(download=True):
+                    nonlocal step
+                    step += 1
+                    weights = (reference_pair.conditioner_forward(model, probe.controls) if device_conditioner
+                               else model.forward(probe.controls))
+                    acoustic = reference_pair.step_single(weights, x, y, coefficients)
+                    gradients = (reference_pair.conditioner_backward(model, acoustic) if device_conditioner
+                                 else model.backward(acoustic))
+                    if device_adam:
+                        reference_pair.update_gpu_adam(model.params, gradients, moments, rates, step, None, optimizer)
+                        if download:
+                            reference_pair.get_gpu_adam_state(moments)
+                    else:
+                        optimize(model.params, gradients, moments, step, rates, optimizer, None)
+                    return output() if download else None
+
+                def candidate(download=True):
+                    nonlocal step
+                    step += 1
+                    resident.step(probe.controls, x, y, coefficients, step, .001, .0003, 0.)
+                    if download:
+                        resident.sync()
+                        return output()
+                    return None
+
+                def measure(call):
+                    reset(call)
+                    reference = call()
+                    call(False)
+                    seconds = float("nan")
+                    for _ in range(2):
+                        elapsed = []
+                        for _ in range(7):
+                            started = time.perf_counter()
+                            for _ in range(3):
+                                call(False)
+                            elapsed.append((time.perf_counter() - started) / 3)
+                        if min(elapsed) > 0 and max(elapsed) <= min(elapsed) * 1.2:
+                            seconds = median(elapsed)
+                            break
+                    return reference, seconds
+
+                reset(baseline)
+                reference = baseline()
+                result = compare_vulkan_step(baseline, candidate, measure, reference, .001)
+                if result["status"] == "eligible":
+                    result = compare_vulkan_step(baseline, candidate, measure, reference, .001)
+                    selected = result["status"] == "eligible"
+                report = dict(status=result["status"], reason=result["reason"], gradient_error=result["gradient_error"])
+                times = result["seconds"] or result["observed_seconds"]
+                if times:
+                    report.update(baseline_ms=1000 * times["default"] if "default" in times else None,
+                                  candidate_ms=1000 * times["candidate"] if "candidate" in times else None)
+            except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+                report = {"status": "unavailable", "reason": str(exc)}
+            finally:
+                if actual_pair is not None:
+                    actual_pair.close()
+                if reference_pair is not None:
+                    reference_pair.close()
+            completed[key] = selected, report
+        row.setdefault("step_options", {})["parametric_resident"] = selected
+        row.setdefault("option_benchmarks", {})["parametric_resident"] = report
+
+
 def _benchmark_partition(rows, devices):
     from . import native_autotune
     from .hardware_optimization import compare_vulkan_step, KERNEL_STEP_TOLERANCE
@@ -832,6 +1046,15 @@ def _benchmark_partition(rows, devices):
 
 
 def run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=BATCH, ir_taps=32):
+    from .hardware_optimization import env
+
+    with env({"PARANAM_CPUGRAD_GPU_ARITHMETIC": "auto", "PARANAM_CPUGRAD_TUNING": "0",
+              "PARANAM_CPUGRAD_REUSE_COMMANDS": None, "PARANAM_CPUGRAD_GPU_LEVEL": None}):
+        return _run(use_gpu, devices, allow_missing_gpu=allow_missing_gpu,
+                    frames=frames, batch=batch, ir_taps=ir_taps)
+
+
+def _run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=BATCH, ir_taps=32):
     from .hardware_optimization import CPUGRAD_WORKLOAD_LABELS, VULKAN_CASES
 
     devices = list(dict.fromkeys(devices or [None])) if use_gpu else [None]
@@ -884,6 +1107,7 @@ def run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=
                                  f", GPU {row['gpu_status']}" if use_gpu else ""), flush=True)
     if use_gpu:
         _benchmark_parametric_passes(rows)
+        _benchmark_resident_parametric(rows)
         _benchmark_partition(rows, devices)
         if not allow_missing_gpu and not any(r.get("gpu_status") == "measured" for r in rows):
             raise RuntimeError("No GPU configuration passed the cpugrad tuning checks: "

@@ -338,6 +338,17 @@ PNAM_PUBLIC int pnam_gpu_conditioner_backward(PnamGpuEngine* e,
                                               float* gradient_params);
 
 // Set before the next step. Zero selects the device's default gradient limit.
+PNAM_PUBLIC int pnam_gpu_resident_init(PnamGpuEngine* e, int side, int liteSide,
+    const uint32_t* liteMap, const float* base, const float* net,
+    const float* baseMoments, const float* netMoments);
+PNAM_PUBLIC int pnam_gpu_resident_prepare(PnamGpuEngine* e, const float* controls,
+    const float* inputs, const float* targets, const float* coeffs,
+    const uint32_t* offsets, double* normSq);
+PNAM_PUBLIC int pnam_gpu_resident_update(PnamGpuEngine* e, size_t step,
+    float learningRate, float netRate, float decay, float gradientScale, int adamw);
+PNAM_PUBLIC int pnam_gpu_resident_sync(PnamGpuEngine* e, float* base, float* net,
+    float* baseMoments, float* netMoments);
+
 PNAM_PUBLIC int pnam_gpu_arithmetic_modes(PnamGpuEngine* e, int side);
 PNAM_PUBLIC int pnam_gpu_arithmetic(PnamGpuEngine* e, int side, unsigned mode);
 PNAM_PUBLIC int pnam_gpu_ir_mode(PnamGpuEngine* e, int side, int enabled);

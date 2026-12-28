@@ -109,6 +109,33 @@ def library_path():
     return Path(override) if override else Path(__file__).with_name(library_filename())
 
 
+def cpu_library_path(isa=None):
+    """Use a CPU SIMD library only after checking OS-enabled features."""
+    baseline = library_path()
+    if os.environ.get("PARANAM_CPUGRAD_LIBRARY"):
+        return baseline
+    isa = isa or os.environ.get("PARANAM_CPUGRAD_CPU_ISA",
+                               os.environ.get("PARANAM_FAST_CPU_ISA", "baseline")).lower()
+    if isa in ("baseline", "auto"):
+        return baseline
+    if isa not in ("avx512", "sve", "sve2"):
+        raise ValueError(f"Unknown cpugrad CPU instruction set {isa!r}")
+    from .fast_cpu_model import _isa_supported
+    variant = baseline.with_name(baseline.stem + "_" + isa + baseline.suffix)
+    supported = _isa_supported(isa)
+    if supported and isa in ("sve", "sve2"):
+        try:
+            prctl = ctypes.CDLL(None).prctl
+            prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+            prctl.restype = ctypes.c_int
+            # Eigen uses a fixed 128-bit SVE ABI. A different active vector
+            # length must stay on the NEON backend.
+            supported = (prctl(51, 0, 0, 0, 0) & 0xffff) == 16
+        except (OSError, AttributeError):
+            supported = False
+    return variant if supported and variant.is_file() else baseline
+
+
 def resident_audio_dtype(pair=None):
     """The gpugrad data buffer is float32, including when activations use half."""
     return np.dtype(np.float32)
@@ -251,6 +278,8 @@ _SYMBOLS = (
     "pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
     "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch",
     "pnam_gpu_step_begin", "pnam_gpu_step_begin_resident", "pnam_gpu_step_finish",
+    "pnam_gpu_resident_init", "pnam_gpu_resident_prepare", "pnam_gpu_resident_update", "pnam_gpu_resident_sync",
+    "paranam_amx_outer",
     "pnam_gpu_arithmetic_modes", "pnam_gpu_arithmetic",
     "pnam_gpu_tuning", "pnam_gpu_step_options", "pnam_gpu_ir_mode", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
     "pnam_gpu_kernel_time", "pnam_gpu_clear_kernel_times",
@@ -346,6 +375,12 @@ class _Library:
         sig("pnam_gpu_side_channels", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_set_weights", [handle, ctypes.c_int, f32], ctypes.c_int)
         sig("pnam_gpu_tuning", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_uint32], ctypes.c_int)
+        sig("pnam_gpu_resident_init", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                      f32, f32, f32, f32], ctypes.c_int)
+        sig("pnam_gpu_resident_prepare", [handle, f32, f32, f32, f32, ctypes.c_void_p, f64], ctypes.c_int)
+        sig("pnam_gpu_resident_update", [handle, ctypes.c_size_t, ctypes.c_float, ctypes.c_float,
+                                        ctypes.c_float, ctypes.c_float, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_resident_sync", [handle, f32, f32, f32, f32], ctypes.c_int)
         sig("pnam_gpu_arithmetic_modes", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_arithmetic", [handle, ctypes.c_int, ctypes.c_uint], ctypes.c_int)
         sig("pnam_gpu_ir_mode", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
@@ -600,6 +635,8 @@ class _Engine:
         self.channels, self.frames, self.batch = channels, frames, batch
         self.device_index = device
         self.half, self.deterministic = bool(half), bool(deterministic)
+        self.arithmetic_mode = 0
+        self.tuning_choice = (False, 0)
         self.residual_requested = bool(residual)
         self.spectral_convergence = bool(spectral_convergence)
         lib.require(_GPU_REQUIRED, "GPU engine")
@@ -692,6 +729,7 @@ class _Engine:
     def arithmetic(self, mode):
         self.lib.check(self.lib.symbols["pnam_gpu_arithmetic"](self.handle, self.side, mode),
                        "cpugrad GPU arithmetic")
+        self.arithmetic_mode = int(mode)
 
     def ir_mode(self, enabled):
         self.lib.check(self.lib.symbols["pnam_gpu_ir_mode"](self.handle, self.side, int(enabled)),
@@ -707,6 +745,7 @@ class _Engine:
             raise ValueError("Invalid GPU weight-gradient limit")
         self.lib.check(self.lib.symbols["pnam_gpu_tuning"](
             self.handle, self.side, int(bool(uniform)), int(max_sums)), "cpugrad GPU tuning")
+        self.tuning_choice = bool(uniform), int(max_sums)
 
     def data_budget_bytes(self):
         if not self.lib.has("pnam_gpu_data_budget"):
@@ -2062,6 +2101,98 @@ class GpugradPair:
 # CPU surface (Fast CPU path): same contracts as fast_cpu_model.
 # ----------------------------------------------------------------------
 
+class ResidentParametric:
+    """Keep model parameters, conditioner gradients and Adam state on device."""
+
+    def __init__(self, pair, model, moments):
+        required = ("pnam_gpu_resident_init", "pnam_gpu_resident_prepare", "pnam_gpu_resident_update", "pnam_gpu_resident_sync")
+        pair.lib.require(required, "resident parametric training")
+        if (pair.devices or pair.ir_taps or pair.deterministic or model.static
+                or tuple(pair.active_sides) != (0, 1)):
+            raise CpugradUnavailable("Resident training needs a single GPU and both acoustic widths")
+        if not pair.configure_conditioner(model):
+            raise CpugradUnavailable("Resident GPU conditioner is unavailable")
+        self.pair, self.model, self.entries = pair, model, []
+        offset = 0
+        for index, group in enumerate(model.groups):
+            branch = model.branches[index]
+            entry = pair._gpu_conditioners["film" if model.film else index]
+            engine = entry[0]
+            lite_side, mapping = -1, None
+            if model.film:
+                lite_side = pair.lib.symbols["pnam_gpu_add_side"](
+                    engine.handle, model.channels[0], float(model.scales[0]), ACTIVATIONS[model.activation], 0)
+                if lite_side < 0:
+                    pair.lib.fail("resident FiLM Lite side")
+                mapping = np.ascontiguousarray(branch.lite, np.uint32)
+                if mapping.size != weight_count(model.channels[0]) or np.unique(mapping).size != mapping.size:
+                    raise ValueError("Invalid resident FiLM Lite mapping")
+                small = pair.engines[0]
+                if pair.lib.has("pnam_gpu_tuning"):
+                    uniform, limit = small.tuning_choice
+                    pair.lib.check(pair.lib.symbols["pnam_gpu_tuning"](
+                        engine.handle, lite_side, int(uniform), limit), "resident FiLM Lite tuning")
+                if small.arithmetic_mode:
+                    pair.lib.check(pair.lib.symbols["pnam_gpu_arithmetic"](
+                        engine.handle, lite_side, small.arithmetic_mode), "resident FiLM Lite arithmetic")
+            local_moments = moments[offset:offset + len(group)]
+            offset += len(group)
+            network = np.concatenate([p.ravel() for p in branch.net.params]).astype(np.float32)
+            first = np.concatenate([m.ravel() for m, _ in local_moments[1:]])
+            second = np.concatenate([v.ravel() for _, v in local_moments[1:]])
+            base_state = np.concatenate(local_moments[0]).astype(np.float32)
+            net_state = np.concatenate((first, second)).astype(np.float32)
+            pair.lib.check(pair.lib.symbols["pnam_gpu_resident_init"](
+                engine.handle, engine.side, lite_side, mapping.ctypes.data if mapping is not None else None,
+                branch.base, network, base_state, net_state), "resident parametric initialization")
+            self.entries.append((engine, branch, local_moments, network, base_state, net_state))
+
+    def step(self, controls, samples, targets, coefficients, step, audio_rate, net_rate, decay, clip=None, adamw=True, offsets=None):
+        controls, samples, targets, coefficients = [
+            np.ascontiguousarray(value, np.float32) for value in (controls, samples, targets, coefficients)]
+        expected = (self.pair.batch, self.pair.frames)
+        if targets.shape != expected or samples.shape != (expected[0], expected[1] + RECEPTIVE_FIELD):
+            raise ValueError("Resident parametric batch shape differs from its session")
+        if coefficients.shape != (self.pair.batch, 8):
+            raise ValueError("Resident parametric loss shape differs from its session")
+        if offsets is not None:
+            offsets = np.ascontiguousarray(offsets, np.uint32)
+            if offsets.shape != (self.pair.batch, 2):
+                raise ValueError("Resident audio offsets differ from the batch")
+        norms = []
+        for engine, branch, *_ in self.entries:
+            if controls.shape != (branch.net.params[0].shape[1],):
+                raise ValueError("Resident conditioner control count differs from the model")
+            norm = np.empty(1, np.float64)
+            self.pair.lib.check(self.pair.lib.symbols["pnam_gpu_resident_prepare"](
+                engine.handle, controls, samples, targets, coefficients,
+                offsets.ctypes.data if offsets is not None else None, norm), "resident parametric backward")
+            norms.append(float(norm[0]))
+        if not np.isfinite(norms).all():
+            return False
+        norm = np.sqrt(sum(norms))
+        scale = min(1., float(clip) / (norm + 1e-6)) if clip is not None else 1.
+        for engine, *_ in self.entries:
+            self.pair.lib.check(self.pair.lib.symbols["pnam_gpu_resident_update"](
+                engine.handle, step, audio_rate, net_rate, decay, scale, int(adamw)), "resident parametric Adam")
+        return True
+
+    def sync(self):
+        for engine, branch, moments, network, base_state, net_state in self.entries:
+            self.pair.lib.check(self.pair.lib.symbols["pnam_gpu_resident_sync"](
+                engine.handle, branch.base, network, base_state, net_state), "resident parametric synchronization")
+            size = branch.base.size
+            moments[0][0][:], moments[0][1][:] = base_state[:size], base_state[size:]
+            offset = 0
+            net_size = network.size
+            for parameter, (first, second) in zip(branch.net.params, moments[1:]):
+                count = parameter.size
+                parameter[:] = network[offset:offset + count].reshape(parameter.shape)
+                first[:] = net_state[offset:offset + count].reshape(first.shape)
+                second[:] = net_state[net_size + offset:net_size + offset + count].reshape(second.shape)
+                offset += count
+
+
 class CpugradKernel:
     """One A2 network on the CPU through the cpugrad ``a2_*`` symbols."""
 
@@ -2071,7 +2202,7 @@ class CpugradKernel:
         if activation not in ACTIVATIONS:
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
         self.frames = frames
-        self.lib = lib = library if library is not None else _library()
+        self.lib = lib = library if library is not None else _library(cpu_library_path())
         lib.require(_CPU_REQUIRED, "CPU A2")
         if activation == "Fasttanh":
             if not lib.has("a2_create_activation"):

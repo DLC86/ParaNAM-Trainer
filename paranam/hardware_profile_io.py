@@ -71,6 +71,8 @@ def _validate_rows(backend, rows):
             workload = row.get("workload", "static")
             if not isinstance(workload, str) or workload not in opt.CPUGRAD_WORKLOAD_LABELS:
                 raise ValueError("Invalid cpugrad workload")
+            if row.get("cpu_isa", "baseline") not in ("baseline", "avx512", "sve", "sve2"):
+                raise ValueError("Invalid cpugrad CPU instruction set")
             choices = row.get("step_options", {})
             if not isinstance(choices, dict) or any(type(v) is not bool for v in choices.values()):
                 raise ValueError("Invalid cpugrad benchmark choices")

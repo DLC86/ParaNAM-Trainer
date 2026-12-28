@@ -57,6 +57,15 @@ Optional paths are selected alongside cpugrad's regular training step:
   storage and shader arithmetic. Cooperative matrix also requires Vulkan
   subgroup FP16 inputs with FP32 accumulators at 16 × 16 × 16. The benchmark checks predictions and the full gradient
   against conventional convolution at the same storage precision.
+- PARANAM_CPUGRAD_PARAMETRIC_RESIDENT controls the single-GPU parametric
+  session. HyperA2 and FiLM parameters, conditioner and acoustic gradients,
+  Adam/AdamW moments, and weight updates stay in GPU memory. Full batches
+  can use streamed or resident audio. The CPU receives gradient norms for
+  global clipping and nonfinite checks, and synchronizes model state for
+  validation, checkpoints, and fallback. Deterministic jobs, multi-GPU
+  jobs, partial batches, and heterogeneous loss coefficients use ordinary
+  training. The explicit benchmark checks full optimizer updates and
+  confirms the speed comparison before saving the decision.
 - PARANAM_CPUGRAD_DATA controls resident audio. The trainer checks the
   device budget, retries smaller capture subsets after allocation failures,
   and streams windows from RAM for captures outside the cache.
@@ -95,5 +104,18 @@ The hardware benchmark reports individual CPU/GPU or baseline/candidate
 timings for level loss, command reuse, resident audio, cached target FFTs,
 upload buffering, host preparation, activation reuse, conditioner and Adam.
 Level loss and command reuse can be selected from a compatible profile.
-The worker still measures the options whose benefit depends on the real
-capture set, model or multi-GPU partition.
+The worker loads these decisions without timing alternatives. It checks
+capture, model and memory eligibility and falls back when a selected
+optimization cannot handle the current job.
+
+CPU SIMD libraries are built independently for AVX-512 on x86-64 and SVE/SVE2
+on Linux ARM64 when the compiler supports them. AVX2/FMA and ARM NEON remain
+the baseline. SVE uses a fixed 128-bit Eigen ABI and requires a matching
+active OS vector length. PARANAM_CPUGRAD_CPU_ISA overrides the saved benchmark choice.
+The loader checks CPU and OS feature support before opening a SIMD library.
+
+On Linux x86-64 the optional AMX-BF16 outer product is compiled with isolated
+target attributes. PARANAM_CPUGRAD_CPU_AMX controls it. Each worker requests
+OS tile permission and falls back to SIMD for unsupported processors,
+shapes, or operand ranges. The explicit benchmark checks its numerical
+result and confirms a speed improvement before selecting it.

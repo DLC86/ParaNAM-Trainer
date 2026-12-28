@@ -1168,6 +1168,7 @@ PNAM_PUBLIC int mrstft_count(PnamSpectral* s, int resolution) {
 #ifndef PNAM_CPUGRAD_NO_GPU
 #include "GpuGraph.h"
 #include "GpuMrStft.h"
+#include "GpuConditioner.h"
 #include "LossSpec.h"
 #endif
 
@@ -1621,6 +1622,9 @@ struct GpuSideBase {
     virtual size_t setTrainingData(const float* data, size_t count,
                                    const uint32_t* targets = nullptr, size_t numTargets = 0) = 0;
     virtual void useTargetSpectra(bool enabled) = 0;
+    virtual void configureResident(size_t sourceCount, const uint32_t* map) = 0;
+    virtual void residentStep(gpugrad::GpuConditioner& conditioner, const float* inputs,
+                              const float* targets, const float* coeffs, bool add, const uint32_t* offsets) = 0;
     virtual unsigned arithmeticModes() const = 0;
     virtual void setArithmetic(unsigned mode) = 0;
     virtual void setIrMode(bool enabled) = 0;
@@ -1659,6 +1663,8 @@ struct GpuSide : GpuSideBase {
     bool spectraCacheEnabled = false;
     bool deviceLevel = false;
     bool deviceFir = false;
+    uint32_t residentWeightTable = 0, residentWeightValues = 0;
+    size_t residentWeightCount = 0;
     uint32_t firTail = 0, firGradient = 0;
     struct UploadSources { const float* inputs = nullptr; const float* targets = nullptr; };
     std::array<UploadSources, 2> uploadSources{};
@@ -1684,7 +1690,7 @@ struct GpuSide : GpuSideBase {
         return perWindow * batch_ +
                gpugrad::MaxWeightGradientFloats(batch_, windowSamples, count_) +
                gpugrad::GpuMrStftLoss::ArenaFloats(batch_, frames_, true) +
-               size_t(batch_) * (windowSamples + 4 * size_t(frames_) + 2 * irTail_) + 8192;
+               size_t(batch_) * (windowSamples + 4 * size_t(frames_) + 2 * irTail_) + 3 * count_ + 12145 + 8192;
     }
 
     GpuSide(gpugrad::GpuDevice& device, const PnamGpuOptions& options_, int batch_,
@@ -1928,6 +1934,79 @@ struct GpuSide : GpuSideBase {
         if (spectraCacheEnabled)
             context.RecordUpload(spectraTable, residentSpectra.data(), residentSpectra.size());
     }
+    void configureResident(size_t sourceCount, const uint32_t* map) override {
+        require(!irTail && !residentWeightCount && sourceCount >= weightCount && sourceCount <= 12145,
+                "Invalid resident acoustic weight layout");
+        std::vector<uint32_t> table;
+        size_t index = 0;
+        for (const auto& block : context.GetGradientBlocks())
+            for (size_t i = 0; i < block.weights.count; ++i) {
+                const uint32_t serialized = uint32_t(weightMap[index++]);
+                const uint32_t source = map ? map[serialized] : serialized;
+                require(source < sourceCount, "Resident weight index outside source");
+                table.insert(table.end(), { source, block.weights.offset + uint32_t(i),
+                                            block.dWeights.offset + uint32_t(i) });
+            }
+        residentWeightTable = context.GetBufferArena().Allocate(table.size());
+        residentWeightValues = context.GetBufferArena().Allocate(sourceCount);
+        residentWeightCount = sourceCount;
+        context.UploadNow(residentWeightTable, table.data(), table.size());
+    }
+
+    void residentStep(gpugrad::GpuConditioner& conditioner, const float* inputs,
+                      const float* targets, const float* coeffs, bool add, const uint32_t* offsets) override {
+        require(residentWeightCount == conditioner.GetWeightCount() && (offsets || (inputs && targets)) && coeffs,
+                "Resident acoustic step is not configured");
+        require(!options.deterministic, "Resident training is disabled in deterministic mode");
+        stepRecordingValid = false;
+        if (offsets) setResidentOffsets(offsets);
+        else uploadData(inputs, targets);
+        context.SelectRecording(5);
+        context.Begin();
+        context.RecordCopyFrom(conditioner.GetContext(), conditioner.GetWeightOffset(),
+                               residentWeightValues, residentWeightCount);
+        struct { uint32_t table, values, destination, count; } push{
+            residentWeightTable, residentWeightValues, 0, uint32_t(weightCount) };
+        context.Dispatch("resident_weights", {0}, push, gpugrad::NumGroups(weightCount), 1);
+        context.RecordZeroGradients();
+        if (offsets) recordResidentOffsets();
+        recordForward();
+        recordWaveform(coeffs);
+        const bool level = levelActive(coeffs);
+        if (level) recordDeviceLevel(coeffs);
+        if (coeffs[3] != 0.f) {
+            require(frames > 1024, "Resident MRSTFT needs more than 1024 samples");
+            if (!spectralReady) {
+                mrStft->EnableConvergence();
+                spectralReady = true;
+            }
+            setMrStftTerm(coeffs);
+            mrStft->Record(offsetsTable, offsets && spectraCacheEnabled ? spectraTable : 0, output, dOutput, targetShift,
+                           batch, 1.0 / batch, !options.mrstft_spectral_convergence);
+        }
+        gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
+        model.Backward(input, dRaw, dInput);
+        context.RecordReduceGradients();
+        push.count = uint32_t(residentWeightCount);
+        context.Dispatch("resident_weights", {3}, push, gpugrad::NumGroups(residentWeightCount), 1);
+        push.count = uint32_t(weightCount);
+        context.Dispatch("resident_weights", {1}, push, gpugrad::NumGroups(weightCount), 1);
+        context.Submit();
+
+        auto& destination = conditioner.GetContext();
+        destination.SelectRecording(5);
+        destination.Begin();
+        const uint32_t offset = add ? conditioner.GetScratchGradientOffset() : conditioner.GetGradientOffset();
+        destination.RecordCopyFrom(context, residentWeightValues, offset, residentWeightCount);
+        if (add) {
+            push.values = offset;
+            push.destination = conditioner.GetGradientOffset();
+            push.count = uint32_t(residentWeightCount);
+            destination.Dispatch("resident_weights", {2}, push, gpugrad::NumGroups(residentWeightCount), 1);
+        }
+        destination.Submit();
+    }
+
     unsigned arithmeticModes() const override {
         if (options.deterministic || !context.HasHalfMemory() || !context.GetDevice().HasFloat16())
             return 1u;
@@ -2450,6 +2529,7 @@ struct PNAM_HIDDEN PnamGpuEngine {
     std::vector<float> sideHeadScale;
     std::unique_ptr<GpuAdamSession> gpuAdam;
     std::unique_ptr<gpugrad::GpuConditioner> gpuConditioner;
+    int residentSide = -1, residentLite = -1;
 #endif
     std::vector<std::vector<float>> storedWeights;
     // Last forward, for backward.
@@ -2782,6 +2862,83 @@ PNAM_PUBLIC int pnam_gpu_adam_get_state(PnamGpuEngine* e, float* state) {
 #endif
     });
 }
+PNAM_PUBLIC int pnam_gpu_resident_init(PnamGpuEngine* e, int side, int liteSide,
+                                       const uint32_t* liteMap, const float* base, const float* net,
+                                       const float* baseMoments, const float* netMoments) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuConditioner && e->residentSide < 0 && !e->options.deterministic,
+                "Invalid resident parametric initialization");
+        auto& conditioner = *e->gpuConditioner;
+        const auto count = conditioner.GetWeightCount();
+        sideAt(e, side).configureResident(count, nullptr);
+        if (liteSide >= 0) {
+            require(liteMap && liteSide != side, "Resident FiLM needs a Lite mapping");
+            sideAt(e, liteSide).configureResident(count, liteMap);
+        }
+        conditioner.EnableResident(base, net, baseMoments, netMoments);
+        e->residentSide = side;
+        e->residentLite = liteSide;
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)liteSide; (void)liteMap; (void)base; (void)net;
+    (void)baseMoments; (void)netMoments;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
+PNAM_PUBLIC int pnam_gpu_resident_prepare(PnamGpuEngine* e, const float* controls,
+                                          const float* inputs, const float* targets,
+                                          const float* coeffs, const uint32_t* offsets, double* normSq) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuConditioner && e->residentSide >= 0 && controls && (offsets || (inputs && targets)) && coeffs && normSq,
+                "Resident parametric session is not initialized");
+        require(coeffs_valid(coeffs, e->options.batch) && coeffs_homogeneous(coeffs, e->options.batch),
+                "Resident parametric coefficients must be homogeneous");
+        auto& conditioner = *e->gpuConditioner;
+        conditioner.ForwardResident(controls);
+        sideAt(e, e->residentSide).residentStep(conditioner, inputs, targets, coeffs, false, offsets);
+        if (e->residentLite >= 0)
+            sideAt(e, e->residentLite).residentStep(conditioner, inputs, targets, coeffs, true, offsets);
+        *normSq = conditioner.BackwardResident();
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)controls; (void)inputs; (void)targets; (void)coeffs; (void)offsets; (void)normSq;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
+PNAM_PUBLIC int pnam_gpu_resident_update(PnamGpuEngine* e, size_t step, float learningRate,
+                                         float netRate, float decay, float gradientScale, int adamw) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuConditioner && e->residentSide >= 0, "Resident session is not initialized");
+        e->gpuConditioner->UpdateResident(step, learningRate, netRate, decay, gradientScale, adamw != 0);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)step; (void)learningRate; (void)netRate; (void)decay; (void)gradientScale; (void)adamw;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
+PNAM_PUBLIC int pnam_gpu_resident_sync(PnamGpuEngine* e, float* base, float* net,
+                                       float* baseMoments, float* netMoments) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuConditioner && e->residentSide >= 0, "Resident session is not initialized");
+        e->gpuConditioner->SynchronizeResident(base, net, baseMoments, netMoments);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)base; (void)net; (void)baseMoments; (void)netMoments;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
 PNAM_PUBLIC int pnam_gpu_arithmetic_modes(PnamGpuEngine* e, int side) {
 #ifndef PNAM_CPUGRAD_NO_GPU
     return guard([&] { return int(sideAt(e, side).arithmeticModes()); });
@@ -3087,6 +3244,8 @@ PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
 #ifndef PNAM_CPUGRAD_NO_GPU
         auto& s = sideAt(e, side);
         s.setTrainingData(data, count);
+        if (side == e->residentSide && e->residentLite >= 0)
+            sideAt(e, e->residentLite).setTrainingData(data, count);
         return PNAM_OK;
 #else
         (void)side; (void)data; (void)count;
@@ -3101,7 +3260,11 @@ PNAM_PUBLIC int pnam_gpu_set_training_data_cached(PnamGpuEngine* e, int side, co
 #ifndef PNAM_CPUGRAD_NO_GPU
     return guard([&] {
         require(data && target_offsets && num_offsets, "invalid GPU target spectra input");
-        return int(sideAt(e, side).setTrainingData(data, count, target_offsets, num_offsets));
+        const int cached = int(sideAt(e, side).setTrainingData(data, count, target_offsets, num_offsets));
+        if (side == e->residentSide && e->residentLite >= 0)
+            return std::min(cached, int(sideAt(e, e->residentLite).setTrainingData(
+                data, count, target_offsets, num_offsets)));
+        return cached;
     });
 #else
     (void)e; (void)side; (void)data; (void)count; (void)target_offsets; (void)num_offsets;
@@ -3112,6 +3275,8 @@ PNAM_PUBLIC int pnam_gpu_use_target_spectra(PnamGpuEngine* e, int side, int enab
 #ifndef PNAM_CPUGRAD_NO_GPU
     return guard([&] {
         sideAt(e, side).useTargetSpectra(enabled != 0);
+        if (side == e->residentSide && e->residentLite >= 0)
+            sideAt(e, e->residentLite).useTargetSpectra(enabled != 0);
         return PNAM_OK;
     });
 #else

@@ -142,6 +142,7 @@ def test_parametric_benchmark_preserves_vulkan_shape_order(monkeypatch):
         passes.append((workload, channels, half, device))
         return {}, {}
 
+    monkeypatch.setattr(tuning, "_benchmark_resident_parametric", lambda rows: None)
     monkeypatch.setattr(tuning, "_parametric_passes", isolated)
     monkeypatch.setattr(tuning, "tune_size", measure)
     monkeypatch.setattr(tuning, "_geometry_inputs", lambda *_: (None, None))
@@ -191,3 +192,41 @@ def test_audio_cache_skips_captures_outside_available_vram(monkeypatch):
     assert tuning.gpu.cache_offsets((inputs, targets), 0, [(0, 0)], 1).tolist() == [[0, 11]]
     assert tuning.gpu.cache_offsets((inputs, targets), 1, [(1, 0)], 1) is None
     assert list(tuning.gpu.audio_cache_candidates(captures, pair=SimpleNamespace(data_budget_bytes=79))) == []
+
+
+def test_cpu_isa_loader_requires_os_support_and_installed_library(monkeypatch, tmp_path):
+    from paranam import gpugrad_model as gm
+
+    base = tmp_path / gm.library_filename()
+    variant = base.with_name(base.stem + "_avx512" + base.suffix)
+    variant.touch()
+    monkeypatch.delenv("PARANAM_CPUGRAD_LIBRARY", raising=False)
+    monkeypatch.setattr(gm, "library_path", lambda: base)
+    monkeypatch.setattr("paranam.fast_cpu_model._isa_supported", lambda _: False)
+    assert gm.cpu_library_path("avx512") == base
+    monkeypatch.setattr("paranam.fast_cpu_model._isa_supported", lambda _: True)
+    assert gm.cpu_library_path("avx512") == variant
+    variant.unlink()
+    assert gm.cpu_library_path("avx512") == base
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(base))
+    variant.touch()
+    assert gm.cpu_library_path("avx512") == base
+
+
+def test_cpu_profile_keeps_saved_isa_and_explicit_overrides(monkeypatch):
+    row = dict(workload="static", channels=8, frames=8192, batch=16,
+               cpu_isa="baseline", cpu_isa_ms={"baseline": 2., "avx512": 1.}, cpu_amx=False)
+    monkeypatch.setattr(opt, "load", lambda _: dict(engine="cpugrad", results=[row]))
+    for key in ("PARANAM_CPUGRAD_CPU_ISA", "PARANAM_FAST_CPU_ISA",
+                "PARANAM_CPUGRAD_CPU_AMX", "PARANAM_FAST_CPU_AMX"):
+        monkeypatch.setenv(key, "auto")
+        monkeypatch.delenv(key, raising=False)
+    opt.cpu_choices({}, 8192, 16, 8, "native-audiofft", {})
+    import os
+    assert os.environ["PARANAM_CPUGRAD_CPU_ISA"] == "baseline"
+    assert os.environ["PARANAM_CPUGRAD_CPU_AMX"] == "0"
+    monkeypatch.setenv("PARANAM_CPUGRAD_CPU_ISA", "avx512")
+    monkeypatch.setenv("PARANAM_CPUGRAD_CPU_AMX", "1")
+    opt.cpu_choices({}, 8192, 16, 8, "native-audiofft", {})
+    assert os.environ["PARANAM_CPUGRAD_CPU_ISA"] == "avx512"
+    assert os.environ["PARANAM_CPUGRAD_CPU_AMX"] == "1"

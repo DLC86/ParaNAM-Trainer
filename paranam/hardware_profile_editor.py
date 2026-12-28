@@ -105,7 +105,12 @@ def _native_records(profile):
 def fields(record):
     kind=record["kind"]
     if kind=="cpugrad-cpu":
-        return (("CPU workers",numbers(*range(1,min(32,record["batch"])+1))),)
+        schema = (("CPU workers", numbers(*range(1, min(32, record["batch"]) + 1))),)
+        if record.get("cpu_isas"):
+            schema += (("CPU instruction set", tuple((isa, isa.upper()) for isa in record["cpu_isas"])),)
+        if record.get("cpu_amx"):
+            schema += (("CPU AMX", BOOL),)
+        return schema
     if kind=="cpugrad-gpu":
         options = tuple((opt.CPUGRAD_GPU_OPTIONS[key], ((None, "Default"), *BOOL))
                         for key in record.get("options", ()))
@@ -140,8 +145,13 @@ def records(backend,profile):
             workload = opt.CPUGRAD_WORKLOAD_LABELS.get(r.get("workload", "static"), "Static")
             label = f"{workload} \u00b7 {r['channels']}ch, NY {r['frames']}, batch {r['batch']}"
             if backend=="cpu":
-                out.append(dict(kind="cpugrad-cpu",key=str(i),batch=r["batch"],
-                                label=label,values=[r["threads"]]))
+                isas = [isa for isa in ("baseline", "avx512", "sve", "sve2")
+                        if isa in (r.get("cpu_isa_ms") or {})]
+                amx = (r.get("cpu_amx_benchmark") or {}).get("status") == "measured"
+                out.append(dict(kind="cpugrad-cpu", key=str(i), batch=r["batch"],
+                                label=label, cpu_isas=isas, cpu_amx=amx,
+                                values=[r["threads"], *([r.get("cpu_isa", "baseline")] if isas else []),
+                                        *([int(r.get("cpu_amx", False))] if amx else [])]))
             elif r.get("gpu_status")=="measured":
                 choices = r.get("step_options") or {}
                 trials = r.get("option_benchmarks") or {}
@@ -216,7 +226,11 @@ def save(backend,profile,edits):
         for r,vals in changes:
             row=data["results"][int(r["key"])]
             if r["kind"]=="cpugrad-cpu":
-                row["threads"]=vals[0]
+                row["threads"] = vals[0]
+                if r.get("cpu_isas"):
+                    row["cpu_isa"] = vals[1]
+                if r.get("cpu_amx"):
+                    row["cpu_amx"] = bool(vals[-1])
             else:
                 row.update(uniform=bool(vals[0]), max_sums=vals[1])
                 if r.get("arithmetic_modes"):

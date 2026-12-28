@@ -1627,7 +1627,7 @@ def _deterministic_vulkan(spec):
 
 @contextmanager
 def _native_cpu_isa_scope():
-    keys = ("PARANAM_FAST_CPU_ISA", "PARANAM_FAST_CPU_AMX")
+    keys = ("PARANAM_FAST_CPU_ISA", "PARANAM_FAST_CPU_AMX", "PARANAM_CPUGRAD_CPU_ISA", "PARANAM_CPUGRAD_CPU_AMX")
     previous = {k: os.environ.get(k) for k in keys}
     try:
         yield
@@ -2045,6 +2045,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         audio.mrstft_spectral_convergence = bool(
             loss_config.get("mrstft_spectral_convergence", True))
         if engine == "vulkan":
+            # CPU validation uses the same SIMD choice measured by the offline
+            # benchmark, while submission workers retain their GPU settings.
+            from .hardware_optimization import cpu_choices
+            cpu_choices(prefs, frames, batch, workers, backend, options, deterministic,
+                        channels=[model.channels[i] for i in audio.active_sides], workload=model.workload)
             if attach_training_gpu(audio, frames, batch, spectral_weight, gpu_mrstft,
                                    required=cloud_vulkan or require_vulkan,
                                    half=options.get("fast_cpu_vulkan_16bit", True) is True,
@@ -2188,12 +2193,30 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     raise ValueError("Checkpoint is missing its inactive Adam layout")
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
+        gpu_resident = None
+        resident_requested = gpu_profile_option(audio.gpu, "parametric_resident",
+            gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto"))
+        if (resident_requested and audio.gpu is not None and not model.static and not model.ir_taps
+                and not deterministic and not profile and optimizer_views is None
+                and optimizer.get("class") in ("Adam", "AdamW")
+                and gpu_option_enabled("PARANAM_CPUGRAD_GPU_ADAM", "PARANAM_VULKAN_HYPER", "auto") is not False
+                and gpu_option_enabled("PARANAM_CPUGRAD_CONDITIONER",
+                                       "PARANAM_VULKAN_FILM" if model.film else "PARANAM_VULKAN_HYPER", "auto") is not False
+                and (not spectral_weight or audio.gpu_spectral is not None and audio.gpu.spectral_on_device)
+                and (waveform != "dual_file_esr_level" or gpu_profile_option(
+                    audio.gpu, "level", gpu_option_enabled("PARANAM_CPUGRAD_GPU_LEVEL", None, "auto")))):
+            try:
+                from .gpugrad_model import ResidentParametric
+                gpu_resident = ResidentParametric(audio.gpu, model, moments)
+                print("cpugrad parametric parameters, gradients and Adam resident on GPU", flush=True)
+            except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+                print(f"WARNING: resident parametric path unavailable ({exc}); using ordinary training", flush=True)
         gpu_adam = None
         gpu_adam_requested = gpu_parametric_option(audio.gpu, "PARANAM_CPUGRAD_GPU_ADAM", "adam", model.film)
         decay = optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY)
         adam_supported = (optimizer.get("class") == "AdamW" or
                           (optimizer.get("class") == "Adam" and decay == 0))
-        if (gpu_adam_requested and audio.gpu is not None
+        if (gpu_resident is None and gpu_adam_requested and audio.gpu is not None
                 and not model.static and optimizer_views is None and not (model.film and deterministic)
                 and not audio.gpu.devices
                 and gpu_capability(audio.gpu, "gpu_adam", False)
@@ -2206,6 +2229,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 print(f"WARNING: cpugrad GPU Adam unavailable ({error}); using host Adam", flush=True)
 
         def sync_gpu_adam_state():
+            if gpu_resident is not None:
+                gpu_resident.sync()
             if gpu_adam is not None:
                 gpu_adam.finish_gpu_adam(model.params)
                 gpu_adam.get_gpu_adam_state(moments)
@@ -2690,6 +2715,41 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         next_batch = prefetch_pool.submit(prepare, batches[done], done % 2)
                     else:
                         next_batch = None
+                    if gpu_resident is not None:
+                        resident_coefficients = coefficients
+                        if resident_coefficients is None:
+                            resident_coefficients = waveform_coefficients(
+                                targets, learning, energies[index], index in synthetic_indices, scales[index])
+                            if index not in synthetic_indices:
+                                resident_coefficients[:, 3] = spectral_weight * spectral_scales[index]
+                            resident_coefficients[:, 6] = reduction
+                        compatible = (len(windows) == batch and all(
+                            np.all(resident_coefficients[:, column] == resident_coefficients[0, column])
+                            for column in (0, 1, 2, 3, 4, 6)))
+                        if compatible:
+                            audio_lr, hyper_lr = rates_for_update(
+                                model_config.get("lr_scheduler"), base_rates, epoch,
+                                schedule_step if modern else step)
+                            with timer("resident parametric step"):
+                                updated = gpu_resident.step(
+                                    p, samples, targets, resident_coefficients, step + 1, audio_lr, hyper_lr,
+                                    optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY),
+                                    clip, optimizer.get("class") == "AdamW", offsets=offsets)
+                            if tickets:
+                                upload_owner.release_batch_uploads(tickets)
+                            if not updated:
+                                if modern:
+                                    schedule_step += 1
+                                skipped += 1
+                                report_batch(done, batch_started)
+                                continue
+                            step += 1
+                            schedule_step += 1
+                            report_batch(done, batch_started)
+                            continue
+                        gpu_resident.sync()
+                        gpu_resident = None
+                        print("cpugrad resident parametric batch incompatible; continuing ordinary training", flush=True)
                     if hyper:
                         # Conditioner, loss and Adam remain on the device.
                         waveform_only = device_net.waveform_supported and not np.any(coefficients[:, 3])

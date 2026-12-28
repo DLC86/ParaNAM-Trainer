@@ -75,7 +75,8 @@ def library_path():
     legacy = _isa_path(os.environ.get("PARANAM_FAST_CPU_ISA", "baseline").lower())
     if legacy is not None and legacy.is_file():
         return legacy
-    return _cpugrad_path()
+    from .gpugrad_model import cpu_library_path
+    return cpu_library_path()
 
 
 def calibrate_native_isa(channels, frames, scales, activation, deterministic=False):
