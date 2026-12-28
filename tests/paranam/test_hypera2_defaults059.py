@@ -20,6 +20,8 @@ def requested_settings():
     return {
         **saved,
         "cudnn_benchmark": True,
+        # The configurable seed defaults to the historical parametric seed.
+        "training_seed": 938,
         "fast_cpu_mrstft": "auto",
         "fast_cpu_mrstft_residual": False,
         "fast_cpu_threads": 0,
@@ -120,7 +122,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
         # (and stays out of the fingerprint at that default).
         mrstft_spectral_convergence=True,
         synthetic_mute_loss_weight=1.0,
-        train_esr_every=1,
+        train_esr_every=1, training_seed=938,
         fast_cpu_mrstft="auto", fast_cpu_mrstft_residual=False, fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_autotune=True, fast_cpu_vulkan=False,
         fast_cpu_vulkan_16bit=True, fast_cpu_vulkan_mrstft_residual=False, fast_cpu_vulkan_on_device=False,
         fast_cpu_vulkan_async_validation=False, fast_cpu_vulkan_double_buffer=True,
