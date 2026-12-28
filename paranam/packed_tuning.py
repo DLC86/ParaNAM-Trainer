@@ -239,6 +239,10 @@ class Trial:
             async_validation = spare >= 2
             validation_workers = min(4, spare-1) if async_validation else 1
             prefetch = cfg.get("prefetch", False) and spare > (validation_workers+1 if async_validation else 0)
+        self.reference_host = bool(self.is_gpu and work.name == "hyper" and self.resident is None
+                                   and os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") != "0")
+        if self.reference_host and not self.conditioner:
+            model.enable_host_hyper()
         self.producer = stack.enter_context(ThreadPoolExecutor(1)) if prefetch else None
 
     def prepare(self, n):
@@ -310,7 +314,7 @@ class Trial:
                 else:
                     optimize(m.params, gradients, self.moments, self.count, self.rates,
                              w.optimizer, w.clip, validate=w.options["check_nonfinite_gradients"],
-                             active_views=self.active_views)
+                             active_views=self.active_views, reference_host=getattr(self, "reference_host", False))
         finally:
             if tickets:
                 pair.release_batch_uploads(tickets)
@@ -407,6 +411,25 @@ def gpu_clock_probe(device_name):
                     return None
                 values.append(value.value)
             return tuple(values)
+        def telemetry():
+            readings = {}
+            clocks = read()
+            if clocks is not None:
+                readings.update(sm_mhz=clocks[0], memory_mhz=clocks[1])
+            for key, name, args, divisor in (
+                ("temperature_c", "nvmlDeviceGetTemperature", (0,), 1),
+                ("power_w", "nvmlDeviceGetPowerUsage", (), 1000),
+                ("power_limit_w", "nvmlDeviceGetPowerManagementLimit", (), 1000),
+                ("pstate", "nvmlDeviceGetPerformanceState", (), 1),
+            ):
+                try:
+                    value = ctypes.c_uint()
+                    if getattr(lib, name)(handle, *args, ctypes.byref(value)) == 0:
+                        readings[key] = value.value / divisor
+                except (AttributeError, OSError):
+                    pass
+            return readings
+        read.telemetry = telemetry
         return read
     except (OSError, AttributeError, ValueError):
         return None

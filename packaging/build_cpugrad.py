@@ -34,7 +34,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "ee0e2352c3c5bc72e8348dabe9e9abdd25ea600b"
+PIN = "191eeca6f2aba77da290db81ed0e181b032f5cc6"
 URL = "https://github.com/DLC86/cpugrad-PNAM.git"
 BRANCH = "pnam"  # the branch PIN was taken from; the pin, not the tip, is fetched
 SOURCE = ROOT / "build" / "cpugrad-pnam"

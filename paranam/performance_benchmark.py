@@ -1,9 +1,6 @@
 """Read-only throughput benchmark, separate from hardware tuning.
 
-Static: nam-cpu-trainer --benchmark geometry, identity signal, 100 epochs per
-width, validation included. HyperA2: Bolt bench geometry and timing, with its
-synthetic captures and dual-file ESR + MRSTFT instead of MSE. FiLM uses the
-same captures/timing but has no corresponding Bolt architecture.
+Bolt GPU benchmark geometry and timing, with dual-file ESR + MRSTFT instead of MSE.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -234,6 +231,7 @@ def static_measure(trial, epochs):
 
 def bolt_measure(trial, seconds):
     clock = tuning.gpu_clock_probe(trial.device) if trial.is_gpu else None
+    telemetry_probe = getattr(clock, "telemetry", None)
     warmed = tuning.warmup(trial, minimum=max(2., seconds/4), maximum=max(5., seconds/4),
                            read_clocks=clock)
     while trial.count < 8:
@@ -241,6 +239,10 @@ def bolt_measure(trial, seconds):
     trial.sync()
     trial.phase_timer.totals.clear()
     begin_count = trial.count
+    native = getattr(getattr(trial, "pair", None), "native_step_times", None)
+    if native:
+        native(reset=True)
+    telemetry = [telemetry_probe()] if telemetry_probe else []
     rates = []
     for _ in range(5):
         start = time.perf_counter()
@@ -250,13 +252,17 @@ def bolt_measure(trial, seconds):
             n += 1
         trial.sync()
         rates.append(n/(time.perf_counter()-start))
+        if telemetry_probe:
+            telemetry.append(telemetry_probe())
     phases = phase_ms(trial, trial.count-begin_count)
+    native_times = native(reset=True) if native else []
     trial.drain()
     if not all(np.isfinite(v).all() for v in trial.model.params):
         raise ValueError("nonfinite benchmark parameters")
     rate = median(rates)
     return dict(it_per_s=rate, spread=(max(rates)-min(rates))/rate, warmup_stable=warmed,
-                round_rates=rates, phase_ms=phases)
+                round_rates=rates, phase_ms=phases, native_step_times=native_times,
+                gpu_telemetry=telemetry)
 
 
 def measure(work, backend, device=None, half=None, *, epochs=STATIC_EPOCHS, seconds=PARAMETRIC_SECONDS):
@@ -313,37 +319,52 @@ def format_results(report, phases=True):
             lines.append("    " + " | ".join(f"{k}: {v:.3f} ms/batch" for k,v in row["phase_ms"].items()))
             if "validation_s" in row:
                 lines.append(f"    CPU validation: {row['validation_s']:.3f} s/epoch (median)")
+        if phases:
+            for timing in row.get("native_step_times") or []:
+                count = timing["steps"]
+                if count:
+                    lines.append("    Native Vulkan: " + " | ".join(
+                        f"{label}: {timing[key]/count:.3f} ms" for key, label in
+                        (("host_write_ms", "host upload"), ("record_ms", "record"),
+                         ("submit_wait_ms", "submit/wait"), ("gpu_timestamp_ms", "GPU timestamp"),
+                         ("host_read_ms", "host readback"))) +
+                        f" | command reuse {100*timing['reused']/count:.0f}%")
+            readings = row.get("gpu_telemetry") or []
+            values = []
+            for key, unit in (("sm_mhz", "SM MHz"), ("memory_mhz", "VRAM MHz"),
+                              ("temperature_c", "°C"), ("power_w", "W"), ("power_limit_w", "limit W"),
+                              ("pstate", "P-state")):
+                samples = [v[key] for v in readings if key in v]
+                if samples:
+                    values.append(f"{min(samples):g}–{max(samples):g} {unit}")
+            if values:
+                lines.append("    NVIDIA telemetry: " + " | ".join(values))
     return "\n".join(lines)
 
 
 def run():
-    from .fast_cpu_training import cpugrad_cpu_selected
-    if not cpugrad_cpu_selected():
-        raise RuntimeError("The cpugrad CPU backend is required for the performance benchmark")
     devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",") if x.strip()]
     if not devices and (device := os.environ.get("PARANAM_VULKAN_DEVICE", "").strip()):
         devices = [int(device)]
     devices = [d for d in dict.fromkeys(devices or [None]) if gpu.device_name(d)]
-    backends = [("cpu", None, None)] + [("vulkan", d, h) for d in devices for h in (False, True)]
+    if not devices:
+        raise RuntimeError("The Vulkan GPU backend is required for the Bolt performance benchmark")
     rows = []
-    for backend, device, half in backends:
-        for name, sides in (("static", (0,)), ("static", (1,)), ("hyper", (0,1)),
-                            ("hyper", (1,)), ("hyper", (0,)), ("film", (0,1))):
-            print(f"Benchmark {name} {sides} on {backend} {16 if half else 32}-bit", flush=True)
-            try:
-                work = StaticWork(sides[0]) if name == "static" else BoltWork(name, sides)
-                row = measure(work, backend, device, half)
-            except tuning.ERRORS as exc:
-                row = dict(workload=name, sides=list(sides), backend=backend, bits=16 if half else 32,
-                           device=gpu.device_name(device) if backend == "vulkan" else "CPU", error=str(exc))
-            rows.append(row)
-            print(format_results({"results":[row]}), flush=True)
+    for device in devices:
+        for sides in ((0, 1), (1,), (0,)):
+            for half in (False, True):
+                print(f"Benchmark HyperA2 {sides} on Vulkan {16 if half else 32}-bit", flush=True)
+                try:
+                    row = measure(BoltWork("hyper", sides), "vulkan", device, half)
+                except tuning.ERRORS as exc:
+                    row = dict(workload="hyper", sides=list(sides), backend="vulkan",
+                               bits=16 if half else 32, device=gpu.device_name(device), error=str(exc))
+                rows.append(row)
+                print(format_results({"results":[row]}), flush=True)
     if not any("it_per_s" in r for r in rows):
         raise RuntimeError("No benchmark case completed")
     report = dict(completed=time.time(), results=rows,
-                  methodology="Static: 190s signal, 100 epochs per width including CPU validation. "
-                              "HyperA2: Bolt 4x30s, 3 knobs, 5 timed rounds, dual file ESR + MRSTFT .0005. "
-                              "FiLM: same workload, native FiLM architecture.")
+                  methodology="GPU HyperA2: Bolt 4x30s, 3 knobs, 5 timed rounds, dual file ESR + MRSTFT .0005.")
     path = results_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     # Independent file; never publish or change the CPU/GPU tuning profiles.

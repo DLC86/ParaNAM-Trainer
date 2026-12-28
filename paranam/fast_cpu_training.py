@@ -176,6 +176,19 @@ class Model:
         self.channels = tuple(self.channels)
         self.params = [v for group in self.groups for v in group]
 
+    def enable_host_hyper(self):
+        if self.static or self.film or os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") == "0":
+            return False
+        from .gpugrad_model import NativeHostHyper
+        try:
+            sessions = [NativeHostHyper(branch) for branch in self.branches]
+        except (RuntimeError, ValueError, MemoryError, OSError):
+            return False
+        self.host_hyper = sessions
+        for branch, session in zip(self.branches, sessions):
+            branch.forward, branch.backward = session.forward, session.backward
+        return True
+
     def forward(self, p):
         if self.static:
             return self.bases
@@ -752,7 +765,7 @@ def _native_ready(w, g, m, v):
         all(a.flags.writeable for a in (w, m, v)) and w.shape == g.shape == m.shape == v.shape
 
 
-def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None):
+def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None, reference_host=False):
     if active_views is not None:
         # Basic slices are views, so optimizer writes update the checkpoint
         # vectors directly. Excluded parameters receive neither Adam nor decay.
@@ -762,6 +775,13 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
             [(moments[i][0][s], moments[i][1][s]) for i, s in active_views],
             [rates[i] for i, _ in active_views],
         )
+    if (reference_host and os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") != "0"
+            and optimizer.get("class") == "Adam" and (clip is None or clip > 0) and params
+            and all(_native_ready(w, g, m, v) for w, g, (m, v) in zip(params, gradients, moments))):
+        from .gpugrad_model import host_eigen_adam
+        if host_eigen_adam(params, gradients, moments, step, rates,
+                           optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY), clip):
+            return
     if validate and not all(np.isfinite(g).all() for g in gradients):
         raise ValueError("Nonfinite native training gradient")
     factor = None
@@ -2390,6 +2410,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         elif conditioner_requested is True and not model.static and audio.gpu is not None:
             gpu_conditioner_enabled = False
             print("WARNING: cpugrad GPU conditioner unavailable; using host conditioner", flush=True)
+        reference_host = bool(getattr(audio.gpu, "backend", None) == "cpugrad" and not deterministic and not model.static and not model.film
+                              and gpu_resident is None and os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") != "0")
+        if reference_host and gpu_conditioner is None and model.enable_host_hyper():
+            print("cpugrad native FP32 host HyperA2 enabled", flush=True)
+        if reference_host and gpu_adam is None and optimizer.get("class") == "Adam":
+            print("cpugrad native FP32 host Adam preferred", flush=True)
         cpu_validation = audio.gpu is not None and gpu_profile_option(
             audio.gpu, "cpu_validation", gpu_option_enabled("PARANAM_VULKAN_ASYNC_VALIDATION", None, "auto"),
             default=bool(options.get("fast_cpu_vulkan_async_validation")))
@@ -3030,7 +3056,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 defer=defer_gpu_adam)
                         else:
                             optimize(model.params, gradients, moments, step, rates, optimizer, clip,
-                                     validate=not modern, active_views=optimizer_views)
+                                     validate=not modern, active_views=optimizer_views, reference_host=reference_host)
                     report_batch(done, batch_started)
                 sync_gpu_adam_state()
                 if device_net is not None:

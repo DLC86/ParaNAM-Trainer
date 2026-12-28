@@ -147,6 +147,9 @@ PNAM_PUBLIC int mrstft_backward(PnamSpectral* s, const double* norms, const doub
 PNAM_PUBLIC int mrstft_count(PnamSpectral* s, int resolution);
 
 // Adam/AdamW update, bit-identical to native/fast_cpu/adam.cpp.
+PNAM_PUBLIC int pnam_adam_eigen(float* const* weights, const float* const* grads,
+        float* const* moments, float* const* variances, const size_t* sizes,
+        const double* rates, size_t groups, size_t step, double decay, double clip);
 PNAM_PUBLIC void adam_update(float* w, const float* g, float* m, float* v, size_t n,
                              double scale, int wide, int mode, float decay, float shrink,
                              float step_size, float bias2);
@@ -216,6 +219,7 @@ typedef struct {
 PNAM_PUBLIC PnamHyper* pnam_hyper_create(int count, const int* widths, int num_widths,
                                          float slope, const float* anchor,
                                          const PnamHyperTarget* targets, int num_targets);
+PNAM_PUBLIC int pnam_hyper_enable_eigen(PnamHyper* h);
 PNAM_PUBLIC void pnam_hyper_destroy(PnamHyper* h);
 PNAM_PUBLIC size_t pnam_hyper_param_count(PnamHyper* h);
 PNAM_PUBLIC size_t pnam_hyper_output_count(PnamHyper* h);  // MLP outputs
@@ -386,6 +390,8 @@ PNAM_PUBLIC int pnam_gpu_predict(PnamGpuEngine* e, int side, const float* weight
         const float* inputs, const uint32_t* starts, float* outputs);
 PNAM_PUBLIC int pnam_gpu_set_packed_cache_limit(PnamGpuEngine* e, size_t count);
 PNAM_PUBLIC size_t pnam_gpu_packed_recording_count(PnamGpuEngine* e);
+// [step count, write ms, record ms, submit/wait ms, GPU timestamp ms, read ms, reused count].
+PNAM_PUBLIC int pnam_gpu_step_times(PnamGpuEngine* e, int side, double* totals, int reset);
 PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* lite_weights,
         const float* full_weights, const float* inputs, const float* targets,
         const uint32_t* offsets, const float* coeffs, float* lite_gradient, float* full_gradient);

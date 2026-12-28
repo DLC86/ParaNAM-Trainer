@@ -263,7 +263,8 @@ class _GpuHyperTarget(ctypes.Structure):
 # Every symbol this layer may call, by its exact engine.h name.
 _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
-    "pnam_cpugrad_has_gpu",
+    "pnam_cpugrad_has_gpu", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
+    "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_gpu_step_times",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
     "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
@@ -370,6 +371,13 @@ class _Library:
                                           ctypes.c_int], ctypes.c_int)
         ints = np.ctypeslib.ndpointer(np.int32, ndim=1, flags="C_CONTIGUOUS")
         target = ctypes.POINTER(_GpuHyperTarget)
+        sig("pnam_hyper_create", [ctypes.c_int, ints, ctypes.c_int, ctypes.c_float, flat, target, ctypes.c_int], handle)
+        sig("pnam_hyper_enable_eigen", [handle], ctypes.c_int)
+        sig("pnam_hyper_destroy", [handle], None)
+        sig("pnam_hyper_forward", [handle, flat, flat, flat], ctypes.c_int)
+        sig("pnam_hyper_backward", [handle, flat, flat], ctypes.c_int)
+        sig("pnam_adam_eigen", [sizes, sizes, sizes, sizes, sizes, f64, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ctypes.c_double], ctypes.c_int)
+        sig("pnam_gpu_step_times", [handle, ctypes.c_int, f64, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_select_conditioner", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_hyper_create", [handle, ctypes.c_int, ints, ctypes.c_int,
                                        ctypes.c_float, flat, target, ctypes.c_int], ctypes.c_int)
@@ -1080,6 +1088,81 @@ class _Engine:
         self.last_step_ms += (time.perf_counter() - started) * 1000.
         self._last_weights = None
         return result
+
+
+class NativeHostHyper:
+    """Native FP32 HyperA2 path; source arrays stay checkpoint-compatible."""
+    def __init__(self, branch):
+        self.lib = lib = _library()
+        symbols = ("pnam_hyper_create", "pnam_hyper_enable_eigen", "pnam_hyper_destroy",
+                   "pnam_hyper_forward", "pnam_hyper_backward")
+        lib.require(symbols, "native host HyperA2")
+        self.arrays = [branch.base, *branch.net.params]
+        self.sizes = [a.size for a in self.arrays]
+        self.params = np.empty(sum(self.sizes), np.float32)
+        self.gradient = np.empty_like(self.params)
+        self.weights = np.empty_like(branch.base)
+        limits = np.cumsum([0, *self.sizes])
+        self.param_views = [self.params[a:b].reshape(v.shape) for a,b,v in
+                            zip(limits[:-1], limits[1:], self.arrays)]
+        self.grad_views = [self.gradient[a:b].reshape(v.shape) for a,b,v in
+                           zip(limits[:-1], limits[1:], self.arrays)]
+        widths = np.asarray([branch.net.params[0].shape[1],
+                            *[v.size for v in branch.net.params[1::2]]], np.int32)
+        targets = (_GpuHyperTarget * len(branch.targets))(*[
+            _GpuHyperTarget(int(t["mode"] != "full"), t["export_offset"], t["numel"],
+                            t.get("out_features", 0), t.get("rank", 0), t.get("rest_features", 0))
+            for t in branch.targets])
+        self.handle = lib.symbols["pnam_hyper_create"](
+            branch.base.size, widths, len(widths), float(branch.net.slope),
+            np.ascontiguousarray(branch.net.anchor, np.float32), targets, len(targets))
+        if not self.handle:
+            lib.fail("native host HyperA2 creation")
+        try:
+            lib.check(lib.symbols["pnam_hyper_enable_eigen"](self.handle), "native host HyperA2 Eigen")
+        except Exception:
+            self.close()
+            raise
+
+    def forward(self, controls):
+        for dest, src in zip(self.param_views, self.arrays):
+            np.copyto(dest, src)
+        self.lib.check(self.lib.symbols["pnam_hyper_forward"](
+            self.handle, self.params, np.ascontiguousarray(controls, np.float32), self.weights),
+            "native host HyperA2 forward")
+        return self.weights
+
+    def backward(self, gradient):
+        self.lib.check(self.lib.symbols["pnam_hyper_backward"](
+            self.handle, np.ascontiguousarray(gradient, np.float32), self.gradient),
+            "native host HyperA2 backward")
+        return self.grad_views
+
+    def close(self):
+        if getattr(self, "handle", None):
+            self.lib.symbols["pnam_hyper_destroy"](self.handle)
+            self.handle = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def host_eigen_adam(params, gradients, moments, step, rates, decay, clip):
+    try:
+        lib = _library()
+    except (RuntimeError, OSError):
+        return False
+    if not lib.has("pnam_adam_eigen"):
+        return False
+    pointers = lambda arrays: np.asarray([a.ctypes.data for a in arrays], np.uintp)
+    code = lib.symbols["pnam_adam_eigen"](
+        pointers(params), pointers(gradients), pointers([m for m,v in moments]),
+        pointers([v for m,v in moments]), np.asarray([a.size for a in params], np.uintp),
+        np.asarray(rates, np.float64), len(params), step, decay, clip or 0.)
+    return code == 0
 
 
 class GpugradSpectral:
@@ -2196,10 +2279,36 @@ class GpugradPair:
         return not self.devices and not self.ir_taps and not self.deterministic and self.lib.has("pnam_gpu_predict")
 
     def set_packed_cache_limit(self, captures):
-        if self.shared_packed and self.lib.has("pnam_gpu_set_packed_cache_limit"):
-            self.lib.check(self.lib.symbols["pnam_gpu_set_packed_cache_limit"](
-                self.engines[0].handle, max(16, int(captures))), "cpugrad packed recording capacity")
-            self.packed_recording_limit = max(16, int(captures))
+        if self.lib.has("pnam_gpu_set_packed_cache_limit"):
+            limit = max(16, int(captures))
+            # The older ABI supported only packed pairs. Keep that behavior
+            # with old DSOs; the timing symbol identifies the extended ABI.
+            if self.shared_packed or self.lib.has("pnam_gpu_step_times"):
+                for engine in self._unique_step_engines():
+                    self.lib.check(self.lib.symbols["pnam_gpu_set_packed_cache_limit"](
+                        engine.handle, limit), "cpugrad recording capacity")
+                self.packed_recording_limit = limit
+
+    def _unique_step_engines(self):
+        seen = set()
+        for side in self.active_sides:
+            for engine in self.parts[side]:
+                if engine.handle not in seen:
+                    seen.add(engine.handle)
+                    yield engine
+
+    def native_step_times(self, reset=False):
+        if not self.lib.has("pnam_gpu_step_times"):
+            return None
+        rows = []
+        for engine in self._unique_step_engines():
+            totals = np.zeros(7, np.float64)
+            self.lib.check(self.lib.symbols["pnam_gpu_step_times"](
+                engine.handle, engine.side, totals, int(reset)), "GPU step timing")
+            if totals[0]:
+                rows.append(dict(zip(("steps", "host_write_ms", "record_ms", "submit_wait_ms",
+                                      "gpu_timestamp_ms", "host_read_ms", "reused"), totals.tolist())))
+        return rows
 
     def evaluation_errors(self, weights, samples, targets, starts=None):
         """One capture at a time: shared weights, optional resident input offsets.
