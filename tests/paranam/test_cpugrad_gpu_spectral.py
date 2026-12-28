@@ -705,3 +705,49 @@ def test_resident_validation_preserves_capture_recordings(half_audio):
     finally:
         pair.close()
         reference.close()
+
+
+def test_resident_dual_esr_defers_host_targets_without_changing_loss(monkeypatch):
+    from paranam.fast_cpu_training import prepare_training_batch, parametric_gradients
+
+    frames, batch, context = 8, 2, 3
+    x = np.arange(30, dtype=np.float32) / 30
+    y = -x.copy()
+    p = np.zeros(3, np.float32)
+    windows = [(0, 0), (0, 8)]
+    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85)
+    expected = [np.array([.25], np.float32), np.array([.5], np.float32)]
+    calls = []
+
+    def resident(weights, offsets, coefficients):
+        calls.append("resident")
+        return expected
+
+    def streamed(weights, samples, targets, coefficients):
+        calls.append("streamed")
+        np.testing.assert_array_equal(targets, reference[3])
+        np.testing.assert_array_equal(coefficients, reference[5])
+        return expected
+
+    gpu = SimpleNamespace(backend="cpugrad", single_submit=True, split_submit=False,
+                          spectral_on_device=True, batch=batch, joined=False,
+                          step_resident=resident, spectral_step=streamed)
+    kwargs = dict(gpu=gpu, gpu_spectral=True, hyper_data=None, device_hyper=False,
+                  resident_data=([0], [30]), use_recipe=True, modern=True,
+                  waveform="dual_file_esr", spectral_weight=.0005, synthetic_indices=set(),
+                  learning=settings, energies=[(.5, .25)], scales=[1.],
+                  spectral_scales=[1.], reduction=1.)
+    reference = prepare_training_batch(windows, [(x, y, p)], context, frames, batch, **kwargs)
+    lazy = prepare_training_batch(windows, [(x, y, p)], context, frames, batch,
+                                  defer_resident_targets=True, **kwargs)
+    assert isinstance(lazy[3], list) and all(np.shares_memory(a, y) for a in lazy[3])
+    np.testing.assert_array_equal(lazy[3], reference[3])
+    np.testing.assert_array_equal(lazy[5], reference[5])
+    audio = SimpleNamespace(gpu=gpu, gpu_spectral=True, active_sides=(0, 1))
+    for weights in (expected, [w[None, :] for w in expected]):
+        result = parametric_gradients(None, audio, weights, lazy[2], lazy[3], settings,
+                                      (.5, .25), False, 1., .0005, 1.,
+                                      device_offsets=lazy[4], prepared_coefficients=lazy[5])
+        for a, b in zip(result, expected):
+            np.testing.assert_array_equal(a, b)
+    assert calls == ["resident", "streamed"]

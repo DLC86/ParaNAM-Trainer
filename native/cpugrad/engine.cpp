@@ -1728,9 +1728,17 @@ struct GpuSide : GpuSideBase {
         auto& arena = context.GetBufferArena();
         arena.GetBuffer(input, inLen);
         arena.GetBuffer(raw, rawFrames);
-        arena.GetBuffer(output, frames);
         arena.GetBuffer(dOutput, frames);
-        arena.GetBuffer(dRaw, rawFrames);
+        // Without an IR tail the acoustic head is already the loss output.
+        // GpuSpan is a non-owning view; share storage instead of dispatching
+        // full-window copies in both directions on every training step.
+        if (irTail) {
+            arena.GetBuffer(output, frames);
+            arena.GetBuffer(dRaw, rawFrames);
+        } else {
+            output = raw;
+            dRaw = dOutput;
+        }
         arena.GetBuffer(dInput, inLen);
         arena.GetBuffer(scratch, frames);
         if (irTail) {
@@ -2017,7 +2025,7 @@ struct GpuSide : GpuSideBase {
             mrStft->Record(offsetsTable, offsets && spectraCacheEnabled ? spectraTable : 0, output, dOutput, targetShift,
                            batch, 1.0 / batch, !options.mrstft_spectral_convergence);
         }
-        gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
+        // configureResident requires no IR tail: dRaw aliases dOutput.
         model.Backward(input, dRaw, dInput);
         context.RecordReduceGradients();
         push.count = uint32_t(residentWeightCount);
@@ -2069,8 +2077,6 @@ struct GpuSide : GpuSideBase {
         if (deviceFir) {
             recordFir(2, raw, dOutput);
             recordFir(1, dRaw, dOutput);
-        } else if (!irTail) {
-            gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
         }
         model.Backward(input, dRaw, dInput);
         if (download) context.RecordDownloadParameters();
@@ -2085,9 +2091,6 @@ struct GpuSide : GpuSideBase {
         if (deviceFir) {
             context.RecordUpload(firTail, pendingTail.data(), irTail);
             recordFir(0, raw, output);
-        } else if (!irTail) {
-            // output aliases raw's contents for the loss kernels.
-            gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, raw, output);
         }
     }
     // After a forward submission: make `output` hold the post-IR prediction.

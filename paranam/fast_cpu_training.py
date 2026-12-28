@@ -803,7 +803,8 @@ _cpu_spectral_lock = threading.Lock()
 def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_spectral, hyper_data,
                            device_hyper, resident_data, use_recipe, modern, waveform,
                            spectral_weight, synthetic_indices, learning, energies, scales,
-                           spectral_scales, reduction, device_waveform=False):
+                           spectral_scales, reduction, device_waveform=False,
+                           defer_resident_targets=False):
     """Prepare immutable inputs for one batch without touching model or device state.
 
     Only this host work may overlap a preceding GPU step. All weights, gradients,
@@ -824,14 +825,25 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
     if data is not None and (hyper or ((cpugrad or use_recipe) and not synthetic and count == batch)):
         from .gpugrad_model import cache_offsets
         offsets = cache_offsets(data, index, windows, context)
+    # The packed resident loss reads the actual samples from VRAM. For dual
+    # file ESR its coefficients depend only on geometry and file energies.
+    # Retain views for the rare CPU/streaming fallback, rather than copying the
+    # entire target batch on every resident step.
+    lazy_targets = bool(defer_resident_targets and cpugrad and fused and not hyper
+                        and offsets is not None and waveform == "dual_file_esr"
+                        and getattr(gpu, "spectral_on_device", False)
+                        and hasattr(gpu, "step_resident"))
     # HyperA2's resident path only needs target values for level-dependent losses.
-    if hyper and offsets is not None and waveform not in ("segment_esr", "dual_file_esr_level"):
+    if lazy_targets:
+        targets = [y[pos+context:pos+context+frames] for _, pos in windows]
+    elif hyper and offsets is not None and waveform not in ("segment_esr", "dual_file_esr_level"):
         targets = np.broadcast_to(np.float32(0), (count, frames))
     else:
         targets = np.stack([y[pos+context:pos+context+frames] for _, pos in windows])
     coefficients = None
     if hyper or fused:
-        coefficients = waveform_coefficients(targets, learning, energies[index], synthetic, scales[index])
+        coeff_target = np.broadcast_to(np.float32(0), (count, frames)) if lazy_targets else targets
+        coefficients = waveform_coefficients(coeff_target, learning, energies[index], synthetic, scales[index])
         if not synthetic:
             coefficients[:, 3] = spectral_weight*spectral_scales[index]
         coefficients[:, 6] = reduction
@@ -867,6 +879,10 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
     if (device_offsets is not None and audio.gpu is not None
             and any(np.ndim(weights[s]) != 1 for s in audio.active_sides)):
         device_offsets = None
+    # A deferred target is used only by the resident dual-file ESR path.
+    # Materialize before any non-resident loss consumes sample values.
+    if isinstance(targets, list) and device_offsets is None:
+        targets = np.stack(targets)
     def report_mrstft_route(route):
         if not (spectral_weight and not synthetic and audio.gpu is not None):
             return
@@ -950,6 +966,8 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             report_mrstft_route("fused GPU with resident audio")
             return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
         device_offsets = None
+    if isinstance(targets, list):
+        targets = np.stack(targets)
     if (audio.gpu is not None and audio.gpu_spectral is not None and spectral_weight and not synthetic
             and count < audio.gpu.batch and hasattr(audio, "partial_vulkan_step")):
         coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
@@ -2715,7 +2733,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 use_recipe=use_recipe, modern=modern, waveform=waveform, spectral_weight=spectral_weight,
                 synthetic_indices=synthetic_indices, learning=learning, energies=energies, scales=scales,
                 spectral_scales=spectral_scales, reduction=reduction,
-                device_waveform=device_net is not None and device_net.waveform_supported)
+                device_waveform=device_net is not None and device_net.waveform_supported,
+                defer_resident_targets=gpu_resident is None and device_net is None)
             _, _, samples, targets, offsets, coefficients, hyper = prepared
             tickets = []
             # Waveform-only commands have no transfer slots; don't enqueue a
@@ -2754,6 +2773,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 skipped = 0
                 epoch_batch_seconds = 0.
                 epoch_batch_count = 0
+                # These are host wall times only; no Vulkan timestamp queries,
+                # extra submissions, synchronization or profile files.
+                if audio.gpu is not None and not profile:
+                    timer = PhaseTimer(enabled=True)
                 gpu_ms_total, gpu_ms_count = {}, {}
                 last_report = 0.
                 progress_write(status="running", member=member, epoch=epoch+1, completed_epoch=completed_epoch,
@@ -2999,6 +3022,18 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 # of the autotuner and of deferred/asynchronous validation.
                 if epoch_rate is not None:
                     print(f"\nTraining throughput epoch {epoch+1}: {epoch_rate:.2f} it/s (epoch average)",flush=True)
+                    if audio.gpu is not None:
+                        phases = {name: 1000 * seconds / epoch_batch_count
+                                  for name, seconds in timer.totals.items()}
+                        # The phase timers are disjoint during training. Report
+                        # unmatched host time as well, excluding validation.
+                        total_ms = 1000 * epoch_batch_seconds / epoch_batch_count
+                        details = [f"{name} {ms:.3f}" for name, ms in phases.items()]
+                        details.append(f"other {max(0., total_ms - sum(phases.values())):.3f}")
+                        print(f"Training step timing epoch {epoch+1} (host wall ms/batch, total {total_ms:.3f}): "
+                              + " | ".join(details), flush=True)
+                if audio.gpu is not None and not profile:
+                    timer = PhaseTimer(enabled=False)
                 cumulative_rate = timing.iterations_per_second
                 # Finalize the previous epoch before deciding this epoch's Train ESR
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
