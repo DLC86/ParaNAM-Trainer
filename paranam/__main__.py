@@ -19,6 +19,9 @@ def main():
     if args and args[0] == "--checkpoint-esr":
         from .checkpoint_esr import run
         return run(args[1], args[2])
+    if args and args[0] == "--performance-benchmark":
+        from .performance_benchmark import run
+        return run()
     if args and args[0] == "--hardware-benchmark":
         from .hardware_optimization import run
         geometry = dict(frames=int(args[2]), batch=int(args[3])) if len(args) >= 4 else {}

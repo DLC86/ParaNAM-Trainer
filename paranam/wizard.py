@@ -918,22 +918,23 @@ class WizardWindow(
         self.hardware_optimization_status = label("Hardware defaults", "muted")
         panel.addWidget(self.hardware_optimization_status)
         panel.addWidget(label(
-            "Benchmark CPU and GPU while training is stopped. Local jobs reuse compatible results. "
-            "Kaggle and Colab use hardware defaults.", "muted"))
+            "Run tuning to select local optimizations, or Run benchmark to measure training speed "
+            "without changing them. Stop training first. Kaggle and Colab use hardware defaults.", "muted"))
         row = QHBoxLayout()
         self.hardware_benchmark_buttons = [
-            button("Run benchmark", self.run_hardware_benchmark),
+            button("Run tuning", self.run_hardware_benchmark),
+            button("Run benchmark", self.run_performance_benchmark),
             button("View results", self.show_hardware_benchmark_results),
             button("Edit configuration…", self.edit_hardware_optimization),
             button("Reset optimization", self.reset_hardware_optimization),
             button("Export profile…", self.export_hardware_profile),
             button("Import profile…", self.import_hardware_profile),
         ]
-        for item in self.hardware_benchmark_buttons[:4]:
+        for item in self.hardware_benchmark_buttons[:3]:
             row.addWidget(item)
         panel.addLayout(row)
         transfer = QHBoxLayout()
-        for item in self.hardware_benchmark_buttons[4:]:
+        for item in self.hardware_benchmark_buttons[3:]:
             transfer.addWidget(item)
         transfer.addStretch()
         panel.addLayout(transfer)
@@ -949,6 +950,12 @@ class WizardWindow(
             self.hardware_optimization_status.setText(status())
 
     def run_hardware_benchmark(self):
+        self._start_hardware_measurement(False)
+
+    def run_performance_benchmark(self):
+        self._start_hardware_measurement(True)
+
+    def _start_hardware_measurement(self, performance):
         queue = self.queue_controller
         if (getattr(self, "_hardware_benchmark", None) or self.busy()
                 or queue.preparing or any(queue.local_ids.values()) or any(queue.remote_ids.values())
@@ -960,16 +967,19 @@ class WizardWindow(
         self._hardware_benchmark = process
         self._hardware_benchmark_output = ""
         self._hardware_benchmark_cancelled = False
+        self._hardware_benchmark_performance = performance
         for item in self.hardware_benchmark_buttons:
             item.setEnabled(False)
+        self.hardware_cancel_button.setText("Cancel benchmark" if performance else "Cancel tuning")
         self.hardware_cancel_button.show()
-        self.hardware_optimization_status.setText("Running hardware benchmark…")
+        self.hardware_optimization_status.setText("Running performance benchmark…" if performance else "Running hardware tuning…")
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         process.readyReadStandardOutput.connect(self._hardware_benchmark_read)
         process.finished.connect(self._hardware_benchmark_finished)
         process.errorOccurred.connect(self._hardware_benchmark_error)
-        args = ["--hardware-benchmark", "all", str(self.advanced_fields["ny"].value()),
-                str(self.batch_size.value()), str(self.advanced_fields["trainable_ir_taps"].currentData() or 32)]
+        args = (["--performance-benchmark"] if performance else
+                ["--hardware-benchmark", "all", str(self.advanced_fields["ny"].value()),
+                 str(self.batch_size.value()), str(self.advanced_fields["trainable_ir_taps"].currentData() or 32)])
         if not getattr(sys, "frozen", False):
             args = ["-m", "paranam", *args]
         process.start(sys.executable, args)
@@ -997,9 +1007,13 @@ class WizardWindow(
         for item in self.hardware_benchmark_buttons:
             item.setEnabled(True)
         self.refresh_hardware_optimization()
-        if not self._hardware_benchmark_cancelled and (code or exit_status != QProcess.ExitStatus.NormalExit):
-            self.notify_error("Hardware benchmark failed. Previous optimization retained.\n" +
-                              self._hardware_benchmark_output[-1600:])
+        if not self._hardware_benchmark_cancelled:
+            if code or exit_status != QProcess.ExitStatus.NormalExit:
+                self.notify_error(("Performance benchmark" if self._hardware_benchmark_performance else "Hardware tuning") +
+                                  " failed. Previous results and optimization retained.\n" +
+                                  self._hardware_benchmark_output[-1600:])
+            elif self._hardware_benchmark_performance:
+                self.show_hardware_benchmark_results()
         process.deleteLater()
         self.queue_controller.tick()
 
@@ -1029,9 +1043,14 @@ class WizardWindow(
                 else:
                     lines.append(f"{kind}{'GPU' if backend == 'vulkan' else 'CPU'} {row['channels']}ch, "
                                  f"NY {row['frames']}, batch {row['batch']}: {parts}")
-        dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured benchmark gain vs default (source hardware, before manual edits):\n"
-                       + ("\n".join(lines) or "No benchmark results"))
-        dialog.setDetailedText(json.dumps(result, indent=2))
+        from .performance_benchmark import load_results, format_results
+        performance = load_results()
+        dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured tuning gain vs default (source hardware, before manual edits):\n"
+                       + ("\n".join(lines) or "No tuning results") +
+                       "\n\nPerformance benchmark (current choices at time of measurement):\n" +
+                       (format_results(performance, phases=False) if performance else "Not run"))
+        dialog.setDetailedText((format_results(performance) + "\n\n" if performance else "") +
+                               json.dumps({"tuning": result, "performance": performance}, indent=2))
         dialog.exec()
 
     def edit_hardware_optimization(self):
@@ -1050,7 +1069,7 @@ class WizardWindow(
         names = {"GPU": "vulkan", "CPU": "cpu"}
         available = [name for name, backend in names.items() if load(backend)]
         if not available:
-            self.notify_error("Run a hardware benchmark before exporting a profile.")
+            self.notify_error("Run tuning or edit the hardware configuration before exporting a profile.")
             return
         name, ok = QInputDialog.getItem(self, "Export hardware profile", "Backend:", available, 0, False)
         if not ok:

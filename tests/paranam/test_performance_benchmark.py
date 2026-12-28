@@ -1,0 +1,80 @@
+"""Fixed upstream workload geometry and read-only benchmark publication."""
+import numpy as np
+import pytest
+
+from paranam import performance_benchmark as bench
+
+
+def test_static_reference_geometry():
+    work = bench.StaticWork(0)
+    assert work.active_sides == (0,)
+    assert bench.STATIC_EPOCHS == 100
+    assert (work.frames, work.batch) == (8192, 16)
+    x, y, _ = work.train[0]
+    assert len(x) == 168 * 48000
+    np.testing.assert_allclose(np.sqrt(np.mean(y*y, dtype=np.float64)), 10**(-18/20), rtol=1e-5)
+    assert sum(map(len, work.batches)) == (len(x)-work.context)//8192
+    assert sum(len(v[1]) for v in work.validation) == 9*48000-work.context
+    assert work.waveform == "mse" and work.spectral == .0005
+    assert not work.options["mrstft_spectral_convergence"]
+
+
+def test_bolt_reference_geometry_and_deterministic_sampling():
+    work = bench.BoltWork("hyper", (0, 1))
+    assert len(work.train) == 4
+    assert all(len(x) == len(y) == 30*48000 and len(p) == 3 for x, y, p in work.train)
+    x, y, p = work.train[2]
+    np.testing.assert_allclose(y, .5*np.tanh(5*x))
+    np.testing.assert_allclose(p, [2/1.5-1, 0, 0])
+    assert work.waveform == "dual_file_esr" and work.spectral == .0005
+    assert work.options["hypernetwork_hidden_size"] == 16
+    assert work.options["hypernetwork_rank"] == 4
+    assert not work.options["condition_dilated_convolutions"]
+    a, b = np.random.RandomState(1), np.random.RandomState(1)
+    for n in range(10):
+        first = work.batch_at(n, a)
+        assert first == work.batch_at(n, b)
+        assert len(first) == 16
+        assert all(i == n % 4 and j % 8192 == 0 and j+8192+work.context <= len(x) for i, j in first)
+
+
+def test_benchmark_does_not_publish_tuning_profiles(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from paranam import fast_cpu_training
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setattr(fast_cpu_training, "cpugrad_cpu_selected", lambda: True)
+    monkeypatch.setattr(bench.gpu, "device_name", lambda device=None: None)
+    monkeypatch.setattr(bench, "StaticWork", lambda side: SimpleNamespace(name="static", active_sides=(side,)))
+    monkeypatch.setattr(bench, "BoltWork", lambda name, sides: SimpleNamespace(name=name, active_sides=sides))
+    monkeypatch.setattr(bench, "measure", lambda w, b, d, h: dict(
+        workload=w.name, sides=list(w.active_sides), backend=b, bits=32, it_per_s=10.))
+    for file in ("cpu.json", "vulkan.json"):
+        (tmp_path / file).write_text("unchanged", encoding="utf-8")
+    assert bench.run() == 0
+    assert len(bench.load_results()["results"]) == 6
+    assert "Full+Lite" in bench.format_results(bench.load_results())
+    for file in ("cpu.json", "vulkan.json"):
+        assert (tmp_path / file).read_text(encoding="utf-8") == "unchanged"
+
+
+def test_bolt_median_five_rounds(monkeypatch):
+    from types import SimpleNamespace
+    from itertools import count
+    tick = count()
+    monkeypatch.setattr(bench.time, "perf_counter", lambda: next(tick)*.01)
+    monkeypatch.setattr(bench.tuning, "warmup", lambda *a, **k: True)
+    class Trial:
+        is_gpu = False
+        count = 0
+        phase_timer = SimpleNamespace(totals={})
+        model = SimpleNamespace(params=[np.array([1.])])
+        def step(self):
+            self.count += 1
+        def sync(self):
+            pass
+        def drain(self):
+            pass
+    result = bench.bolt_measure(Trial(), .1)
+    assert len(result["round_rates"]) == 5
+    assert result["it_per_s"] == float(np.median(result["round_rates"]))
+    assert result["warmup_stable"]

@@ -216,7 +216,7 @@ def save(backend,profile,edits):
     if current is None and profile.get("generation") is None:
         current = profile  # unsaved reference defaults, opened before benchmarking
     elif current is None or current["generation"]!=profile["generation"]:
-        raise ValueError("The benchmark profile changed. Reopen the editor.")
+        raise ValueError("The tuning profile changed. Reopen the editor.")
     available={(r["kind"],r["key"]):r for r in records(backend,current)}
     changes=[]
     for ident,values in edits.items():
@@ -292,8 +292,8 @@ def dialog(parent):
     d.setWindowTitle("Edit hardware optimization")
     d.resize(800,600)
     layout=QVBoxLayout(d)
-    note=QLabel("Edit benchmark choices for local jobs. Manual changes are not performance- or accuracy-benchmarked. "
-                "Unsupported native choices fall back to defaults. Run a benchmark to measure choices, or Reset optimization to restore upstream defaults.")
+    note=QLabel("Edit tuning choices for local jobs. Manual changes are not performance- or accuracy-benchmarked. "
+                "Unsupported native choices fall back to defaults. Run tuning to select choices, Run benchmark to measure speed, or Reset optimization to restore upstream defaults.")
     note.setWordWrap(True); layout.addWidget(note)
     selector=QComboBox()
     cases=[]

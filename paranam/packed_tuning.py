@@ -55,13 +55,15 @@ def defaults(workload):
     return 16, Workspace.training_options(fake, kind)
 
 
-def template(workload, options):
+def template(workload, options, controls=4):
     from .fast_cpu_prepare import build_template
     if workload == "static":
         from nam.train.core import _get_packed_model_config
         return build_template(_get_packed_model_config(), {}, 48000)
-    config = dict(params=[dict(name=f"Control {i+1}", min=0, max=1, default=.5)
-                          for i in range(4)], head_scale=.01)
+    params = ([dict(name=name, min=0, max=10, default=5) for name in ("Drive", "Tone", "Level")]
+              if controls == 3 else [dict(name=f"Control {i+1}", min=0, max=1, default=.5)
+                                    for i in range(controls)])
+    config = dict(params=params, head_scale=.01)
     if workload == "film":
         from .recipes import FILM_PRESETS
         config["conditioning"] = FILM_PRESETS[options["hypernetwork_recipe"]]
@@ -127,6 +129,10 @@ class Trial:
         self.w, self.cfg = work, cfg
         self.model = model = Model(work.template)
         self.audio = audio = Audio(model, work.frames)
+        audio.active_sides = tuple(getattr(work, "active_sides", (0, 1)))
+        self.batch_rng = np.random.RandomState(1) if hasattr(work, "batch_at") else None
+        from .fast_cpu_profile import PhaseTimer
+        self.phase_timer = PhaseTimer(enabled=getattr(work, "speed_benchmark", False))
         audio.mrstft_backend = cfg.get("fft", "native-audiofft")
         audio.mrstft_floor_dbfs = work.options["mrstft_floor_dbfs"]
         audio.mrstft_spectral_convergence = work.options["mrstft_spectral_convergence"]
@@ -139,6 +145,12 @@ class Trial:
         if work.template.get("inactive_adam_count"):
             from .fast_cpu_training import active_adam_views
             self.active_views = active_adam_views(model.params, work.template["inactive_adam_spans"])
+        if len(audio.active_sides) == 1 and not model.film:
+            side = audio.active_sides[0]
+            start = sum(len(group) for group in model.groups[:side])
+            indices = range(start, start + len(model.groups[side]))
+            self.active_views = ([(i, s) for i, s in self.active_views if i in indices]
+                                 if self.active_views is not None else [(i, slice(None)) for i in indices])
         self.pair = self.resident = self.cache = None
         self.validation_offsets = None
         self.conditioner = self.adam = self.defer = self.uploads = False
@@ -147,7 +159,7 @@ class Trial:
         self.device = None
         if self.is_gpu:
             pair = gpu.GpugradPair(work.frames, work.batch, model.scales,
-                    devices=None if device is None else [device], half=half,
+                    active_sides=audio.active_sides, devices=None if device is None else [device], half=half,
                     workload=work.name, use_profile=False, prefetch=cfg["double_buffer"],
                     shared_packed=cfg.get("shared_context", True),
                     floor_dbfs=audio.mrstft_floor_dbfs,
@@ -156,18 +168,19 @@ class Trial:
             pair.set_packed_cache_limit(len(work.train) + 1)
             self.pair = audio.gpu = pair
             self.device = pair.device
-            if any(e.storage16 != half for e in pair.engines):
+            engines = [pair.engines[s] for s in audio.active_sides]
+            if any(e.storage16 != half for e in engines):
                 raise ValueError("requested GPU storage precision unavailable")
-            for e in pair.engines:
+            for e in engines:
                 e.tuning(cfg["uniform"], cfg["max_sums"])
                 mode = opt.GPU_ARITHMETIC_MODES[cfg["arithmetic"]]
                 if mode and e.arithmetic_modes() & (1 << mode):
                     e.arithmetic(mode)
                 e.step_options(level=cfg["level"], reuse=cfg["reuse"])
-            if cfg["arithmetic"] != "conventional" and not all(e.arithmetic_mode for e in pair.engines):
+            if cfg["arithmetic"] != "conventional" and not all(e.arithmetic_mode for e in engines):
                 raise ValueError("requested GPU arithmetic unavailable")
             self.features = dict(pair.capabilities, arithmetic= [name for name, mode in
-                opt.GPU_ARITHMETIC_MODES.items() if not mode or all(e.arithmetic_modes() & (1 << mode) for e in pair.engines)],
+                opt.GPU_ARITHMETIC_MODES.items() if not mode or all(e.arithmetic_modes() & (1 << mode) for e in engines)],
                 spectra_cache=all(pair.lib.has(name) for name in
                     ("pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra")),
                 prefetch=all(pair.lib.has(name) for name in gpu._GPU_PREFETCH),
@@ -231,12 +244,14 @@ class Trial:
     def prepare(self, n):
         w = self.w
         prepared = prepare_training_batch(
-            w.batches[n % len(w.batches)], w.train, self.model.context, w.frames, w.batch,
+            w.batch_at(n, self.batch_rng) if self.batch_rng is not None else w.batches[n % len(w.batches)],
+            w.train, self.model.context, w.frames, w.batch,
             gpu=self.pair, gpu_spectral=self.audio.gpu_spectral is not None,
             hyper_data=None, device_hyper=False, resident_data=self.cache,
             use_recipe=True, modern=True, waveform=w.waveform, spectral_weight=w.spectral,
             synthetic_indices=set(), learning=w.learning, energies=w.energies,
-            scales=w.scales, spectral_scales=w.spectral_scales, reduction=w.reduction)
+            scales=w.scales, spectral_scales=w.spectral_scales, reduction=w.reduction,
+            defer_resident_targets=self.resident is None)
         _, _, x, y, offsets, _, _ = prepared
         tickets = []
         if self.uploads and offsets is None and not isinstance(x, list):
@@ -248,10 +263,12 @@ class Trial:
         # The producer overlaps packing and transfers with preceding compute.
         if self.next is None and self.producer:
             self.next = self.producer.submit(self.prepare, self.count)
-        prepared, tickets = self.next.result() if self.next is not None else self.prepare(self.count)
-        i, controls, x, y, offsets, co, _ = prepared
+        with self.phase_timer("batch preparation"):
+            prepared, tickets = self.next.result() if self.next is not None else self.prepare(self.count)
+            i, controls, x, y, offsets, co, _ = prepared
         if self.defer:
-            pair.finish_gpu_adam(m.params)
+            with self.phase_timer("Adam wait"):
+                pair.finish_gpu_adam(m.params)
         if tickets:
             pair.select_batch_uploads(tickets)
         self.count += 1
@@ -261,23 +278,39 @@ class Trial:
                 if co is None:
                     co = waveform_coefficients(y, w.learning, w.energies[i], False, w.scales[i])
                     co[:, 3], co[:, 6] = w.spectral*w.spectral_scales[i], w.reduction
-                if not self.resident.step(controls, x, y, co, self.count,
-                        w.options["learning_rate"], w.options["hypernetwork_learning_rate"],
-                        w.optimizer["weight_decay"], w.clip, w.optimizer["class"] == "AdamW", offsets):
-                    raise ValueError("nonfinite resident gradients")
+                with self.phase_timer("resident parametric step"):
+                    if not self.resident.step(controls, x, y, co, self.count,
+                            self.rates[0], self.rates[1], w.optimizer["weight_decay"],
+                            w.clip, w.optimizer["class"] == "AdamW", offsets):
+                        raise ValueError("nonfinite resident gradients")
                 return
-            weights = pair.conditioner_forward(m, controls) if self.conditioner else m.forward(controls)
-            gradients = parametric_gradients(self.pool, self.audio, weights, x, y,
-                        w.learning, w.energies[i], False, w.scales[i], w.spectral, w.reduction,
-                        w.spectral_scales[i], device_offsets=offsets, prepared_coefficients=co)
-            gradients = pair.conditioner_backward(m, gradients) if self.conditioner else m.backward(gradients)
-            if self.adam:
-                pair.update_gpu_adam(m.params, gradients, self.moments, self.rates, self.count,
-                                     w.clip, w.optimizer, defer=self.defer)
-            else:
-                optimize(m.params, gradients, self.moments, self.count, self.rates,
-                         w.optimizer, w.clip, validate=w.options["check_nonfinite_gradients"],
-                         active_views=self.active_views)
+            single_hyper = not m.static and not m.film and len(self.audio.active_sides) == 1 and not self.conditioner
+            with self.phase_timer("conditioner forward"):
+                if single_hyper:
+                    side = self.audio.active_sides[0]
+                    weights = list(m.bases)
+                    weights[side] = m.branches[side].forward(controls)
+                else:
+                    weights = pair.conditioner_forward(m, controls) if self.conditioner else m.forward(controls)
+            with self.phase_timer("acoustic GPU step" if pair else "acoustic CPU step"):
+                gradients = parametric_gradients(self.pool, self.audio, weights, x, y,
+                            w.learning, w.energies[i], False, w.scales[i], w.spectral, w.reduction,
+                            w.spectral_scales[i], device_offsets=offsets, prepared_coefficients=co)
+            with self.phase_timer("conditioner backward"):
+                if single_hyper:
+                    active = m.branches[side].backward(gradients[side])
+                    gradients = [g for j, group in enumerate(m.groups) for g in
+                                 (active if j == side else [np.zeros_like(v) for v in group])]
+                else:
+                    gradients = pair.conditioner_backward(m, gradients) if self.conditioner else m.backward(gradients)
+            with self.phase_timer("Adam"):
+                if self.adam:
+                    pair.update_gpu_adam(m.params, gradients, self.moments, self.rates, self.count,
+                                         w.clip, w.optimizer, defer=self.defer)
+                else:
+                    optimize(m.params, gradients, self.moments, self.count, self.rates,
+                             w.optimizer, w.clip, validate=w.options["check_nonfinite_gradients"],
+                             active_views=self.active_views)
         finally:
             if tickets:
                 pair.release_batch_uploads(tickets)
