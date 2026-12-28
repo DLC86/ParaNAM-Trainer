@@ -1471,19 +1471,25 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                                                "PARANAM_VULKAN_PREFETCH", "auto")
             double_buffer = gpu_option_enabled("PARANAM_CPUGRAD_DOUBLE_BUFFER",
                                                 "PARANAM_VULKAN_DOUBLE_BUFFER", "auto")
+            saved = load("vulkan") if not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0" else None
+            choices = []
+            if saved and saved.get("engine") == "cpugrad":
+                for index in selected or [None]:
+                    name = gpugrad_model.device_name(index)
+                    if name:
+                        choices.append(gpu_benchmark_options(
+                            frames, batch, channels[audio.active_sides[0]], storage16,
+                            name, index, profile=saved, workload=workload))
             if double_buffer is None:
-                saved = load("vulkan") if not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0" else None
-                if saved and saved.get("engine") == "cpugrad":
-                    choices = []
-                    for index in selected or [None]:
-                        name = gpugrad_model.device_name(index)
-                        if name:
-                            choices.append(gpu_benchmark_options(
-                                frames, batch, channels[audio.active_sides[0]], storage16,
-                                name, index, profile=saved, workload=workload))
-                    double_buffer = bool(choices) and all(c.get("double_buffer") is True for c in choices)
-                else:
-                    double_buffer = False
+                double_buffer = bool(choices) and all(c.get("double_buffer") is True for c in choices)
+            conditioner = gpu_option_enabled("PARANAM_CPUGRAD_CONDITIONER",
+                "PARANAM_VULKAN_FILM" if workload == "film" else "PARANAM_VULKAN_HYPER", "auto")
+            resident_params = gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto")
+            shared = all(c.get("shared_context", True) for c in choices)
+            if workload != "static":
+                shared = shared and not (conditioner is True or resident_params is True or
+                    (conditioner is None and any(c.get(workload, False) for c in choices)) or
+                    (resident_params is None and any(c.get("parametric_resident", False) for c in choices)))
             transfer_queue = host_prefetch is not False and double_buffer is True
             return gpugrad_model.GpugradPair(
                 frames, batch, audio.model.scales, audio.active_sides, devices,
@@ -1493,7 +1499,7 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                 half=storage16, deterministic=deterministic, partition_sizes=partition, workload=workload,
                 floor_dbfs=audio.mrstft_floor_dbfs, residual=residual,
                 spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True),
-                prefetch=transfer_queue)
+                prefetch=transfer_queue, shared_packed=shared)
 
         try:
             audio.gpu = create(half)
@@ -1525,6 +1531,9 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
             spectral_backend = "; MRSTFT on CPU (saved benchmark)"
         else:
             spectral_backend = "; MRSTFT on CPU (GPU FFT unavailable for this configuration)"
+    if getattr(audio.gpu, "backend", None) == "cpugrad" and len(audio.active_sides) == 2:
+        print("GPU Full+Lite: " + ("shared Vulkan context / joint step" if
+              getattr(audio.gpu, "shared_packed", False) else "separate Vulkan contexts"), flush=True)
     print(f"GPU: A2 on cpugrad/gpugrad ({audio.gpu.device}{driver}; "
           f"library {gpugrad_model.version()}){spectral_backend}",
           flush=True)

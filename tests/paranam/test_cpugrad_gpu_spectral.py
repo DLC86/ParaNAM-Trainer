@@ -550,3 +550,46 @@ def test_gpu_mute_waveform_matches_host(half):
         assert np.linalg.norm(actual - expected) <= (.02 if half else .003)*np.linalg.norm(expected)
     finally:
         pair.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("half", [False, True])
+def test_shared_packed_matches_separate_contexts(half):
+    rng = np.random.default_rng(814)
+    frames, batch = 2048, 2
+    kwargs = dict(half=half, spectral=True, use_profile=False)
+    packed = gm.GpugradPair(frames, batch, (1., 1.), shared_packed=True, **kwargs)
+    separate = gm.GpugradPair(frames, batch, (1., 1.), shared_packed=False, **kwargs)
+    try:
+        assert packed.shared_packed
+        assert packed.engines[0].handle == packed.engines[1].handle
+        weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3,8)]
+        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
+        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+        co = np.zeros((batch, 8), np.float32)
+        co[:, 0], co[:, 3], co[:, 6] = 2/y.size, .0005, 1
+        for pair in (packed, separate):
+            for engine in pair.engines:
+                engine.step_options(reuse=True)
+        def check(actual, expected):
+            for a, b in zip(actual, expected):
+                np.testing.assert_allclose(a, b, rtol=.03 if half else .003, atol=2e-5)
+                assert np.linalg.norm(a-b) <= (.03 if half else .003)*np.linalg.norm(b) + 1e-8
+        for _ in range(3):
+            check(packed.spectral_step(weights, x, y, co), separate.spectral_step(weights, x, y, co))
+            for w in weights:
+                w *= .97
+            x *= .95
+        data = np.concatenate((x.ravel(), y.ravel()))
+        offsets = np.column_stack((np.arange(batch)*x.shape[1], x.size+np.arange(batch)*frames)).astype(np.uint32)
+        for pair in (packed, separate):
+            assert pair.attach_data(data, offsets[:,1]) == batch
+            pair.use_target_spectra(True)
+        for positions in (offsets, offsets[::-1].copy(), offsets):
+            check(packed.step_resident(weights, positions, co), separate.step_resident(weights, positions, co))
+        check(packed.forward(weights, x), separate.forward(weights, x))
+        errors = [rng.normal(0, .01, y.shape).astype(np.float32) for _ in (0,1)]
+        check(packed.backward(errors, summed=True), separate.backward(errors, summed=True))
+    finally:
+        packed.close()
+        separate.close()

@@ -153,6 +153,7 @@ CPUGRAD_WORKLOAD_LABELS = {
 }
 
 CPUGRAD_GPU_OPTIONS = {
+    "shared_context": "Shared Full+Lite GPU context",
     "parametric_resident": "Resident parametric training",
     "level": "GPU level loss", "reuse": "Command reuse", "gpu_mrstft": "GPU MRSTFT",
     "resident": "Resident audio", "spectra_cache": "Target FFT cache", "prefetch": "Host prefetch",
@@ -165,7 +166,7 @@ CPUGRAD_GPU_OPTIONS = {
 
 def reference_gpu_options(workload):
     """Original upstream feature combinations; newer paths are opt-in/profile choices."""
-    return dict(level=False, reuse=True, gpu_mrstft=True, resident=True,
+    return dict(shared_context=True, level=False, reuse=True, gpu_mrstft=True, resident=True,
                 spectra_cache=workload == "static", prefetch=False,
                 double_buffer=False, activation_reuse=False,
                 hyper=False, film=False, adam=False, async_adam=False,

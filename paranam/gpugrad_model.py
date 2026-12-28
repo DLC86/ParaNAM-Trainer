@@ -39,10 +39,8 @@ engine.h``; there are no alias names and no optional query symbols:
 
   ``PnamGpuOptions`` is ``{uint32 struct_size; int batch, frames, half,
   device_index, deterministic, check_nonfinite; float mrstft_floor_dbfs;
-  int mrstft_residual; int mrstft_spectral_convergence;}``.  This module creates one engine per side per
-  device share (side index 0), because the native backward refers to the
-  most recent forward on the same handle: Lite and Full forwards would
-  otherwise overwrite each other's backward state.
+  int mrstft_residual; int mrstft_spectral_convergence;}``.  This module supports a shared context for packed Lite+Full and separate
+  contexts for independent devices or incompatible optional paths.
 
 Return-code convention: 0 = success, negative = failure with
 ``pnam_last_error()`` describing it.  Create functions return NULL on
@@ -264,7 +262,7 @@ _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
     "pnam_cpugrad_has_gpu",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
-    "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_side_count",
+    "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
     "pnam_gpu_forward_per_window", "pnam_gpu_backward",
     "pnam_gpu_backward_per_window", "pnam_gpu_step",
@@ -378,6 +376,9 @@ class _Library:
         sig("pnam_gpu_add_side",
             [handle, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int],
             ctypes.c_int)
+        sig("pnam_gpu_add_packed", [handle, ctypes.c_float, ctypes.c_float, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_packed_step", [handle, f32, f32, ctypes.c_void_p, ctypes.c_void_p,
+                                 ctypes.c_void_p, f32, f32, f32], ctypes.c_int)
         sig("pnam_gpu_side_count", [handle, ctypes.c_int], ctypes.c_size_t)
         sig("pnam_gpu_side_channels", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_set_weights", [handle, ctypes.c_int, f32], ctypes.c_int)
@@ -631,13 +632,14 @@ def _shares(batch, devices):
 class _Engine:
     """One width on one GPU device for a fixed share of the batch.
 
-    A dedicated PnamGpuEngine handle with a single side (index 0), so the
-    native last-forward state is never shared between Lite and Full.
+    Owns a native handle or views the Full side of a packed handle.
+    Forward bookkeeping stays independent for each model.
     """
 
     def __init__(self, lib, channels, frames, batch, scale, activation, device,
                  half=False, deterministic=False, floor_dbfs=-300.0,
-                 residual=False, spectral_convergence=True, prefetch=False, ir_taps=0):
+                 residual=False, spectral_convergence=True, prefetch=False, ir_taps=0,
+                 packed_scales=None):
         self.lib = lib
         self.channels, self.frames, self.batch = channels, frames, batch
         self.device_index = device
@@ -660,13 +662,18 @@ class _Engine:
             mrstft_spectral_convergence=int(bool(spectral_convergence)),
             transfer_queue=int(prefetch),
             disable_recording_reuse=int(os.environ.get("PARANAM_CPUGRAD_REUSE_COMMANDS") == "0"))
+        self._owns_handle = True
         self.handle = lib.open_gpu(options)
         if not self.handle:
             lib.fail(f"cpugrad GPU engine creation (batch={batch}, frames={frames}, "
                      f"half={int(half)}, device={device})")
         try:
-            side = lib.symbols["pnam_gpu_add_side"](
-                self.handle, channels, float(scale), ACTIVATIONS[activation], ir_taps)
+            if packed_scales is None:
+                side = lib.symbols["pnam_gpu_add_side"](
+                    self.handle, channels, float(scale), ACTIVATIONS[activation], ir_taps)
+            else:
+                side = lib.symbols["pnam_gpu_add_packed"](
+                    self.handle, *map(float, packed_scales), ACTIVATIONS[activation])
             if side < 0:
                 lib.fail(f"cpugrad GPU add_side (channels={channels}, "
                          f"activation={activation})")
@@ -700,6 +707,15 @@ class _Engine:
         self.last_step_ms = 0.
         self.batch_upload_enabled = False
 
+    def packed_view(self):
+        from copy import copy
+        full = copy(self)
+        full._owns_handle = False
+        full.side, full.channels, full.count = 1, 8, weight_count(8)
+        if int(self.lib.symbols["pnam_gpu_side_count"](self.handle, 1)) != full.count:
+            raise CpugradUnavailable("packed Full weight count mismatch")
+        return full
+
     def enable_batch_uploads(self):
         status = self.lib.symbols["pnam_gpu_enable_prefetch"](self.handle, self.side)
         self.batch_upload_enabled = status == 1
@@ -722,7 +738,8 @@ class _Engine:
 
     def close(self):
         if getattr(self, "handle", None):
-            self.lib.symbols["pnam_gpu_destroy"](self.handle)
+            if getattr(self, "_owns_handle", True):
+                self.lib.symbols["pnam_gpu_destroy"](self.handle)
             self.handle = None
 
     def arithmetic_modes(self):
@@ -1103,7 +1120,7 @@ class GpugradPair:
                  half=False, deterministic=False, floor_dbfs=-300.0,
                  residual=False, spectral=False, library=None,
                  spectral_convergence=True, partition_sizes=None, prefetch=False,
-                 workload="static", use_profile=True):
+                 workload="static", use_profile=True, shared_packed=False):
         if activation not in ACTIVATIONS:
             raise ValueError(f"Unsupported acoustic activation: {activation!r}")
         self.channels = tuple(channels)
@@ -1166,8 +1183,27 @@ class GpugradPair:
         # sides so residual-FFT and other host fallbacks can run in parallel.
         self._spectral_windows = ThreadPoolExecutor(
             min(batch, os.cpu_count() or 1, 8), thread_name_prefix="cpugrad-fft")
+        self.shared_packed = False
         try:
-            for side in self.active_sides:
+            if (shared_packed and self.active_sides == (0, 1) and self.channels == (3, 8)
+                    and len(devices) == 1 and not self.ir_taps and not deterministic
+                    and not self.prefetch_requested
+                    and os.environ.get("PARANAM_CPUGRAD_SHARED_CONTEXT") != "0"
+                    and all(self.lib.has(n) for n in ("pnam_gpu_add_packed", "pnam_gpu_packed_step"))):
+                first = None
+                try:
+                    first = _Engine(self.lib, 3, frames, batch, self.scales[0], activation, devices[0],
+                                    half=half, floor_dbfs=floor_dbfs, residual=residual,
+                                    spectral_convergence=spectral_convergence, packed_scales=self.scales)
+                    full = first.packed_view()
+                    self.parts = [[first], [full]]
+                    self.engines = [first, full]
+                    self.shared_packed = True
+                except (RuntimeError, ValueError, MemoryError, OSError) as exc:
+                    if first is not None:
+                        first.close()
+                    print(f"WARNING: packed GPU context unavailable ({exc}); using separate contexts.", flush=True)
+            for side in (() if self.shared_packed else self.active_sides):
                 self.parts[side] = [
                     _Engine(self.lib, self.channels[side], self.engine_frames, size,
                             self.scales[side], activation, device,
@@ -1194,6 +1230,9 @@ class GpugradPair:
             self.capabilities["conditioner"] = all(self.lib.has(name) for name in (
                 "pnam_gpu_hyper_create", "pnam_gpu_film_create",
                 "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
+            if self.shared_packed:
+                self.capabilities["conditioner"] = False  # conditioner sessions are per handle
+            self.capabilities["shared_context"] = self.shared_packed
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
             from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, gpu_host_threads, load, reference_gpu_options
@@ -1324,6 +1363,8 @@ class GpugradPair:
         if block.ndim != 1 or not block.size:
             raise ValueError("Invalid cpugrad resident audio array")
         engines = [engine for side in self.active_sides for engine in self.parts[side]]
+        if getattr(self, 'shared_packed', False):
+            engines = engines[:1]  # the native pair shares audio and target FFTs
         if target_offsets is not None and self.supports_target_spectra:
             target_offsets = np.unique(np.asarray(target_offsets, np.uint32))
             if not target_offsets.size:
@@ -1595,6 +1636,9 @@ class GpugradPair:
                for field in (0, 1, 2, 3, 4, 6)):
             raise CpugradUnavailable("cpugrad resident fused step needs homogeneous coefficients")
         self._last_timed = False
+        packed = self._packed_step(weights, coefficients, offsets=offsets)
+        if packed is not None:
+            return packed
 
         def chain(side):
             parts = self.parts[side]
@@ -1799,7 +1843,7 @@ class GpugradPair:
     def _both(self, run, pool=None):
         sides = [s for s in (1, 0) if s in self.active_sides]  # Full first
         pool = pool if pool is not None else self._chains
-        if pool is not None and len(sides) > 1:
+        if pool is not None and len(sides) > 1 and not getattr(self, "shared_packed", False):
             results = list(pool.map(run, sides))
         else:
             results = [run(s) for s in sides]
@@ -1807,6 +1851,31 @@ class GpugradPair:
         for s, r in zip(sides, results):
             out[s] = r
         return out
+
+    def _packed_step(self, weights, coefficients, *, x=None, y=None, offsets=None):
+        if not getattr(self, "shared_packed", False):
+            return None
+        if any(np.ndim(weights[s]) != 1 for s in (0, 1)):
+            return None
+        if np.any(coefficients[:, 4]) and not all(
+                getattr(e, "step_options_choice", {}).get("level", False) for e in self.engines):
+            return None
+        w = [np.ascontiguousarray(weights[s], np.float32) for s in (0, 1)]
+        gradients = [np.empty(e.count, np.float32) for e in self.engines]
+        if any(v.shape != (e.count,) for v, e in zip(w, self.engines)):
+            raise ValueError("Invalid packed GPU weights")
+        pointer = lambda array: None if array is None else array.ctypes.data
+        start = time.perf_counter()
+        status = self.lib.symbols["pnam_gpu_packed_step"](
+            self.engines[0].handle, *w, pointer(x), pointer(y), pointer(offsets),
+            coefficients, *gradients)
+        self.lib.check(status, "cpugrad packed Lite+Full step")
+        elapsed = (time.perf_counter() - start) * 1000.
+        for e in self.engines:
+            e._last_weights = None
+            e.last_step_ms = elapsed / 2
+        self._last_timed = True
+        return gradients
 
     # -- VulkanPair duck-type surface -----------------------------------
     def forward(self, weights, samples, pool=None):
@@ -1926,6 +1995,9 @@ class GpugradPair:
         if any(parts is None for parts in selected.values()):
             return None
         x = self._inputs(samples)
+        packed = self._packed_step(weights, co, x=x, y=y)
+        if packed is not None:
+            return packed
 
         def chain(side):
             parts = selected[side]
@@ -1975,6 +2047,9 @@ class GpugradPair:
         if any(parts is None for parts in selected.values()):
             return None
         x = self._inputs(samples)
+        packed = self._packed_step(weights, co, x=x, y=y)
+        if packed is not None:
+            return packed
 
         def chain(side):
             parts = selected[side]
@@ -2041,6 +2116,9 @@ class GpugradPair:
             coefficients = np.zeros((self.batch, 8), np.float32)
             coefficients[:, 0] = factor
             coefficients[:, 6] = 1.0
+            packed = self._packed_step(weights, coefficients, x=x, y=targets)
+            if packed is not None:
+                return packed
 
             def chain(side):
                 w = np.ascontiguousarray(weights[side], np.float32)
@@ -2100,7 +2178,7 @@ class GpugradPair:
 
         sides = [s for s in (1, 0) if s in self.active_sides]
         futures = [self._chains.submit(chain, s) for s in sides] \
-            if self._chains is not None and len(sides) > 1 else None
+            if self._chains is not None and len(sides) > 1 and not getattr(self, "shared_packed", False) else None
         if futures:
             for f in futures:
                 f.result()
@@ -2138,7 +2216,7 @@ class ResidentParametric:
     def __init__(self, pair, model, moments):
         required = ("pnam_gpu_resident_init", "pnam_gpu_resident_prepare", "pnam_gpu_resident_update", "pnam_gpu_resident_sync")
         pair.lib.require(required, "resident parametric training")
-        if (pair.devices or pair.ir_taps or pair.deterministic or model.static
+        if (getattr(pair, 'shared_packed', False) or pair.devices or pair.ir_taps or pair.deterministic or model.static
                 or tuple(pair.active_sides) != (0, 1)):
             raise CpugradUnavailable("Resident training needs a single GPU and both acoustic widths")
         if not pair.configure_conditioner(model):

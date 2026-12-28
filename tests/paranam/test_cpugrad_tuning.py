@@ -153,7 +153,7 @@ def test_packed_cases_use_factory_presets(monkeypatch):
 
 def test_packed_search_confirms_combined_choices(monkeypatch):
     from paranam import packed_tuning as packed
-    def compare(work, base, candidate, reference, device, half, *, final=False):
+    def compare(work, base, candidate, reference, device, half, *, final=False, reverse=False):
         score = 100 - 10*sum(candidate.values())
         faster = score < 100 - 10*sum(base.values())
         return faster, {"status":"eligible" if faster else "below_margin",
@@ -309,7 +309,7 @@ def test_upstream_reference_configs_and_bounded_search(monkeypatch):
     cfg, _, history = packed.search(None, {"a":0}, groups, [], budget=100.)
     assert cfg == {"a":0}
     assert len(history) == packed.MAX_CANDIDATES
-    assert len(calls) == 1 + packed.MAX_CANDIDATES
+    assert len(calls) == 2 * packed.MAX_CANDIDATES
 
 
 def test_reset_uses_reference_defaults(monkeypatch, tmp_path):
@@ -351,3 +351,16 @@ def test_edit_reference_without_benchmark(monkeypatch, tmp_path):
     assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None) == (True,0)
     opt.reset()
     assert opt.load("vulkan") is None
+
+
+def test_warmup_requires_plateau(monkeypatch):
+    from paranam import packed_tuning as packed
+    clock = [0.]
+    values = iter([20., 15., 11., 10., 10.1, 10.2])
+    def block(trial, duration):
+        clock[0] += .5
+        return next(values)
+    monkeypatch.setattr(packed.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(packed, "timed_block", block)
+    assert packed.warmup(None, minimum=2., maximum=5.)
+    assert clock[0] == 3.

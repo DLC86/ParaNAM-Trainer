@@ -35,6 +35,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1650,7 +1651,10 @@ struct GpuSide : GpuSideBase {
     int batch, frames, irTail;
     size_t rawFrames, inLen, weightCount;
     Model model;
-    gpugrad::GpuTrainingContext context;
+    std::shared_ptr<gpugrad::GpuTrainingContext> contextOwner;
+    gpugrad::GpuTrainingContext& context;
+    size_t firstBlock = 0, endBlock = 0;
+    unsigned recordingSlot = 0;
     gpugrad::GpuSpan<1> input, raw, output, dOutput, dRaw, dInput, scratch;
     std::unique_ptr<gpugrad::GpuMrStftLoss> mrStft;
     uint32_t offsetsTable = 0, levelTargets = 0;
@@ -1677,6 +1681,7 @@ struct GpuSide : GpuSideBase {
     bool pending = false;
     bool spectralReady = false;
     bool stepRecordingValid = false;
+    bool packedValid = false;
     std::array<float, PNAM_COEFFS> stepRecordingCoeffs{};
     std::vector<float> pendingTail, pendingDTail, hostA, hostB;
 
@@ -1695,19 +1700,23 @@ struct GpuSide : GpuSideBase {
     }
 
     GpuSide(gpugrad::GpuDevice& device, const PnamGpuOptions& options_, int batch_,
-            float headScale, int activation, int irTaps)
+            float headScale, int activation, int irTaps,
+            std::shared_ptr<gpugrad::GpuTrainingContext> shared = {}, unsigned slot = 0)
         : options(options_), batch(batch_), frames(options_.frames),
           irTail(irTaps ? irTaps - 1 : 0), rawFrames(size_t(frames) + irTail),
           inLen(rawFrames + PNAM_RECEPTIVE_FIELD), weightCount(probeCount()),
           model(activationType(activation)),
-          context(device, batch_, 2 * weightCount + 4096,
-                  arenaFloats(batch_, frames, irTail, weightCount)) {
+          contextOwner(shared ? std::move(shared) : std::make_shared<gpugrad::GpuTrainingContext>(
+                  device, batch_, 2 * weightCount + 4096, arenaFloats(batch_, frames, irTail, weightCount))),
+          context(*contextOwner), recordingSlot(slot) {
         model.SetHeadScale(headScale);
         const char* levelSetting = std::getenv("PARANAM_CPUGRAD_GPU_LEVEL");
         deviceLevel = levelSetting && std::strcmp(levelSetting, "1") == 0;
         context.SetHalfMemory(options.half && !options.deterministic);
         if (options.deterministic) context.SetFullBarriers(true);
+        firstBlock = context.GetGradientBlocks().size();
         model.SetTrainingContext(&context);
+        endBlock = context.GetGradientBlocks().size();
         if (model.GetReceptiveField() != PNAM_RECEPTIVE_FIELD)
             throw std::runtime_error("unexpected A2 receptive field");
         if (weightCount != (C == 3 ? 1870u : 12145u))
@@ -1750,12 +1759,12 @@ struct GpuSide : GpuSideBase {
     size_t count() const override { return weightCount + irTail; }
     int channels() const override { return C; }
     void tuning(bool uniform, uint32_t maxSums) override {
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         context.SetUniformWeights(uniform);
         context.SetWeightGradMaxSums(maxSums);
     }
     void profile(bool enabled) override {
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         context.ResetKernelTimes();
         context.SetProfiling(enabled);
     }
@@ -1782,19 +1791,20 @@ struct GpuSide : GpuSideBase {
     }
     void clearKernelTimes() override { context.ResetKernelTimes(); }
 
+    auto blocks() { return std::span(context.GetGradientBlocks()).subspan(firstBlock, endBlock - firstBlock); }
     void buildWeightMap() {
         std::vector<float> indices(weightCount);
         std::iota(indices.begin(), indices.end(), 0.f);
         auto it = indices.begin();
         model.SetWeights(it);
-        for (const auto& block : context.GetGradientBlocks())
+        for (const auto& block : blocks())
             for (size_t i = 0; i < block.weights.count; i++)
                 weightMap.push_back(size_t(block.weights.host[i]));
         require(weightMap.size() == weightCount, "GPU gradient blocks do not match the weights");
     }
     void setWeights(const float* weights) {
         size_t next = 0;
-        for (const auto& block : context.GetGradientBlocks())
+        for (const auto& block : blocks())
             for (size_t i = 0; i < block.weights.count; i++)
                 block.weights.host[i] = weights[weightMap[next++]];
         context.ParametersChanged();
@@ -1802,7 +1812,7 @@ struct GpuSide : GpuSideBase {
     }
     void readGradient(float* gradient) {
         size_t next = 0;
-        for (const auto& block : context.GetGradientBlocks())
+        for (const auto& block : blocks())
             for (size_t i = 0; i < block.dWeights.count; i++)
                 gradient[weightMap[next++]] = block.dWeights.host[i];
         if (deviceFir)
@@ -1838,13 +1848,16 @@ struct GpuSide : GpuSideBase {
         uploadSources.at(slot) = {};
         if (selectedUpload == slot) selectedUpload = -1;
     }
-    void uploadData(const float* inputs, const float* targets) {
+    void selectStreamedOffsets() {
         if (usingResidentOffsets) {
-            stepRecordingValid = false;
+            stepRecordingValid = false; packedValid = false;
             context.UploadNow(offsetsTable, streamedOffsets.data(), streamedOffsets.size());
             usingResidentOffsets = false;
         }
         targetShift = uint32_t(inLen);
+    }
+    void uploadData(const float* inputs, const float* targets) {
+        selectStreamedOffsets();
         if (selectedUpload >= 0) {
             const auto& source = uploadSources.at(selectedUpload);
             if (source.inputs == inputs && source.targets == targets) {
@@ -1863,7 +1876,7 @@ struct GpuSide : GpuSideBase {
         require(data && count > 0 && streamedSamples() <= std::numeric_limits<uint32_t>::max()
                 && count <= std::numeric_limits<uint32_t>::max() - streamedSamples(),
                 "invalid resident GPU training data");
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         residentSamples = 0;
         spectraCacheEnabled = false;
         targetSpectra.clear();
@@ -1906,7 +1919,7 @@ struct GpuSide : GpuSideBase {
     }
     void useTargetSpectra(bool enabled) override {
         spectraCacheEnabled = enabled && !targetSpectra.empty();
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
     }
     void setResidentOffsets(const uint32_t* offsets) {
         require(residentSamples > 0, "resident GPU training data was not uploaded");
@@ -1916,7 +1929,7 @@ struct GpuSide : GpuSideBase {
                     uint64_t(offsets[2 * w + 1]) + frames <= residentSamples,
                     "resident GPU window offset is outside training data");
         }
-        if (!usingResidentOffsets) stepRecordingValid = false;
+        if (!usingResidentOffsets) { stepRecordingValid = false; packedValid = false; }
         usingResidentOffsets = true;
         residentOffsets.resize(2 * batch);
         for (size_t i = 0; i < residentOffsets.size(); ++i)
@@ -1940,7 +1953,7 @@ struct GpuSide : GpuSideBase {
                 "Invalid resident acoustic weight layout");
         std::vector<uint32_t> table;
         size_t index = 0;
-        for (const auto& block : context.GetGradientBlocks())
+        for (const auto& block : blocks())
             for (size_t i = 0; i < block.weights.count; ++i) {
                 const uint32_t serialized = uint32_t(weightMap[index++]);
                 const uint32_t source = map ? map[serialized] : serialized;
@@ -1959,7 +1972,7 @@ struct GpuSide : GpuSideBase {
         require(residentWeightCount == conditioner.GetWeightCount() && (offsets || (inputs && targets)) && coeffs,
                 "Resident acoustic step is not configured");
         require(!options.deterministic, "Resident training is disabled in deterministic mode");
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         if (offsets) setResidentOffsets(offsets);
         else uploadData(inputs, targets);
         context.SelectRecording(5);
@@ -2016,11 +2029,11 @@ struct GpuSide : GpuSideBase {
     void setArithmetic(unsigned mode) override {
         require(mode <= 3 && (arithmeticModes() & (1u << mode)), "GPU arithmetic mode unavailable");
         context.SetPackedArithmetic(mode);
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
     }
     void setIrMode(bool enabled) override {
         deviceFir = enabled && irTail;
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
     }
     void recordFir(uint32_t operation, const gpugrad::GpuSpan<1>& rawSpan,
                    const gpugrad::GpuSpan<1>& signal) {
@@ -2032,7 +2045,7 @@ struct GpuSide : GpuSideBase {
             operation == 2 ? uint32_t(irTail) : gpugrad::NumGroups(columns),
             operation == 2 ? 1u : uint32_t(batch));
     }
-    void recordAcousticBackward() {
+    void recordAcousticBackward(bool download = true) {
         if (deviceFir) {
             recordFir(2, raw, dOutput);
             recordFir(1, dRaw, dOutput);
@@ -2040,7 +2053,7 @@ struct GpuSide : GpuSideBase {
             gpugrad::RecordElementwise(gpugrad::ElementwiseOp::Copy, dOutput, dRaw);
         }
         model.Backward(input, dRaw, dInput);
-        context.RecordDownloadParameters();
+        if (download) context.RecordDownloadParameters();
         if (deviceFir) context.RecordDownload(firGradient, irTail);
     }
     void recordForward() {
@@ -2093,7 +2106,7 @@ struct GpuSide : GpuSideBase {
     void setStepOptions(bool level, bool reuse) override {
         deviceLevel = level;
         options.disable_recording_reuse = !reuse;
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
     }
     void recordDeviceLevel(const float* coeffs) {
         std::vector<float> targets(batch);
@@ -2151,11 +2164,11 @@ struct GpuSide : GpuSideBase {
     }
 
     void forward(const float* weights, const float* inputs, float* outputs) override {
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         setWeights(weights);
         context.ZeroGradients();
         uploadData(inputs, nullptr);
-        context.SelectRecording(0);
+        context.SelectRecording(recordingSlot);
         context.Begin();
         recordForward();
         context.Submit();
@@ -2169,25 +2182,45 @@ struct GpuSide : GpuSideBase {
         backwardFromDOutput(gradient);
     }
 
+    // Append a complete acoustic step to the pair's recording.
+    void recordPacked(const float* coeffs, bool resident) {
+        stepRecordingValid = false; packedValid = false;
+        if (resident) recordResidentOffsets();
+        recordForward();
+        recordWaveform(coeffs);
+        if (levelActive(coeffs)) recordDeviceLevel(coeffs);
+        if (coeffs[3] != 0.f) {
+            setMrStftTerm(coeffs);
+            if (!spectralReady) {
+                mrStft->EnableConvergence();
+                spectralReady = true;
+            }
+            mrStft->Record(offsetsTable, resident && spectraCacheEnabled ? spectraTable : 0,
+                           output, dOutput, targetShift, batch, 1.0 / batch,
+                           !options.mrstft_spectral_convergence);
+        }
+        recordAcousticBackward(false);
+    }
+
     void step(const float* weights, const float* inputs, const float* targets,
               const float* coeffs, float* gradient, float* outputsOrNull) override {
         const bool level = levelActive(coeffs);
         setWeights(weights);
         context.ZeroGradients();
         uploadData(inputs, targets);
-        context.SelectRecording(0);
+        context.SelectRecording(recordingSlot);
         if ((!level || useDeviceLevel(level)) && (!irTail || deviceFir)) {
             // The recording includes the parameter upload. Refresh its host
             // staging and data each step, then reuse the same command buffer
             // while the loss constants and kernel configuration are unchanged.
-            if (!level && !irTail && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
+            if (!level && !irTail && recordingSlot == 0 && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.Resubmit();
                 if (outputsOrNull) context.Download(output, outputsOrNull);
                 readGradient(gradient);
                 return;
             }
-            stepRecordingValid = false;
+            stepRecordingValid = false; packedValid = false;
             context.Begin();
             recordForward();
             recordWaveform(coeffs);
@@ -2210,7 +2243,7 @@ struct GpuSide : GpuSideBase {
             return;
         }
         // Host phases for level / IR around the same kernels.
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         context.Begin();
         recordForward();
         context.Submit();
@@ -2240,9 +2273,9 @@ struct GpuSide : GpuSideBase {
         setWeights(weights);
         context.ZeroGradients();
         setResidentOffsets(offsets);
-        context.SelectRecording(0);
+        context.SelectRecording(recordingSlot);
         if ((!level || useDeviceLevel(level)) && (!irTail || deviceFir)) {
-            if (!level && !irTail && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
+            if (!level && !irTail && recordingSlot == 0 && !options.disable_recording_reuse && stepRecordingValid && context.CanResubmit() &&
                 std::equal(stepRecordingCoeffs.begin(), stepRecordingCoeffs.end(), coeffs)) {
                 context.SetHostWords(offsetsTable, residentOffsets.data(), residentOffsets.size());
                 if (spectraCacheEnabled)
@@ -2251,7 +2284,7 @@ struct GpuSide : GpuSideBase {
                 readGradient(gradient);
                 return;
             }
-            stepRecordingValid = false;
+            stepRecordingValid = false; packedValid = false;
             context.Begin();
             recordResidentOffsets();
             recordForward();
@@ -2273,7 +2306,7 @@ struct GpuSide : GpuSideBase {
             readGradient(gradient);
             return;
         }
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         context.Begin();
         recordResidentOffsets();
         recordForward();
@@ -2299,7 +2332,7 @@ struct GpuSide : GpuSideBase {
 
     void stepBeginResident(const float* weights, const uint32_t* offsets,
                            const float* coeffs, int totalBatch, float* norms) override {
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         if (!spectralReady) {
             mrStft->EnableConvergence();
             spectralReady = true;
@@ -2308,7 +2341,7 @@ struct GpuSide : GpuSideBase {
         setWeights(weights);
         context.ZeroGradients();
         setResidentOffsets(offsets);
-        context.SelectRecording(0);
+        context.SelectRecording(recordingSlot);
         std::copy_n(coeffs, PNAM_COEFFS, pendingCoeffs.begin());
         pendingTotal = totalBatch;
         pending = true;
@@ -2343,7 +2376,7 @@ struct GpuSide : GpuSideBase {
 
     void stepBegin(const float* weights, const float* inputs, const float* targets,
                    const float* coeffs, int totalBatch, float* norms) override {
-        stepRecordingValid = false;
+        stepRecordingValid = false; packedValid = false;
         if (!spectralReady) {
             mrStft->EnableConvergence();
             spectralReady = true;
@@ -2352,7 +2385,7 @@ struct GpuSide : GpuSideBase {
         setWeights(weights);
         context.ZeroGradients();
         uploadData(inputs, targets);
-        context.SelectRecording(0);
+        context.SelectRecording(recordingSlot);
         std::copy_n(coeffs, PNAM_COEFFS, pendingCoeffs.begin());
         pendingTotal = totalBatch;
         pending = true;
@@ -2383,7 +2416,7 @@ struct GpuSide : GpuSideBase {
     void stepFinish(const float* globalNorms, float* gradient) override {
         require(pending, "pnam_gpu_step_finish without pnam_gpu_step_begin");
         pending = false;
-        context.SelectRecording(0);
+        context.SelectRecording(recordingSlot);
         mrStft->SetNorms(globalNorms);
         if (pendingCoeffs[3] != 0.f) {
             context.Begin();
@@ -2531,12 +2564,14 @@ struct PNAM_HIDDEN PnamGpuEngine {
     std::unique_ptr<GpuAdamSession> gpuAdam;
     std::unique_ptr<gpugrad::GpuConditioner> gpuConditioner;
     int residentSide = -1, residentLite = -1;
+    bool packed = false;
+    bool packedResident = false;
+    std::array<float, PNAM_COEFFS> packedCoeffs{};
 #endif
     std::vector<std::vector<float>> storedWeights;
-    // Last forward, for backward.
-    int lastSide = -1;
-    bool lastPerWindow = false;
-    std::vector<float> lastWeights, lastInputs;
+    // Last forward belongs to the acoustic model, not to the Vulkan context.
+    struct ForwardState { bool valid = false, perWindow = false; std::vector<float> weights, inputs; };
+    std::vector<ForwardState> forwards;
 };
 
 namespace {
@@ -3090,15 +3125,45 @@ PNAM_PUBLIC int pnam_gpu_add_side(PnamGpuEngine* e, int channels, float head_sca
         else
             side = std::make_unique<GpuSide<8>>(*e->device, e->options, e->options.batch,
                                                 head_scale, activation, ir_taps);
+        require(!e->packed, "cannot append a side to a packed GPU engine");
         e->sides.push_back(std::move(side));
         e->singleSides.emplace_back();
         e->sideConfig.push_back({channels, activation, ir_taps});
         e->sideHeadScale.push_back(head_scale);
         e->storedWeights.emplace_back();
+        e->forwards.emplace_back();
         return int(e->sides.size()) - 1;
 #else
         (void)activation;
         return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+PNAM_PUBLIC int pnam_gpu_add_packed(PnamGpuEngine* e, float liteScale, float fullScale, int activation) {
+    return guard([&]() -> int {
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(e && e->sides.empty() && isFinite(liteScale) && isFinite(fullScale),
+                "packed GPU engine requires an empty handle and valid scales");
+        auto& o = e->options;
+        const size_t liteCount = GpuSide<3>::probeCount(), fullCount = GpuSide<8>::probeCount();
+        auto shared = std::make_shared<gpugrad::GpuTrainingContext>(*e->device, o.batch,
+            2 * (liteCount + fullCount) + 8192,
+            GpuSide<3>::arenaFloats(o.batch, o.frames, 0, liteCount) +
+            GpuSide<8>::arenaFloats(o.batch, o.frames, 0, fullCount));
+        auto lite = std::make_unique<GpuSide<3>>(*e->device, o, o.batch, liteScale, activation, 0, shared, 1);
+        auto full = std::make_unique<GpuSide<8>>(*e->device, o, o.batch, fullScale, activation, 0, shared, 2);
+        e->sides.push_back(std::move(lite));
+        e->sides.push_back(std::move(full));
+        e->singleSides.resize(2);
+        e->sideConfig = {{3, activation, 0}, {8, activation, 0}};
+        e->sideHeadScale = {liteScale, fullScale};
+        e->storedWeights.resize(2);
+        e->forwards.resize(2);
+        e->packed = true;
+        return PNAM_OK;
+#else
+        (void)e; (void)liteScale; (void)fullScale; (void)activation;
+        return fail("built without gpugrad/Vulkan");
 #endif
     });
 }
@@ -3141,10 +3206,10 @@ PNAM_PUBLIC int pnam_gpu_forward(PnamGpuEngine* e, int side, const float* weight
         auto& s = sideAt(e, side);
         const float* w = resolveWeights(e, side, weights);
         s.forward(w, inputs, outputs);
-        e->lastSide = side;
-        e->lastPerWindow = false;
-        e->lastWeights.assign(w, w + s.count());
-        e->lastInputs.assign(inputs, inputs + size_t(e->options.batch) * sideInputLength(e, side));
+        e->forwards.at(side).valid = true;
+        e->forwards.at(side).perWindow = false;
+        e->forwards.at(side).weights.assign(w, w + s.count());
+        e->forwards.at(side).inputs.assign(inputs, inputs + size_t(e->options.batch) * sideInputLength(e, side));
         if (errors && targets) {
             for (int win = 0; win < e->options.batch; win++) {
                 double mse = 0, power = 0;
@@ -3181,10 +3246,10 @@ PNAM_PUBLIC int pnam_gpu_forward_per_window(PnamGpuEngine* e, int side, const fl
         for (int w = 0; w < e->options.batch; w++)
             single.forward(weights_batch + size_t(w) * count, inputs + size_t(w) * inLen,
                            outputs + size_t(w) * e->options.frames);
-        e->lastSide = side;
-        e->lastPerWindow = true;
-        e->lastWeights.assign(weights_batch, weights_batch + size_t(e->options.batch) * count);
-        e->lastInputs.assign(inputs, inputs + size_t(e->options.batch) * inLen);
+        e->forwards.at(side).valid = true;
+        e->forwards.at(side).perWindow = true;
+        e->forwards.at(side).weights.assign(weights_batch, weights_batch + size_t(e->options.batch) * count);
+        e->forwards.at(side).inputs.assign(inputs, inputs + size_t(e->options.batch) * inLen);
         if (errors && targets) {
             for (int win = 0; win < e->options.batch; win++) {
                 double mse = 0, power = 0;
@@ -3212,10 +3277,10 @@ PNAM_PUBLIC int pnam_gpu_backward(PnamGpuEngine* e, int side, const float* error
     return guard([&]() -> int {
         require(e && error && gradient, "pnam_gpu_backward: invalid argument");
 #ifndef PNAM_CPUGRAD_NO_GPU
-        require(e->lastSide == side && !e->lastPerWindow,
+        require(e->forwards.at(side).valid && !e->forwards.at(side).perWindow,
                 "pnam_gpu_backward requires a matching shared pnam_gpu_forward");
         auto& s = sideAt(e, side);
-        s.backward(e->lastWeights.data(), e->lastInputs.data(), error, gradient);
+        s.backward(e->forwards.at(side).weights.data(), e->forwards.at(side).inputs.data(), error, gradient);
         return finishStepStatus(e, gradient, s.count(), nullptr, nullptr, nullptr);
 #else
         (void)side;
@@ -3228,20 +3293,88 @@ PNAM_PUBLIC int pnam_gpu_backward_per_window(PnamGpuEngine* e, int side, const f
     return guard([&]() -> int {
         require(e && error && gradient_batch, "pnam_gpu_backward_per_window: invalid argument");
 #ifndef PNAM_CPUGRAD_NO_GPU
-        require(e->lastSide == side && e->lastPerWindow,
+        require(e->forwards.at(side).valid && e->forwards.at(side).perWindow,
                 "pnam_gpu_backward_per_window requires a matching per-window forward");
         auto& single = singleSideAt(e, side);
         const size_t count = single.count();
         const size_t inLen = sideInputLength(e, side);
         for (int w = 0; w < e->options.batch; w++)
-            single.backward(e->lastWeights.data() + size_t(w) * count,
-                            e->lastInputs.data() + size_t(w) * inLen,
+            single.backward(e->forwards.at(side).weights.data() + size_t(w) * count,
+                            e->forwards.at(side).inputs.data() + size_t(w) * inLen,
                             error + size_t(w) * e->options.frames,
                             gradient_batch + size_t(w) * count);
         return PNAM_OK;
 #else
         (void)side;
         return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+    });
+}
+
+PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
+        const float* fullWeights, const float* inputs, const float* targets,
+        const uint32_t* offsets, const float* coeffs, float* liteGrad, float* fullGrad) {
+    return guard([&]() -> int {
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(e && e->packed && liteWeights && fullWeights && coeffs && liteGrad && fullGrad
+                && (offsets || (inputs && targets)), "invalid packed GPU step arguments");
+        require(coeffs_valid(coeffs, e->options.batch) && coeffs_homogeneous(coeffs, e->options.batch),
+                "invalid packed GPU coefficients");
+        require(coeffs[3] == 0.f || e->options.frames > 1024, "MR-STFT requires frames > 1024");
+        auto& lite = static_cast<GpuSide<3>&>(*e->sides[0]);
+        auto& full = static_cast<GpuSide<8>&>(*e->sides[1]);
+        auto& context = lite.context;
+        const bool level = lite.levelActive(coeffs);
+        require(!level || (lite.useDeviceLevel(level) && full.useDeviceLevel(level)),
+                "packed level loss requires GPU level loss");
+        lite.setWeights(liteWeights);
+        full.setWeights(fullWeights);
+        context.ZeroGradients();
+        if (offsets) {
+            lite.setResidentOffsets(offsets);
+            full.setResidentOffsets(offsets);
+        } else {
+            lite.uploadData(inputs, targets);
+            full.selectStreamedOffsets();
+        }
+        // Separate slots isolate independent side operations from the joint step.
+        context.SelectRecording(3);
+        const bool reuse = !level && !lite.options.disable_recording_reuse &&
+            !full.options.disable_recording_reuse;
+        if (reuse && lite.packedValid && full.packedValid &&
+            e->packedResident == (offsets != nullptr) && context.CanResubmit() &&
+            std::equal(e->packedCoeffs.begin(), e->packedCoeffs.end(), coeffs)) {
+            if (offsets) {
+                context.SetHostWords(lite.offsetsTable, lite.residentOffsets.data(), lite.residentOffsets.size());
+                context.SetHostWords(full.offsetsTable, full.residentOffsets.data(), full.residentOffsets.size());
+                if (lite.spectraCacheEnabled)
+                    context.SetHostWords(lite.spectraTable, lite.residentSpectra.data(), lite.residentSpectra.size());
+                if (full.spectraCacheEnabled)
+                    context.SetHostWords(full.spectraTable, full.residentSpectra.data(), full.residentSpectra.size());
+            }
+            context.Resubmit();
+        } else {
+            context.Begin();
+            lite.recordPacked(coeffs, offsets != nullptr);
+            full.recordPacked(coeffs, offsets != nullptr);
+            context.RecordDownloadParameters();
+            context.Submit();
+            e->packedResident = offsets != nullptr;
+            std::copy_n(coeffs, PNAM_COEFFS, e->packedCoeffs.begin());
+            lite.packedValid = full.packedValid = reuse;
+        }
+        lite.readGradient(liteGrad);
+        full.readGradient(fullGrad);
+        if (e->options.check_nonfinite) {
+            int status = finishStepStatus(e, liteGrad, lite.count(), nullptr, nullptr, nullptr);
+            if (status != PNAM_OK) return status;
+            return finishStepStatus(e, fullGrad, full.count(), nullptr, nullptr, nullptr);
+        }
+        return PNAM_OK;
+#else
+        (void)e; (void)liteWeights; (void)fullWeights; (void)inputs; (void)targets;
+        (void)offsets; (void)coeffs; (void)liteGrad; (void)fullGrad;
+        return fail("built without gpugrad/Vulkan");
 #endif
     });
 }
@@ -3282,6 +3415,15 @@ PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
 #ifndef PNAM_CPUGRAD_NO_GPU
         auto& s = sideAt(e, side);
         s.setTrainingData(data, count);
+        if (e->packed) {
+            auto& lite = static_cast<GpuSide<3>&>(*e->sides[0]);
+            auto& full = static_cast<GpuSide<8>&>(*e->sides[1]);
+            lite.residentSamples = full.residentSamples = count;
+            lite.targetSpectra.clear();
+            full.targetSpectra.clear();
+            lite.spectraCacheEnabled = full.spectraCacheEnabled = false;
+            lite.packedValid = full.packedValid = false;
+        }
         if (side == e->residentSide && e->residentLite >= 0)
             sideAt(e, e->residentLite).setTrainingData(data, count);
         return PNAM_OK;
@@ -3299,6 +3441,15 @@ PNAM_PUBLIC int pnam_gpu_set_training_data_cached(PnamGpuEngine* e, int side, co
     return guard([&] {
         require(data && target_offsets && num_offsets, "invalid GPU target spectra input");
         const int cached = int(sideAt(e, side).setTrainingData(data, count, target_offsets, num_offsets));
+        if (e->packed) {
+            auto& lite = static_cast<GpuSide<3>&>(*e->sides[0]);
+            auto& full = static_cast<GpuSide<8>&>(*e->sides[1]);
+            if (side == 0) full.targetSpectra = lite.targetSpectra;
+            else lite.targetSpectra = full.targetSpectra;
+            lite.residentSamples = full.residentSamples = count;
+            lite.spectraCacheEnabled = full.spectraCacheEnabled = false;
+            lite.packedValid = full.packedValid = false;
+        }
         if (side == e->residentSide && e->residentLite >= 0)
             return std::min(cached, int(sideAt(e, e->residentLite).setTrainingData(
                 data, count, target_offsets, num_offsets)));

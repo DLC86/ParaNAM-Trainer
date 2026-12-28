@@ -24,7 +24,7 @@ from .fast_cpu_loss import file_energies, waveform_coefficients
 
 WORKLOADS = ("static", "hyper", "film")
 ERRORS = (RuntimeError, ValueError, MemoryError, OSError)
-MARGIN = .025
+MARGIN = .05
 
 
 def defaults(workload):
@@ -146,6 +146,8 @@ class Trial:
             pair = gpu.GpugradPair(work.frames, work.batch, model.scales,
                     devices=None if device is None else [device], half=half,
                     workload=work.name, use_profile=False, prefetch=cfg["double_buffer"],
+                    shared_packed=cfg.get("shared_context", True) and not cfg.get("parametric_resident")
+                    and not cfg.get(work.name, False),
                     floor_dbfs=audio.mrstft_floor_dbfs,
                     spectral_convergence=audio.mrstft_spectral_convergence)
             stack.callback(pair.close)
@@ -166,6 +168,9 @@ class Trial:
                 spectra_cache=all(pair.lib.has(name) for name in
                     ("pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra")),
                 prefetch=all(pair.lib.has(name) for name in gpu._GPU_PREFETCH))
+            self.features["conditioner"] = all(pair.lib.has(n) for n in (
+                "pnam_gpu_hyper_create", "pnam_gpu_film_create",
+                "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
             pair.benchmark_options = {k: v for k, v in cfg.items() if isinstance(v, bool)}
             if work.spectral and cfg["gpu_mrstft"]:
                 pair.attach_spectral(audio.mrstft_floor_dbfs, spectral_convergence=audio.mrstft_spectral_convergence)
@@ -305,12 +310,34 @@ class Trial:
 
 # Screening is deliberately bounded. Only the combined winner receives
 # an order-balanced confirmation; validation is sampled once per profile.
-SCREEN_CPU_SECONDS = 12.
-SCREEN_GPU_SECONDS = 18.
 MAX_CANDIDATES = 10
 
 
-def measure(work, cfg, device=None, half=None, *, duration=.12, blocks=2, validate=False):
+def timed_block(trial, duration):
+    start, n = time.perf_counter(), 0
+    while n < 2 or time.perf_counter() - start < duration:
+        trial.step()
+        n += 1
+    trial.sync()
+    return (time.perf_counter() - start) * 1000 / n
+
+
+def warmup(trial, minimum=2., maximum=5.):
+    """Heat the actual CPU/GPU training workload and wait for throughput to plateau."""
+    started = time.perf_counter()
+    rates = []
+    while True:
+        rates.append(timed_block(trial, .25))
+        elapsed = time.perf_counter() - started
+        stable = len(rates) >= 3 and max(rates[-3:]) <= 1.06 * min(rates[-3:])
+        if elapsed >= minimum and stable:
+            return True
+        if elapsed >= maximum:
+            return False
+
+
+def measure(work, cfg, device=None, half=None, *, duration=.25, blocks=3, validate=False,
+            warm_seconds=2.):
     keys = dict(PARANAM_CPUGRAD_CPU_ISA=cfg.get("isa", "baseline"),
                 PARANAM_CPUGRAD_CPU_AMX="1" if cfg.get("amx") else "0",
                 PARANAM_FAST_CPU_REUSE_ACTIVATIONS="1" if cfg.get("cpu_reuse", False) else "0",
@@ -322,20 +349,8 @@ def measure(work, cfg, device=None, half=None, *, duration=.12, blocks=2, valida
             initial = trial.state()
             if not all(np.isfinite(v).all() for v in initial):
                 raise ValueError("nonfinite training state")
-            start = time.perf_counter()
-            n = 0
-            while n < 2 or time.perf_counter()-start < duration:
-                trial.step()
-                n += 1
-            trial.sync()
-            samples = []
-            for _ in range(blocks):
-                start, n = time.perf_counter(), 0
-                while n < 2 or time.perf_counter()-start < duration:
-                    trial.step()
-                    n += 1
-                trial.sync()
-                samples.append((time.perf_counter()-start)*1000/n)
+            warmed = warmup(trial, minimum=warm_seconds, maximum=max(5., warm_seconds))
+            samples = [timed_block(trial, duration) for _ in range(blocks)]
             trial.drain()
             step_ms = median(samples)
             steps = max(1, math.ceil(legacy.EPOCH_FRAMES/work.frames/work.batch)) * len(work.train)
@@ -350,38 +365,42 @@ def measure(work, cfg, device=None, half=None, *, duration=.12, blocks=2, valida
                         epoch_s=(step_ms*steps+val_ms)/1000,
                         state=initial, device=trial.device,
                         features=getattr(trial, "features", {}),
-                        stable=max(samples) <= 1.20*min(samples))
+                        stable=warmed and max(samples) <= 1.08*min(samples))
         finally:
             trial.drain()
 
 
-def compare(work, base, candidate, reference, device, half, *, final=False):
-    """Confirm only the combined winner, with order-balanced measurements."""
+def compare(work, base, candidate, reference, device, half, *, final=False, reverse=False):
+    """Warm both candidates separately; alternate order and confirm the winner ABBA."""
     from .native_autotune import equivalent
     try:
-        records = [measure(work, cfg, device, half, duration=.30, blocks=2)
-                   for cfg in (base, candidate, candidate, base)]
+        order = (base, candidate, candidate, base) if final else (
+            (candidate, base) if reverse else (base, candidate))
+        records = [measure(work, cfg, device, half, duration=.40 if final else .25,
+                           blocks=3, warm_seconds=3. if final else 2.) for cfg in order]
         tolerance = .02 if half else .001
         if not all(equivalent(v["state"], reference, tolerance) for v in records):
             return False, {"status":"numerical_mismatch"}
-        a,b,c,d = [v["step_ms"] for v in records]
-        if (not all(v["stable"] for v in records) or max(a,d)>1.12*min(a,d)
-                or max(b,c)>1.12*min(b,c)):
-            return False, {"status":"unstable"}
-        gain = b < a*(1-MARGIN) and c < d*(1-MARGIN)
+        if final:
+            a = [records[0]["step_ms"], records[3]["step_ms"]]
+            b = [records[1]["step_ms"], records[2]["step_ms"]]
+        else:
+            a = [records[int(reverse)]["step_ms"]]
+            b = [records[int(not reverse)]["step_ms"]]
+        if (not all(v["stable"] for v in records) or max(a)>1.08*min(a)
+                or max(b)>1.08*min(b)):
+            return False, {"status":"unstable", "baseline_ms":median(a), "candidate_ms":median(b)}
+        gain = max(b) < min(a)*(1-MARGIN)
         return gain, {"status":"eligible" if gain else "below_margin",
-                      "baseline_ms":median((a,d)), "candidate_ms":median((b,c))}
+                      "baseline_ms":median(a), "candidate_ms":median(b)}
     except ERRORS as exc:
         return False, {"status":"unavailable", "reason":str(exc)}
 
 
 def search(work, base, groups, reference, device=None, half=None, *, initial=None, budget=None):
-    """Single coordinate pass with cached incumbent and a few correlated moves."""
-    from .native_autotune import equivalent
+    """Bounded coordinate pass with a fresh warmed incumbent and correlated moves."""
     cfg = dict(base)
-    current = initial if initial is not None else measure(work, base, device, half)
-    deadline = time.monotonic() + (budget if budget is not None else
-                  SCREEN_CPU_SECONDS if half is None else SCREEN_GPU_SECONDS)
+    deadline = time.monotonic() + budget if budget is not None else float('inf')
     reports, history = {}, []
     for name, changes in groups:
         for change in changes:
@@ -401,23 +420,12 @@ def search(work, base, groups, reference, device=None, half=None, *, initial=Non
             if name == "cpu_prefetch" and available_cpu_workers()-cfg["threads"] <= 4:
                 continue
             print(f"  {name}: {change}", flush=True)
-            try:
-                result = measure(work, candidate, device, half)
-                tolerance = .02 if half else .001
-                faster = result["step_ms"] < current["step_ms"]*(1-MARGIN)
-                valid = equivalent(result["state"], reference, tolerance)
-                stable = result["stable"] and current["stable"]
-                won = valid and stable and faster
-                report = dict(status="numerical_mismatch" if not valid else
-                    "unstable" if not stable else "eligible" if won else "below_margin",
-                    baseline_ms=current["step_ms"], candidate_ms=result["step_ms"])
-            except ERRORS as exc:
-                won = False
-                report = dict(status="unavailable", reason=str(exc))
+            won, report = compare(work, cfg, candidate, reference, device, half,
+                                  reverse=bool(len(history) % 2))
             reports[name] = report
             history.append({"option":name, "changes":change, **report})
             if won:
-                cfg, current = candidate, result
+                cfg = candidate
     if cfg != base:
         won, result = compare(work, base, cfg, reference, device, half, final=True)
         history.append({"option":"final", "configuration":cfg, **result})
@@ -443,7 +451,7 @@ def gpu_reference(work, cpu):
 
 def cpu_case(work):
     base = cpu_reference(work)
-    initial = measure(work, base)
+    initial = measure(work, base, warm_seconds=3.)
     reference = initial["state"]
     isas = [isa for isa in ("baseline", "avx512", "sve", "sve2")
             if isa == "baseline" or gpu.cpu_library_path(isa) != gpu.cpu_library_path("baseline")]
@@ -454,7 +462,8 @@ def cpu_case(work):
     if gpu._library(gpu.cpu_library_path("baseline")).has("paranam_amx_outer"):
         groups.insert(1, ("cpu_amx", [{"amx":True}]))
     cfg, reports, history = search(work, base, groups, reference, initial=initial)
-    result = measure(work, cfg, validate=True)
+    result = measure(work, cfg, validate=True, warm_seconds=3.)
+    print(f"  CPU reference: {1000/initial['step_ms']:.2f} it/s; selected: {1000/result['step_ms']:.2f} it/s", flush=True)
     return dict(packed=True, workload=work.name, channels=8, frames=work.frames, batch=work.batch,
                 threads=cfg["threads"], cpu_isa=cfg["isa"], cpu_isas=isas, cpu_isa_ms={
                     entry["changes"]["isa"]:entry["candidate_ms"] for entry in history
@@ -462,12 +471,12 @@ def cpu_case(work):
                 cpu_amx=cfg["amx"], cpu_amx_benchmark=reports.get("cpu_amx", {}),
                 cpu_options={"reuse":cfg["cpu_reuse"], "prefetch":cfg["prefetch"]},
                 cpu_reference_config=base, reference_source="nam-cpu-trainer" if work.name == "static" else "bolt-trainer",
-                cpu_step_ms=result["step_ms"], cpu_validation_ms=result["validation_ms"],
+                cpu_reference_step_ms=initial["step_ms"], cpu_step_ms=result["step_ms"], cpu_validation_ms=result["validation_ms"],
                 cpu_epoch_s=result["epoch_s"], cpu_search_history=history), reference
 
 
 def gpu_groups(work, base, features):
-    groups = []
+    groups = [("shared_context", [{"shared_context":False}])] if features.get("shared_context") else []
     if work.name != "static" and base["gpu_mrstft"]:
         if (features.get("conditioner") and features.get("gpu_adam_coupled")
                 and not work.template.get("inactive_adam_count")):
@@ -511,7 +520,7 @@ def gpu_case(work, cpu, reference, device, half):
                 continue
             base = candidate
             try:
-                initial = measure(work, base, device, half)
+                initial = measure(work, base, device, half, warm_seconds=3.)
                 break
             except ERRORS as exc:
                 failure = exc
@@ -524,7 +533,8 @@ def gpu_case(work, cpu, reference, device, half):
             return row
         cfg, reports, history = search(work, base, gpu_groups(work, base, initial["features"]),
                                              initial["state"], device, half, initial=initial)
-        result = measure(work, cfg, device, half, validate=True)
+        result = measure(work, cfg, device, half, validate=True, warm_seconds=3.)
+        print(f"  GPU reference: {1000/initial['step_ms']:.2f} it/s; selected: {1000/result['step_ms']:.2f} it/s", flush=True)
         choices = {k:cfg[k] for k in opt.CPUGRAD_GPU_OPTIONS if k in cfg and
                    (k not in ("hyper","film","adam","async_adam","parametric_resident") or work.name != "static")}
         reports["async_adam"] = {"status":"not_applicable","reason":"reference optimizer checks and clipping"}
@@ -535,7 +545,7 @@ def gpu_case(work, cpu, reference, device, half):
         row.update(gpu_status="measured", uniform=cfg["uniform"], max_sums=cfg["max_sums"],
                    arithmetic=cfg["arithmetic"], arithmetic_benchmarks=arithmetic,
                    host_threads=cfg["threads"], step_options=choices, option_benchmarks=reports,
-                   gpu_step_ms=result["step_ms"], gpu_validation_ms=result["validation_ms"],
+                   gpu_reference_step_ms=initial["step_ms"], gpu_step_ms=result["step_ms"], gpu_validation_ms=result["validation_ms"],
                    gpu_epoch_s=result["epoch_s"], recommended="gpu" if result["epoch_s"] < cpu["cpu_epoch_s"] else "cpu",
                    search_history=history)
     except ERRORS as exc:

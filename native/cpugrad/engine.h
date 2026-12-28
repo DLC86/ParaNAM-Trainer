@@ -376,6 +376,11 @@ PNAM_PUBLIC int pnam_gpu_clear_kernel_times(PnamGpuEngine* e, int side);
 // (16 is CPU-only). ir_taps 0 or 2..8192.
 PNAM_PUBLIC int pnam_gpu_add_side(PnamGpuEngine* e, int channels, float head_scale,
                                   int activation, int ir_taps);
+// Packed Lite+Full on a single shared Vulkan training context.
+PNAM_PUBLIC int pnam_gpu_add_packed(PnamGpuEngine* e, float lite_scale, float full_scale, int activation);
+PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* lite_weights,
+        const float* full_weights, const float* inputs, const float* targets,
+        const uint32_t* offsets, const float* coeffs, float* lite_gradient, float* full_gradient);
 PNAM_PUBLIC size_t pnam_gpu_side_count(PnamGpuEngine* e, int side);  // incl. IR tail
 PNAM_PUBLIC int pnam_gpu_side_channels(PnamGpuEngine* e, int side);
 
