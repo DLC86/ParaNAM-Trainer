@@ -268,6 +268,39 @@ def test_async_adam_matches_synchronous_update():
 
 
 @requires_gpu
+@pytest.mark.parametrize("kind", ["Adam", "AdamW"])
+@pytest.mark.parametrize("defer", [False, True])
+def test_gpu_adam_coupled_and_decoupled_weight_decay(kind, defer):
+    from paranam.fast_cpu_training import optimize
+    lib = gm._library()
+    if not lib.has("pnam_gpu_adam_update_mode"):
+        pytest.skip("requires native coupled Adam")
+    rng = np.random.default_rng(413)
+    pair = gm.GpugradPair(384, 1, (.01,.01), active_sides=(0,), use_profile=False)
+    try:
+        initial = [rng.normal(0,.1,n).astype(np.float32) for n in (10,7)]
+        expected = [v.copy() for v in initial]
+        actual = [v.copy() for v in initial]
+        ref_moments = [(np.zeros_like(v),np.zeros_like(v)) for v in initial]
+        moments = [(np.zeros_like(v),np.zeros_like(v)) for v in initial]
+        optimizer = {"class":kind,"weight_decay":.1}
+        rates = [.001,.0003]
+        for step in range(1,5):
+            gradients = [rng.normal(0,.2,v.shape).astype(np.float32) for v in initial]
+            optimize(expected, gradients, ref_moments, step, rates, optimizer, .05)
+            pair.update_gpu_adam(actual, gradients, moments, rates, step, .05, optimizer, defer=defer)
+            pair.finish_gpu_adam(actual)
+            pair.get_gpu_adam_state(moments)
+            for x,y in zip(actual,expected):
+                np.testing.assert_allclose(x,y,rtol=3e-5,atol=2e-7)
+            for a,b in zip(moments,ref_moments):
+                for x,y in zip(a,b):
+                    np.testing.assert_allclose(x,y,rtol=4e-4,atol=2e-8)
+    finally:
+        pair.close()
+
+
+@requires_gpu
 @pytest.mark.parametrize("kind", ["HyperA2", "neural"])
 def test_parametric_gpu_worker_applies_saved_choices_without_timing(kind, tmp_path, monkeypatch, capsys):
     from paranam.fast_cpu_training import read, run, save

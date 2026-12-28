@@ -273,6 +273,7 @@ _SYMBOLS = (
     "pnam_gpu_adam_create", "pnam_gpu_adam_update",
     "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state",
     "pnam_gpu_adam_start", "pnam_gpu_adam_finish",
+    "pnam_gpu_adam_update_mode", "pnam_gpu_adam_start_mode",
     "pnam_gpu_hyper_create", "pnam_gpu_film_create",
     "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward",
     "pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
@@ -359,6 +360,12 @@ class _Library:
         sig("pnam_gpu_adam_start", [handle, flat, flat, flat, ctypes.c_size_t,
                                      ctypes.c_float, ctypes.c_float, ctypes.c_float], ctypes.c_int)
         sig("pnam_gpu_adam_finish", [handle, flat], ctypes.c_int)
+        sig("pnam_gpu_adam_update_mode", [handle, flat, flat, flat, ctypes.c_size_t,
+                                           ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                                           ctypes.c_int, flat], ctypes.c_int)
+        sig("pnam_gpu_adam_start_mode", [handle, flat, flat, flat, ctypes.c_size_t,
+                                          ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                                          ctypes.c_int], ctypes.c_int)
         ints = np.ctypeslib.ndpointer(np.int32, ndim=1, flags="C_CONTIGUOUS")
         target = ctypes.POINTER(_GpuHyperTarget)
         sig("pnam_gpu_hyper_create", [handle, ctypes.c_int, ints, ctypes.c_int,
@@ -738,6 +745,7 @@ class _Engine:
     def step_options(self, *, level=False, reuse=True):
         self.lib.check(self.lib.symbols["pnam_gpu_step_options"](
             self.handle, self.side, int(level), int(reuse)), "cpugrad GPU step options")
+        self.step_options_choice = dict(level=bool(level), reuse=bool(reuse))
 
     def tuning(self, uniform=False, max_sums=0):
         self.lib.require(("pnam_gpu_tuning",), "GPU tuning")
@@ -783,18 +791,24 @@ class _Engine:
         self.lib.check(status, "cpugrad GPU Adam create")
 
     def gpu_adam_update(self, weights, gradients, learning_rate_scales, step,
-                        learning_rate, gradient_scale, decay, *, defer=False):
+                        learning_rate, gradient_scale, decay, *, defer=False, adamw=True):
         weights = np.ascontiguousarray(weights, np.float32)
         gradients = np.ascontiguousarray(gradients, np.float32)
         scales = np.ascontiguousarray(learning_rate_scales, np.float32)
         args = (self.handle, weights, gradients, scales, int(step), float(learning_rate),
                 float(gradient_scale), float(decay))
+        symbol = "pnam_gpu_adam_start" if defer else "pnam_gpu_adam_update"
+        if self.lib.has(symbol + "_mode"):
+            symbol += "_mode"
+            args += (int(adamw),)
+        elif not adamw and decay:
+            raise CpugradUnavailable("This cpugrad library lacks coupled GPU Adam weight decay")
         if defer:
-            status = self.lib.symbols["pnam_gpu_adam_start"](*args)
+            status = self.lib.symbols[symbol](*args)
             self.lib.check(status, "cpugrad GPU Adam submit")
             return None
         updated = np.empty_like(weights)
-        status = self.lib.symbols["pnam_gpu_adam_update"](*args, updated)
+        status = self.lib.symbols[symbol](*args, updated)
         self.lib.check(status, "cpugrad GPU Adam update")
         return updated
 
@@ -1174,6 +1188,7 @@ class GpugradPair:
             self.capabilities["gpu_adam"] = all(self.lib.has(name) for name in (
                 "pnam_gpu_adam_create", "pnam_gpu_adam_update",
                 "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state"))
+            self.capabilities["gpu_adam_coupled"] = self.capabilities["gpu_adam"] and self.lib.has("pnam_gpu_adam_update_mode")
             self.capabilities["gpu_adam_async"] = self.capabilities["gpu_adam"] and all(
                 self.lib.has(name) for name in ("pnam_gpu_adam_start", "pnam_gpu_adam_finish"))
             self.capabilities["conditioner"] = all(self.lib.has(name) for name in (
@@ -1181,16 +1196,20 @@ class GpugradPair:
                 "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
-            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, load
+            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, gpu_host_threads, load
             profile = {}
             if use_profile and not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0":
                 profile = load("vulkan") or {}
             benchmark_options = []
+            host_threads = []
             for side in self.active_sides:
                 for engine in self.parts[side]:
                     geometry = (self.engine_frames, engine.batch, self.channels[side],
                                 half, engine.device, engine.device_index)
                     if not deterministic:
+                        n = gpu_host_threads(*geometry, profile=profile, workload=workload)
+                        if n is not None:
+                            host_threads.append(n)
                         choice = gpu_tuning(*geometry, profile=profile, workload=workload)
                         if choice is not None:
                             engine.tuning(*choice)
@@ -1223,6 +1242,7 @@ class GpugradPair:
                 for name in (benchmark_options[0] if benchmark_options else ())
                 if all(name in options for options in benchmark_options)
             }
+            self.host_threads = min(host_threads) if host_threads else None
             names = [e.device for e in self.parts[self.active_sides[0]]]
             self.device = " + ".join(names) if len(set(names)) > 1 else \
                 (f"{len(names)} x {names[0]}" if len(names) > 1 else names[0])
@@ -1542,11 +1562,12 @@ class GpugradPair:
         flat_weights = np.concatenate([p.reshape(-1) for p in params]).astype(np.float32, copy=False)
         flat_gradients = np.concatenate([g.reshape(-1) for g in gradients]).astype(np.float32, copy=False)
         from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+        adamw = optimizer.get("class") == "AdamW"
         decay = (float(optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY))
-                 if optimizer.get("class") == "AdamW" else 0.)
+                 if optimizer.get("class") in ("Adam","AdamW") else 0.)
         updated = self._gpu_adam_engine.gpu_adam_update(
             flat_weights, flat_gradients, scales, step, base_rate,
-            gradient_scale, decay, defer=defer)
+            gradient_scale, decay, defer=defer, adamw=adamw)
         self._gpu_adam_pending = defer
         if updated is not None:
             self._apply_gpu_adam(params, updated)
@@ -1619,7 +1640,11 @@ class GpugradPair:
 
     def kernel_report(self):
         return [dict(width=("Lite", "Full")[side], gpu=i, device=engine.device,
-                     batch=engine.batch, config=None)
+                     batch=engine.batch, config=dict(
+                         uniform=getattr(engine,"tuning_choice",(False,0))[0],
+                         max_sums=getattr(engine,"tuning_choice",(False,0))[1],
+                         arithmetic=getattr(engine,"arithmetic_mode",0), storage16=getattr(engine,"storage16",False),
+                         **getattr(engine,"step_options_choice",{})))
                 for side in self.active_sides
                 for i, engine in enumerate(self.parts[side])]
 

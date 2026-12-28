@@ -76,6 +76,17 @@ def _validate_rows(backend, rows):
             choices = row.get("step_options", {})
             if not isinstance(choices, dict) or any(type(v) is not bool for v in choices.values()):
                 raise ValueError("Invalid cpugrad benchmark choices")
+            if row.get("packed") is True:
+                cpu_options = row.get("cpu_options", {})
+                if (not isinstance(cpu_options, dict) or set(cpu_options) - {"reuse", "prefetch"}
+                        or any(type(v) is not bool for v in cpu_options.values())):
+                    raise ValueError("Invalid packed CPU options")
+                isas = row.get("cpu_isas", [])
+                if not isinstance(isas, list) or any(v not in ("baseline","avx512","sve","sve2") for v in isas):
+                    raise ValueError("Invalid packed CPU instruction sets")
+                if backend == "vulkan" and "host_threads" in row and (
+                        type(row["host_threads"]) is not int or not 1 <= row["host_threads"] <= min(32,row["batch"])):
+                    raise ValueError("Invalid GPU host worker count")
             if type(c) is not int or c not in (3,8) or type(row.get("threads")) is not int or not 1 <= row["threads"] <= min(32,row["batch"]):
                 raise ValueError("Invalid cpugrad CPU configuration")
             if backend=="vulkan" and (type(row.get("half")) is not bool

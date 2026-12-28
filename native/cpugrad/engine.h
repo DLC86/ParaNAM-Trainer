@@ -317,6 +317,16 @@ PNAM_PUBLIC int pnam_gpu_adam_start(PnamGpuEngine* e, const float* weights,
                                     size_t timestep, float learning_rate,
                                     float gradient_scale, float weight_decay);
 PNAM_PUBLIC int pnam_gpu_adam_finish(PnamGpuEngine* e, float* updated_weights);
+// Explicit optimizer mode: 0 = coupled Adam, 1 = decoupled AdamW.
+PNAM_PUBLIC int pnam_gpu_adam_update_mode(PnamGpuEngine* e, const float* weights,
+                                         const float* gradients, const float* learning_rate_scales,
+                                         size_t timestep, float learning_rate,
+                                         float gradient_scale, float weight_decay, int adamw,
+                                         float* updated_weights);
+PNAM_PUBLIC int pnam_gpu_adam_start_mode(PnamGpuEngine* e, const float* weights,
+                                        const float* gradients, const float* learning_rate_scales,
+                                        size_t timestep, float learning_rate,
+                                        float gradient_scale, float weight_decay, int adamw);
 
 // Optional GPU conditioner beside the ordinary cpugrad A2 path. One
 // conditioner can be attached to each engine handle; it uses the same

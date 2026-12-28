@@ -1023,8 +1023,12 @@ class WizardWindow(
                                   for key, value in gains.items())
                 workload = CPUGRAD_WORKLOAD_LABELS.get(row.get("workload", "static"), "Static")
                 kind = f"{workload} " if "cpu_step_ms" in row else ""
-                lines.append(f"{kind}{'GPU' if backend == 'vulkan' else 'CPU'} {row['channels']}ch, "
-                             f"NY {row['frames']}, batch {row['batch']}: {parts}")
+                if row.get("packed"):
+                    precision = f" {16 if row.get('half') else 32}-bit" if backend == "vulkan" else ""
+                    lines.append(f"{'GPU' if backend == 'vulkan' else 'CPU'} {workload}{precision} (packed Full+Lite): {parts}")
+                else:
+                    lines.append(f"{kind}{'GPU' if backend == 'vulkan' else 'CPU'} {row['channels']}ch, "
+                                 f"NY {row['frames']}, batch {row['batch']}: {parts}")
         dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured benchmark gain vs default (source hardware, before manual edits):\n"
                        + ("\n".join(lines) or "No benchmark results"))
         dialog.setDetailedText(json.dumps(result, indent=2))

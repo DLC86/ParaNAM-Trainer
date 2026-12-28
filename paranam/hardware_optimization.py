@@ -15,7 +15,7 @@ import tempfile
 import time
 import uuid
 
-SCHEMA = 4
+SCHEMA = 5
 ENV_CACHE = "PARANAM_VULKAN_TUNE_CACHE_DIR"
 ENV_READONLY = "PARANAM_VULKAN_TUNE_READONLY"
 # (channels, frames, batch, storage16) in priority order. The packed static
@@ -178,12 +178,12 @@ def cpu_choices(preferences, frames, batch, workers, backend, options, determini
     if profile.get("engine") == "cpugrad":
         workload = workload or cpugrad_workload(preferences)
         rows = [r for r in profile.get("results", [])
-                if r.get("workload", "static") == workload and r.get("frames") == frames and r.get("batch") == batch
-                and (channels is None or r.get("channels") in channels)]
+                if r.get("workload", "static") == workload and (r.get("packed") is True or (r.get("frames") == frames and r.get("batch") == batch
+                     and (channels is None or r.get("channels") in channels)))]
         if rows and not options.get("fast_cpu_threads") and not os.environ.get("PARANAM_FAST_CPU_THREADS"):
             n = rows[0].get("threads")
-            if type(n) is int and 1 <= n <= min(batch, 32):
-                workers = n
+            if type(n) is int and 1 <= n <= 32:
+                workers = min(n, batch)
         isa = next((r.get("cpu_isa") for r in rows if r.get("cpu_isa") in
                     ("baseline", "avx512", "sve", "sve2")), None)
         measured = [r.get("cpu_isa_ms") or {} for r in rows]
@@ -202,6 +202,12 @@ def cpu_choices(preferences, frames, batch, workers, backend, options, determini
             os.environ["PARANAM_CPUGRAD_CPU_ISA"] = isa
         if rows and not any(key in os.environ for key in ("PARANAM_CPUGRAD_CPU_AMX", "PARANAM_FAST_CPU_AMX")):
             os.environ["PARANAM_CPUGRAD_CPU_AMX"] = "1" if all(r.get("cpu_amx") is True for r in rows) else "0"
+        if rows and rows[0].get("packed"):
+            for name, key in (("reuse", "PARANAM_FAST_CPU_REUSE_ACTIVATIONS"),
+                              ("prefetch", "PARANAM_FAST_CPU_PREFETCH")):
+                value = (rows[0].get("cpu_options") or {}).get(name)
+                if type(value) is bool:
+                    os.environ.setdefault(key, "1" if value else "0")
         return workers, backend
     # Exact shape: no extrapolation across different transform sizes.
     rows = [r for r in profile.get("results", []) if r.get("frames") == frames
@@ -714,10 +720,12 @@ def run(backend="all", *, frames=8192, batch=16, ir_taps=32):
         cpu_rows = {}
         for row in rows:
             workload = row.get("workload", "static")
-            shape = (workload, row["channels"], row["frames"], row["batch"])
+            shape = (workload,) if row.get("packed") else (workload, row["channels"], row["frames"], row["batch"])
             cpu_rows.setdefault(shape, dict({key: row[key] for key in
                 ("channels", "frames", "batch", "threads", "cpu_step_ms",
                  "cpu_validation_ms", "cpu_epoch_s")}, workload=workload,
+                 packed=row.get("packed", False), cpu_options=row.get("cpu_options", {}),
+                 cpu_isas=row.get("cpu_isas", []), cpu_search_history=row.get("cpu_search_history", []),
                  cpu_isa=row.get("cpu_isa", "baseline"), cpu_isa_ms=row.get("cpu_isa_ms", {}), cpu_amx=row.get("cpu_amx", False),
                  cpu_amx_benchmark=row.get("cpu_amx_benchmark", {})))
         _publish("cpu", list(cpu_rows.values()), engine="cpugrad")
@@ -748,13 +756,14 @@ def _cpugrad_gpu_rows(profile=None):
 
 def _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
     return next((row for row in _cpugrad_gpu_rows(profile) if
-                 row.get("workload", "static") == workload and row.get("frames") == frames and row.get("batch") == batch
-                 and row.get("channels") == channels and row.get("half") == bool(half)
+                 row.get("workload", "static") == workload
+                 and (row.get("packed") is True or (row.get("frames") == frames and row.get("batch") == batch
+                      and row.get("channels") == channels)) and row.get("half") == bool(half)
                  and row.get("device") == device_name and row.get("device_index") == device_index), {})
 
 
 def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
-    """Only reuse a checked result for the exact GPU and training geometry."""
+    """Reuse a packed factory profile for this workload/device/precision."""
     row = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile, workload=workload)
     if (type(row.get("max_sums")) is int and row["max_sums"] in (0, 32, 64, 128)
             and type(row.get("uniform")) is bool):
@@ -763,6 +772,12 @@ def gpu_tuning(frames, batch, channels, half, device_name, device_index, profile
 
 
 GPU_ARITHMETIC_MODES = {"conventional": 0, "packed16": 1, "packed_acc32": 2, "cooperative_matrix": 3}
+
+
+def gpu_host_threads(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
+    value = _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile,
+                              workload=workload).get("host_threads")
+    return min(batch, value) if type(value) is int and 1 <= value <= 32 else None
 
 
 def gpu_arithmetic(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
@@ -804,8 +819,8 @@ def gpu_partition_rates(frames, batch, channels, half, devices, *, workload="sta
         times = []
         for width in channels:
             match = next((row for row in rows if row.get("workload", "static") == workload
-                          and row.get("frames") == frames
-                          and row.get("batch") == batch and row.get("channels") == width
+                          and (row.get("packed") is True or (row.get("frames") == frames
+                          and row.get("batch") == batch and row.get("channels") == width))
                           and row.get("half") == bool(half) and row.get("device_index") == device), {})
             if (os.environ.get("PARANAM_CPUGRAD_BALANCE") != "1"
                     and (match.get("step_options") or {}).get("balance") is not True):
@@ -833,6 +848,23 @@ def benchmark_device(preferences=None, device_name=None):
     flavor = options.get("a2_flavor", "packed")
     widths = (3,) if flavor == "lite" else (8,) if flavor == "full" else (3, 8)
     workload = cpugrad_workload(preferences)
+    packed = next((r for r in profile.get("results", [])
+                   if r.get("packed") is True and r.get("workload") == workload
+                   and r.get("half") == half and r.get("device") == device_name
+                   and r.get("device_index") is None), None)
+    if packed is not None:
+        # Apply optimization choices to other shapes, but do not extrapolate
+        # CPU-vs-GPU speed predictions beyond the measured factory preset.
+        if flavor != "packed" or packed.get("frames") != frames or packed.get("batch") != batch:
+            return None
+        if packed.get("gpu_status") == "numerical_mismatch":
+            return "cpu"
+        if packed.get("gpu_status") != "measured":
+            return None
+        c, g = packed.get("cpu_epoch_s"), packed.get("gpu_epoch_s")
+        if all(type(v) in (float, int) and 0 < v < float("inf") for v in (c, g)):
+            return "gpu" if g < c else "cpu"
+        return None
     selected = []
     for width in widths:
         row = next((r for r in profile.get("results", [])
@@ -860,6 +892,14 @@ def benchmark_gains(backend, row):
             if all(type(value) in (float, int) and 0 < value < float("inf") for value in (a, b)):
                 return (a / b - 1) * 100
             return None
+        if row.get("packed"):
+            history = row.get("search_history" if backend == "vulkan" else "cpu_search_history", [])
+            confirmed = [entry for entry in history if entry.get("option") == "final" and entry.get("status") == "eligible"]
+            winner = min(confirmed, key=lambda x:x["candidate_ms"], default=None)
+            gains = {"Confirmed gain vs baseline": speed(winner["baseline_ms"], winner["candidate_ms"]) if winner else (0.0 if backend == "cpu" or row.get("gpu_status") == "measured" else None)}
+            if backend == "vulkan":
+                gains["GPU vs CPU"] = speed(row.get("cpu_epoch_s"), row.get("gpu_epoch_s"))
+            return gains
         gains = {"GPU vs CPU": speed(row.get("cpu_epoch_s"), row.get("gpu_epoch_s")),
                  "Uniform weights": speed(row.get("gpu_plain_ms"), row.get("gpu_uniform_ms"))}
         labels = CPUGRAD_GPU_OPTIONS

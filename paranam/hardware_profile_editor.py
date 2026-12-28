@@ -110,6 +110,8 @@ def fields(record):
             schema += (("CPU instruction set", tuple((isa, isa.upper()) for isa in record["cpu_isas"])),)
         if record.get("cpu_amx"):
             schema += (("CPU AMX", BOOL),)
+        if record.get("packed"):
+            schema += (("CPU activation reuse", BOOL), ("CPU host prefetch", BOOL))
         return schema
     if kind=="cpugrad-gpu":
         options = tuple((opt.CPUGRAD_GPU_OPTIONS[key], ((None, "Default"), *BOOL))
@@ -120,6 +122,8 @@ def fields(record):
                       "packed_acc32": "Packed FP16 / FP32 accumulation",
                       "cooperative_matrix": "Cooperative matrix"}
             options += (("GPU arithmetic", tuple((mode, labels[mode]) for mode in modes)),)
+        if record.get("packed"):
+            options += (("GPU host workers", numbers(*range(1, min(32, record["batch"]) + 1))),)
         return (("Uniform weights", BOOL), ("Weight-gradient limit",
                 ((0, "Device default"), (32, "32"), (64, "64"), (128, "128"))), *options)
     if kind=="cpu-isa":
@@ -144,14 +148,19 @@ def records(backend,profile):
         for i,r in enumerate(profile.get("results",[])):
             workload = opt.CPUGRAD_WORKLOAD_LABELS.get(r.get("workload", "static"), "Static")
             label = f"{workload} \u00b7 {r['channels']}ch, NY {r['frames']}, batch {r['batch']}"
+            if r.get("packed"):
+                label = {"static":"Static", "hyper":"HyperA2", "film":"FiLM"}[r["workload"]]
+                label = ("CPU " if backend == "cpu" else "GPU ") + label
             if backend=="cpu":
                 isas = [isa for isa in ("baseline", "avx512", "sve", "sve2")
-                        if isa in (r.get("cpu_isa_ms") or {})]
-                amx = (r.get("cpu_amx_benchmark") or {}).get("status") == "measured"
+                        if isa in (r.get("cpu_isas") or r.get("cpu_isa_ms") or {})]
+                amx = (r.get("cpu_amx_benchmark") or {}).get("status") in ("measured","eligible","below_margin","unstable")
                 out.append(dict(kind="cpugrad-cpu", key=str(i), batch=r["batch"],
-                                label=label, cpu_isas=isas, cpu_amx=amx,
+                                label=label, cpu_isas=isas, cpu_amx=amx, packed=r.get("packed",False),
                                 values=[r["threads"], *([r.get("cpu_isa", "baseline")] if isas else []),
-                                        *([int(r.get("cpu_amx", False))] if amx else [])]))
+                                        *([int(r.get("cpu_amx", False))] if amx else []),
+                                        *([int(r.get("cpu_options",{}).get("reuse",True)),
+                                           int(r.get("cpu_options",{}).get("prefetch",False))] if r.get("packed") else [])]))
             elif r.get("gpu_status")=="measured":
                 choices = r.get("step_options") or {}
                 trials = r.get("option_benchmarks") or {}
@@ -162,14 +171,15 @@ def records(backend,profile):
                            and (key not in ("adam", "async_adam") or r.get("workload") in ("hyper", "film"))]
                 arithmetic = r.get("arithmetic_benchmarks") or {}
                 modes = [name for name in opt.GPU_ARITHMETIC_MODES
-                         if name in arithmetic and arithmetic[name].get("status") != "unavailable"]
+                         if name != "conventional" and name in arithmetic and arithmetic[name].get("status") != "unavailable"]
                 if modes:
                     modes.insert(0, "conventional")
                 out.append(dict(kind="cpugrad-gpu", key=str(i), label=label+
                                 f" \u00b7 {r.get('device')} \u00b7 {'16' if r.get('half') else '32'} bit",
-                                options=options, arithmetic_modes=modes,
+                                options=options, arithmetic_modes=modes, packed=r.get("packed",False), batch=r["batch"],
                                 values=[int(r["uniform"]), r["max_sums"], *(choices.get(key) for key in options),
-                                        *([r.get("arithmetic", "conventional")] if modes else [])]))
+                                        *([r.get("arithmetic", "conventional")] if modes else []),
+                                        *([r.get("host_threads",min(8,r["batch"]))] if r.get("packed") else [])]))
         return out
     if backend=="vulkan":
         return _native_records(profile)
@@ -230,11 +240,15 @@ def save(backend,profile,edits):
                 if r.get("cpu_isas"):
                     row["cpu_isa"] = vals[1]
                 if r.get("cpu_amx"):
-                    row["cpu_amx"] = bool(vals[-1])
+                    row["cpu_amx"] = bool(vals[1 + bool(r.get("cpu_isas"))])
+                if r.get("packed"):
+                    row["cpu_options"] = dict(reuse=bool(vals[-2]), prefetch=bool(vals[-1]))
             else:
                 row.update(uniform=bool(vals[0]), max_sums=vals[1])
                 if r.get("arithmetic_modes"):
-                    row["arithmetic"] = vals[-1]
+                    row["arithmetic"] = vals[2 + len(r.get("options", ()))]
+                if r.get("packed"):
+                    row["host_threads"] = vals[-1]
                 choices = row.setdefault("step_options", {})
                 for key, value in zip(r.get("options", ()), vals[2:]):
                     if value is None:

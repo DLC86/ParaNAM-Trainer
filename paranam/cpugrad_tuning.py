@@ -1055,61 +1055,7 @@ def run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=
 
 
 def _run(use_gpu, devices=None, *, allow_missing_gpu=False, frames=FRAMES, batch=BATCH, ir_taps=32):
-    from .hardware_optimization import CPUGRAD_WORKLOAD_LABELS, VULKAN_CASES
-
-    devices = list(dict.fromkeys(devices or [None])) if use_gpu else [None]
-    if frames < 1 or batch < 1:
-        raise ValueError("Benchmark NY and batch size must be positive")
-    requested = tuple((width, frames, batch, half) for half in (False, True) for width in (8, 3))
-    # The legacy schedule starts with both widths at 8192/16 in FP32, then
-    # FP16, and checks its deadline between complete shapes.
-    legacy = tuple((c, n, b, bool(half)) for c, n, b, half in VULKAN_CASES if c in (3, 8))
-    parametric = tuple(dict.fromkeys((*legacy, *requested)))
-    rows = []
-    geometry = None
-    clock = time.monotonic
-    static = ((3, frames, batch, False), (8, frames, batch, False))
-    for workloads, cases in ((("static",), static), (("hyper", "film"), parametric)):
-        deadline = clock() + 180
-        seen_cpu = set()
-        for channels, ny, size, half in cases:
-            key = (channels, ny, size)
-            if not use_gpu and key in seen_cpu:
-                continue
-            seen_cpu.add(key)
-            required = (channels, ny, size, half) in (*legacy[:4], *requested)
-            if not required and clock() >= deadline:
-                continue
-            if geometry != (ny, size):
-                try:
-                    train, validation = _geometry_inputs(ny, size)
-                except (RuntimeError, ValueError, MemoryError) as error:
-                    print(f"Skipped benchmark shape {ny}/{size}: {error}", flush=True)
-                    continue
-                geometry = (ny, size)
-            threads = min(size, 32, max(1, available_cpu_workers()))
-            for device in devices:
-                for workload in workloads:
-                    label = CPUGRAD_WORKLOAD_LABELS[workload]
-                    try:
-                        cases_for_device = tune_size(channels, train, validation, threads, use_gpu, device,
-                                                     frames=ny, batch=size, workload=workload,
-                                                     half_modes=(False, True) if workload == "static" else (half,),
-                                                     **({"ir_taps": ir_taps} if ir_taps != 32 else {}))
-                    except (RuntimeError, ValueError, OSError, MemoryError) as error:
-                        print(f"Skipped {label} {channels}ch {ny}/{size}: {error}", flush=True)
-                        continue
-                    rows.extend(cases_for_device)
-                    for row in cases_for_device:
-                        print(f"{label} {channels}ch {ny}/{size}: CPU {row['cpu_step_ms']:.2f} ms/step"
-                              + (f", GPU {row['gpu_step_ms']:.2f} ms/step, recommend {row['recommended']}"
-                                 if row.get("gpu_status") == "measured" else
-                                 f", GPU {row['gpu_status']}" if use_gpu else ""), flush=True)
-    if use_gpu:
-        _benchmark_parametric_passes(rows)
-        _benchmark_resident_parametric(rows)
-        _benchmark_partition(rows, devices)
-        if not allow_missing_gpu and not any(r.get("gpu_status") == "measured" for r in rows):
-            raise RuntimeError("No GPU configuration passed the cpugrad tuning checks: "
-                               + str([r.get("reason", r.get("gpu_status")) for r in rows]))
-    return rows
+    # The legacy CLI still accepts NY/batch for compatibility. Packed profiles
+    # are deliberately measured only on the built-in training presets.
+    from . import packed_tuning
+    return packed_tuning.run(use_gpu, devices, allow_missing_gpu=allow_missing_gpu)

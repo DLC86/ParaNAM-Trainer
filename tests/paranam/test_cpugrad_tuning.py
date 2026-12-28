@@ -126,34 +126,80 @@ def test_cpugrad_profile_editor_and_portable_roundtrip(monkeypatch, tmp_path):
     assert opt.gpu_tuning(8192, 16, 8, True, "Test GPU", None) == (True, 32)
 
 
-def test_parametric_benchmark_preserves_vulkan_shape_order(monkeypatch):
+def test_packed_cases_use_factory_presets(monkeypatch):
+    from paranam import packed_tuning as packed
+    from types import SimpleNamespace
     seen = []
-    passes = []
+    def work(name):
+        batch, options = packed.defaults(name)
+        return SimpleNamespace(name=name, batch=batch, frames=options["ny"])
+    def cpu(w):
+        seen.append((w.name, "cpu", w.frames, w.batch))
+        return {"packed":True, "workload":w.name}, None
+    def gpu(w, row, ref, device, half):
+        seen.append((w.name, half, w.frames, w.batch))
+        return dict(row, gpu_status="measured", half=half)
+    monkeypatch.setattr(packed, "Workload", work)
+    monkeypatch.setattr(packed, "cpu_case", cpu)
+    monkeypatch.setattr(packed, "gpu_case", gpu)
+    rows = tuning.run(True, allow_missing_gpu=True, frames=4096, batch=4)
+    assert len(rows) == 6
+    assert seen == [
+        ("static","cpu",8192,16), ("static",False,8192,16), ("static",True,8192,16),
+        ("hyper","cpu",8192,16), ("hyper",False,8192,16), ("hyper",True,8192,16),
+        ("film","cpu",48000,12), ("film",False,48000,12), ("film",True,48000,12)]
+    assert len(tuning.run(False)) == 3
 
-    def measure(channels, train, validation, threads, use_gpu, device, *,
-                frames, batch, workload, half_modes):
-        seen.append((workload, channels, frames, batch, half_modes[0]))
-        return [dict(workload=workload, channels=channels, frames=frames, batch=batch,
-                     half=half_modes[0], device_index=device, cpu_step_ms=10., gpu_status="measured",
-                     gpu_step_ms=1., recommended="gpu")]
 
-    def isolated(workload, channels, half, device):
-        assert len(seen) == 2 + 2 * (len(opt.VULKAN_CASES) - 1 + 4)
-        passes.append((workload, channels, half, device))
-        return {}, {}
+def test_packed_search_confirms_combined_choices(monkeypatch):
+    from paranam import packed_tuning as packed
+    def compare(work, base, candidate, reference, device, half, *, final=False):
+        score = 100 - 10*sum(candidate.values())
+        faster = score < 100 - 10*sum(base.values())
+        return faster, {"status":"eligible" if faster else "below_margin",
+                        "candidate_ms":score, "baseline_ms":100-10*sum(base.values())}
+    monkeypatch.setattr(packed, "compare", compare)
+    result, reports, history = packed.search(None, {"a":False,"b":False},
+             [("a",[{"a":True}]),("b",[{"b":True}])], None)
+    assert result == {"a":True,"b":True}
+    assert any(r["option"] == "final" for r in history)
+    def reject_final(*args, **kwargs):
+        return (False, {"status":"unstable"}) if kwargs.get("final") else compare(*args, **kwargs)
+    monkeypatch.setattr(packed, "compare", reject_final)
+    result, _, _ = packed.search(None, {"a":False,"b":False},
+             [("a",[{"a":True}]),("b",[{"b":True}])], None)
+    assert result == {"a":False,"b":False}
 
-    monkeypatch.setattr(tuning, "_benchmark_resident_parametric", lambda rows: None)
-    monkeypatch.setattr(tuning, "_parametric_passes", isolated)
-    monkeypatch.setattr(tuning, "tune_size", measure)
-    monkeypatch.setattr(tuning, "_geometry_inputs", lambda *_: (None, None))
-    monkeypatch.setattr(tuning.time, "monotonic", lambda: 0.)
-    tuning.run(True, allow_missing_gpu=True, frames=4096, batch=4)
-    for workload in ("hyper", "film"):
-        shapes = [entry[1:] for entry in seen if entry[0] == workload]
-        old = [(c, ny, batch, bool(half)) for c, ny, batch, half in opt.VULKAN_CASES if c in (3, 8)]
-        assert shapes[:len(old)] == old
-        assert shapes[-4:] == [(c, 4096, 4, half) for half in (False, True) for c in (8, 3)]
-    assert len(set(passes)) == len(passes) == 8
+
+def test_packed_profile_shares_widths_and_geometry(monkeypatch, tmp_path):
+    from paranam import hardware_profile_editor as editor
+    from paranam import hardware_profile_io as portable
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.delenv("PARANAM_CPUGRAD_TUNING", raising=False)
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
+    row = dict(packed=True, channels=8, frames=8192, batch=16, threads=8, half=True,
+               device="Test GPU", device_index=None, gpu_status="measured", workload="hyper",
+               cpu_step_ms=10., cpu_epoch_s=2., gpu_epoch_s=1., uniform=True, max_sums=32,
+               host_threads=4, step_options={"resident":True})
+    with __import__("tempfile").TemporaryDirectory() as folder:
+        opt._publish("vulkan", [row], folder, engine="cpugrad")
+    for width in (3,8):
+        assert opt.gpu_tuning(4096, 8, width, True, "Test GPU", None, workload="hyper") == (True,32)
+        assert opt.gpu_host_threads(4096, 8, width, True, "Test GPU", None, workload="hyper") == 4
+        assert opt.gpu_benchmark_options(4096,8,width,True,"Test GPU",None,workload="hyper") == {"resident":True}
+    assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None,workload="hyper") is None
+    profile = opt.load("vulkan")
+    rec, = editor.records("vulkan",profile)
+    assert rec["label"].startswith("GPU HyperA2")
+    values = rec["values"][:]
+    values[-1] = 2
+    assert editor.save("vulkan",profile,{(rec["kind"],rec["key"]):values})
+    assert opt.gpu_host_threads(8192,16,3,True,"Test GPU",None,workload="hyper") == 2
+    file = tmp_path / "packed.json"
+    portable.export_profile("vulkan", file)
+    opt.reset()
+    assert portable.import_profile(file) == "vulkan"
+    assert opt.gpu_host_threads(8192,16,8,True,"Test GPU",None,workload="hyper") == 2
 
 
 def test_parametric_profiles_and_editor_choices_are_independent(monkeypatch, tmp_path):

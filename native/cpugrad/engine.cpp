@@ -2431,14 +2431,14 @@ public:
     }
 
     void update(const float* w, const float* g, const float* scales, size_t step,
-                float learningRate, float gradientScale, float decay, float* updated) {
+                float learningRate, float gradientScale, float decay, float* updated, bool decoupled = true) {
         require(updated, "GPU Adam update has no destination");
-        start(w, g, scales, step, learningRate, gradientScale, decay);
+        start(w, g, scales, step, learningRate, gradientScale, decay, decoupled);
         finish(updated);
     }
 
     void start(const float* w, const float* g, const float* scales, size_t step,
-               float learningRate, float gradientScale, float decay) {
+               float learningRate, float gradientScale, float decay, bool decoupled = true) {
         require(!pending && w && g && scales && step > 0,
                 "GPU Adam update has a missing argument");
         require(std::isfinite(learningRate) && learningRate >= 0.f &&
@@ -2455,7 +2455,7 @@ public:
         context.ParametersChanged();
         context.Begin();
         adam->SetLearningRateScales(std::span<const float>(scales, weights.size()));
-        adam->SetStep(step, learningRate, gradientScale, decay);
+        adam->SetStep(step, learningRate, gradientScale, decay, .9f, .999f, 1e-8f, decoupled);
         adam->Record();
         context.RecordDownloadParameters();
         context.SubmitStart();
@@ -2823,6 +2823,43 @@ PNAM_PUBLIC int pnam_gpu_adam_start(PnamGpuEngine* e, const float* weights,
 #else
     (void)e; (void)weights; (void)gradients; (void)learning_rate_scales;
     (void)timestep; (void)learning_rate; (void)gradient_scale; (void)weight_decay;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
+// Versioned entry points retain the original AdamW ABI for old clients.
+PNAM_PUBLIC int pnam_gpu_adam_update_mode(PnamGpuEngine* e, const float* weights,
+                                         const float* gradients, const float* learning_rate_scales,
+                                         size_t timestep, float learning_rate,
+                                         float gradient_scale, float weight_decay, int adamw,
+                                         float* updated_weights) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuAdam && (adamw == 0 || adamw == 1), "GPU Adam mode unavailable");
+        e->gpuAdam->update(weights, gradients, learning_rate_scales, timestep,
+                           learning_rate, gradient_scale, weight_decay, updated_weights, adamw != 0);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)weights; (void)gradients; (void)learning_rate_scales;
+    (void)timestep; (void)learning_rate; (void)gradient_scale; (void)weight_decay;
+    (void)adamw; (void)updated_weights;
+    return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
+#endif
+}
+PNAM_PUBLIC int pnam_gpu_adam_start_mode(PnamGpuEngine* e, const float* weights,
+                                        const float* gradients, const float* learning_rate_scales,
+                                        size_t timestep, float learning_rate,
+                                        float gradient_scale, float weight_decay, int adamw) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->gpuAdam && (adamw == 0 || adamw == 1), "GPU Adam mode unavailable");
+        e->gpuAdam->start(weights, gradients, learning_rate_scales, timestep,
+                          learning_rate, gradient_scale, weight_decay, adamw != 0);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)weights; (void)gradients; (void)learning_rate_scales;
+    (void)timestep; (void)learning_rate; (void)gradient_scale; (void)weight_decay; (void)adamw;
     return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
 #endif
 }

@@ -1627,7 +1627,8 @@ def _deterministic_vulkan(spec):
 
 @contextmanager
 def _native_cpu_isa_scope():
-    keys = ("PARANAM_FAST_CPU_ISA", "PARANAM_FAST_CPU_AMX", "PARANAM_CPUGRAD_CPU_ISA", "PARANAM_CPUGRAD_CPU_AMX")
+    keys = ("PARANAM_FAST_CPU_ISA", "PARANAM_FAST_CPU_AMX", "PARANAM_CPUGRAD_CPU_ISA", "PARANAM_CPUGRAD_CPU_AMX",
+            "PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "PARANAM_FAST_CPU_PREFETCH")
     previous = {k: os.environ.get(k) for k in keys}
     try:
         yield
@@ -2054,6 +2055,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                    required=cloud_vulkan or require_vulkan,
                                    half=options.get("fast_cpu_vulkan_16bit", True) is True,
                                    requested_driver=prefs.get("device")):
+                if (not deterministic and not options.get("fast_cpu_threads")
+                        and not os.environ.get("PARANAM_FAST_CPU_THREADS")
+                        and getattr(audio.gpu, "host_threads", None) is not None):
+                    workers = min(batch, audio.gpu.host_threads)
                 if profile and hasattr(audio.gpu, "enable_profiling"):
                     audio.gpu.enable_profiling()
                 requested_driver = prefs.get("device")
@@ -2215,7 +2220,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         gpu_adam_requested = gpu_parametric_option(audio.gpu, "PARANAM_CPUGRAD_GPU_ADAM", "adam", model.film)
         decay = optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY)
         adam_supported = (optimizer.get("class") == "AdamW" or
-                          (optimizer.get("class") == "Adam" and decay == 0))
+                          (optimizer.get("class") == "Adam" and
+                           (decay == 0 or gpu_capability(audio.gpu,"gpu_adam_coupled",False))))
         if (gpu_resident is None and gpu_adam_requested and audio.gpu is not None
                 and not model.static and optimizer_views is None and not (model.film and deterministic)
                 and not audio.gpu.devices
@@ -2224,9 +2230,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             try:
                 audio.gpu.configure_gpu_adam(model.params, moments)
                 gpu_adam = audio.gpu
-                print("cpugrad GPU Adam enabled", flush=True)
+                print(f"cpugrad GPU Adam enabled ({optimizer.get('class')}, weight decay {decay:g})", flush=True)
             except (RuntimeError, ValueError) as error:
                 print(f"WARNING: cpugrad GPU Adam unavailable ({error}); using host Adam", flush=True)
+
+        if gpu_adam_requested and not adam_supported and gpu_resident is None:
+            print("cpugrad GPU Adam not active: native optimizer mode unavailable", flush=True)
 
         def sync_gpu_adam_state():
             if gpu_resident is not None:
@@ -2269,6 +2278,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         device_net = None
         device_data = None
         resident_data = None
+        spectra_cache_active = False
         film_net = None
         conditioner_requested = gpu_parametric_option(audio.gpu, "PARANAM_CPUGRAD_CONDITIONER",
                                                       "film" if model.film else "hyper", model.film)
@@ -2309,6 +2319,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         if target_offsets is not None and cached:
                             try:
                                 audio.gpu.use_target_spectra(True)
+                                spectra_cache_active = True
                             except (RuntimeError, MemoryError) as error:
                                 print(f"WARNING: GPU FFT cache unavailable ({error}); using uncached spectra.", flush=True)
                                 audio.gpu.attach_data(block)
@@ -2599,6 +2610,25 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             return owner, count > 0
 
         upload_owner, gpu_uploads = configure_uploads()
+        if audio.gpu is not None:
+            print("cpugrad effective GPU options: " + json.dumps(dict(
+                saved=getattr(audio.gpu,"benchmark_options",{}),
+                host_workers=workers,
+                resident_parameters=gpu_resident is not None,
+                gpu_conditioner=gpu_conditioner_enabled,
+                gpu_adam=gpu_adam is not None,
+                async_adam=bool(defer_gpu_adam),
+                resident_captures=0 if resident_data is None else int(np.count_nonzero(resident_data[0] >= 0)),
+                total_captures=len(train),
+                target_fft_cache=spectra_cache_active,
+                gpu_mrstft=audio.gpu_spectral is not None and getattr(audio.gpu,"spectral_on_device",False),
+                host_prefetch=bool(prefetch_enabled), double_buffer=bool(gpu_uploads),
+                activation_reuse=gpu_reuse_enabled(audio.gpu), cpu_validation=bool(cpu_validation),
+                gradient_clip=clip, check_nonfinite=bool(model_config.get("check_nonfinite_gradients")),
+                cpu_isa=os.environ.get("PARANAM_CPUGRAD_CPU_ISA","baseline"),
+                cpu_amx=os.environ.get("PARANAM_CPUGRAD_CPU_AMX","0"),
+                audio_cache_limit_mb=os.environ.get("PARANAM_VULKAN_AUDIO_CACHE_MB"),
+            ), separators=(",",":")), flush=True)
 
         def prepare(windows, slot=0):
             prepared = prepare_training_batch(
