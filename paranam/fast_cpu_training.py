@@ -1463,6 +1463,28 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                                             workload=workload)
                 if rates is not None:
                     partition = gpugrad_model.device_shares(batch, len(selected), rates)
+            # Transfer-queue creation is a native context option, not just
+            # a later upload toggle. Match the benchmark's configuration
+            # before building the engines (including after Reset optimization).
+            from .hardware_optimization import gpu_benchmark_options, load
+            host_prefetch = gpu_option_enabled("PARANAM_CPUGRAD_PREFETCH",
+                                               "PARANAM_VULKAN_PREFETCH", "auto")
+            double_buffer = gpu_option_enabled("PARANAM_CPUGRAD_DOUBLE_BUFFER",
+                                                "PARANAM_VULKAN_DOUBLE_BUFFER", "auto")
+            if double_buffer is None:
+                saved = load("vulkan") if not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0" else None
+                if saved and saved.get("engine") == "cpugrad":
+                    choices = []
+                    for index in selected or [None]:
+                        name = gpugrad_model.device_name(index)
+                        if name:
+                            choices.append(gpu_benchmark_options(
+                                frames, batch, channels[audio.active_sides[0]], storage16,
+                                name, index, profile=saved, workload=workload))
+                    double_buffer = bool(choices) and all(c.get("double_buffer") is True for c in choices)
+                else:
+                    double_buffer = False
+            transfer_queue = host_prefetch is not False and double_buffer is True
             return gpugrad_model.GpugradPair(
                 frames, batch, audio.model.scales, audio.active_sides, devices,
                 activation=getattr(audio.model, "activation", "LeakyReLU"),
@@ -1471,9 +1493,7 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                 half=storage16, deterministic=deterministic, partition_sizes=partition, workload=workload,
                 floor_dbfs=audio.mrstft_floor_dbfs, residual=residual,
                 spectral_convergence=getattr(audio, "mrstft_spectral_convergence", True),
-                prefetch=(gpu_option_enabled("PARANAM_CPUGRAD_PREFETCH", "PARANAM_VULKAN_PREFETCH") is not False
-                          and gpu_option_enabled("PARANAM_CPUGRAD_DOUBLE_BUFFER",
-                                                 "PARANAM_VULKAN_DOUBLE_BUFFER") is not False))
+                prefetch=transfer_queue)
 
         try:
             audio.gpu = create(half)
