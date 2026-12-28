@@ -265,7 +265,7 @@ _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
     "pnam_cpugrad_has_gpu",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
-    "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_side_count",
+    "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
     "pnam_gpu_forward_per_window", "pnam_gpu_backward",
     "pnam_gpu_backward_per_window", "pnam_gpu_step",
@@ -382,6 +382,9 @@ class _Library:
             [handle, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int],
             ctypes.c_int)
         sig("pnam_gpu_add_packed", [handle, ctypes.c_float, ctypes.c_float, ctypes.c_int], ctypes.c_int)
+        sig("pnam_gpu_set_packed_cache_limit", [handle, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_gpu_packed_recording_count", [handle], ctypes.c_size_t)
+        sig("pnam_gpu_predict", [handle, ctypes.c_int, f32, ctypes.c_void_p, ctypes.c_void_p, f32], ctypes.c_int)
         sig("pnam_gpu_packed_step", [handle, f32, f32, ctypes.c_void_p, ctypes.c_void_p,
                                  ctypes.c_void_p, f32, f32, f32], ctypes.c_int)
         sig("pnam_gpu_side_count", [handle, ctypes.c_int], ctypes.c_size_t)
@@ -949,6 +952,19 @@ class _Engine:
             self.close()
         except Exception:
             pass
+
+    def predict(self, weights, inputs=None, starts=None):
+        output = np.empty((self.batch, self.frames), np.float32)
+        weights = np.ascontiguousarray(weights, np.float32)
+        if starts is not None:
+            starts = np.ascontiguousarray(starts, np.uint32)
+        if inputs is not None:
+            inputs = np.ascontiguousarray(inputs, np.float32)
+        self.lib.check(self.lib.symbols["pnam_gpu_predict"](
+            self.handle, self.side, weights,
+            None if inputs is None else inputs.ctypes.data,
+            None if starts is None else starts.ctypes.data, output), "cpugrad GPU evaluation prediction")
+        return output
 
     def forward(self, weights, inputs, per_window=False, targets=None):
         """Predictions (batch, frames); weights shared (count,) or per-window."""
@@ -2174,6 +2190,44 @@ class GpugradPair:
         for side in self.active_sides:
             errors[side] = (outputs[side][:count] - targets) * factor
         return self.backward(errors, summed=True)
+
+    @property
+    def supports_evaluation_prediction(self):
+        return not self.devices and not self.ir_taps and not self.deterministic and self.lib.has("pnam_gpu_predict")
+
+    def set_packed_cache_limit(self, captures):
+        if self.shared_packed and self.lib.has("pnam_gpu_set_packed_cache_limit"):
+            self.lib.check(self.lib.symbols["pnam_gpu_set_packed_cache_limit"](
+                self.engines[0].handle, max(16, int(captures))), "cpugrad packed recording capacity")
+            self.packed_recording_limit = max(16, int(captures))
+
+    def evaluation_errors(self, weights, samples, targets, starts=None):
+        """One capture at a time: shared weights, optional resident input offsets.
+        Independent validation command buffers preserve training recordings.
+        """
+        if not self.supports_evaluation_prediction:
+            raise CpugradUnavailable("GPU evaluation prediction unavailable")
+        n = len(samples)
+        result = np.zeros((n, 2), np.float64)
+        resident = getattr(self, "_resident_audio", None)
+        for start in range(0, n, self.batch):
+            stop = min(n, start + self.batch)
+            count = stop - start
+            offsets = None
+            if starts is not None and resident is not None:
+                candidate = np.asarray(starts[start:stop], np.int64)
+                if np.all(candidate >= 0) and np.all(candidate + self.engine_frames + RECEPTIVE_FIELD <= resident.size):
+                    offsets = np.pad(candidate, (0, self.batch-count), mode="edge").astype(np.uint32)
+            x = None if offsets is not None else self._inputs(samples[start:stop])
+            for side in self.active_sides:
+                prediction = self.engines[side].predict(weights[side], x, offsets)
+                for i, target in enumerate(targets[start:stop]):
+                    diff = prediction[i, :len(target)].astype(np.float64) - target
+                    result[start+i, side] = np.sum(diff**2, dtype=np.float64)
+        if len(self.active_sides) == 1:
+            side = self.active_sides[0]
+            result[:, 1-side] = result[:, side]
+        return result
 
     def errors(self, weights, samples, targets):
         """Squared-error sum per window and side, float64 (windows, 2)."""

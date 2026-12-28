@@ -381,6 +381,11 @@ PNAM_PUBLIC int pnam_gpu_add_side(PnamGpuEngine* e, int channels, float head_sca
                                   int activation, int ir_taps);
 // Packed Lite+Full on a single shared Vulkan training context.
 PNAM_PUBLIC int pnam_gpu_add_packed(PnamGpuEngine* e, float lite_scale, float full_scale, int activation);
+// Evaluation-only prediction: separate offsets/recording, no training forward state.
+PNAM_PUBLIC int pnam_gpu_predict(PnamGpuEngine* e, int side, const float* weights,
+        const float* inputs, const uint32_t* starts, float* outputs);
+PNAM_PUBLIC int pnam_gpu_set_packed_cache_limit(PnamGpuEngine* e, size_t count);
+PNAM_PUBLIC size_t pnam_gpu_packed_recording_count(PnamGpuEngine* e);
 PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* lite_weights,
         const float* full_weights, const float* inputs, const float* targets,
         const uint32_t* offsets, const float* coeffs, float* lite_gradient, float* full_gradient);

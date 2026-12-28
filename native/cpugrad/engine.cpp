@@ -1616,6 +1616,7 @@ struct GpuSideBase {
     virtual const char* kernelTime(size_t index, double* us, size_t* count) const = 0;
     virtual void clearKernelTimes() = 0;
     virtual void forward(const float* weights, const float* inputs, float* outputs) = 0;
+    virtual void predict(const float* weights, const float* inputs, const uint32_t* starts, float* outputs) = 0;
     virtual void backward(const float* weights, const float* inputs, const float* error,
                           float* gradient) = 0;
     // Shared-weight fused step. coeffs: batch rows, homogeneous.
@@ -1658,7 +1659,8 @@ struct GpuSide : GpuSideBase {
     unsigned recordingSlot = 0;
     gpugrad::GpuSpan<1> input, raw, output, dOutput, dRaw, dInput, scratch;
     std::unique_ptr<gpugrad::GpuMrStftLoss> mrStft;
-    uint32_t offsetsTable = 0, levelTargets = 0;
+    uint32_t offsetsTable = 0, levelTargets = 0, validationOffsetsTable = 0;
+    bool validationRecordingValid = false;
     uint32_t spectraTable = 0;
     uint32_t targetShift = 0;
     bool usingResidentOffsets = false;
@@ -1736,6 +1738,7 @@ struct GpuSide : GpuSideBase {
             firGradient = arena.Allocate(irTail);
         }
         offsetsTable = arena.Allocate(2 * batch);
+        validationOffsetsTable = arena.Allocate(2 * batch);
         levelTargets = arena.Allocate(batch);
         spectraTable = arena.Allocate(batch);
         streamedOffsets.resize(2 * batch);
@@ -1761,11 +1764,13 @@ struct GpuSide : GpuSideBase {
     size_t count() const override { return weightCount + irTail; }
     int channels() const override { return C; }
     void tuning(bool uniform, uint32_t maxSums) override {
+        validationRecordingValid = false;
         stepRecordingValid = false; packedValid = false;
         context.SetUniformWeights(uniform);
         context.SetWeightGradMaxSums(maxSums);
     }
     void profile(bool enabled) override {
+        validationRecordingValid = false;
         stepRecordingValid = false; packedValid = false;
         context.ResetKernelTimes();
         context.SetProfiling(enabled);
@@ -1852,7 +1857,7 @@ struct GpuSide : GpuSideBase {
     }
     void selectStreamedOffsets() {
         if (usingResidentOffsets) {
-            stepRecordingValid = false; packedValid = false;
+            stepRecordingValid = false;
             context.UploadNow(offsetsTable, streamedOffsets.data(), streamedOffsets.size());
             usingResidentOffsets = false;
         }
@@ -1875,6 +1880,7 @@ struct GpuSide : GpuSideBase {
     }
     size_t setTrainingData(const float* data, size_t count, const uint32_t* targets,
                            size_t numTargets, const uint16_t* halfData) override {
+        validationRecordingValid = false;
         constexpr uint64_t addressLimit = 1ull << 31;
         require(data && count > 0 && streamedSamples() < addressLimit
                 && uint64_t(count) + streamedSamples() * (halfData ? 2 : 1) < addressLimit,
@@ -1940,7 +1946,7 @@ struct GpuSide : GpuSideBase {
                     uint64_t(offsets[2 * w + 1]) + frames <= residentSamples,
                     "resident GPU window offset is outside training data");
         }
-        if (!usingResidentOffsets) { stepRecordingValid = false; packedValid = false; }
+        if (!usingResidentOffsets) stepRecordingValid = false;
         usingResidentOffsets = true;
         residentOffsets.resize(2 * batch);
         for (size_t i = 0; i < residentOffsets.size(); ++i)
@@ -2040,6 +2046,7 @@ struct GpuSide : GpuSideBase {
         return C == 8 ? (context.GetDevice().HasCooperativeMatrix() ? 15u : 7u) : 5u;
     }
     void setArithmetic(unsigned mode) override {
+        validationRecordingValid = false;
         require(mode <= 3 && (arithmeticModes() & (1u << mode)), "GPU arithmetic mode unavailable");
         context.SetPackedArithmetic(mode);
         stepRecordingValid = false; packedValid = false;
@@ -2069,9 +2076,9 @@ struct GpuSide : GpuSideBase {
         if (download) context.RecordDownloadParameters();
         if (deviceFir) context.RecordDownload(firGradient, irTail);
     }
-    void recordForward() {
+    void recordForward(uint32_t table = 0) {
         struct { uint32_t offsets, dstOffset, dstStride, numCols; } gather = {
-            offsetsTable, input.GetOffset(), input.GetWindowStride(), uint32_t(inLen)};
+            table ? table : offsetsTable, input.GetOffset(), input.GetWindowStride(), uint32_t(inLen)};
         context.Dispatch("gather_windows", {}, gather, gpugrad::NumGroups(inLen), uint32_t(batch));
         raw.SetZero();
         model.Forward(input, raw);
@@ -2117,6 +2124,7 @@ struct GpuSide : GpuSideBase {
         return level && (!irTail || deviceFir) && deviceLevel;
     }
     void setStepOptions(bool level, bool reuse) override {
+        validationRecordingValid = false;
         deviceLevel = level;
         options.disable_recording_reuse = !reuse;
         stepRecordingValid = false; packedValid = false;
@@ -2187,6 +2195,44 @@ struct GpuSide : GpuSideBase {
         context.Submit();
         finishForwardHost(outputs);
     }
+    // Evaluation uses its own offset table and command slot. It must not
+    // overwrite the training recording or the training offset table.
+    void predict(const float* weights, const float* inputs, const uint32_t* starts, float* outputs) override {
+        require(!irTail && weights && outputs && (inputs || starts), "invalid GPU prediction");
+        std::vector<uint32_t> offsets = streamedOffsets;
+        if (starts) {
+            require(residentSamples > 0, "resident prediction data unavailable");
+            for (int w = 0; w < batch; ++w) {
+                require(uint64_t(starts[w]) + inLen <= residentSamples, "resident prediction window outside audio");
+                offsets[2*w] = residentHalf
+                    ? (0x80000000u | uint32_t(2 * streamedSamples() + starts[w]))
+                    : uint32_t(streamedSamples() + starts[w]);
+            }
+        } else {
+            // Reserve only scratch; never modify the resident audio or the
+            // offsets used by cached training commands.
+            std::vector<float> data(streamedSamples());
+            packData(data.data(), inputs, nullptr);
+            context.UploadData(0, data.data(), data.size());
+        }
+        setWeights(weights);
+        context.SelectRecording(6 + recordingSlot);
+        if (!options.disable_recording_reuse && validationRecordingValid && context.CanResubmit()) {
+            context.SetHostWords(validationOffsetsTable, offsets.data(), offsets.size());
+            context.Resubmit();
+        } else {
+            context.Begin();
+            context.RecordUpload(validationOffsetsTable, offsets.data(), offsets.size());
+            recordForward(validationOffsetsTable);
+            context.RecordDownload(output.GetOffset(), size_t(batch - 1) * output.GetWindowStride() + frames);
+            context.Submit();
+            validationRecordingValid = !options.disable_recording_reuse;
+        }
+        for (int w = 0; w < batch; ++w)
+            context.GetHostWords(output.GetOffset() + w * output.GetWindowStride(),
+                                 outputs + size_t(w) * frames, frames);
+    }
+
     void backward(const float* weights, const float* inputs, const float* error,
                   float* gradient) override {
         // Re-run the forward so activations match these weights/inputs.
@@ -2582,7 +2628,7 @@ struct PNAM_HIDDEN PnamGpuEngine {
     bool packed = false;
     struct PackedRecording { bool resident; std::array<float, PNAM_COEFFS> coeffs; };
     std::vector<PackedRecording> packedRecordings;
-    size_t nextPackedRecording = 0;
+    size_t nextPackedRecording = 0, packedRecordingLimit = 16;
 #endif
     std::vector<std::vector<float>> storedWeights;
     // Last forward belongs to the acoustic model, not to the Vulkan context.
@@ -3348,6 +3394,43 @@ PNAM_PUBLIC int pnam_gpu_backward_per_window(PnamGpuEngine* e, int side, const f
     });
 }
 
+PNAM_PUBLIC int pnam_gpu_set_packed_cache_limit(PnamGpuEngine* e, size_t count) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && e->packed && count > 0, "invalid packed recording limit");
+        e->packedRecordingLimit = std::max<size_t>(16, count);
+        e->packedRecordings.clear();
+        e->nextPackedRecording = 0;
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)count;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
+PNAM_PUBLIC size_t pnam_gpu_packed_recording_count(PnamGpuEngine* e) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return e && e->packed ? e->packedRecordings.size() : 0;
+#else
+    (void)e;
+    return 0;
+#endif
+}
+
+PNAM_PUBLIC int pnam_gpu_predict(PnamGpuEngine* e, int side, const float* weights,
+        const float* inputs, const uint32_t* starts, float* outputs) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        sideAt(e, side).predict(weights, inputs, starts, outputs);
+        return PNAM_OK;
+    });
+#else
+    (void)e; (void)side; (void)weights; (void)inputs; (void)starts; (void)outputs;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
 PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
         const float* fullWeights, const float* inputs, const float* targets,
         const uint32_t* offsets, const float* coeffs, float* liteGrad, float* fullGrad) {
@@ -3397,7 +3480,7 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
             if (!found) {
                 PnamGpuEngine::PackedRecording key{offsets != nullptr, {}};
                 std::copy_n(coeffs, PNAM_COEFFS, key.coeffs.begin());
-                if (e->packedRecordings.size() < 16) {
+                if (e->packedRecordings.size() < e->packedRecordingLimit) {
                     slot = e->packedRecordings.size();
                     e->packedRecordings.push_back(key);
                 } else {
@@ -3406,7 +3489,7 @@ PNAM_PUBLIC int pnam_gpu_packed_step(PnamGpuEngine* e, const float* liteWeights,
                 }
             }
         }
-        context.SelectRecording(3 + slot);
+        context.SelectRecording(16 + slot);
         if (found && context.CanResubmit()) {
             if (offsets) {
                 context.SetHostWords(lite.offsetsTable, lite.residentOffsets.data(), lite.residentOffsets.size());
@@ -3483,6 +3566,7 @@ PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
             lite.residentSamples = full.residentSamples = count;
             lite.residentHalf = full.residentHalf = false;
             lite.stepRecordingValid = full.stepRecordingValid = false;
+            lite.validationRecordingValid = full.validationRecordingValid = false;
             e->packedRecordings.clear();
             lite.targetSpectra.clear();
             full.targetSpectra.clear();
@@ -3514,6 +3598,7 @@ PNAM_PUBLIC int pnam_gpu_set_training_data_cached(PnamGpuEngine* e, int side, co
             lite.residentSamples = full.residentSamples = count;
             lite.residentHalf = full.residentHalf = false;
             lite.stepRecordingValid = full.stepRecordingValid = false;
+            lite.validationRecordingValid = full.validationRecordingValid = false;
             e->packedRecordings.clear();
             lite.spectraCacheEnabled = full.spectraCacheEnabled = false;
             lite.packedValid = full.packedValid = false;
@@ -3545,6 +3630,7 @@ PNAM_PUBLIC int pnam_gpu_set_training_data_fp16(PnamGpuEngine* e, int side,
             lite.residentHalf = full.residentHalf = true;
             lite.spectraCacheEnabled = full.spectraCacheEnabled = false;
             lite.stepRecordingValid = full.stepRecordingValid = false;
+            lite.validationRecordingValid = full.validationRecordingValid = false;
             lite.packedValid = full.packedValid = false;
             e->packedRecordings.clear();
         } else if (side == e->residentSide && e->residentLite >= 0) {

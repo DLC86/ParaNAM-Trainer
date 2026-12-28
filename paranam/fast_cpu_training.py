@@ -2341,6 +2341,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         elif conditioner_requested is True and not model.static and audio.gpu is not None:
             gpu_conditioner_enabled = False
             print("WARNING: cpugrad GPU conditioner unavailable; using host conditioner", flush=True)
+        cpu_validation = audio.gpu is not None and gpu_profile_option(
+            audio.gpu, "cpu_validation", gpu_option_enabled("PARANAM_VULKAN_ASYNC_VALIDATION", None, "auto"),
+            default=bool(options.get("fast_cpu_vulkan_async_validation")))
+        if audio.gpu is not None and hasattr(audio.gpu, "set_packed_cache_limit"):
+            audio.gpu.set_packed_cache_limit(len(train) + 1)
         resident_option = gpu_profile_option(audio.gpu, "resident", gpu_option_enabled(
             "PARANAM_CPUGRAD_DATA", "PARANAM_VULKAN_DATA", "auto"), default=True)
         if (resident_option and not model.ir_taps and gpu_capability(audio.gpu, "resident")
@@ -2351,7 +2356,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 and gpu_profile_option(audio.gpu, "spectra_cache",
                     gpu_option_enabled("PARANAM_CPUGRAD_SPECTRA_CACHE", None, "auto")))
             try:
-                for block, inputs, targets in audio_cache_candidates(train, pair=audio.gpu):
+                cache_validation = not cpu_validation and getattr(audio.gpu, "supports_evaluation_prediction", False)
+                cache_captures = train + splits["validation"] if cache_validation else train
+                for block, inputs, targets in audio_cache_candidates(cache_captures, pair=audio.gpu):
                     try:
                         target_offsets = None
                         if wants_spectra:
@@ -2368,8 +2375,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             except (RuntimeError, MemoryError) as error:
                                 print(f"WARNING: GPU FFT cache unavailable ({error}); using uncached spectra.", flush=True)
                                 audio.gpu.attach_data(block)
-                        resident_data = inputs, targets
-                        print_audio_cache(block, inputs, "cpugrad optimizer")
+                        resident_data = inputs[:len(train)], targets[:len(train)]
+                        if cache_validation:
+                            audio.gpu.validation_resident_inputs = inputs[len(train):]
+                            cached_validation = int(np.count_nonzero(audio.gpu.validation_resident_inputs >= 0))
+                            print(f"Validation audio resident on cpugrad: {cached_validation}/{len(splits['validation'])} captures", flush=True)
+                        print_audio_cache(block, resident_data[0],
+                                          "cpugrad optimizer + validation" if cache_validation else "cpugrad optimizer")
                         break
                     except (RuntimeError, MemoryError) as error:
                         print(f"WARNING: resident audio allocation failed ({error}); trying a smaller cache", flush=True)
@@ -2395,9 +2407,6 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 except (RuntimeError, ValueError, AttributeError) as error:
                     print(f"WARNING: Vulkan kernel diagnostics unavailable ({error})", flush=True)
         # Fix validation placement at startup from the saved profile or explicit override.
-        cpu_validation = audio.gpu is not None and gpu_profile_option(
-            audio.gpu, "cpu_validation", gpu_option_enabled("PARANAM_VULKAN_ASYNC_VALIDATION", None, "auto"),
-            default=bool(options.get("fast_cpu_vulkan_async_validation")))
         cpu_spare = max(0, available_cpu_workers() - workers) if audio.gpu is None else 0
         cpu_async = (audio.gpu is None and not deterministic and cpu_spare >= 2
                      and os.environ.get("PARANAM_FAST_CPU_ASYNC_VALIDATION", "1") != "0")
@@ -2459,10 +2468,28 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     results = []
                     last_report = 0.
                     group = 8*batch  # windows per call: both sides stay busy, progress and stop stay responsive
-                    for start in range(0, len(jobs), group):
+                    # Bolt-like evaluation: one set of weights per capture,
+                    # resident offsets when available, and separate GPU commands.
+                    if getattr(audio.gpu, "supports_evaluation_prediction", False):
+                        cached_inputs = getattr(audio.gpu, "validation_resident_inputs", None) if split == "validation" else None
+                        groups = ((i, start, windows[start:start+group])
+                                  for i, _, windows in queued
+                                  for start in range(0, len(windows), group))
+                    else:
+                        groups = ((None, start, jobs[start:start+group])
+                                  for start in range(0, len(jobs), group))
+                        cached_inputs = None
+                    for i, start, part in groups:
                         if cancelled():
                             return None
-                        results.extend(audio.gpu_errors(jobs[start:start+group]))
+                        if i is None:
+                            results.extend(audio.gpu_errors(part))
+                        else:
+                            offsets = None
+                            if cached_inputs is not None and cached_inputs[i] >= 0:
+                                offsets = cached_inputs[i] + (start + np.arange(len(part), dtype=np.int64))*frames
+                            results.extend(audio.gpu.evaluation_errors(part[0][0],
+                                [x for _, x, _ in part], [t for _, _, t in part], offsets))
                         now = time.monotonic()
                         if now-last_report >= .5:
                             message = f"{phase}: {100*len(results)/len(jobs):.0f}%"
@@ -2666,6 +2693,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 gpu_adam=gpu_adam is not None or gpu_resident is not None,
                 async_adam=bool(defer_gpu_adam),
                 resident_captures=0 if resident_data is None else int(np.count_nonzero(resident_data[0] >= 0)),
+                resident_validation_captures=int(np.count_nonzero(getattr(audio.gpu, "validation_resident_inputs", np.empty(0, np.int64)) >= 0)),
+                total_validation_captures=len(splits["validation"]),
+                packed_recording_limit=getattr(audio.gpu, "packed_recording_limit", None),
                 total_captures=len(train),
                 target_fft_cache=spectra_cache_active,
                 gpu_mrstft=audio.gpu_spectral is not None and getattr(audio.gpu,"spectral_on_device",False),

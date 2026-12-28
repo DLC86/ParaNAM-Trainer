@@ -140,6 +140,7 @@ class Trial:
             from .fast_cpu_training import active_adam_views
             self.active_views = active_adam_views(model.params, work.template["inactive_adam_spans"])
         self.pair = self.resident = self.cache = None
+        self.validation_offsets = None
         self.conditioner = self.adam = self.defer = self.uploads = False
         self.next = None
         self.is_gpu = half is not None
@@ -152,6 +153,7 @@ class Trial:
                     floor_dbfs=audio.mrstft_floor_dbfs,
                     spectral_convergence=audio.mrstft_spectral_convergence)
             stack.callback(pair.close)
+            pair.set_packed_cache_limit(len(work.train) + 1)
             self.pair = audio.gpu = pair
             self.device = pair.device
             if any(e.storage16 != half for e in pair.engines):
@@ -192,7 +194,9 @@ class Trial:
             if cfg.get("resident_audio_half") and not self.features["resident_audio_half"]:
                 raise ValueError("FP16 resident audio unavailable")
             if cfg["resident"]:
-                for block, inputs, targets in gpu.audio_cache_candidates(work.train, pair=pair):
+                cache_validation = not cfg.get("cpu_validation") and pair.supports_evaluation_prediction
+                cache_captures = work.train + work.validation_sample if cache_validation else work.train
+                for block, inputs, targets in gpu.audio_cache_candidates(cache_captures, pair=pair):
                     try:
                         offsets = None
                         if cfg["spectra_cache"] and work.spectral and pair.supports_target_spectra:
@@ -203,7 +207,9 @@ class Trial:
                             raise ValueError("target FFT cache unavailable")
                         if offsets and cached:
                             pair.use_target_spectra(True)
-                        self.cache = inputs, targets
+                        self.cache = inputs[:len(work.train)], targets[:len(work.train)]
+                        if cache_validation:
+                            self.validation_offsets = inputs[len(work.train):]
                         break
                     except (RuntimeError, MemoryError):
                         continue
@@ -295,6 +301,20 @@ class Trial:
         self.sync()
         jobs = [(self.model.forward(p), x, y) for x, y, p in self.w.validation_sample]
         if self.pair and not cpu:
+            if self.pair.supports_evaluation_prediction:
+                errors = []
+                first = 0
+                while first < len(jobs):
+                    last = first + 1
+                    while last < len(jobs) and np.array_equal(
+                            self.w.validation_sample[first][2], self.w.validation_sample[last][2]):
+                        last += 1
+                    part = jobs[first:last]
+                    offsets = None if self.validation_offsets is None else self.validation_offsets[first:last]
+                    errors.extend(self.pair.evaluation_errors(part[0][0],
+                                  [x for _, x, _ in part], [y for _, _, y in part], offsets))
+                    first = last
+                return np.asarray(errors)
             return self.audio.gpu_errors(jobs)
         audio = Audio(self.model, self.w.frames)
         with ThreadPoolExecutor(min(4, self.cfg["threads"]) if self.pair else self.cfg["threads"]) as pool:

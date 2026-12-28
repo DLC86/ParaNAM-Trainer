@@ -659,3 +659,49 @@ def test_shared_resident_parametric_matches_separate(workload, half_audio):
     finally:
         for pair in pairs:
             pair.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("half_audio", [False, True])
+def test_resident_validation_preserves_capture_recordings(half_audio):
+    frames, batch = 1153, 2
+    rng = np.random.default_rng(42)
+    pair = gm.GpugradPair(frames, batch, (1., 1.), use_profile=False, shared_packed=True)
+    reference = gm.GpugradPair(frames, batch, (1., 1.), use_profile=False, shared_packed=False)
+    try:
+        assert pair.shared_packed
+        assert pair.supports_evaluation_prediction
+        pair.set_packed_cache_limit(24)
+        for engine in pair.engines:
+            engine.step_options(reuse=True)
+        weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3, 8)]
+        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
+        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+        data = np.concatenate(([0.], x.ravel(), y.ravel())).astype(np.float16 if half_audio else np.float32)
+        x = data[1:1+x.size].astype(np.float32).reshape(x.shape)
+        y = data[1+x.size:].astype(np.float32).reshape(y.shape)
+        starts = 1 + np.arange(batch)*x.shape[1]
+        offsets = np.column_stack((starts, 1+x.size+np.arange(batch)*frames)).astype(np.uint32)
+        pair.attach_data(data)
+        co = np.zeros((batch, 8), np.float32)
+        co[:, 6] = 1
+        first = None
+        for i in range(20):
+            co[:, 0] = (i+1)/y.size
+            result = pair.step_resident(weights, offsets, co)
+            if i == 0:
+                first = result
+        recording_count = pair.lib.symbols["pnam_gpu_packed_recording_count"]
+        assert recording_count(pair.engines[0].handle) == 20
+        expected = np.stack([np.sum((v.astype(np.float64)-y)**2, axis=1)
+                             for v in reference.forward(weights, x)], axis=1)
+        np.testing.assert_allclose(pair.evaluation_errors(weights, x, y, starts), expected, rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(pair.evaluation_errors(weights, x, y), expected, rtol=1e-4, atol=1e-6)
+        assert recording_count(pair.engines[0].handle) == 20
+        co[:, 0] = 1/y.size
+        for actual, expected_grad in zip(pair.step_resident(weights, offsets, co), first):
+            np.testing.assert_allclose(actual, expected_grad, rtol=1e-4, atol=1e-6)
+        assert recording_count(pair.engines[0].handle) == 20
+    finally:
+        pair.close()
+        reference.close()
