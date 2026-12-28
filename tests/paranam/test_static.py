@@ -297,7 +297,8 @@ def test_real_static_batch_pause_resume_and_metadata(
     job = training.make_job(ws)
     spec = read_json(job / "spec.json")
     assert spec["model"]["net"]["name"] == "PackedWaveNet"
-    assert spec["learning"]["seed"] == 0
+    seed = spec["learning"]["seed"]
+    assert type(seed) is int and 0 <= seed < 2**32
     spec["data"]["common"].update(
         x_path="test-input.wav", ny=32, require_input_pre_silence=None
     )
@@ -354,6 +355,7 @@ def test_real_static_batch_pause_resume_and_metadata(
         assert snapshot["metadata"]["modeled_by"] == "Tester"
         assert snapshot["metadata"]["training"]["validation_esr_lite"] is not None
     assert training.make_job(ws, resume=True) == job
+    assert read_json(job / "spec.json")["learning"]["seed"] == seed
     training.run_job(job)
     progress = training.job_progress(job)
     assert progress["status"] == "completed", progress
