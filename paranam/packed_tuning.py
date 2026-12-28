@@ -28,17 +28,29 @@ MARGIN = .025
 
 
 def defaults(workload):
-    """Reuse the actual factory preset, including FiLM's larger NY."""
+    """Reference training workloads, independent of the current project's options."""
     from .workspace import Workspace, new_project_training_defaults
-    from .recipes import preset_batch_size, training_preset
+    from .recipes import training_preset
     kind = "static" if workload == "static" else "parametric"
-    if workload == "film":
-        batch, options = preset_batch_size("FiLMA2 Neural"), training_preset("FiLMA2 Neural")
+    if kind == "static":
+        _, options = new_project_training_defaults(kind)
+        options.update(ny=8192, optimizer="Adam", weight_decay=0.,
+                       learning_rate=.004, lr_decay=.993, gradient_clipping=False,
+                       check_nonfinite_gradients=False, mrstft_weight=.0005,
+                       mrstft_spectral_convergence=False)
     else:
-        batch, options = new_project_training_defaults(kind)
+        options = training_preset("HyperA2")
+        options.update(ny=8192, weight_decay=4e-5, rms_loss_normalization=False,
+                       check_nonfinite_gradients=True, waveform_loss_scale=1.)
+        if workload == "film":
+            # Bolt implements HyperA2, not FiLM. Keep the native architecture
+            # while using the same representative training geometry and loss.
+            film = training_preset("FiLMA2 Neural")
+            options["hypernetwork_recipe"] = film["hypernetwork_recipe"]
+            options["hypernetwork_rank"] = film["hypernetwork_rank"]
     fake = SimpleNamespace(preferences={"capture_type": kind, "advanced_" + kind: options},
                            project=SimpleNamespace(train_window=SimpleNamespace(ny=options["ny"])))
-    return batch, Workspace.training_options(fake, kind)
+    return 16, Workspace.training_options(fake, kind)
 
 
 def template(workload, options):
@@ -89,6 +101,8 @@ class Workload:
                                     p) for j in range(0, 48000*9, self.frames)
                                    if j+self.frames <= 48000*9)
         rng.shuffle(self.batches)
+        self.validation_sample = [self.validation[i] for i in np.linspace(
+            0, len(self.validation)-1, min(self.batch, len(self.validation)), dtype=int)]
         self.spectral = self.options["mrstft_weight"] if self.options["fit_mrstft"] else 0.
         self.waveform = "mse" if name == "static" else self.options["waveform_loss"]
         self.learning = dict(self.options, waveform_loss=self.waveform)
@@ -131,7 +145,9 @@ class Trial:
         if self.is_gpu:
             pair = gpu.GpugradPair(work.frames, work.batch, model.scales,
                     devices=None if device is None else [device], half=half,
-                    workload=work.name, use_profile=False, prefetch=True)
+                    workload=work.name, use_profile=False, prefetch=cfg["double_buffer"],
+                    floor_dbfs=audio.mrstft_floor_dbfs,
+                    spectral_convergence=audio.mrstft_spectral_convergence)
             stack.callback(pair.close)
             self.pair = audio.gpu = pair
             self.device = pair.device
@@ -143,8 +159,13 @@ class Trial:
                 if mode and e.arithmetic_modes() & (1 << mode):
                     e.arithmetic(mode)
                 e.step_options(level=cfg["level"], reuse=cfg["reuse"])
-            if cfg["arithmetic"] != "conventional" and not any(e.arithmetic_mode for e in pair.engines):
+            if cfg["arithmetic"] != "conventional" and not all(e.arithmetic_mode for e in pair.engines):
                 raise ValueError("requested GPU arithmetic unavailable")
+            self.features = dict(pair.capabilities, arithmetic= [name for name, mode in
+                opt.GPU_ARITHMETIC_MODES.items() if not mode or all(e.arithmetic_modes() & (1 << mode) for e in pair.engines)],
+                spectra_cache=all(pair.lib.has(name) for name in
+                    ("pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra")),
+                prefetch=all(pair.lib.has(name) for name in gpu._GPU_PREFETCH))
             pair.benchmark_options = {k: v for k, v in cfg.items() if isinstance(v, bool)}
             if work.spectral and cfg["gpu_mrstft"]:
                 pair.attach_spectral(audio.mrstft_floor_dbfs, spectral_convergence=audio.mrstft_spectral_convergence)
@@ -172,7 +193,7 @@ class Trial:
                             offsets = [targets[i] + pos + model.context for windows in work.batches
                                        for i, pos in windows if targets[i] >= 0]
                         cached = pair.attach_data(block, offsets) if offsets else pair.attach_data(block)
-                        if cfg["spectra_cache"] and work.spectral and not cached:
+                        if cfg["spectra_cache"] and work.spectral and (not offsets or not cached):
                             raise ValueError("target FFT cache unavailable")
                         if offsets and cached:
                             pair.use_target_spectra(True)
@@ -266,7 +287,7 @@ class Trial:
 
     def validation(self, cpu=False):
         self.sync()
-        jobs = [(self.model.forward(p), x, y) for x, y, p in self.w.validation]
+        jobs = [(self.model.forward(p), x, y) for x, y, p in self.w.validation_sample]
         if self.pair and not cpu:
             return self.audio.gpu_errors(jobs)
         audio = Audio(self.model, self.w.frames)
@@ -282,10 +303,17 @@ class Trial:
         self.sync()
 
 
-def measure(work, cfg, device=None, half=None, *, duration=.4, blocks=3):
+# Screening is deliberately bounded. Only the combined winner receives
+# an order-balanced confirmation; validation is sampled once per profile.
+SCREEN_CPU_SECONDS = 12.
+SCREEN_GPU_SECONDS = 18.
+MAX_CANDIDATES = 10
+
+
+def measure(work, cfg, device=None, half=None, *, duration=.12, blocks=2, validate=False):
     keys = dict(PARANAM_CPUGRAD_CPU_ISA=cfg.get("isa", "baseline"),
                 PARANAM_CPUGRAD_CPU_AMX="1" if cfg.get("amx") else "0",
-                PARANAM_FAST_CPU_REUSE_ACTIVATIONS="1" if cfg.get("cpu_reuse", True) else "0",
+                PARANAM_FAST_CPU_REUSE_ACTIVATIONS="1" if cfg.get("cpu_reuse", False) else "0",
                 PARANAM_CPUGRAD_REUSE_ACTIVATIONS="1" if cfg.get("activation_reuse") else "0")
     with opt.env(keys), ExitStack() as stack:
         trial = Trial(work, cfg, stack, device, half)
@@ -294,10 +322,12 @@ def measure(work, cfg, device=None, half=None, *, duration=.4, blocks=3):
             initial = trial.state()
             if not all(np.isfinite(v).all() for v in initial):
                 raise ValueError("nonfinite training state")
-            # Warm both the allocation and submission paths before sampling.
             start = time.perf_counter()
-            while time.perf_counter()-start < max(.6, duration):
+            n = 0
+            while n < 2 or time.perf_counter()-start < duration:
                 trial.step()
+                n += 1
+            trial.sync()
             samples = []
             for _ in range(blocks):
                 start, n = time.perf_counter(), 0
@@ -307,197 +337,203 @@ def measure(work, cfg, device=None, half=None, *, duration=.4, blocks=3):
                 trial.sync()
                 samples.append((time.perf_counter()-start)*1000/n)
             trial.drain()
-            started = time.perf_counter()
-            validation = trial.validation(cpu=cfg.get("cpu_validation", False))
-            val_ms = (time.perf_counter()-started)*1000
-            if not np.isfinite(validation).all():
-                raise ValueError("nonfinite validation")
             step_ms = median(samples)
             steps = max(1, math.ceil(legacy.EPOCH_FRAMES/work.frames/work.batch)) * len(work.train)
-            # CPU async validation may overlap an epoch; use a conservative
-            # sum unless we explicitly measured concurrent work below.
-            score = step_ms*steps + val_ms
-            spare = max(0, available_cpu_workers()-cfg["threads"])
-            cpu_overlap = (trial.pair is not None and cfg.get("cpu_validation")) or (trial.pair is None and spare >= 2)
-            if cpu_overlap:
-                # Measure the actual overlap on a frozen copy while the next
-                # batches run, as in the worker's asynchronous evaluation.
-                snapshot = Model(work.template)
-                for dst, src in zip(snapshot.params, trial.model.params):
-                    dst[:] = src
-                audio = Audio(snapshot, work.frames)
-                jobs = [(snapshot.forward(p), x, y) for x, y, p in work.validation]
-                validation_workers = min(4,cfg["threads"]) if trial.pair else min(4,spare-1)
-                with ThreadPoolExecutor(1) as coordinator, ThreadPoolExecutor(validation_workers) as pool:
-                    start = time.perf_counter()
-                    future = coordinator.submit(lambda: list(pool.map(lambda job: audio.window(*job, False), jobs)))
-                    n = 0
-                    while not future.done() or n < 2:
-                        trial.step()
-                        n += 1
-                    future.result()
-                    trial.sync()
-                    elapsed = (time.perf_counter()-start)*1000
-                score = elapsed + max(0, steps-n)*step_ms
-            return dict(step_ms=step_ms, validation_ms=val_ms, epoch_s=score/1000,
+            val_ms = 0.
+            if validate:
+                started = time.perf_counter()
+                validation = trial.validation(cpu=cfg.get("cpu_validation", False))
+                val_ms = (time.perf_counter()-started)*1000 * len(work.validation)/len(work.validation_sample)
+                if not np.isfinite(validation).all():
+                    raise ValueError("nonfinite validation")
+            return dict(step_ms=step_ms, validation_ms=val_ms,
+                        epoch_s=(step_ms*steps+val_ms)/1000,
                         state=initial, device=trial.device,
+                        features=getattr(trial, "features", {}),
                         stable=max(samples) <= 1.20*min(samples))
         finally:
             trial.drain()
 
 
 def compare(work, base, candidate, reference, device, half, *, final=False):
-    """Order-balanced confirmation; no winner from a noisy or invalid trial."""
+    """Confirm only the combined winner, with order-balanced measurements."""
     from .native_autotune import equivalent
-    records = []
     try:
-        for cfg in (base, candidate, candidate, base):
-            result = measure(work, cfg, device, half, duration=1.2 if final else .35,
-                             blocks=3 if final else 2)
-            records.append(result)
-            tolerance = .02 if half and (base.get("parametric_resident") or candidate.get("parametric_resident")) else .001
-            if not equivalent(result["state"], reference, tolerance):
-                return False, {"status": "numerical_mismatch"}
-        a,b,c,d = records
-        ms = [v["epoch_s"] for v in records]
-        if not all(v["stable"] for v in records) or max(ms[0],ms[3]) > 1.12*min(ms[0],ms[3]) or max(ms[1],ms[2]) > 1.12*min(ms[1],ms[2]):
-            return False, {"status": "unstable"}
-        gain = ms[1] < ms[0]*(1-MARGIN) and ms[2] < ms[3]*(1-MARGIN)
+        records = [measure(work, cfg, device, half, duration=.30, blocks=2)
+                   for cfg in (base, candidate, candidate, base)]
+        tolerance = .02 if half else .001
+        if not all(equivalent(v["state"], reference, tolerance) for v in records):
+            return False, {"status":"numerical_mismatch"}
+        a,b,c,d = [v["step_ms"] for v in records]
+        if (not all(v["stable"] for v in records) or max(a,d)>1.12*min(a,d)
+                or max(b,c)>1.12*min(b,c)):
+            return False, {"status":"unstable"}
+        gain = b < a*(1-MARGIN) and c < d*(1-MARGIN)
         return gain, {"status":"eligible" if gain else "below_margin",
-                      "baseline_ms":1000*median((ms[0],ms[3])),
-                      "candidate_ms":1000*median((ms[1],ms[2]))}
+                      "baseline_ms":median((a,d)), "candidate_ms":median((b,c))}
     except ERRORS as exc:
         return False, {"status":"unavailable", "reason":str(exc)}
 
 
-def search(work, base, groups, reference, device=None, half=None):
-    """Coordinate descent and joint moves; long confirmation of finalists."""
+def search(work, base, groups, reference, device=None, half=None, *, initial=None, budget=None):
+    """Single coordinate pass with cached incumbent and a few correlated moves."""
+    from .native_autotune import equivalent
     cfg = dict(base)
-    reports, history, finalists = {}, [], []
-    def visit(name, changes):
-        nonlocal cfg
+    current = initial if initial is not None else measure(work, base, device, half)
+    deadline = time.monotonic() + (budget if budget is not None else
+                  SCREEN_CPU_SECONDS if half is None else SCREEN_GPU_SECONDS)
+    reports, history = {}, []
+    for name, changes in groups:
         for change in changes:
+            if time.monotonic() >= deadline or len(history) >= MAX_CANDIDATES:
+                reports.setdefault(name, {"status":"budget_exhausted"})
+                break
             candidate = {**cfg, **change}
             if candidate == cfg:
                 continue
+            # These paths are bypassed by the fully resident training step.
+            if cfg.get("parametric_resident") and name in ("hyper","film","adam","activation_reuse"):
+                continue
+            if name == "gpu_mrstft" and cfg.get("parametric_resident"):
+                continue
+            if name == "activation_reuse" and cfg.get("resident"):
+                continue
+            if name == "cpu_prefetch" and available_cpu_workers()-cfg["threads"] <= 4:
+                continue
             print(f"  {name}: {change}", flush=True)
-            won, result = compare(work, cfg, candidate, reference, device, half)
-            reports[name] = result
-            history.append({"option":name, "changes":change, **result})
+            try:
+                result = measure(work, candidate, device, half)
+                tolerance = .02 if half else .001
+                faster = result["step_ms"] < current["step_ms"]*(1-MARGIN)
+                valid = equivalent(result["state"], reference, tolerance)
+                stable = result["stable"] and current["stable"]
+                won = valid and stable and faster
+                report = dict(status="numerical_mismatch" if not valid else
+                    "unstable" if not stable else "eligible" if won else "below_margin",
+                    baseline_ms=current["step_ms"], candidate_ms=result["step_ms"])
+            except ERRORS as exc:
+                won = False
+                report = dict(status="unavailable", reason=str(exc))
+            reports[name] = report
+            history.append({"option":name, "changes":change, **report})
             if won:
-                cfg = candidate
-                finalists.append((result["candidate_ms"], dict(cfg)))
-    for name, changes in groups:
-        visit(name, changes)
-    # Revisit correlated flags, including reverting accepted choices when
-    # their benefit disappears in a different combined configuration.
-    for name, changes in groups:
-        if name in ("audio_pipeline", "resident", "spectra_cache", "double_buffer",
-                    "prefetch", "gpu_mrstft", "parametric_resident", "reuse",
-                    "uniform", "max_sums", "arithmetic"):
-            keys = {k for change in changes for k in change}
-            visit(name, [{k:base[k] for k in keys}, *changes])
-    # Keep the best intermediate as well as the final coordinate-descent
-    # winner. Confirm on a longer ABBA run against the original baseline.
-    candidates = [cfg] if cfg != base else []
-    for _, candidate in sorted(finalists, key=lambda item:item[0]):
-        if candidate not in candidates:
-            candidates.append(candidate)
-            if len(candidates) >= 2:
-                break
-    winner, best = dict(base), float("inf")
-    for candidate in candidates:
-        won, result = compare(work, base, candidate, reference, device, half, final=True)
-        history.append({"option":"final", "configuration":candidate, **result})
-        if won and result["candidate_ms"] < best:
-            winner, best = candidate, result["candidate_ms"]
-    return winner, reports, history
+                cfg, current = candidate, result
+    if cfg != base:
+        won, result = compare(work, base, cfg, reference, device, half, final=True)
+        history.append({"option":"final", "configuration":cfg, **result})
+        if not won:
+            cfg = dict(base)
+    return cfg, reports, history
+
+
+def cpu_reference(work):
+    return dict(threads=max(1, min(32, work.batch, available_cpu_workers())),
+                isa="baseline", amx=False, fft="native-audiofft",
+                cpu_reuse=False, prefetch=False)
+
+
+def gpu_reference(work, cpu):
+    # nam-cpu-trainer: resident input/target FFT caching, CPU Adam/validation.
+    # Bolt: resident audio without target FFT cache, host Adam/conditioner,
+    # GPU validation. Both use conventional arithmetic and command reuse.
+    return dict(threads=min(8, work.batch, os.cpu_count() or 1), uniform=False, max_sums=0,
+                arithmetic="conventional", isa="baseline", amx=False,
+                **opt.reference_gpu_options(work.name))
 
 
 def cpu_case(work):
-    max_threads = max(1, min(32, work.batch, available_cpu_workers()))
-    base = dict(threads=max_threads, isa="baseline", amx=False, fft="native-audiofft",
-                cpu_reuse=True, prefetch=False)
+    base = cpu_reference(work)
     initial = measure(work, base)
     reference = initial["state"]
     isas = [isa for isa in ("baseline", "avx512", "sve", "sve2")
             if isa == "baseline" or gpu.cpu_library_path(isa) != gpu.cpu_library_path("baseline")]
-    groups = [("threads", [{"threads":n} for n in sorted({1, max_threads//2 or 1, max_threads})]),
-              ("cpu_isa", [{"isa":v} for v in isas]),
-              ("cpu_reuse", [{"cpu_reuse":False}]),
+    groups = [("cpu_isa", [{"isa":v} for v in isas if v != base["isa"]]),
+              ("threads", [{"threads":max(1,base["threads"]//2)}] if base["threads"]>2 else []),
+              ("cpu_reuse", [{"cpu_reuse":True}]),
               ("cpu_prefetch", [{"prefetch":True}])]
     if gpu._library(gpu.cpu_library_path("baseline")).has("paranam_amx_outer"):
-        groups.append(("cpu_amx", [{"amx":True}]))
-    cfg, reports, history = search(work, base, groups, reference)
-    result = measure(work, cfg, duration=1.)
+        groups.insert(1, ("cpu_amx", [{"amx":True}]))
+    cfg, reports, history = search(work, base, groups, reference, initial=initial)
+    result = measure(work, cfg, validate=True)
     return dict(packed=True, workload=work.name, channels=8, frames=work.frames, batch=work.batch,
                 threads=cfg["threads"], cpu_isa=cfg["isa"], cpu_isas=isas, cpu_isa_ms={
                     entry["changes"]["isa"]:entry["candidate_ms"] for entry in history
                     if entry["option"] == "cpu_isa" and "candidate_ms" in entry},
                 cpu_amx=cfg["amx"], cpu_amx_benchmark=reports.get("cpu_amx", {}),
                 cpu_options={"reuse":cfg["cpu_reuse"], "prefetch":cfg["prefetch"]},
+                cpu_reference_config=base, reference_source="nam-cpu-trainer" if work.name == "static" else "bolt-trainer",
                 cpu_step_ms=result["step_ms"], cpu_validation_ms=result["validation_ms"],
                 cpu_epoch_s=result["epoch_s"], cpu_search_history=history), reference
 
 
+def gpu_groups(work, base, features):
+    groups = []
+    if work.name != "static" and base["gpu_mrstft"]:
+        if (features.get("conditioner") and features.get("gpu_adam_coupled")
+                and not work.template.get("inactive_adam_count")):
+            groups += [("parametric_resident", [{"parametric_resident":True}])]
+        if features.get("conditioner"):
+            groups += [(work.name, [{work.name:True}])]
+        if features.get("gpu_adam_coupled"):
+            groups += [("adam", [{"adam":True}])]
+    groups += [("uniform", [{"uniform":True}]), ("reuse", [{"reuse":False}])]
+    if base["gpu_mrstft"] and features.get("spectra_cache") and base["resident"]:
+        groups += [("spectra_cache", [{"spectra_cache":not base["spectra_cache"]}])]
+    if features.get("prefetch"):
+        groups += [("audio_pipeline", [{"resident":False,"spectra_cache":False,
+                                        "prefetch":True,"double_buffer":True}])]
+    elif base["resident"]:
+        groups += [("audio_pipeline", [{"resident":False,"spectra_cache":False}])]
+    groups += [("arithmetic", [{"arithmetic":v} for v in features.get("arithmetic", [])
+                               if v != "conventional"]),
+               ("max_sums", [{"max_sums":n} for n in (32,64)]),
+               ("activation_reuse", [{"activation_reuse":True}])]
+    if base["gpu_mrstft"]:
+        groups += [("gpu_mrstft", [{"gpu_mrstft":False,"spectra_cache":False,"resident":False}])]
+    return groups
+
+
 def gpu_case(work, cpu, reference, device, half):
     from .native_autotune import equivalent
-    base = dict(threads=min(8, work.batch, os.cpu_count() or 1), uniform=False, max_sums=0,
-                arithmetic="conventional", level=False, reuse=True, gpu_mrstft=True,
-                resident=False, spectra_cache=False, prefetch=False, double_buffer=False,
-                activation_reuse=False, hyper=False, film=False, adam=False,
-                async_adam=False, parametric_resident=False, cpu_validation=False,
-                isa=cpu["cpu_isa"], amx=cpu["cpu_amx"])
+    original = gpu_reference(work, cpu)
+    base = dict(original)
     row = dict(cpu, half=half, device_index=device, uniform=False, max_sums=0,
-               gpu_status="unavailable", preset=work.options["hypernetwork_recipe"] if work.name != "static" else "Static")
-    # Prefer the GPU spectral path, but still benchmark the CPU loss fallback
-    # if its shaders are unavailable. Never silently change storage precision.
+               reference_config=original, gpu_status="unavailable",
+               preset=work.options["hypernetwork_recipe"] if work.name != "static" else "Static")
     try:
-        try:
-            initial = measure(work, base, device, half)
-        except ERRORS:
-            base["gpu_mrstft"] = False
-            initial = measure(work, base, device, half)
+        # Keep the original setup when supported. Degrade only resource-dependent
+        # features, never the requested precision or the arithmetic mode.
+        for change in ({}, {"spectra_cache":False},
+                       {"resident":False, "spectra_cache":False},
+                       {"gpu_mrstft":False,"resident":False,"spectra_cache":False}):
+            candidate = {**original, **change}
+            if candidate == base and change:
+                continue
+            base = candidate
+            try:
+                initial = measure(work, base, device, half)
+                break
+            except ERRORS as exc:
+                failure = exc
+        else:
+            raise failure
+        row["reference_fallback"] = base != original
         row["device"] = initial["device"]
         if not equivalent(initial["state"], reference, .01 if half else .001):
             row["gpu_status"] = "numerical_mismatch"
             return row
-        groups = [
-            ("uniform", [{"uniform":True}]),
-            ("max_sums", [{"max_sums":n} for n in (32,64,128)]),
-            ("arithmetic", [{"arithmetic":v} for v in ("packed16","packed_acc32","cooperative_matrix")] if half else []),
-            ("reuse", [{"reuse":False}]),
-            ("gpu_mrstft", [{"gpu_mrstft":False},{"gpu_mrstft":True}]),
-            ("activation_reuse", [{"activation_reuse":True}]),
-            ("host_threads", [{"threads":n} for n in sorted({1,2,4,base["threads"]}) if n <= work.batch]),
-            ("resident", [{"resident":True,"spectra_cache":False}]),
-            ("audio_pipeline", [
-                {"resident":True,"spectra_cache":True,"prefetch":False,"double_buffer":False},
-                {"resident":False,"spectra_cache":False,"prefetch":True,"double_buffer":True},
-                {"resident":False,"spectra_cache":False,"prefetch":True,"double_buffer":False},
-                {"resident":False,"spectra_cache":False,"prefetch":False,"double_buffer":False},
-            ]),
-            ("cpu_validation", [{"cpu_validation":True}]),
-        ]
-        if work.name != "static":
-            groups += [(work.name, [{work.name:True}]), ("adam", [{"adam":True}])]
-            if work.clip is None and not work.options["check_nonfinite_gradients"]:
-                groups.append(("async_adam", [{"async_adam":True}]))
-            groups.append(("parametric_resident", [{"parametric_resident":True,"gpu_mrstft":True},
-                                                   {"parametric_resident":False}]))
-        cfg, reports, history = search(work, base, groups, initial["state"], device, half)
-        result = measure(work, cfg, device, half, duration=1.)
+        cfg, reports, history = search(work, base, gpu_groups(work, base, initial["features"]),
+                                             initial["state"], device, half, initial=initial)
+        result = measure(work, cfg, device, half, validate=True)
         choices = {k:cfg[k] for k in opt.CPUGRAD_GPU_OPTIONS if k in cfg and
                    (k not in ("hyper","film","adam","async_adam","parametric_resident") or work.name != "static")}
-        # Selectable, but not active for the factory loss/optimizer. Manual
-        # choices still pass the same runtime eligibility checks.
-        if work.clip is not None:
-            reports["async_adam"] = {"status":"not_applicable","reason":"default gradient clipping"}
-        reports["level"] = {"status":"not_applicable","reason":"factory loss has no level term"}
+        reports["async_adam"] = {"status":"not_applicable","reason":"reference optimizer checks and clipping"}
+        reports["level"] = {"status":"not_applicable","reason":"reference loss has no level term"}
+        arithmetic = {name:{"status":"not_tested"} for name in initial["features"].get("arithmetic", [])}
+        arithmetic.update({entry["changes"]["arithmetic"]:{k:v for k,v in entry.items() if k not in ("option","changes")}
+                           for entry in history if entry["option"] == "arithmetic"})
         row.update(gpu_status="measured", uniform=cfg["uniform"], max_sums=cfg["max_sums"],
-                   arithmetic=cfg["arithmetic"], arithmetic_benchmarks={
-                       entry["changes"]["arithmetic"]:{k:v for k,v in entry.items() if k not in ("option","changes")}
-                       for entry in history if entry["option"] == "arithmetic"},
+                   arithmetic=cfg["arithmetic"], arithmetic_benchmarks=arithmetic,
                    host_threads=cfg["threads"], step_options=choices, option_benchmarks=reports,
                    gpu_step_ms=result["step_ms"], gpu_validation_ms=result["validation_ms"],
                    gpu_epoch_s=result["epoch_s"], recommended="gpu" if result["epoch_s"] < cpu["cpu_epoch_s"] else "cpu",
@@ -512,16 +548,20 @@ def run(use_gpu, devices=None, *, allow_missing_gpu=False):
     with opt.env({"PARANAM_CPUGRAD_TUNING":"0", "PARANAM_CPUGRAD_GPU_ARITHMETIC":"auto",
                   "PARANAM_CPUGRAD_REUSE_COMMANDS":None, "PARANAM_CPUGRAD_GPU_LEVEL":None,
                   "PARANAM_FAST_CPU_MRSTFT_RESIDUAL":None,"PARANAM_VULKAN_MRSTFT_RESIDUAL":None}):
+        count = 0
+        total = len(WORKLOADS) * (1 + 2*len(dict.fromkeys(devices or [None])) if use_gpu else 1)
         for name in WORKLOADS:
             work = Workload(name)
-            print(f"Packed {name}: factory NY {work.frames}, batch {work.batch}", flush=True)
+            count += 1
+            print(f"[{count}/{total}] Packed {name}: CPU, reference NY {work.frames}, batch {work.batch}", flush=True)
             cpu, reference = cpu_case(work)
             if not use_gpu:
                 rows.append(cpu)
                 continue
             for device in dict.fromkeys(devices or [None]):
                 for half in (False, True):
-                    print(f"Packed {name}: GPU {16 if half else 32}-bit", flush=True)
+                    count += 1
+                    print(f"[{count}/{total}] Packed {name}: GPU {16 if half else 32}-bit", flush=True)
                     rows.append(gpu_case(work, cpu, reference, device, half))
     if use_gpu and not allow_missing_gpu and not any(r["gpu_status"] == "measured" for r in rows):
         raise RuntimeError("No compatible packed GPU benchmark completed: " + str([r.get("reason") for r in rows]))

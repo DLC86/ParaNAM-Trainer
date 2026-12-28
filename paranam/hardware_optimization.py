@@ -81,8 +81,8 @@ def reset():
 
 
 def status():
-    return "\n".join(f"{name}: " + (f"{len(p.get('results', []))} measured cases"+(" · imported profile" if p.get("imported") else " · manually edited" if p.get("manual") else "")
-        if (p := load(key)) else "Hardware defaults (no compatible benchmark)")
+    return "\n".join(f"{name}: " + ((f"{len(p.get('results', []))} measured cases" if any(r.get("cpu_step_ms") is not None for r in p.get("results", [])) else f"{len(p.get('results', []))} unmeasured reference cases")+(" · imported profile" if p.get("imported") else " · manually edited" if p.get("manual") else "")
+        if (p := load(key)) else "Upstream reference defaults (no compatible benchmark)")
         for key, name in (("cpu", "CPU (cpugrad)"), ("vulkan", "GPU (cpugrad)")))
 
 
@@ -163,6 +163,52 @@ CPUGRAD_GPU_OPTIONS = {
 }
 
 
+def reference_gpu_options(workload):
+    """Original upstream feature combinations; newer paths are opt-in/profile choices."""
+    return dict(level=False, reuse=True, gpu_mrstft=True, resident=True,
+                spectra_cache=workload == "static", prefetch=False,
+                double_buffer=False, activation_reuse=False,
+                hyper=False, film=False, adam=False, async_adam=False,
+                parametric_resident=False, cpu_validation=workload == "static")
+
+
+def reference_profile(backend):
+    """Editable native defaults without training, timing or publishing a profile."""
+    from . import gpugrad_model as gpu
+    from .fast_cpu_training import available_cpu_workers
+    threads = max(1, min(32, 16, available_cpu_workers()))
+    isas = [isa for isa in ("baseline","avx512","sve","sve2")
+            if isa == "baseline" or gpu.cpu_library_path(isa) != gpu.cpu_library_path("baseline")]
+    try:
+        amx = gpu._library(gpu.cpu_library_path("baseline")).has("paranam_amx_outer")
+    except (RuntimeError, OSError):
+        amx = False
+    device = gpu.device_name() if backend == "vulkan" else None
+    if backend == "vulkan" and not device:
+        return None
+    rows = []
+    for workload in CPUGRAD_WORKLOAD_LABELS:
+        row = dict(packed=True, workload=workload, channels=8, frames=8192, batch=16,
+                   threads=threads, cpu_isa="baseline", cpu_isas=isas, cpu_amx=False,
+                   cpu_amx_benchmark={"status":"not_tested"} if amx else {},
+                   cpu_options={"reuse":False,"prefetch":False},
+                   cpu_step_ms=None, cpu_epoch_s=None, cpu_validation_ms=None,
+                   reference_source="nam-cpu-trainer" if workload == "static" else "bolt-trainer")
+        if backend == "cpu":
+            rows.append(row)
+        else:
+            for half in (False, True):
+                choices = reference_gpu_options(workload)
+                rows.append(dict(row, half=half, device=device, device_index=None,
+                                 gpu_status="reference", uniform=False, max_sums=0,
+                                 host_threads=min(8,os.cpu_count() or 1), arithmetic="conventional",
+                                 step_options=choices, arithmetic_benchmarks={
+                                     mode:{"status":"not_tested"} for mode in GPU_ARITHMETIC_MODES
+                                     if half or mode == "conventional"}))
+    return dict(identity=identity(backend), generation=None, engine="cpugrad",
+                results=rows, completed=time.time())
+
+
 def cpugrad_workload(preferences):
     if (preferences or {}).get("capture_type") != "parametric":
         return "static"
@@ -174,6 +220,13 @@ def cpu_choices(preferences, frames, batch, workers, backend, options, determini
     if deterministic or preferences.get("device") in ("kaggle", "colab", "colab_auto"):
         return workers, backend
     if not (profile := load("cpu")):
+        # Reset optimization removes the saved profile. The native reference
+        # path then remains available, with explicit environment overrides.
+        if workload is not None:
+            os.environ.setdefault("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "0")
+            os.environ.setdefault("PARANAM_FAST_CPU_PREFETCH", "0")
+            if "PARANAM_FAST_CPU_AMX" not in os.environ:
+                os.environ.setdefault("PARANAM_CPUGRAD_CPU_AMX", "0")
         return workers, backend
     if profile.get("engine") == "cpugrad":
         workload = workload or cpugrad_workload(preferences)
@@ -725,6 +778,7 @@ def run(backend="all", *, frames=8192, batch=16, ir_taps=32):
                 ("channels", "frames", "batch", "threads", "cpu_step_ms",
                  "cpu_validation_ms", "cpu_epoch_s")}, workload=workload,
                  packed=row.get("packed", False), cpu_options=row.get("cpu_options", {}),
+                 cpu_reference_config=row.get("cpu_reference_config", {}), reference_source=row.get("reference_source"),
                  cpu_isas=row.get("cpu_isas", []), cpu_search_history=row.get("cpu_search_history", []),
                  cpu_isa=row.get("cpu_isa", "baseline"), cpu_isa_ms=row.get("cpu_isa_ms", {}), cpu_amx=row.get("cpu_amx", False),
                  cpu_amx_benchmark=row.get("cpu_amx_benchmark", {})))
@@ -751,7 +805,7 @@ def _cpugrad_gpu_rows(profile=None):
         profile = load("vulkan")
     if not profile or profile.get("engine") != "cpugrad":
         return ()
-    return [row for row in profile.get("results", []) if row.get("gpu_status") == "measured"]
+    return [row for row in profile.get("results", []) if row.get("gpu_status") in ("measured", "reference")]
 
 
 def _matching_gpu_row(frames, batch, channels, half, device_name, device_index, profile=None, *, workload="static"):
@@ -888,6 +942,8 @@ def benchmark_device(preferences=None, device_name=None):
 def benchmark_gains(backend, row):
     """Throughput gain, not time saved; missing measurements are unavailable."""
     if "cpu_step_ms" in row:
+        if row.get("cpu_step_ms") is None:
+            return {"Confirmed gain vs baseline":None}
         def speed(a, b):
             if all(type(value) in (float, int) and 0 < value < float("inf") for value in (a, b)):
                 return (a / b - 1) * 100

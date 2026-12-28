@@ -1196,7 +1196,7 @@ class GpugradPair:
                 "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
-            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, gpu_host_threads, load
+            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, gpu_host_threads, load, reference_gpu_options
             profile = {}
             if use_profile and not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0":
                 profile = load("vulkan") or {}
@@ -1228,6 +1228,8 @@ class GpugradPair:
                                 ir_taps=self.ir_taps)
                             measured.update({key: ir_choices[key] for key in ("gpu_ir", "gpu_ir_level")
                                              if key in ir_choices})
+                        if not measured and use_profile:
+                            measured = reference_gpu_options(workload)
                         benchmark_options.append(measured)
                         mode = gpu_arithmetic(*geometry, profile=profile, workload=workload)
                         if mode and engine.arithmetic_modes() & (1 << mode):

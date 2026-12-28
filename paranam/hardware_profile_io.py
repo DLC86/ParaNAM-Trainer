@@ -90,7 +90,7 @@ def _validate_rows(backend, rows):
             if type(c) is not int or c not in (3,8) or type(row.get("threads")) is not int or not 1 <= row["threads"] <= min(32,row["batch"]):
                 raise ValueError("Invalid cpugrad CPU configuration")
             if backend=="vulkan" and (type(row.get("half")) is not bool
-                    or row.get("gpu_status") not in ("measured","unavailable","numerical_mismatch")
+                    or row.get("gpu_status") not in ("measured","unavailable","numerical_mismatch","reference")
                     or type(row.get("uniform")) is not bool
                     or row.get("max_sums") not in (0,32,64,128)):
                 raise ValueError("Invalid cpugrad GPU configuration")

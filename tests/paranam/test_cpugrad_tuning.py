@@ -147,7 +147,7 @@ def test_packed_cases_use_factory_presets(monkeypatch):
     assert seen == [
         ("static","cpu",8192,16), ("static",False,8192,16), ("static",True,8192,16),
         ("hyper","cpu",8192,16), ("hyper",False,8192,16), ("hyper",True,8192,16),
-        ("film","cpu",48000,12), ("film",False,48000,12), ("film",True,48000,12)]
+        ("film","cpu",8192,16), ("film",False,8192,16), ("film",True,8192,16)]
     assert len(tuning.run(False)) == 3
 
 
@@ -159,6 +159,10 @@ def test_packed_search_confirms_combined_choices(monkeypatch):
         return faster, {"status":"eligible" if faster else "below_margin",
                         "candidate_ms":score, "baseline_ms":100-10*sum(base.values())}
     monkeypatch.setattr(packed, "compare", compare)
+    monkeypatch.setattr(packed, "measure", lambda work, cfg, *a, **k:
+                        dict(step_ms=100-10*sum(cfg.values()), stable=True, state=[np.ones(2)]))
+    from paranam import native_autotune
+    monkeypatch.setattr(native_autotune, "equivalent", lambda *a: True)
     result, reports, history = packed.search(None, {"a":False,"b":False},
              [("a",[{"a":True}]),("b",[{"b":True}])], None)
     assert result == {"a":True,"b":True}
@@ -276,3 +280,74 @@ def test_cpu_profile_keeps_saved_isa_and_explicit_overrides(monkeypatch):
     opt.cpu_choices({}, 8192, 16, 8, "native-audiofft", {})
     assert os.environ["PARANAM_CPUGRAD_CPU_ISA"] == "avx512"
     assert os.environ["PARANAM_CPUGRAD_CPU_AMX"] == "1"
+
+
+def test_upstream_reference_configs_and_bounded_search(monkeypatch):
+    from paranam import packed_tuning as packed, native_autotune
+    from types import SimpleNamespace
+    _, static = packed.defaults("static")
+    assert static["weight_decay"] == 0 and not static["gradient_clipping"]
+    assert static["mrstft_spectral_convergence"] is False
+    for name in ("hyper", "film"):
+        _, options = packed.defaults(name)
+        assert options["weight_decay"] == 4e-5 and options["gradient_clipping"]
+        assert options["check_nonfinite_gradients"] and options["mrstft_spectral_convergence"]
+        assert options["dual_pre_emphasis"] == 0 and options["ny"] == 8192
+    for name in packed.WORKLOADS:
+        work = SimpleNamespace(name=name, batch=16)
+        cfg = packed.gpu_reference(work, {})
+        assert cfg["arithmetic"] == "conventional" and cfg["reuse"] and cfg["resident"]
+        assert cfg["spectra_cache"] == cfg["cpu_validation"] == (name == "static")
+        assert not any(cfg[k] for k in ("uniform", "adam", "hyper", "film", "double_buffer", "parametric_resident"))
+    calls = []
+    def measure(work, cfg, *a, **k):
+        calls.append(cfg)
+        return dict(step_ms=10., stable=True, state=[])
+    monkeypatch.setattr(packed, "measure", measure)
+    monkeypatch.setattr(native_autotune, "equivalent", lambda *a: True)
+    groups = [("a", [{"a":i} for i in range(1,30)])]
+    cfg, _, history = packed.search(None, {"a":0}, groups, [], budget=100.)
+    assert cfg == {"a":0}
+    assert len(history) == packed.MAX_CANDIDATES
+    assert len(calls) == 1 + packed.MAX_CANDIDATES
+
+
+def test_reset_uses_reference_defaults(monkeypatch, tmp_path):
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.delenv("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", raising=False)
+    monkeypatch.delenv("PARANAM_FAST_CPU_PREFETCH", raising=False)
+    monkeypatch.delenv("PARANAM_CPUGRAD_CPU_AMX", raising=False)
+    opt.reset()
+    opt.cpu_choices({}, 8192, 16, 8, "native-audiofft", {}, workload="static")
+    import os
+    assert os.environ["PARANAM_FAST_CPU_REUSE_ACTIVATIONS"] == "0"
+    assert os.environ["PARANAM_FAST_CPU_PREFETCH"] == "0"
+    assert opt.reference_gpu_options("static")["spectra_cache"]
+    assert not opt.reference_gpu_options("hyper")["spectra_cache"]
+
+
+def test_edit_reference_without_benchmark(monkeypatch, tmp_path):
+    from paranam import gpugrad_model as gpu, hardware_profile_editor as editor
+    from paranam import hardware_profile_io as portable
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.delenv("PARANAM_CPUGRAD_TUNING", raising=False)
+    monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
+    monkeypatch.setattr(gpu, "device_name", lambda *a: "Test GPU")
+    monkeypatch.setattr(gpu, "cpu_library_path", lambda *a: "baseline")
+    monkeypatch.setattr(gpu, "_library", lambda *a: type("Lib", (), {"has":lambda self,k:False})())
+    p = opt.reference_profile("vulkan")
+    assert len(editor.records("vulkan", p)) == 6 and opt.load("vulkan") is None
+    assert len(editor.records("cpu", opt.reference_profile("cpu"))) == 3
+    r = editor.records("vulkan",p)[0]
+    values = r["values"][:]
+    values[0] = 1
+    assert editor.save("vulkan",p,{(r["kind"],r["key"]):values})
+    assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None) == (True,0)
+    assert opt.benchmark_device({}, "Test GPU") is None
+    file = tmp_path / "reference.json"
+    portable.export_profile("vulkan",file)
+    opt.reset()
+    assert portable.import_profile(file) == "vulkan"
+    assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None) == (True,0)
+    opt.reset()
+    assert opt.load("vulkan") is None

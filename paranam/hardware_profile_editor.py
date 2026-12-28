@@ -154,14 +154,14 @@ def records(backend,profile):
             if backend=="cpu":
                 isas = [isa for isa in ("baseline", "avx512", "sve", "sve2")
                         if isa in (r.get("cpu_isas") or r.get("cpu_isa_ms") or {})]
-                amx = (r.get("cpu_amx_benchmark") or {}).get("status") in ("measured","eligible","below_margin","unstable")
+                amx = (r.get("cpu_amx_benchmark") or {}).get("status") in ("measured","eligible","below_margin","unstable","not_tested")
                 out.append(dict(kind="cpugrad-cpu", key=str(i), batch=r["batch"],
                                 label=label, cpu_isas=isas, cpu_amx=amx, packed=r.get("packed",False),
                                 values=[r["threads"], *([r.get("cpu_isa", "baseline")] if isas else []),
                                         *([int(r.get("cpu_amx", False))] if amx else []),
                                         *([int(r.get("cpu_options",{}).get("reuse",True)),
                                            int(r.get("cpu_options",{}).get("prefetch",False))] if r.get("packed") else [])]))
-            elif r.get("gpu_status")=="measured":
+            elif r.get("gpu_status") in ("measured","reference"):
                 choices = r.get("step_options") or {}
                 trials = r.get("option_benchmarks") or {}
                 options = [key for key in opt.CPUGRAD_GPU_OPTIONS
@@ -212,7 +212,9 @@ def validate(record,values):
 def save(backend,profile,edits):
     """Clone a generation and atomically publish it. Never alter a running job's files."""
     current=opt.load(backend)
-    if current is None or current["generation"]!=profile["generation"]:
+    if current is None and profile.get("generation") is None:
+        current = profile  # unsaved reference defaults, opened before benchmarking
+    elif current is None or current["generation"]!=profile["generation"]:
         raise ValueError("The benchmark profile changed. Reopen the editor.")
     available={(r["kind"],r["key"]):r for r in records(backend,current)}
     changes=[]
@@ -232,7 +234,10 @@ def save(backend,profile,edits):
     data["generation"]=uuid.uuid4().hex
     if data.get("engine")=="cpugrad":
         if backend=="vulkan":
-            shutil.copytree(opt.root()/current["generation"],opt.root()/data["generation"])
+            if current.get("generation") is None:
+                (opt.root()/data["generation"]).mkdir(parents=True)
+            else:
+                shutil.copytree(opt.root()/current["generation"],opt.root()/data["generation"])
         for r,vals in changes:
             row=data["results"][int(r["key"])]
             if r["kind"]=="cpugrad-cpu":
@@ -287,20 +292,20 @@ def dialog(parent):
     d.resize(800,600)
     layout=QVBoxLayout(d)
     note=QLabel("Edit benchmark choices for local jobs. Manual changes are not performance- or accuracy-benchmarked. "
-                "Unsupported native choices fall back to defaults. Run a new benchmark or Reset optimization to restore automatic choices.")
+                "Unsupported native choices fall back to defaults. Run a benchmark to measure choices, or Reset optimization to restore upstream defaults.")
     note.setWordWrap(True); layout.addWidget(note)
     selector=QComboBox()
     cases=[]
     profiles={}
     for backend in ("vulkan","cpu"):
-        p=opt.load(backend)
+        p=opt.load(backend) or opt.reference_profile(backend)
         if p:
             profiles[backend]=p
             for r in records(backend,p):
                 cases.append((backend,r))
                 selector.addItem(r["label"])
     if not cases:
-        QMessageBox.information(parent,"Hardware optimization","Run a hardware benchmark first to generate editable configurations.")
+        QMessageBox.information(parent,"Hardware optimization","No compatible native hardware configuration is available.")
         return False
     layout.addWidget(selector)
     scroll=QScrollArea();scroll.setWidgetResizable(True);layout.addWidget(scroll)
