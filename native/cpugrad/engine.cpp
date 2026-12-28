@@ -2815,9 +2815,13 @@ PNAM_PUBLIC size_t pnam_gpu_data_budget(PnamGpuEngine* e, int side) {
         if (!e->device || e->device->GetInfo().MemoryBytes == 0) return 0;
         // Keep most device memory available for other applications and leave
         // room for allocations not visible through Vulkan's heap size.
-        const size_t sideCount = std::max<size_t>(1, e->sides.size());
+        // Packed Full+Lite have one shared data buffer. The previous side
+        // count incorrectly halved their audio budget even though the audio is
+        // only allocated once. Independent resident sides still have separate
+        // data buffers (including the additional FiLM Lite side).
+        const size_t dataBuffers = e->packed ? 1 : std::max<size_t>(1, e->sides.size());
         return size_t(std::min<uint64_t>(1ull << 30,
-            e->device->GetInfo().MemoryBytes / (12 * sideCount)));
+            e->device->GetInfo().MemoryBytes / (12 * dataBuffers)));
     } catch (...) { return 0; }
 #else
     (void)e; (void)side;

@@ -454,7 +454,7 @@ def search(work, base, groups, reference, device=None, half=None, *, initial=Non
             if candidate == cfg:
                 continue
             # These paths are bypassed by the fully resident training step.
-            if cfg.get("parametric_resident") and name in ("hyper","film","adam","activation_reuse"):
+            if cfg.get("parametric_resident") and name in ("hyper","film","adam","gpu_companions","activation_reuse"):
                 continue
             if name == "gpu_mrstft" and cfg.get("parametric_resident"):
                 continue
@@ -524,11 +524,19 @@ def gpu_groups(work, base, features):
         if (features.get("conditioner") and features.get("gpu_adam_coupled")
                 and not work.template.get("inactive_adam_count")):
             groups += [("parametric_resident", [{"parametric_resident":True}])]
+        # Test the former GPU companion combination as a correlated move:
+        # individually small benefits may otherwise never pass the margin.
+        if features.get("conditioner") and features.get("gpu_adam_coupled"):
+            groups += [("gpu_companions", [{work.name:True, "adam":True}])]
         if features.get("conditioner"):
             groups += [(work.name, [{work.name:True}])]
         if features.get("gpu_adam_coupled"):
             groups += [("adam", [{"adam":True}])]
-    groups += [("uniform", [{"uniform":True}]), ("reuse", [{"reuse":False}])]
+    # Host preparation overlaps conditioning/packing even when the audio is
+    # resident. Do not tie it to disabling resident data or creating a second
+    # GPU context for a transfer queue.
+    groups += [("prefetch", [{"prefetch":True}]),
+               ("uniform", [{"uniform":True}]), ("reuse", [{"reuse":False}])]
     if base["gpu_mrstft"] and features.get("spectra_cache") and base["resident"]:
         groups += [("spectra_cache", [{"spectra_cache":not base["spectra_cache"]}])]
     if features.get("prefetch"):

@@ -2677,6 +2677,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 gradient_clip=clip, check_nonfinite=bool(model_config.get("check_nonfinite_gradients")),
                 cpu_isa=os.environ.get("PARANAM_CPUGRAD_CPU_ISA","baseline"),
                 cpu_amx=os.environ.get("PARANAM_CPUGRAD_CPU_AMX","0"),
+                audio_cache_native_budget_mib=round((getattr(audio.gpu, "data_budget_bytes", 0) or 0) / 1024**2, 1),
                 audio_cache_limit_mb=os.environ.get("PARANAM_VULKAN_AUDIO_CACHE_MB"),
             ), separators=(",",":")), flush=True)
 

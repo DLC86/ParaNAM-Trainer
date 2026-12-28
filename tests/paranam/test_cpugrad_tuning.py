@@ -364,3 +364,17 @@ def test_warmup_requires_plateau(monkeypatch):
     monkeypatch.setattr(packed, "timed_block", block)
     assert packed.warmup(None, minimum=2., maximum=5.)
     assert clock[0] == 3.
+
+
+def test_packed_gpu_search_tests_resident_host_prefetch_and_companions():
+    from types import SimpleNamespace
+    from paranam import packed_tuning as packed
+    work = SimpleNamespace(name="hyper", template={})
+    base = packed.gpu_reference(SimpleNamespace(name="hyper", batch=16), {})
+    groups = dict(packed.gpu_groups(work, base, dict(shared_context=True, conditioner=True,
+                                                    gpu_adam_coupled=True, prefetch=True)))
+    assert groups["gpu_companions"] == [{"hyper":True, "adam":True}]
+    assert groups["prefetch"] == [{"prefetch":True}]
+    candidate = {**base, **groups["prefetch"][0]}
+    assert candidate["resident"] and candidate["shared_context"]
+    assert not candidate["double_buffer"]

@@ -574,6 +574,9 @@ def test_shared_packed_matches_separate_contexts(half):
     try:
         assert packed.shared_packed
         assert packed.engines[0].handle == packed.engines[1].handle
+        # One shared data buffer gets the same budget as one separate buffer,
+        # not half merely because the native packed handle has two models.
+        assert packed.data_budget_bytes == separate.data_budget_bytes
         weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3,8)]
         x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
         y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
