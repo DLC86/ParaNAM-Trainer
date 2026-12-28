@@ -504,7 +504,9 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
     for preset in ("HyperA2", "FiLMA2 Neural", "FiLMA2 Linear"):
         fields["a2_activation"].setCurrentIndex(fields["a2_activation"].findData("Fasttanh"))
         fields["mrstft_floor_dbfs"].setValue(-80.0)
+        fields["synthetic_mute_loss_weight"].setValue(2.5)
         changed = Workspace(workspace.directory).training_options()
+        assert changed["synthetic_mute_loss_weight"] == 2.5
         assert changed["a2_activation"] == "Fasttanh"
         assert changed["mrstft_floor_dbfs"] == -80.0
         fields["hypernetwork_recipe"].setCurrentIndex(
@@ -514,6 +516,7 @@ def test_generation_controls_persist_and_presets_reset_visible_values(
         assert workspace.training_options() == training_preset(preset)
         assert fields["a2_activation"].currentData() == "LeakyReLU"
         assert fields["mrstft_floor_dbfs"].value() == -300.0
+        assert fields["synthetic_mute_loss_weight"].value() == 1.0
         assert fields["trainable_ir_taps"].currentData() == 0
     window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
     for key in (

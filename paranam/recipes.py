@@ -5,6 +5,7 @@ from pathlib import Path
 
 from nam._training_defaults import (
     DEFAULT_PARAMETRIC_WEIGHT_DECAY,
+    DEFAULT_SYNTHETIC_MUTE_LOSS_WEIGHT,
     DEFAULT_WAVEFORM_LOSS_SCALE,
     DEFAULT_WEIGHT_DECAY,
     MRSTFT_FLOOR_OFF_DBFS,
@@ -127,6 +128,7 @@ def training_preset(name):
         gradient_clip_val=1.0,
         check_nonfinite_gradients=False,
         synthetic_mute_reference_rms=False,
+        synthetic_mute_loss_weight=DEFAULT_SYNTHETIC_MUTE_LOSS_WEIGHT,
     )
 
 
