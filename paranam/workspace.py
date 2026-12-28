@@ -1340,6 +1340,7 @@ class Workspace:
             rate_preset="manual",
             cudnn_benchmark=True,
             deterministic_training=False,
+            training_seed=0 if kind == "static" else 938,
             optimizer="Adam",
             checkpoint_method="validation",
             checkpoint_alpha=0.75,
@@ -1445,6 +1446,8 @@ class Workspace:
         options.setdefault("hypernetwork_hidden_layers", 1)
         options.setdefault("condition_dilated_convolutions", hyper_a2)
         options.setdefault("branch_loss_reduction", "sum" if hyper_a2 else "mean")
+        if type(options["training_seed"]) is not int or not 0 <= options["training_seed"] <= 0xffffffff:
+            options["training_seed"] = defaults["training_seed"]
         if options["deterministic_training"] is True:
             options["cudnn_benchmark"] = False
         return options
@@ -1563,6 +1566,11 @@ class Workspace:
                 options.pop("a2_activation", None)
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
+            # Preserve historical fingerprints at the original seed. When deterministic
+            # training is off, the actual random seed belongs to the frozen job spec.
+            default_seed = 0 if self.project.capture_type == "static" else 938
+            if not options["deterministic_training"] or options.get("training_seed", default_seed) == default_seed:
+                options.pop("training_seed", None)
             # Only how often a figure is computed: it never changes the weights, so it can change on resume.
             options.pop("train_esr_every", None)
             from .fast_cpu_options import FAST_CPU_DEFAULTS, uses_native_training

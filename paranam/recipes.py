@@ -90,6 +90,7 @@ def training_preset(name):
         rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         cudnn_benchmark=True,
         deterministic_training=False,
+        training_seed=938,
         **FAST_CPU_DEFAULTS,
         hypernetwork_rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         hypernetwork_lr_decay=0.95 if film else 0.994,

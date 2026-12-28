@@ -2042,10 +2042,25 @@ class WizardWindow(
         benchmark.toggled.connect(self.save_preferences)
         deterministic = QCheckBox("Deterministic training")
         deterministic.setToolTip(
-            "Use deterministic PyTorch algorithms and a fixed per-epoch batch order. Forces benchmark off. Unsupported operations raise an error. Results are reproducible within the same supported software/hardware environment; training can be slower."
+            "Use deterministic native training and a fixed per-epoch batch order. Results are reproducible within the same supported software/hardware environment; training can be slower."
         )
         self.advanced_fields["deterministic_training"] = deterministic
         advanced_form.addRow(deterministic)
+        # A QSpinBox is signed 32-bit; zero-decimal QDoubleSpinBox can represent
+        # the full unsigned 32-bit range used by the automatic seed generator exactly.
+        training_seed = QDoubleSpinBox()
+        training_seed.setDecimals(0)
+        training_seed.setRange(0, 0xffffffff)
+        training_seed.setSingleStep(1)
+        training_seed.setKeyboardTracking(False)
+        training_seed.setToolTip(
+            "Seed for the initial weights and per-epoch batch order. Applies to new training instances only. "
+            "When deterministic training is off, a fresh random seed is selected automatically."
+        )
+        self.advanced_fields["training_seed"] = training_seed
+        advanced_form.addRow("Training seed", training_seed)
+        advanced_form.setRowVisible(training_seed, False)
+        training_seed.valueChanged.connect(self.save_preferences)
         deterministic.toggled.connect(self._deterministic_changed)
         cpu_residual = QCheckBox("MRSTFT residual FFT (experimental - significantly slows down training)")
         cpu_residual.setToolTip(
@@ -2406,6 +2421,8 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(
             self.advanced_fields["cudnn_benchmark"], False)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["deterministic_training"], True)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["training_seed"],
+            self.advanced_fields["deterministic_training"].isChecked())
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_threads", "fast_cpu_profile"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
@@ -2429,6 +2446,7 @@ class WizardWindow(
             benchmark.setChecked(False)
             benchmark.blockSignals(False)
         benchmark.setEnabled(not enabled)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["training_seed"], enabled)
         self.advanced_fields["fast_cpu_threads"].setEnabled(not enabled)
         self.save_preferences()
 
@@ -2483,6 +2501,8 @@ class WizardWindow(
             field.blockSignals(True)
             field.setChecked(False)
             field.blockSignals(False)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["training_seed"],
+            options["deterministic_training"])
         self.advanced_fields["fast_cpu_threads"].setEnabled(not options["deterministic_training"])
         self.refresh_hypernetwork_controls(kind)
         self.refresh_checkpoint_controls()
@@ -4466,6 +4486,7 @@ class WizardWindow(
             )
             for key, field in self.advanced_fields.items()
         }
+        prefs["advanced_" + previous_type]["training_seed"] = int(self.advanced_fields["training_seed"].value())
         for key in ("fast_cpu_mrstft", "fast_cpu_autotune"):
             if key in old_options:
                 prefs["advanced_" + previous_type][key] = old_options[key]

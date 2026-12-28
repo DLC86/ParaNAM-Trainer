@@ -2025,6 +2025,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     alpha = options.get("checkpoint_alpha", .75)
     train_esr_every = options.get("train_esr_every", 1)
     deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
+    training_seed = learning.get("seed", 938) if modern else 938
     from .fast_cpu_options import uses_cloud_vulkan
     cloud_vulkan = uses_cloud_vulkan(prefs)
     engine = "vulkan" if cloud_vulkan or require_vulkan else effective_engine(options, prefs.get("device"), prefs)
@@ -2064,6 +2065,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                  (f" member {member + 1}/{len(members)}" if len(members) > 1 else ""))
         progress_write(member=member, message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
+        print(f"Training seed: {training_seed} | Deterministic training: {'on' if deterministic else 'off'}"
+              + (f" | Batch-order seed: {training_seed + member}" if member else ""), flush=True)
         member_template = read(job / f"member-{member}" / "native-template.json", template)
         model = Model(member_template)
         audio = Audio(model, frames)
@@ -2561,7 +2564,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 payload["metadata"]["training"] = training
                 if modern:
                     training.update(checkpoint_method=method, checkpoint_alpha=alpha,
-                                    deterministic_training=deterministic)
+                                    deterministic_training=deterministic, seed=training_seed,
+                                    batch_seed=training_seed + member)
                     save(checkpoint_candidates_dir / f"epoch-{epoch:06d}.json", payload)
                 else:
                     save(best_path, payload)
@@ -2707,8 +2711,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator, \
                 (ThreadPoolExecutor(1, thread_name_prefix="vulkan-prefetch") if prefetch_enabled else nullcontext()) as prefetch_pool:
             while epoch < epoch_limit():
-                seed = learning.get("seed", 938) if modern else 938
-                rng = np.random.default_rng(seed + member + epoch*1009)
+                rng = np.random.default_rng(training_seed + member + epoch*1009)
                 batches = []
                 for windows in chunks:
                     if modern:

@@ -424,6 +424,8 @@ def test_modern_static_uses_advanced_optimizer_and_decay(tmp_path, monkeypatch):
     export = read(__import__("pathlib").Path(read(job/"progress.json")["export"]))
     assert export["metadata"]["training"]["optimizer"] == "AdamW"
     assert export["metadata"]["training"]["deterministic_training"] is True
+    assert export["metadata"]["training"]["seed"] == 0
+    assert export["metadata"]["training"]["batch_seed"] == 0
     save(job/"epoch-target.json", dict(epochs=2))
     run(job)
     assert read(job/"progress.json")["completed_epoch"] == 2

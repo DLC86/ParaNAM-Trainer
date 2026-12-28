@@ -473,3 +473,32 @@ def test_training_ratio_obeys_limited_capture_grid(window, workspace):
     # The usable settings are exhausted, so the held-out split stays at 0.
     window.n_train.setValue(1)
     assert window.n_validation.value() == 0
+
+
+def test_deterministic_training_seed_visibility_and_persistence(window, tmp_path):
+    from paranam.workspace import Workspace
+
+    ws = Workspace.create(tmp_path / "Training seed", "Training seed")
+    window._attach(ws)
+    fields = window.advanced_fields
+    assert fields["training_seed"].isHidden()
+    fields["deterministic_training"].setChecked(True)
+    assert not fields["training_seed"].isHidden()
+    assert fields["training_seed"].value() == 938
+    fields["training_seed"].setValue(0xffffffff)
+    assert ws.training_options()["training_seed"] == 0xffffffff
+    assert type(ws.training_options()["training_seed"]) is int
+    fields["deterministic_training"].setChecked(False)
+    assert fields["training_seed"].isHidden()
+    fields["deterministic_training"].setChecked(True)
+    assert fields["training_seed"].value() == 0xffffffff
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
+    assert fields["training_seed"].isHidden()
+    fields["deterministic_training"].setChecked(True)
+    assert fields["training_seed"].value() == 0
+    fields["training_seed"].setValue(123)
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("parametric"))
+    assert fields["training_seed"].value() == 0xffffffff
+    reopened = Workspace(ws.directory)
+    assert reopened.training_options("static")["training_seed"] == 123
+    assert reopened.training_options("parametric")["training_seed"] == 0xffffffff
