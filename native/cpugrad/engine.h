@@ -350,6 +350,7 @@ PNAM_PUBLIC int pnam_gpu_conditioner_backward(PnamGpuEngine* e,
                                               float* gradient_params);
 
 // Set before the next step. Zero selects the device's default gradient limit.
+PNAM_PUBLIC int pnam_gpu_resident_shared_supported();
 PNAM_PUBLIC int pnam_gpu_resident_init(PnamGpuEngine* e, int side, int liteSide,
     const uint32_t* liteMap, const float* base, const float* net,
     const float* baseMoments, const float* netMoments);
@@ -423,6 +424,9 @@ PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
 PNAM_PUBLIC int pnam_gpu_set_training_data_cached(PnamGpuEngine* e, int side,
                                                    const float* data, size_t count,
                                                    const uint32_t* target_offsets, size_t num_offsets);
+// FP16 samples occupy two per data word; rounded FP32 samples are used only for CPU target FFTs.
+PNAM_PUBLIC int pnam_gpu_set_training_data_fp16(PnamGpuEngine* e, int side, const float* rounded,
+    const uint16_t* data, size_t count, const uint32_t* target_offsets, size_t num_offsets);
 PNAM_PUBLIC int pnam_gpu_use_target_spectra(PnamGpuEngine* e, int side, int enabled);
 PNAM_PUBLIC int pnam_gpu_step_resident(PnamGpuEngine* e, int side, const float* weights,
                                        const uint32_t* offsets, const float* coeffs,

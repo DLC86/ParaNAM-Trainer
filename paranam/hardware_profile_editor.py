@@ -114,7 +114,8 @@ def fields(record):
             schema += (("CPU activation reuse", BOOL), ("CPU host prefetch", BOOL))
         return schema
     if kind=="cpugrad-gpu":
-        options = tuple((opt.CPUGRAD_GPU_OPTIONS[key], ((None, "Default"), *BOOL))
+        options = tuple((opt.CPUGRAD_GPU_OPTIONS[key], ((None, "Default"), (0, "FP32"), (1, "FP16")) if key == "resident_audio_half"
+                         else ((None, "Default"), *BOOL))
                         for key in record.get("options", ()))
         modes = record.get("arithmetic_modes", ())
         if modes:
@@ -165,7 +166,7 @@ def records(backend,profile):
                 choices = r.get("step_options") or {}
                 trials = r.get("option_benchmarks") or {}
                 options = [key for key in opt.CPUGRAD_GPU_OPTIONS
-                           if (key in choices or (trials.get(key) or {}).get("status") in
+                           if (key == "resident_audio_half" or key in choices or (trials.get(key) or {}).get("status") in
                                ("measured", "eligible", "below_margin", "unstable", "confirmation_rejected"))
                            and (key not in ("hyper", "film") or key == r.get("workload"))
                            and (key not in ("adam", "async_adam") or r.get("workload") in ("hyper", "film"))]

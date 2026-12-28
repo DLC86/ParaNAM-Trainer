@@ -148,7 +148,7 @@ class Trial:
             pair = gpu.GpugradPair(work.frames, work.batch, model.scales,
                     devices=None if device is None else [device], half=half,
                     workload=work.name, use_profile=False, prefetch=cfg["double_buffer"],
-                    shared_packed=cfg.get("shared_context", True) and not cfg.get("parametric_resident"),
+                    shared_packed=cfg.get("shared_context", True),
                     floor_dbfs=audio.mrstft_floor_dbfs,
                     spectral_convergence=audio.mrstft_spectral_convergence)
             stack.callback(pair.close)
@@ -168,7 +168,8 @@ class Trial:
                 opt.GPU_ARITHMETIC_MODES.items() if not mode or all(e.arithmetic_modes() & (1 << mode) for e in pair.engines)],
                 spectra_cache=all(pair.lib.has(name) for name in
                     ("pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra")),
-                prefetch=all(pair.lib.has(name) for name in gpu._GPU_PREFETCH))
+                prefetch=all(pair.lib.has(name) for name in gpu._GPU_PREFETCH),
+                resident_audio_half=pair.lib.has("pnam_gpu_set_training_data_fp16"))
             pair.benchmark_options = {k: v for k, v in cfg.items() if isinstance(v, bool)}
             if work.spectral and cfg["gpu_mrstft"]:
                 pair.attach_spectral(audio.mrstft_floor_dbfs, spectral_convergence=audio.mrstft_spectral_convergence)
@@ -188,6 +189,8 @@ class Trial:
                     pair.configure_gpu_adam(model.params, self.moments)
                     self.adam = True
                     self.defer = cfg.get("async_adam", False) and work.clip is None and not work.options["check_nonfinite_gradients"]
+            if cfg.get("resident_audio_half") and not self.features["resident_audio_half"]:
+                raise ValueError("FP16 resident audio unavailable")
             if cfg["resident"]:
                 for block, inputs, targets in gpu.audio_cache_candidates(work.train, pair=pair):
                     try:
@@ -537,6 +540,8 @@ def gpu_groups(work, base, features):
     # GPU context for a transfer queue.
     groups += [("prefetch", [{"prefetch":True}]),
                ("uniform", [{"uniform":True}]), ("reuse", [{"reuse":False}])]
+    if base["resident"] and features.get("resident_audio_half"):
+        groups.insert(1, ("resident_audio_half", [{"resident_audio_half":True}]))
     if base["gpu_mrstft"] and features.get("spectra_cache") and base["resident"]:
         groups += [("spectra_cache", [{"spectra_cache":not base["spectra_cache"]}])]
     if features.get("prefetch"):

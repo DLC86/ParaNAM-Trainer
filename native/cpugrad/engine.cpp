@@ -1622,7 +1622,8 @@ struct GpuSideBase {
     virtual void step(const float* weights, const float* inputs, const float* targets,
                       const float* coeffs, float* gradient, float* outputsOrNull) = 0;
     virtual size_t setTrainingData(const float* data, size_t count,
-                                   const uint32_t* targets = nullptr, size_t numTargets = 0) = 0;
+                                   const uint32_t* targets = nullptr, size_t numTargets = 0,
+                                   const uint16_t* halfData = nullptr) = 0;
     virtual void useTargetSpectra(bool enabled) = 0;
     virtual void configureResident(size_t sourceCount, const uint32_t* map) = 0;
     virtual void residentStep(gpugrad::GpuConditioner& conditioner, const float* inputs,
@@ -1662,6 +1663,7 @@ struct GpuSide : GpuSideBase {
     uint32_t targetShift = 0;
     bool usingResidentOffsets = false;
     size_t residentSamples = 0;
+    bool residentHalf = false;
     std::vector<uint32_t> residentOffsets, streamedOffsets;
     std::vector<uint32_t> residentSpectra;
     std::unordered_map<uint32_t, uint32_t> targetSpectra;
@@ -1872,22 +1874,25 @@ struct GpuSide : GpuSideBase {
         context.UploadData(0, data.data(), data.size());
     }
     size_t setTrainingData(const float* data, size_t count, const uint32_t* targets,
-                           size_t numTargets) override {
-        require(data && count > 0 && streamedSamples() <= std::numeric_limits<uint32_t>::max()
-                && count <= std::numeric_limits<uint32_t>::max() - streamedSamples(),
+                           size_t numTargets, const uint16_t* halfData) override {
+        constexpr uint64_t addressLimit = 1ull << 31;
+        require(data && count > 0 && streamedSamples() < addressLimit
+                && uint64_t(count) + streamedSamples() * (halfData ? 2 : 1) < addressLimit,
                 "invalid resident GPU training data");
         stepRecordingValid = false; packedValid = false;
         residentSamples = 0;
+        residentHalf = halfData != nullptr;
         spectraCacheEnabled = false;
         targetSpectra.clear();
         const size_t spectraPerWindow = mrStft->GetSpectraFloatsPerWindow();
-        const size_t start = streamedSamples() + count;
+        const size_t words = halfData ? (count + 1) / 2 : count;
+        const size_t start = streamedSamples() + words;
         const auto heap = context.GetDevice().GetInfo().MemoryBytes;
         const auto cacheBudget = std::min<uint64_t>(128ull << 20, heap / 32);
         size_t cacheCount = 0;
         if (targets && numTargets && frames > 1024) {
             cacheCount = std::min({numTargets, size_t(cacheBudget / sizeof(float)) / spectraPerWindow,
-                                   (std::numeric_limits<uint32_t>::max() - start) / spectraPerWindow});
+                                   size_t(addressLimit - start - 1) / spectraPerWindow});
         }
         try {
             context.CreateData(start + cacheCount * spectraPerWindow);
@@ -1896,7 +1901,13 @@ struct GpuSide : GpuSideBase {
             cacheCount = 0;
             context.CreateData(start);
         }
-        context.UploadData(streamedSamples(), data, count);
+        if (halfData) {
+            std::vector<float> packed(words, 0.f);
+            std::memcpy(packed.data(), halfData, count * sizeof(uint16_t));
+            context.UploadData(streamedSamples(), packed.data(), words);
+        } else {
+            context.UploadData(streamedSamples(), data, count);
+        }
         if (cacheCount) {
             // Launch a bounded group of CPU FFTs at a time, then retain
             // their complex spectra in the same GPU data buffer as the audio.
@@ -1933,7 +1944,9 @@ struct GpuSide : GpuSideBase {
         usingResidentOffsets = true;
         residentOffsets.resize(2 * batch);
         for (size_t i = 0; i < residentOffsets.size(); ++i)
-            residentOffsets[i] = uint32_t(streamedSamples() + offsets[i]);
+            residentOffsets[i] = residentHalf
+                ? (0x80000000u | uint32_t(2 * streamedSamples() + offsets[i]))
+                : uint32_t(streamedSamples() + offsets[i]);
         if (spectraCacheEnabled) {
             residentSpectra.resize(batch);
             for (int w = 0; w < batch; ++w) {
@@ -2565,6 +2578,7 @@ struct PNAM_HIDDEN PnamGpuEngine {
     std::unique_ptr<gpugrad::GpuConditioner> gpuConditioner, alternateConditioner;
     int conditionerSlot = 0;
     int residentSide = -1, residentLite = -1;
+    int alternateResidentSide = -1, alternateResidentLite = -1;
     bool packed = false;
     struct PackedRecording { bool resident; std::array<float, PNAM_COEFFS> coeffs; };
     std::vector<PackedRecording> packedRecordings;
@@ -2727,6 +2741,8 @@ PNAM_PUBLIC int pnam_gpu_select_conditioner(PnamGpuEngine* e, int side) {
         require(e && e->packed && (side == 0 || side == 1), "invalid packed conditioner side");
         if (e->conditionerSlot != side) {
             e->gpuConditioner.swap(e->alternateConditioner);
+            std::swap(e->residentSide, e->alternateResidentSide);
+            std::swap(e->residentLite, e->alternateResidentLite);
             e->conditionerSlot = side;
         }
         return PNAM_OK;
@@ -3465,12 +3481,15 @@ PNAM_PUBLIC int pnam_gpu_set_training_data(PnamGpuEngine* e, int side,
             auto& lite = static_cast<GpuSide<3>&>(*e->sides[0]);
             auto& full = static_cast<GpuSide<8>&>(*e->sides[1]);
             lite.residentSamples = full.residentSamples = count;
+            lite.residentHalf = full.residentHalf = false;
+            lite.stepRecordingValid = full.stepRecordingValid = false;
+            e->packedRecordings.clear();
             lite.targetSpectra.clear();
             full.targetSpectra.clear();
             lite.spectraCacheEnabled = full.spectraCacheEnabled = false;
             lite.packedValid = full.packedValid = false;
         }
-        if (side == e->residentSide && e->residentLite >= 0)
+        if (!e->packed && side == e->residentSide && e->residentLite >= 0)
             sideAt(e, e->residentLite).setTrainingData(data, count);
         return PNAM_OK;
 #else
@@ -3493,10 +3512,13 @@ PNAM_PUBLIC int pnam_gpu_set_training_data_cached(PnamGpuEngine* e, int side, co
             if (side == 0) full.targetSpectra = lite.targetSpectra;
             else lite.targetSpectra = full.targetSpectra;
             lite.residentSamples = full.residentSamples = count;
+            lite.residentHalf = full.residentHalf = false;
+            lite.stepRecordingValid = full.stepRecordingValid = false;
+            e->packedRecordings.clear();
             lite.spectraCacheEnabled = full.spectraCacheEnabled = false;
             lite.packedValid = full.packedValid = false;
         }
-        if (side == e->residentSide && e->residentLite >= 0)
+        if (!e->packed && side == e->residentSide && e->residentLite >= 0)
             return std::min(cached, int(sideAt(e, e->residentLite).setTrainingData(
                 data, count, target_offsets, num_offsets)));
         return cached;
@@ -3506,11 +3528,50 @@ PNAM_PUBLIC int pnam_gpu_set_training_data_cached(PnamGpuEngine* e, int side, co
     return fail("built without gpugrad/Vulkan (PNAM_CPUGRAD_NO_GPU)");
 #endif
 }
+// Packed resident audio shares the original FP32 streamed/FFT data buffer.
+PNAM_PUBLIC int pnam_gpu_set_training_data_fp16(PnamGpuEngine* e, int side,
+        const float* rounded, const uint16_t* data, size_t count,
+        const uint32_t* targets, size_t numTargets) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] {
+        require(e && rounded && data && count, "invalid FP16 resident audio");
+        const int cached = int(sideAt(e, side).setTrainingData(rounded, count, targets, numTargets, data));
+        if (e->packed) {
+            auto& lite = static_cast<GpuSide<3>&>(*e->sides[0]);
+            auto& full = static_cast<GpuSide<8>&>(*e->sides[1]);
+            if (side == 0) full.targetSpectra = lite.targetSpectra;
+            else lite.targetSpectra = full.targetSpectra;
+            lite.residentSamples = full.residentSamples = count;
+            lite.residentHalf = full.residentHalf = true;
+            lite.spectraCacheEnabled = full.spectraCacheEnabled = false;
+            lite.stepRecordingValid = full.stepRecordingValid = false;
+            lite.packedValid = full.packedValid = false;
+            e->packedRecordings.clear();
+        } else if (side == e->residentSide && e->residentLite >= 0) {
+            return std::min(cached, int(sideAt(e, e->residentLite).setTrainingData(
+                rounded, count, targets, numTargets, data)));
+        }
+        return cached;
+    });
+#else
+    (void)e; (void)side; (void)rounded; (void)data; (void)count; (void)targets; (void)numTargets;
+    return fail("built without gpugrad/Vulkan");
+#endif
+}
+
+PNAM_PUBLIC int pnam_gpu_resident_shared_supported() {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 PNAM_PUBLIC int pnam_gpu_use_target_spectra(PnamGpuEngine* e, int side, int enabled) {
 #ifndef PNAM_CPUGRAD_NO_GPU
     return guard([&] {
         sideAt(e, side).useTargetSpectra(enabled != 0);
-        if (side == e->residentSide && e->residentLite >= 0)
+        if (!e->packed && side == e->residentSide && e->residentLite >= 0)
             sideAt(e, e->residentLite).useTargetSpectra(enabled != 0);
         return PNAM_OK;
     });

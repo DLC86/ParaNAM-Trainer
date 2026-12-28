@@ -135,8 +135,11 @@ def cpu_library_path(isa=None):
 
 
 def resident_audio_dtype(pair=None):
-    """The gpugrad data buffer is float32, including when activations use half."""
-    return np.dtype(np.float32)
+    """Resident audio storage is independent of acoustic activation precision."""
+    half = bool(getattr(pair, "benchmark_options", {}).get("resident_audio_half", False))
+    lib = getattr(pair, "lib", None)
+    return np.dtype(np.float16 if half and lib is not None
+                    and lib.has("pnam_gpu_set_training_data_fp16") else np.float32)
 
 
 def resident_audio_budget(pair):
@@ -180,7 +183,7 @@ def audio_cache_candidates(captures, *, pair=None, max_bytes=None, dtype=None):
         except (ValueError, OverflowError):
             cap = 0
         max_bytes = cap if max_bytes is None else min(max_bytes, cap)
-    budget = min((1 << 32) - 1, max_bytes // dtype.itemsize) if max_bytes is not None else (1 << 32) - 1
+    budget = min((1 << 31) - 1, max_bytes // dtype.itemsize) if max_bytes is not None else (1 << 31) - 1
     for _ in range(8):
         if budget <= 0:
             return
@@ -267,7 +270,7 @@ _SYMBOLS = (
     "pnam_gpu_forward_per_window", "pnam_gpu_backward",
     "pnam_gpu_backward_per_window", "pnam_gpu_step",
     "pnam_gpu_step_per_window", "pnam_gpu_set_training_data", "pnam_gpu_step_resident",
-    "pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra",
+    "pnam_gpu_set_training_data_cached", "pnam_gpu_set_training_data_fp16", "pnam_gpu_use_target_spectra",
     "pnam_gpu_adam_create", "pnam_gpu_adam_update",
     "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state",
     "pnam_gpu_adam_start", "pnam_gpu_adam_finish",
@@ -278,6 +281,7 @@ _SYMBOLS = (
     "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch",
     "pnam_gpu_step_begin", "pnam_gpu_step_begin_resident", "pnam_gpu_step_finish",
     "pnam_gpu_resident_init", "pnam_gpu_resident_prepare", "pnam_gpu_resident_update", "pnam_gpu_resident_sync",
+    "pnam_gpu_resident_shared_supported",
     "paranam_amx_outer",
     "pnam_gpu_arithmetic_modes", "pnam_gpu_arithmetic",
     "pnam_gpu_tuning", "pnam_gpu_step_options", "pnam_gpu_ir_mode", "pnam_gpu_profile", "pnam_gpu_weight_grad_us",
@@ -410,6 +414,9 @@ class _Library:
         sig("pnam_gpu_step",
             [handle, ctypes.c_int, f32, f32, f32, f32, f32, ctypes.c_void_p],
             ctypes.c_int)
+        sig("pnam_gpu_set_training_data_fp16", [handle, ctypes.c_int, f32, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_gpu_resident_shared_supported", [], ctypes.c_int)
         sig("pnam_gpu_set_training_data", [handle, ctypes.c_int, f32, ctypes.c_size_t], ctypes.c_int)
         u32_2d = np.ctypeslib.ndpointer(np.uint32, ndim=2, flags="C_CONTIGUOUS")
         sig("pnam_gpu_step_resident", [handle, ctypes.c_int, f32, u32_2d, f32, f32], ctypes.c_int)
@@ -781,6 +788,17 @@ class _Engine:
 
     def set_training_data(self, data, target_offsets=None):
         self.lib.require(("pnam_gpu_set_training_data",), "resident GPU training data")
+        if data.dtype == np.float16:
+            self.lib.require(("pnam_gpu_set_training_data_fp16",), "FP16 resident audio")
+            half = np.ascontiguousarray(data, np.float16)
+            rounded = half.astype(np.float32)
+            offsets = None if target_offsets is None else np.ascontiguousarray(target_offsets, np.uint32)
+            status = self.lib.symbols["pnam_gpu_set_training_data_fp16"](
+                self.handle, self.side, rounded, half.ctypes.data, half.size,
+                None if offsets is None else offsets.ctypes.data, 0 if offsets is None else offsets.size)
+            if status < 0:
+                self.lib.fail("cpugrad GPU FP16 resident audio upload")
+            return status
         data = np.ascontiguousarray(data, np.float32)
         if target_offsets is not None:
             status = self.lib.symbols["pnam_gpu_set_training_data_cached"](
@@ -1370,7 +1388,7 @@ class GpugradPair:
         return min((engine.data_budget_bytes() for engine in engines), default=0)
 
     def attach_data(self, block, target_offsets=None):
-        block = np.ascontiguousarray(block, np.float32)
+        block = np.ascontiguousarray(block, np.float16 if np.asarray(block).dtype == np.float16 else np.float32)
         if block.ndim != 1 or not block.size:
             raise ValueError("Invalid cpugrad resident audio array")
         engines = [engine for side in self.active_sides for engine in self.parts[side]]
@@ -2227,9 +2245,11 @@ class ResidentParametric:
     def __init__(self, pair, model, moments):
         required = ("pnam_gpu_resident_init", "pnam_gpu_resident_prepare", "pnam_gpu_resident_update", "pnam_gpu_resident_sync")
         pair.lib.require(required, "resident parametric training")
-        if (getattr(pair, 'shared_packed', False) or pair.devices or pair.ir_taps or pair.deterministic or model.static
+        if (pair.devices or pair.ir_taps or pair.deterministic or model.static
                 or tuple(pair.active_sides) != (0, 1)):
             raise CpugradUnavailable("Resident training needs a single GPU and both acoustic widths")
+        if pair.shared_packed and not pair.lib.has("pnam_gpu_resident_shared_supported"):
+            raise CpugradUnavailable("Native library lacks shared resident parameters")
         if not pair.configure_conditioner(model):
             raise CpugradUnavailable("Resident GPU conditioner is unavailable")
         self.pair, self.model, self.entries = pair, model, []
@@ -2240,10 +2260,13 @@ class ResidentParametric:
             engine = entry[0]
             lite_side, mapping = -1, None
             if model.film:
-                lite_side = pair.lib.symbols["pnam_gpu_add_side"](
-                    engine.handle, model.channels[0], float(model.scales[0]), ACTIVATIONS[model.activation], 0)
-                if lite_side < 0:
-                    pair.lib.fail("resident FiLM Lite side")
+                if pair.shared_packed:
+                    lite_side = pair.engines[0].side
+                else:
+                    lite_side = pair.lib.symbols["pnam_gpu_add_side"](
+                        engine.handle, model.channels[0], float(model.scales[0]), ACTIVATIONS[model.activation], 0)
+                    if lite_side < 0:
+                        pair.lib.fail("resident FiLM Lite side")
                 mapping = np.ascontiguousarray(branch.lite, np.uint32)
                 if mapping.size != weight_count(model.channels[0]) or np.unique(mapping).size != mapping.size:
                     raise ValueError("Invalid resident FiLM Lite mapping")
@@ -2262,6 +2285,7 @@ class ResidentParametric:
             second = np.concatenate([v.ravel() for _, v in local_moments[1:]])
             base_state = np.concatenate(local_moments[0]).astype(np.float32)
             net_state = np.concatenate((first, second)).astype(np.float32)
+            engine._select_conditioner()
             pair.lib.check(pair.lib.symbols["pnam_gpu_resident_init"](
                 engine.handle, engine.side, lite_side, mapping.ctypes.data if mapping is not None else None,
                 branch.base, network, base_state, net_state), "resident parametric initialization")
@@ -2284,6 +2308,7 @@ class ResidentParametric:
             if controls.shape != (branch.net.params[0].shape[1],):
                 raise ValueError("Resident conditioner control count differs from the model")
             norm = np.empty(1, np.float64)
+            engine._select_conditioner()
             self.pair.lib.check(self.pair.lib.symbols["pnam_gpu_resident_prepare"](
                 engine.handle, controls, samples, targets, coefficients,
                 offsets.ctypes.data if offsets is not None else None, norm), "resident parametric backward")
@@ -2293,12 +2318,14 @@ class ResidentParametric:
         norm = np.sqrt(sum(norms))
         scale = min(1., float(clip) / (norm + 1e-6)) if clip is not None else 1.
         for engine, *_ in self.entries:
+            engine._select_conditioner()
             self.pair.lib.check(self.pair.lib.symbols["pnam_gpu_resident_update"](
                 engine.handle, step, audio_rate, net_rate, decay, scale, int(adamw)), "resident parametric Adam")
         return True
 
     def sync(self):
         for engine, branch, moments, network, base_state, net_state in self.entries:
+            engine._select_conditioner()
             self.pair.lib.check(self.pair.lib.symbols["pnam_gpu_resident_sync"](
                 engine.handle, branch.base, network, base_state, net_state), "resident parametric synchronization")
             size = branch.base.size

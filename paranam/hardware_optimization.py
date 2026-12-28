@@ -156,7 +156,7 @@ CPUGRAD_GPU_OPTIONS = {
     "shared_context": "Shared Full+Lite GPU context",
     "parametric_resident": "Resident parametric training",
     "level": "GPU level loss", "reuse": "Command reuse", "gpu_mrstft": "GPU MRSTFT",
-    "resident": "Resident audio", "spectra_cache": "Target FFT cache", "prefetch": "Host prefetch",
+    "resident": "Resident audio", "resident_audio_half": "Resident audio precision", "spectra_cache": "Target FFT cache", "prefetch": "Host prefetch",
     "double_buffer": "Double buffer", "activation_reuse": "Activation reuse",
     "hyper": "GPU HyperA2", "film": "GPU FiLM", "adam": "GPU Adam",
     "gpu_ir": "GPU trainable FIR", "gpu_ir_level": "GPU level loss with FIR",
@@ -166,7 +166,7 @@ CPUGRAD_GPU_OPTIONS = {
 
 def reference_gpu_options(workload):
     """Original upstream feature combinations; newer paths are opt-in/profile choices."""
-    return dict(shared_context=True, level=False, reuse=True, gpu_mrstft=True, resident=True,
+    return dict(shared_context=True, level=False, reuse=True, gpu_mrstft=True, resident=True, resident_audio_half=False,
                 spectra_cache=workload == "static", prefetch=False,
                 double_buffer=False, activation_reuse=False,
                 hyper=False, film=False, adam=False, async_adam=False,

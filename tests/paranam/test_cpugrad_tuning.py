@@ -378,3 +378,17 @@ def test_packed_gpu_search_tests_resident_host_prefetch_and_companions():
     candidate = {**base, **groups["prefetch"][0]}
     assert candidate["resident"] and candidate["shared_context"]
     assert not candidate["double_buffer"]
+
+
+
+def test_resident_audio_precision_is_editable_without_measurement(monkeypatch):
+    from types import SimpleNamespace
+    from paranam import gpugrad_model as gm, hardware_profile_editor as editor
+    pair = SimpleNamespace(benchmark_options={"resident_audio_half": True},
+                           lib=SimpleNamespace(has=lambda name: name == "pnam_gpu_set_training_data_fp16"))
+    assert gm.resident_audio_dtype(pair) == np.dtype(np.float16)
+    pair.benchmark_options["resident_audio_half"] = False
+    assert gm.resident_audio_dtype(pair) == np.dtype(np.float32)
+    assert opt.reference_gpu_options("hyper")["resident_audio_half"] is False
+    record = {"kind": "cpugrad-gpu", "options": ["resident_audio_half"]}
+    assert editor.fields(record)[2] == ("Resident audio precision", ((None, "Default"), (0, "FP32"), (1, "FP16")))

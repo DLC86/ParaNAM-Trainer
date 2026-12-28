@@ -1482,11 +1482,7 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                             name, index, profile=saved, workload=workload))
             if double_buffer is None:
                 double_buffer = bool(choices) and all(c.get("double_buffer") is True for c in choices)
-            resident_params = gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto")
             shared = all(c.get("shared_context", True) for c in choices)
-            if workload != "static":
-                shared = shared and not (resident_params is True or
-                    (resident_params is None and any(c.get("parametric_resident", False) for c in choices)))
             transfer_queue = host_prefetch is not False and double_buffer is True
             return gpugrad_model.GpugradPair(
                 frames, batch, audio.model.scales, audio.active_sides, devices,
@@ -2665,8 +2661,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 saved=getattr(audio.gpu,"benchmark_options",{}),
                 host_workers=workers,
                 resident_parameters=gpu_resident is not None,
-                gpu_conditioner=gpu_conditioner_enabled,
-                gpu_adam=gpu_adam is not None,
+                resident_audio_precision=getattr(getattr(audio.gpu, "_resident_audio", None), "dtype", np.dtype("float32")).name,
+                gpu_conditioner=gpu_conditioner_enabled or gpu_resident is not None,
+                gpu_adam=gpu_adam is not None or gpu_resident is not None,
                 async_adam=bool(defer_gpu_adam),
                 resident_captures=0 if resident_data is None else int(np.count_nonzero(resident_data[0] >= 0)),
                 total_captures=len(train),

@@ -610,3 +610,52 @@ def test_shared_packed_matches_separate_contexts(half):
     finally:
         packed.close()
         separate.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("workload", ["hyper", "film"])
+@pytest.mark.parametrize("half_audio", [False, True])
+def test_shared_resident_parametric_matches_separate(workload, half_audio):
+    from copy import deepcopy
+    from paranam.cpugrad_tuning import ParametricProbe
+    from paranam.hardware_optimization import relative_error
+
+    probe = ParametricProbe(workload, 8)
+    models = [probe.model, deepcopy(probe.model)]
+    frames, batch = 1153, 2
+    pairs = [gm.GpugradPair(frames, batch, model.scales, spectral=True, use_profile=False,
+                           shared_packed=shared) for model, shared in zip(models, (False, True))]
+    try:
+        assert pairs[1].shared_packed
+        moments = [[(np.zeros_like(p), np.zeros_like(p)) for p in model.params] for model in models]
+        residents = [gm.ResidentParametric(pair, model, state) for pair, model, state in zip(pairs, models, moments)]
+        rng = np.random.default_rng(128)
+        x = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
+        y = rng.normal(0, .1, (batch, frames)).astype(np.float32)
+        # Odd starting offset and odd-length data exercise both half lanes.
+        data = np.concatenate(([0.], x.ravel(), y.ravel())).astype(np.float16 if half_audio else np.float32)
+        x = data[1:1+x.size].astype(np.float32).reshape(x.shape)
+        y = data[1+x.size:].astype(np.float32).reshape(y.shape)
+        offsets = np.column_stack((1+np.arange(batch)*x.shape[1], 1+x.size+np.arange(batch)*frames)).astype(np.uint32)
+        co = np.zeros((batch, 8), np.float32)
+        co[:, 0], co[:, 3], co[:, 6] = 2/y.size, .0005, 1
+        # The reference stores the same rounded audio as FP32, to isolate storage.
+        assert pairs[0].attach_data(data.astype(np.float32), offsets[:, 1]) == batch
+        assert pairs[1].attach_data(data, offsets[:, 1]) == batch
+        for pair in pairs:
+            pair.use_target_spectra(True)
+        for step, positions in enumerate((offsets, None, offsets), 1):
+            controls = probe.controls.copy()
+            controls[0] += .1*step
+            for resident in residents:
+                assert resident.step(controls, x, y, co, step, .001, .0003, .0001, .01, True, positions)
+        for resident in residents:
+            resident.sync()
+        for a, b in zip(models[0].params, models[1].params):
+            assert relative_error(a, b) < .001
+        for a, b in zip(moments[0], moments[1]):
+            for x, y in zip(a, b):
+                assert relative_error(x, y) < .003
+    finally:
+        for pair in pairs:
+            pair.close()
