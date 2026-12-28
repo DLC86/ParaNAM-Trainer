@@ -43,15 +43,18 @@ target_compile_features(paranam_cpugrad PRIVATE cxx_std_20)
 # Clang 14) do not ship it. Probe the real header and fall back to the
 # minimal compat shim only when it is missing.
 include(CheckCXXSourceCompiles)
-if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+if(MSVC)
+  # clang-cl uses the MSVC driver syntax as well. A GNU-style -std=c++20
+  # probe can fail even with a working MSVC STL, selecting the format shim
+  # that shadows the real header required by <chrono>.
   set(CMAKE_REQUIRED_FLAGS "/std:c++20")
 else()
   set(CMAKE_REQUIRED_FLAGS "-std=c++20")
 endif()
 check_cxx_source_compiles("#include <format>
-int main(){return (int)std::format(\"{}\",1).size()-1;}" PARANAM_HAS_STD_FORMAT)
+int main(){return (int)std::format(\"{}\",1).size()-1;}" PARANAM_HAS_NATIVE_STD_FORMAT)
 unset(CMAKE_REQUIRED_FLAGS)
-if(NOT PARANAM_HAS_STD_FORMAT)
+if(NOT PARANAM_HAS_NATIVE_STD_FORMAT)
   message(STATUS "std::format unavailable: using native/cpugrad/compat shim")
   target_include_directories(paranam_cpugrad BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/compat")
