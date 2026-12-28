@@ -2562,7 +2562,8 @@ struct PNAM_HIDDEN PnamGpuEngine {
     std::vector<std::array<int, 3>> sideConfig;             // channels, activation, irTaps
     std::vector<float> sideHeadScale;
     std::unique_ptr<GpuAdamSession> gpuAdam;
-    std::unique_ptr<gpugrad::GpuConditioner> gpuConditioner;
+    std::unique_ptr<gpugrad::GpuConditioner> gpuConditioner, alternateConditioner;
+    int conditionerSlot = 0;
     int residentSide = -1, residentLite = -1;
     bool packed = false;
     struct PackedRecording { bool resident; std::array<float, PNAM_COEFFS> coeffs; };
@@ -2719,6 +2720,21 @@ PNAM_PUBLIC int pnam_gpu_release_prefetch(PnamGpuEngine* e, int side, int slot) 
     (void)e; (void)side; (void)slot;
     return PNAM_ERR;
 #endif
+}
+PNAM_PUBLIC int pnam_gpu_select_conditioner(PnamGpuEngine* e, int side) {
+    return guard([&]() -> int {
+#ifndef PNAM_CPUGRAD_NO_GPU
+        require(e && e->packed && (side == 0 || side == 1), "invalid packed conditioner side");
+        if (e->conditionerSlot != side) {
+            e->gpuConditioner.swap(e->alternateConditioner);
+            e->conditionerSlot = side;
+        }
+        return PNAM_OK;
+#else
+        (void)e; (void)side;
+        return fail("built without gpugrad/Vulkan");
+#endif
+    });
 }
 PNAM_PUBLIC int pnam_gpu_hyper_create(PnamGpuEngine* e, int count,
                                       const int* widths, int num_widths, float slope,

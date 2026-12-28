@@ -160,11 +160,14 @@ def test_gpu_spectral_matches_host(convergence, residual):
 
 @requires_gpu
 @pytest.mark.parametrize("film", [False, True])
-def test_gpu_conditioner_reuses_recordings(film):
+@pytest.mark.parametrize('packed', [False, True])
+def test_gpu_conditioner_reuses_recordings(film, packed):
     from paranam.fast_cpu_model import Conditioner, HyperBranch
 
     rng = np.random.default_rng(591)
-    engine = gm._Engine(gm._library(), 3, 384, 1, .01, "LeakyReLU", None)
+    engine = gm._Engine(gm._library(), 3, 384, 1, .01, "LeakyReLU", None,
+                        packed_scales=(.01, .01) if packed else None)
+    other = engine.packed_view() if packed else None
     base = rng.normal(0, .1, 12).astype(np.float32)
     try:
         if film:
@@ -172,11 +175,15 @@ def test_gpu_conditioner_reuses_recordings(film):
             ix, slots = np.array([3, 7]), np.array([0, 1])
             bias_ix, bias_slot = np.array([3]), np.array([2])
             engine.gpu_film_create(base.size, widths, .01, ix, slots, bias_ix, bias_slot)
+            if other:
+                other.gpu_film_create(base.size, widths, .01, ix, slots, bias_ix, bias_slot)
         else:
             widths = [2, 4, 13]
             table = [(0, 0, 3, 0, 0, 0), (1, 4, 6, 2, 2, 3)]
             anchor = rng.normal(0, .1, widths[-1]).astype(np.float32)
             engine.gpu_hyper_create(base.size, widths, .01, anchor, table)
+            if other:
+                other.gpu_hyper_create(base.size, widths, .01, anchor, table)
         shapes = [shape for a, b in zip(widths, widths[1:]) for shape in ((b, a), (b,))]
         count = sum(int(np.prod(shape)) for shape in shapes)
         for _ in range(3):
@@ -203,12 +210,16 @@ def test_gpu_conditioner_reuses_recordings(film):
                 expected = branch.forward(controls)
                 expected_base, *expected_net = branch.backward(acoustic)
             actual = engine.gpu_conditioner_forward(base, flat, controls)
+            if other:
+                other.gpu_conditioner_forward(base, flat * .5, controls * -.3)
             actual_base, actual_net = engine.gpu_conditioner_backward(acoustic, base.size, count)
             np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
             np.testing.assert_allclose(actual_base, expected_base, rtol=2e-5, atol=2e-6)
             np.testing.assert_allclose(actual_net, np.concatenate([g.ravel() for g in expected_net]),
                                        rtol=2e-5, atol=2e-6)
     finally:
+        if other:
+            other.close()
         engine.close()
 
 

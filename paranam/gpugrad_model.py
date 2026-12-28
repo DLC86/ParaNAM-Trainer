@@ -272,7 +272,7 @@ _SYMBOLS = (
     "pnam_gpu_adam_set_state", "pnam_gpu_adam_get_state",
     "pnam_gpu_adam_start", "pnam_gpu_adam_finish",
     "pnam_gpu_adam_update_mode", "pnam_gpu_adam_start_mode",
-    "pnam_gpu_hyper_create", "pnam_gpu_film_create",
+    "pnam_gpu_hyper_create", "pnam_gpu_film_create", "pnam_gpu_select_conditioner",
     "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward",
     "pnam_gpu_enable_prefetch", "pnam_gpu_prefetch",
     "pnam_gpu_select_prefetch", "pnam_gpu_release_prefetch",
@@ -366,6 +366,7 @@ class _Library:
                                           ctypes.c_int], ctypes.c_int)
         ints = np.ctypeslib.ndpointer(np.int32, ndim=1, flags="C_CONTIGUOUS")
         target = ctypes.POINTER(_GpuHyperTarget)
+        sig("pnam_gpu_select_conditioner", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_hyper_create", [handle, ctypes.c_int, ints, ctypes.c_int,
                                        ctypes.c_float, flat, target, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_film_create", [handle, ctypes.c_int, ints, ctypes.c_int,
@@ -663,6 +664,7 @@ class _Engine:
             transfer_queue=int(prefetch),
             disable_recording_reuse=int(os.environ.get("PARANAM_CPUGRAD_REUSE_COMMANDS") == "0"))
         self._owns_handle = True
+        self._packed_handle = packed_scales is not None
         self.handle = lib.open_gpu(options)
         if not self.handle:
             lib.fail(f"cpugrad GPU engine creation (batch={batch}, frames={frames}, "
@@ -846,7 +848,13 @@ class _Engine:
         self.lib.check(status, "cpugrad GPU Adam state download")
         return state
 
+    def _select_conditioner(self):
+        if getattr(self, '_packed_handle', False):
+            self.lib.check(self.lib.symbols['pnam_gpu_select_conditioner'](self.handle, self.side),
+                           'cpugrad packed conditioner selection')
+
     def gpu_hyper_create(self, count, widths, slope, anchor, targets):
+        self._select_conditioner()
         self.lib.require(("pnam_gpu_hyper_create",), "GPU HyperA2 conditioner")
         widths = np.ascontiguousarray(widths, np.int32)
         anchor = np.ascontiguousarray(anchor, np.float32)
@@ -861,6 +869,7 @@ class _Engine:
 
     def gpu_film_create(self, count, widths, slope, gamma_index, gamma_slot,
                         beta_index, beta_slot):
+        self._select_conditioner()
         self.lib.require(("pnam_gpu_film_create",), "GPU FiLM conditioner")
         widths = np.ascontiguousarray(widths, np.int32)
         gamma_index = np.ascontiguousarray(gamma_index, np.int32)
@@ -874,6 +883,7 @@ class _Engine:
         self.lib.check(status, "cpugrad GPU FiLM create")
 
     def gpu_conditioner_forward(self, base, conditioner_params, controls):
+        self._select_conditioner()
         base = np.ascontiguousarray(base, np.float32)
         conditioner_params = np.ascontiguousarray(conditioner_params, np.float32)
         controls = np.ascontiguousarray(controls, np.float32)
@@ -884,6 +894,7 @@ class _Engine:
         return weights
 
     def gpu_conditioner_backward(self, gradient_weights, count, param_count):
+        self._select_conditioner()
         gradient_weights = np.ascontiguousarray(gradient_weights, np.float32)
         gradient_base = np.empty(int(count), np.float32)
         gradient_params = np.empty(int(param_count), np.float32)
@@ -1189,7 +1200,7 @@ class GpugradPair:
                     and len(devices) == 1 and not self.ir_taps and not deterministic
                     and not self.prefetch_requested
                     and os.environ.get("PARANAM_CPUGRAD_SHARED_CONTEXT") != "0"
-                    and all(self.lib.has(n) for n in ("pnam_gpu_add_packed", "pnam_gpu_packed_step"))):
+                    and all(self.lib.has(n) for n in ("pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_select_conditioner"))):
                 first = None
                 try:
                     first = _Engine(self.lib, 3, frames, batch, self.scales[0], activation, devices[0],
@@ -1231,7 +1242,7 @@ class GpugradPair:
                 "pnam_gpu_hyper_create", "pnam_gpu_film_create",
                 "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
             if self.shared_packed:
-                self.capabilities["conditioner"] = False  # conditioner sessions are per handle
+                self.capabilities["conditioner"] &= self.lib.has("pnam_gpu_select_conditioner")
             self.capabilities["shared_context"] = self.shared_packed
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)

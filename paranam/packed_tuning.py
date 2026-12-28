@@ -148,8 +148,7 @@ class Trial:
             pair = gpu.GpugradPair(work.frames, work.batch, model.scales,
                     devices=None if device is None else [device], half=half,
                     workload=work.name, use_profile=False, prefetch=cfg["double_buffer"],
-                    shared_packed=cfg.get("shared_context", True) and not cfg.get("parametric_resident")
-                    and not cfg.get(work.name, False),
+                    shared_packed=cfg.get("shared_context", True) and not cfg.get("parametric_resident"),
                     floor_dbfs=audio.mrstft_floor_dbfs,
                     spectral_convergence=audio.mrstft_spectral_convergence)
             stack.callback(pair.close)
@@ -170,9 +169,6 @@ class Trial:
                 spectra_cache=all(pair.lib.has(name) for name in
                     ("pnam_gpu_set_training_data_cached", "pnam_gpu_use_target_spectra")),
                 prefetch=all(pair.lib.has(name) for name in gpu._GPU_PREFETCH))
-            self.features["conditioner"] = all(pair.lib.has(n) for n in (
-                "pnam_gpu_hyper_create", "pnam_gpu_film_create",
-                "pnam_gpu_conditioner_forward", "pnam_gpu_conditioner_backward"))
             pair.benchmark_options = {k: v for k, v in cfg.items() if isinstance(v, bool)}
             if work.spectral and cfg["gpu_mrstft"]:
                 pair.attach_spectral(audio.mrstft_floor_dbfs, spectral_convergence=audio.mrstft_spectral_convergence)

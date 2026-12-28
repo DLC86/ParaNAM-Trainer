@@ -331,6 +331,8 @@ PNAM_PUBLIC int pnam_gpu_adam_start_mode(PnamGpuEngine* e, const float* weights,
 // Optional GPU conditioner beside the ordinary cpugrad A2 path. One
 // conditioner can be attached to each engine handle; it uses the same
 // selected Vulkan device and leaves CPU conditioner/optimizer paths intact.
+// Select the independent conditioner session on a packed acoustic handle.
+PNAM_PUBLIC int pnam_gpu_select_conditioner(PnamGpuEngine* e, int side);
 PNAM_PUBLIC int pnam_gpu_hyper_create(PnamGpuEngine* e, int count,
                                       const int* widths, int num_widths, float slope,
                                       const float* anchor, const PnamHyperTarget* targets,

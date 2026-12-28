@@ -1482,13 +1482,10 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
                             name, index, profile=saved, workload=workload))
             if double_buffer is None:
                 double_buffer = bool(choices) and all(c.get("double_buffer") is True for c in choices)
-            conditioner = gpu_option_enabled("PARANAM_CPUGRAD_CONDITIONER",
-                "PARANAM_VULKAN_FILM" if workload == "film" else "PARANAM_VULKAN_HYPER", "auto")
             resident_params = gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto")
             shared = all(c.get("shared_context", True) for c in choices)
             if workload != "static":
-                shared = shared and not (conditioner is True or resident_params is True or
-                    (conditioner is None and any(c.get(workload, False) for c in choices)) or
+                shared = shared and not (resident_params is True or
                     (resident_params is None and any(c.get("parametric_resident", False) for c in choices)))
             transfer_queue = host_prefetch is not False and double_buffer is True
             return gpugrad_model.GpugradPair(
