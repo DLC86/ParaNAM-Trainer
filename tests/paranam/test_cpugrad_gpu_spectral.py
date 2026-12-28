@@ -154,6 +154,18 @@ def test_gpu_spectral_matches_host(convergence, residual):
         repeated = pair.step_resident(weights, offsets[::-1].copy(), co)[0]
         np.testing.assert_allclose(cached, uncached, rtol=.003, atol=2e-6)
         np.testing.assert_allclose(repeated, cached, rtol=.003, atol=2e-6)
+        # Switch between all-cached and mixed batches without rebuilding the
+        # context. The former can use the upstream fused log-MRSTFT kernel;
+        # the latter must never replay it with an uncached target offset.
+        all_cached = np.repeat(offsets[:1], batch, axis=0)
+        pair.use_target_spectra(False)
+        cached_reference = pair.step_resident(weights, all_cached, co)[0]
+        pair.use_target_spectra(True)
+        for positions, reference in ((all_cached, cached_reference), (offsets, uncached),
+                                     (all_cached, cached_reference)):
+            result = pair.step_resident(weights, positions, co)[0]
+            np.testing.assert_allclose(result, reference, rtol=.03, atol=2e-5)
+            assert np.linalg.norm(result-reference) < .02*np.linalg.norm(reference)
     finally:
         pair.close()
 
