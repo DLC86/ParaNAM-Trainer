@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import re
+import subprocess
 import zipfile
 
 import pytest
@@ -26,12 +27,26 @@ def script():
 
 def test_pin_is_the_pnam_revision(script):
     assert re.fullmatch(r"[0-9a-f]{40}", script.PIN)
-    assert script.PIN == "2d60a286704972c18232372f7e13a9275aa9bab5"
     assert script.URL == "https://github.com/DLC86/cpugrad-PNAM.git"
     assert script.BRANCH == "pnam"
     assert script.SOURCE == ROOT / "build" / "cpugrad-pnam"
     # The CMake placeholder/engine contract and the cloud bundle agree on names.
     assert script.CLOUD_LIBRARY == "libparanam_cpugrad.so"
+
+
+def test_pin_matches_tracked_cpugrad_submodule(script):
+    # The tracked gitlink is the independent source of truth. No checkout
+    # of the submodule (or network access) is required to read it.
+    if not (ROOT / ".git").exists():
+        pytest.skip("source archive has no tracked gitlink")
+    entry = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-files", "--stage", "--", "external/cpugrad"],
+        text=True,
+    ).strip()
+    metadata, path = entry.split("\t", 1)
+    mode, sha, stage = metadata.split()
+    assert (mode, stage, path) == ("160000", "0", "external/cpugrad")
+    assert script.PIN == sha, "Update the build pin and cpugrad gitlink together"
 
 
 @pytest.mark.parametrize("gpu,env,required,expected", [
