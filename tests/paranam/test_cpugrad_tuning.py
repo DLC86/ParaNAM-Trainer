@@ -116,7 +116,9 @@ def test_cpugrad_profile_editor_and_portable_roundtrip(monkeypatch, tmp_path):
         opt._publish("vulkan", [row], folder, engine="cpugrad")
     profile = opt.load("vulkan")
     rec = editor.records("vulkan", profile)[0]
-    assert editor.save("vulkan", profile, {(rec["kind"], rec["key"]): [1, 32]})
+    assert rec["options"] == ["resident_audio_half"]
+    assert editor.save("vulkan", profile, {(rec["kind"], rec["key"]): [1, 32, 1]})
+    assert opt.gpu_benchmark_options(8192, 16, 8, True, "Test GPU", None)["resident_audio_half"] is True
     assert opt.gpu_tuning(8192, 16, 8, True, "Test GPU", None) == (True, 32)
     path = tmp_path / "profile.json"
     portable.export_profile("vulkan", path)
@@ -124,6 +126,7 @@ def test_cpugrad_profile_editor_and_portable_roundtrip(monkeypatch, tmp_path):
     opt.reset()
     assert portable.import_profile(path) == "vulkan"
     assert opt.gpu_tuning(8192, 16, 8, True, "Test GPU", None) == (True, 32)
+    assert opt.gpu_benchmark_options(8192, 16, 8, True, "Test GPU", None)["resident_audio_half"] is True
 
 
 def test_packed_cases_use_factory_presets(monkeypatch):
@@ -222,12 +225,12 @@ def test_parametric_profiles_and_editor_choices_are_independent(monkeypatch, tmp
     static, parametric = editor.records("vulkan", profile)
     assert static["label"].startswith("Static")
     assert parametric["label"].startswith("Parametric (HyperA2)")
-    assert parametric["options"] == ["resident", "hyper"]
+    assert parametric["options"] == ["resident", "resident_audio_half", "hyper"]
     geometry = (8192, 16, 8, True, "Test GPU", None)
     assert opt.gpu_benchmark_options(*geometry, workload="film") == {}
-    assert editor.save("vulkan", profile, {(parametric["kind"], parametric["key"]): [1, 32, 1, 0]})
+    assert editor.save("vulkan", profile, {(parametric["kind"], parametric["key"]): [1, 32, 1, 1, 0]})
     assert opt.gpu_benchmark_options(*geometry) == {"resident": True}
-    assert opt.gpu_benchmark_options(*geometry, workload="hyper") == {"resident": True, "hyper": False}
+    assert opt.gpu_benchmark_options(*geometry, workload="hyper") == {"resident": True, "resident_audio_half": True, "hyper": False}
     assert opt.gpu_tuning(*geometry, workload="hyper") == (True, 32)
 
 
@@ -298,7 +301,8 @@ def test_upstream_reference_configs_and_bounded_search(monkeypatch):
         cfg = packed.gpu_reference(work, {})
         assert cfg["arithmetic"] == "conventional" and cfg["reuse"] and cfg["resident"]
         assert cfg["spectra_cache"] == cfg["cpu_validation"] == (name == "static")
-        assert not any(cfg[k] for k in ("uniform", "adam", "hyper", "film", "double_buffer", "parametric_resident"))
+        assert cfg["uniform"] is True
+        assert not any(cfg[k] for k in ("adam", "hyper", "film", "double_buffer", "parametric_resident"))
     calls = []
     def measure(work, cfg, *a, **k):
         calls.append(cfg)
@@ -340,15 +344,16 @@ def test_edit_reference_without_benchmark(monkeypatch, tmp_path):
     assert len(editor.records("cpu", opt.reference_profile("cpu"))) == 3
     r = editor.records("vulkan",p)[0]
     values = r["values"][:]
-    values[0] = 1
+    assert all(record["values"][0] == 1 for record in editor.records("vulkan", p))
+    values[0] = 0
     assert editor.save("vulkan",p,{(r["kind"],r["key"]):values})
-    assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None) == (True,0)
+    assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None) == (False,0)
     assert opt.benchmark_device({}, "Test GPU") is None
     file = tmp_path / "reference.json"
     portable.export_profile("vulkan",file)
     opt.reset()
     assert portable.import_profile(file) == "vulkan"
-    assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None) == (True,0)
+    assert opt.gpu_tuning(8192,16,8,False,"Test GPU",None) == (False,0)
     opt.reset()
     assert opt.load("vulkan") is None
 
@@ -373,6 +378,7 @@ def test_packed_gpu_search_tests_resident_host_prefetch_and_companions():
     base = packed.gpu_reference(SimpleNamespace(name="hyper", batch=16), {})
     groups = dict(packed.gpu_groups(work, base, dict(shared_context=True, conditioner=True,
                                                     gpu_adam_coupled=True, prefetch=True)))
+    assert groups["uniform"] == [{"uniform":False}]
     assert groups["gpu_companions"] == [{"hyper":True, "adam":True}]
     assert groups["prefetch"] == [{"prefetch":True}]
     candidate = {**base, **groups["prefetch"][0]}

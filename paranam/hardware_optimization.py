@@ -152,6 +152,8 @@ CPUGRAD_WORKLOAD_LABELS = {
     "film": "Parametric (FiLM)",
 }
 
+REFERENCE_GPU_UNIFORM = True
+
 CPUGRAD_GPU_OPTIONS = {
     "shared_context": "Shared Full+Lite GPU context",
     "parametric_resident": "Resident parametric training",
@@ -201,7 +203,7 @@ def reference_profile(backend):
             for half in (False, True):
                 choices = reference_gpu_options(workload)
                 rows.append(dict(row, half=half, device=device, device_index=None,
-                                 gpu_status="reference", uniform=False, max_sums=0,
+                                 gpu_status="reference", uniform=REFERENCE_GPU_UNIFORM, max_sums=0,
                                  host_threads=min(8,os.cpu_count() or 1), arithmetic="conventional",
                                  step_options=choices, arithmetic_benchmarks={
                                      mode:{"status":"not_tested"} for mode in GPU_ARITHMETIC_MODES

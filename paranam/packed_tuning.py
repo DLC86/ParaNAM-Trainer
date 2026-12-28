@@ -490,7 +490,7 @@ def gpu_reference(work, cpu):
     # nam-cpu-trainer: resident input/target FFT caching, CPU Adam/validation.
     # Bolt: resident audio without target FFT cache, host Adam/conditioner,
     # GPU validation. Both use conventional arithmetic and command reuse.
-    return dict(threads=min(8, work.batch, os.cpu_count() or 1), uniform=False, max_sums=0,
+    return dict(threads=min(8, work.batch, os.cpu_count() or 1), uniform=opt.REFERENCE_GPU_UNIFORM, max_sums=0,
                 arithmetic="conventional", isa="baseline", amx=False,
                 **opt.reference_gpu_options(work.name))
 
@@ -539,7 +539,7 @@ def gpu_groups(work, base, features):
     # resident. Do not tie it to disabling resident data or creating a second
     # GPU context for a transfer queue.
     groups += [("prefetch", [{"prefetch":True}]),
-               ("uniform", [{"uniform":True}]), ("reuse", [{"reuse":False}])]
+               ("uniform", [{"uniform":not base["uniform"]}]), ("reuse", [{"reuse":False}])]
     if base["resident"] and features.get("resident_audio_half"):
         groups.insert(1, ("resident_audio_half", [{"resident_audio_half":True}]))
     if base["gpu_mrstft"] and features.get("spectra_cache") and base["resident"]:
@@ -562,7 +562,7 @@ def gpu_case(work, cpu, reference, device, half):
     from .native_autotune import equivalent
     original = gpu_reference(work, cpu)
     base = dict(original)
-    row = dict(cpu, half=half, device_index=device, uniform=False, max_sums=0,
+    row = dict(cpu, half=half, device_index=device, uniform=original["uniform"], max_sums=0,
                reference_config=original, gpu_status="unavailable",
                preset=work.options["hypernetwork_recipe"] if work.name != "static" else "Static")
     try:

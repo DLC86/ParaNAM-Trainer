@@ -1264,7 +1264,7 @@ class GpugradPair:
             self.capabilities["shared_context"] = self.shared_packed
             self.capabilities["prefetch"] = self.prefetch_requested and all(
                 self.lib.has(name) for name in _GPU_PREFETCH)
-            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, gpu_host_threads, load, reference_gpu_options
+            from .hardware_optimization import gpu_tuning, gpu_step_options, gpu_benchmark_options, gpu_arithmetic, gpu_host_threads, load, reference_gpu_options, REFERENCE_GPU_UNIFORM
             profile = {}
             if use_profile and not deterministic and os.environ.get("PARANAM_CPUGRAD_TUNING") != "0":
                 profile = load("vulkan") or {}
@@ -1279,6 +1279,8 @@ class GpugradPair:
                         if n is not None:
                             host_threads.append(n)
                         choice = gpu_tuning(*geometry, profile=profile, workload=workload)
+                        if choice is None and use_profile and self.lib.has("pnam_gpu_tuning"):
+                            choice = (REFERENCE_GPU_UNIFORM, 0)
                         if choice is not None:
                             engine.tuning(*choice)
                         measured = gpu_benchmark_options(*geometry, profile=profile, workload=workload)
