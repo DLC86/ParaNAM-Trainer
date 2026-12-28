@@ -80,3 +80,40 @@ def test_bolt_median_five_rounds(monkeypatch):
     assert len(result["round_rates"]) == 5
     assert result["it_per_s"] == float(np.median(result["round_rates"]))
     assert result["warmup_stable"]
+
+
+def test_native_host_hyper_keeps_capture_weights_and_matches_numpy():
+    from paranam.fast_cpu_model import Conditioner, HyperBranch
+    from paranam.gpugrad_model import NativeHostHyper, CpugradUnavailable, host_eigen_adam
+    rng = np.random.default_rng(42)
+    base = rng.normal(0, .1, 7).astype(np.float32)
+    targets = [dict(mode="full", export_offset=0, numel=1),
+               dict(mode="low_rank", export_offset=1, numel=6, out_features=2, rank=1, rest_features=3),
+               ]
+    # 1 + (2+3) outputs; use a six-output final layer for these two targets.
+    shapes = [(4, 3), (4,), (6, 4), (6,)]
+    state = rng.normal(0, .1, sum(int(np.prod(s)) for s in shapes)+6).astype(np.float32)
+    branch = HyperBranch(base, Conditioner(state, shapes, .01), targets)
+    try:
+        native = NativeHostHyper(branch)
+    except (CpugradUnavailable, RuntimeError, OSError):
+        pytest.skip("native Eigen backend unavailable")
+    try:
+        controls = [rng.normal(size=3).astype(np.float32) for _ in range(2)]
+        grad = rng.normal(size=7).astype(np.float32)
+        first = native.forward(controls[0])
+        expected = branch.forward(controls[0])
+        np.testing.assert_allclose(first, expected, rtol=2e-5, atol=2e-6)
+        for actual, ref in zip(native.backward(grad), branch.backward(grad)):
+            np.testing.assert_allclose(actual, ref, rtol=2e-5, atol=2e-6)
+        native.forward(controls[1])
+        np.testing.assert_allclose(first, expected, rtol=2e-5, atol=2e-6)
+        w = [np.array([.1, -.2], np.float32)]
+        g = [np.array([.03, -.04], np.float32)]
+        m = [(np.zeros_like(w[0]), np.zeros_like(w[0]))]
+        before = w[0].copy()
+        assert host_eigen_adam(w, g, m, 1, [.004], 4e-5, 1.)
+        adjusted = g[0] + np.float32(4e-5)*before
+        np.testing.assert_allclose(w[0], before-.004*adjusted/(np.abs(adjusted)+1e-8), atol=1e-7)
+    finally:
+        native.close()

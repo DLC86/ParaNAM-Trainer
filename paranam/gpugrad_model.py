@@ -1130,7 +1130,9 @@ class NativeHostHyper:
         self.lib.check(self.lib.symbols["pnam_hyper_forward"](
             self.handle, self.params, np.ascontiguousarray(controls, np.float32), self.weights),
             "native host HyperA2 forward")
-        return self.weights
+        # Validation queues weights for multiple captures before dispatching.
+        # Do not let the next conditioner forward overwrite a queued result.
+        return self.weights.copy()
 
     def backward(self, gradient):
         self.lib.check(self.lib.symbols["pnam_hyper_backward"](
