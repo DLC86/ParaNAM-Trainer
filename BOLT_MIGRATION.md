@@ -32,7 +32,7 @@ here. Do not add features to them.
   `fast-cpu-template.json` and `command.json`; it writes `progress.json`, `pnam-resume.bin`, `resume-0.json` and the best model in `member-0`.
 - The program is searched in this order: `PARANAM_BOLT` (full path), `paranam/bolt/bolt[.exe]`, `PATH`.
 - `bolt check JOB --json` says whether a job can be trained, without a GPU.
-- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `809da83` or later: it also trains on the CPU. An older one
+- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `2f74fc6` or later. An older one
   refuses, with a message, the options it does not have.
 - Tests: `python -m pytest tests/paranam/test_bolt_training.py`. The ones that really train are skipped unless `PARANAM_TEST_BOLT` is
   the path of the program.
@@ -97,7 +97,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Where: `packaging/build.py`, `packaging/ParaNAM.spec`, `packaging/build_inventory.py`, `.github/workflows/paranam-installers.yml`, `THIRD_PARTY_NOTICES.md`.
   - Done when: an installed app trains on the GPU without `PARANAM_BOLT`.
   - Taken by: Codex (`bolt-p2-installers`)
-  - Implemented: Windows/Linux staging, license and SBOM packaging, frozen-bundle check and Linux GPU worker smoke test. Pending installer CI and confirmation of training from the installed application without `PARANAM_BOLT`.
+  - Implemented: Windows/Linux staging, license and SBOM packaging, frozen-bundle check and Linux GPU worker smoke test. Linux CI found Clang 14 incompatible with GCC 13 headers, then clang-16 unavailable on Jammy; select installed GCC 11 headers only for Clang playback and add an early C++20 chrono smoke test. Pending installer CI and installed-app GPU validation.
 - [ ] **P3. Hardware optimization page.** Measure Bolt (`bolt bench --json`) instead of PNAM-Engine, and use the result for Auto.
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. Auto needs B4.
@@ -107,22 +107,28 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
   - UI decision (2026-12-29, DLC86): keep Active Learning hidden and Normal forced in the interface for now, even after the Bolt backend is validated. The outstanding UI/behavior corrections and re-enabling are deferred to a separate future task.
   - Taken by: Codex (`bolt-p4-active-learning`)
-- [ ] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
+- [x] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
   - Done when: a small module kept only in this repository is listed by `bolt help modules` of the program built by the CI.
   - Taken by: Codex (`bolt-p5-modules`)
-- [ ] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
+  - Implemented: external probe module and JSON registration; adapted to pinned Bolt `809da83` after B4, with both `Record()` and `AddGradient()` tested against finite differences. Verified at `ac418162ef9d294bfcf3a5d25e8b685ebdcdebd4`: [CI 52598259025](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52598259025) passed on Windows and Linux; JSON catalog registration on both and CPU/Vulkan gradient tests on Linux.
+- [x] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
   - Taken by: Codex (`bolt-p6-hardware-validation`)
+  - Verified 2026-12-29 on Windows with Bolt 0.3.2 at `09f438091de3fb38ee79b5956e6386058f65eed9`, upstream CI artifact `52576875353` / `18169390879`, SHA-256 `e8420236e1c08b451dad896470fe9c94e9ae9121334fd3292e925dc3ab32e9b4` (verified before execution).
+    - Real parametric pedal capture, 72 training captures, 15 non-mute validation captures (16 supplied), HyperA2 rank 4, Full + Lite, FP32, batch 16, window 8192, `dual_file_esr`, MRSTFT 0.0005. Identical frozen template and copied audio; fresh three-epoch jobs (936 steps/epoch); deterministic flags enabled, no explicit new training seed added. Vulkan ICD isolated per process; each GPU name verified in Bolt progress. No original project files modified.
+    - NVIDIA GeForce RTX 3070 Laptop GPU, driver 621.47: epoch speeds 59.7 / 78.1 / 78.1 it/s; epoch 3 ESR Full 0.06492274, Lite 0.07755155, mean 0.07123714.
+    - Intel Iris Xe Graphics, Vulkan driver 101.4502: epoch speeds 10.5 / 11.2 / 11.1 it/s; epoch 3 ESR Full 0.06911308, Lite 0.09306958, mean 0.08109133.
+    - Both returned completed, exported a `.pnam` whose metadata matches the final ESRs, and wrote `pnam-resume.bin`. This is a real hardware smoke test, not a convergence comparison. No capture audio or personal paths are published.
 - [ ] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
   - Where: `paranam/wizard.py`; the choices go to `learning.bolt_modules` in `spec.json`, for example `{"rms_level": {"weight": 0.01}}`.
   - Done when: a new module shows up with its options without changing the page, and a job with it trains.
-  - Taken by:
+  - Taken by: Codex (`bolt-p7-module-options`)
 - [ ] **P8. `segment_esr` as a module.** Needs P5. The hook is ready: a module can take the place of the waveform loss.
   - How: `modules/AGENTS.md` in Bolt, "In place of the waveform loss"; example: `tests/modules/window_mse`. The job must have `waveform_loss` = `mse`
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
   - Done when: its test passes and a real project trains with it.
-  - Taken by:
+  - Taken by: Codex (`bolt-p8-segment-esr`)
 - [ ] **P9. Go on with old trainings.** Needs B7. Before Bolt starts, convert the `resume-*.ckpt` of the job, once, and keep the original.
   - Where: `trains()` and `run()` in `paranam/bolt_training.py`, `training.py` (`job_can_resume`), `training_queue.py`, `device_transfer.py`.
   - Note: `native_transfer.py` already turns the older PyTorch checkpoints into the native format, so one conversion to Bolt is enough for all.
@@ -136,21 +142,26 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
 ## Bolt side (IllusionFpv)
 
-- [ ] **B1. CPU training.** In `modules` since `1c5ed35`: `--device cpu` for `bolt train` and `bolt bench`; exit code 4 = no usable graphics card.
+- [x] **B1. CPU training.** In `modules` since `1c5ed35`: `--device cpu` for `bolt train` and `bolt bench`; exit code 4 = no usable graphics card.
   About 12 it/s on a Ryzen 5 5600X (default recipe, Lite + Full; measured on `30ed3a9`). Since `809da83` `progress.json` says
-  `"device": "cpu"` there. Known problem, on Windows: if a program has a file of the job open when Bolt replaces it, the last `progress.json`
-  stays in `progress.json.tmp`; if the file is the checkpoint or the best model, the training stops with an error. Do not keep them open.
-  Done when: a real project has been trained on the CPU to the end.
+  `"device": "cpu"` there.
+  Since `2f74fc6` Bolt waits up to 5 s when another program keeps a file of the job open on Windows.
+  Checked with `809da83` from ParaNAM's worker on the TS808 project of B6, 10 epochs, one seed, with the export: 12 it/s on a Ryzen 5 5600X (466 s in all) and
+  190 it/s on an RX 7600 (49 s). Mean ESR of the exported models, CPU and GPU: Full 0.132 and 0.144, Lite 0.119 and 0.096.
 - [ ] **B2. macOS.** Not started. Done when: the CI builds it and a real project trains on a Mac.
 - [ ] **B3. Missing options** (all wanted, see D1). `modules/HOOKS.md` in Bolt says what each one needs. Taken by: IllusionFpv. In this order:
-  - [ ] Fasttanh: inside the engine, it cannot be a module.
+  - [x] Fasttanh: in `2f74fc6`, also in ParaNAM. Checked on Windows, small jobs, parametric and static, on the card and on the processor. Slower than
+    LeakyReLU: 150 it/s instead of 181 on an RX 7600 at 16 bit. Quality on real captures and the model on a pedal not checked.
   - [ ] The other checkpoint methods, with the ESR on the training captures: inside the engine, it cannot be a module.
   - [ ] The hook for the trainable IR. The module is P10.
   - [ ] The hook for FiLM. The module is P11.
   - [x] MRSTFT soft floor, MRSTFT without spectral convergence, deterministic training: in `09f4380`. The gradients were compared with ParaNAM's;
     quality on real captures not measured.
-- [ ] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). Same files as `8534515`: `__main__.py`, `device_transfer.py`, `training.py`,
-  `training_queue.py`, `wizard.py`. Tell each other before changing these. Done when: a checkpoint also moves between GPU and CPU.
+- [x] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). CPU trains with `--device cpu`. Auto tries the GPU, and when Bolt
+  ends with code 4 the queue moves the job to the CPU; it does not use the saved benchmark, which measured PNAM-Engine (see P3). A training
+  that Bolt started moves between GPU and CPU, not to the cloud (see P1). Needs Bolt `1c5ed35` or later: the submodule moved to `809da83` with it.
+  Checked with `809da83` on Windows (RX 7600, Ryzen 5 5600X), small jobs, parametric and static: CPU, then GPU, then CPU again, and the change
+  from the queue while it trains. Five tests of `test_queue.py` that really train now need `PARANAM_TEST_BOLT` too.
 - [x] **B5. List of modules for programs:** `bolt help modules --json` since `809da83`: names, options, defaults and limits. Format in Bolt's
   `modules/README.md`.
 - [ ] **B6. Quality against PNAM-Engine.** Same jobs, seeds and starting weights, real captures. Write the results here.

@@ -157,17 +157,14 @@ def test_worker_routes_deterministic_job_to_cpugrad_without_gpu_runtime(
         gpu_runtime, "can_compute", forbidden("gpu_runtime.can_compute")
     )
     monkeypatch.setattr(training, "run_job", forbidden("training.run_job"))
-    monkeypatch.setattr(
-        "paranam.fast_cpu_training.run",
-        lambda job, require_vulkan=False: calls.append((job, require_vulkan)),
-    )
-    # The GPU of this computer is Bolt.
-    monkeypatch.setattr("paranam.bolt_training.run", lambda job: calls.append((job, True)))
+    monkeypatch.setattr("paranam.fast_cpu_training.run", forbidden("fast_cpu_training.run"))
+    # Both the GPU and the CPU of this computer are Bolt.
+    monkeypatch.setattr("paranam.bolt_training.run", calls.append)
     monkeypatch.setattr(
         sys, "argv", ["paranam", "--train-worker", str(tmp_path), "--gpu-runtime"]
     )
     assert __main__.main() == 0
-    assert calls == [(tmp_path.resolve(), device == "gpu")]
+    assert calls == [tmp_path.resolve()]
     assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
 
 

@@ -45,6 +45,10 @@ def build():
         "-B",
         ROOT / "build" / "playback",
         "-DCMAKE_BUILD_TYPE=Release",
+        # Select a compatible libstdc++ header set only for playback, without
+        # leaking its CXX flags into Bolt or cpugrad's GCC build.
+        *([f"-DCMAKE_CXX_FLAGS={os.environ['PARANAM_PLAYBACK_CXX_FLAGS']}"]
+          if sys.platform.startswith("linux") and os.environ.get("PARANAM_PLAYBACK_CXX_FLAGS") else []),
         # The pinned AudioDSPTools headers require Clang on Linux, as in the plugin.
         *([f"-DCMAKE_CXX_COMPILER={os.environ.get('PARANAM_PLAYBACK_CXX', 'clang++')}"] if sys.platform.startswith("linux") else []),
     )

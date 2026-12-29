@@ -43,7 +43,7 @@ def test_switch_running_job_waits_for_worker_exit(workspace, tmp_path, qapp, mon
     monkeypatch.setattr(controller, "tick", lambda: None)
     controller.switch_device(identifier, "cpu")
     assert controller.store.get(identifier)["state"] == "pausing"
-    assert read_json(job / "command.json") == {"action": "switch_device"}
+    assert read_json(job / "command.json") == {"action": "pause"}  # all that Bolt knows
     assert read_json(job / "spec.json") == old
     atomic_write_json(job / "progress.json", {"status": "paused", "completed_epoch": 1})
     controller._finish_local("cpu", 0, identifier)
