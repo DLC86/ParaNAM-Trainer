@@ -112,8 +112,13 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: a small module kept only in this repository is listed by `bolt help modules` of the program built by the CI.
   - Taken by: Codex (`bolt-p5-modules`)
   - Implemented: external probe module and JSON registration; adapted to pinned Bolt `809da83` after B4, with both `Record()` and `AddGradient()` tested against finite differences. Verified at `ac418162ef9d294bfcf3a5d25e8b685ebdcdebd4`: [CI 52598259025](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52598259025) passed on Windows and Linux; JSON catalog registration on both and CPU/Vulkan gradient tests on Linux.
-- [ ] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
+- [x] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
   - Taken by: Codex (`bolt-p6-hardware-validation`)
+  - Verified 2026-12-29 on Windows with Bolt 0.3.2 at `09f438091de3fb38ee79b5956e6386058f65eed9`, upstream CI artifact `52576875353` / `18169390879`, SHA-256 `e8420236e1c08b451dad896470fe9c94e9ae9121334fd3292e925dc3ab32e9b4` (verified before execution).
+    - Real parametric pedal capture, 72 training captures, 15 non-mute validation captures (16 supplied), HyperA2 rank 4, Full + Lite, FP32, batch 16, window 8192, `dual_file_esr`, MRSTFT 0.0005. Identical frozen template and copied audio; fresh three-epoch jobs (936 steps/epoch); deterministic flags enabled, no explicit new training seed added. Vulkan ICD isolated per process; each GPU name verified in Bolt progress. No original project files modified.
+    - NVIDIA GeForce RTX 3070 Laptop GPU, driver 621.47: epoch speeds 59.7 / 78.1 / 78.1 it/s; epoch 3 ESR Full 0.06492274, Lite 0.07755155, mean 0.07123714.
+    - Intel Iris Xe Graphics, Vulkan driver 101.4502: epoch speeds 10.5 / 11.2 / 11.1 it/s; epoch 3 ESR Full 0.06911308, Lite 0.09306958, mean 0.08109133.
+    - Both returned completed, exported a `.pnam` whose metadata matches the final ESRs, and wrote `pnam-resume.bin`. This is a real hardware smoke test, not a convergence comparison. No capture audio or personal paths are published.
 - [ ] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
   - Where: `paranam/wizard.py`; the choices go to `learning.bolt_modules` in `spec.json`, for example `{"rms_level": {"weight": 0.01}}`.
   - Done when: a new module shows up with its options without changing the page, and a job with it trains.
