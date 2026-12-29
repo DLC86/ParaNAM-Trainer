@@ -919,8 +919,8 @@ class WizardWindow(
         panel.addWidget(self.hardware_optimization_status)
         panel.addWidget(label(
             "Run tuning configures the PNAM-Engine fallback; it does not change Bolt. "
-            "Run benchmark measures Bolt's GPU throughput without changing settings. Stop training first. "
-            "Kaggle and Colab use hardware defaults.", "muted"))
+            "Run benchmark measures Bolt CPU and GPU throughput. Auto uses matching results; "
+            "otherwise GPU-first. Stop training first.", "muted"))
         row = QHBoxLayout()
         self.hardware_benchmark_buttons = [
             button("Run tuning", self.run_hardware_benchmark),
@@ -2410,14 +2410,12 @@ class WizardWindow(
         layout.addWidget(self.training_tabs, 1)
 
     def _refresh_local_training_devices(self):
-        from . import bolt_training, gpugrad_model
-        from .fast_cpu_model import available as native_available
+        from . import bolt_training
 
         choices = (
             ("gpu", bolt_training.available(), "Train on this computer's GPU.", bolt_training.UNAVAILABLE),
-            ("cpu", gpugrad_model.cpu_available() or native_available(),
-             "Train on this computer's CPU (cpugrad).",
-             "CPU training engine unavailable on this installation or processor."),
+            ("cpu", bolt_training.available(), "Train on this computer's CPU: much slower than a graphics card.",
+             bolt_training.UNAVAILABLE),
         )
         for device, available, tooltip, unavailable in choices:
             item = self.accelerator.model().item(self.accelerator.findData(device))
@@ -2442,14 +2440,15 @@ class WizardWindow(
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["training_seed"],
             self.advanced_fields["deterministic_training"].isChecked())
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
-        for key in ("fast_cpu_threads", "fast_cpu_profile"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native and device != "gpu")
+        # Bolt has the threads, not the profile, and only for the CPU.
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_threads"], device != "gpu")
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_profile"], cloud)
         local_device = device
         if device == "auto":
             from .fast_cpu_options import resolve_automatic_device
             preferences = self.workspace.preferences if self.workspace is not None else None
             local_device = resolve_automatic_device(preferences)
-        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], local_device == "cpu")
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["fast_cpu_mrstft_residual"], False)
         vulkan = local_device == "gpu" or cloud
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                     "fast_cpu_vulkan_async_validation"):

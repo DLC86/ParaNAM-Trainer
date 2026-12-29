@@ -1,4 +1,5 @@
 """Fixed upstream workload geometry and read-only benchmark publication."""
+import os
 import numpy as np
 import pytest
 
@@ -40,12 +41,14 @@ def test_bolt_reference_geometry_and_deterministic_sampling():
 
 def test_benchmark_does_not_publish_tuning_profiles(tmp_path, monkeypatch):
     monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
-    monkeypatch.setattr(bench, "query_bolt", lambda: bolt_data())
+    monkeypatch.setattr(bench, "signature", lambda: {"test": 1})
+    monkeypatch.setattr(bench, "query_bolt", lambda device: cpu_data() if device == "cpu" else bolt_data())
     for file in ("cpu.json", "vulkan.json"):
         (tmp_path / file).write_text("unchanged", encoding="utf-8")
     assert bench.run() == 0
     rows = bench.load_results()["results"]
     assert [(r["workload"], r["backend"], r["sides"], r["bits"]) for r in rows] == [
+        ("hyper", "cpu", list(sides), 32) for sides in ((0,1), (1,), (0,))] + [
         ("hyper", "vulkan", list(sides), bits) for sides in ((0,1), (1,), (0,)) for bits in (32,16)]
     assert "Bolt" in bench.format_results(bench.load_results())
     assert "Full+Lite" in bench.format_results(bench.load_results())
@@ -202,7 +205,75 @@ def test_failed_bolt_benchmark_keeps_previous_report(tmp_path, monkeypatch):
     monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
     path = bench.results_path()
     path.write_text('{"previous": true}', encoding="utf-8")
-    monkeypatch.setattr(bench, "query_bolt", lambda: {})
+    monkeypatch.setattr(bench, "query_bolt", lambda device: {})
     with pytest.raises(ValueError, match="Unexpected Bolt"):
         bench.run()
     assert bench.load_results() == {"previous": True}
+
+
+def cpu_data(speed=30.):
+    return dict(device="cpu", cpu="Test CPU", threads=8, half_precision=False, batch=16, window=8192,
+                results=[dict(network=network, bits=32, it_per_s=speed, spread=.02)
+                         for network in ("full+lite", "full", "lite")])
+
+
+def test_cpu_benchmark_json():
+    report = bench.bolt_report(cpu_data())
+    assert len(report["results"]) == 3
+    assert {r["backend"] for r in report["results"]} == {"cpu"}
+    assert "Test CPU" in bench.format_results(report)
+    invalid = cpu_data()
+    invalid["half_precision"] = True
+    with pytest.raises(ValueError, match="Unexpected Bolt"):
+        bench.bolt_report(invalid)
+
+
+def test_auto_uses_only_matching_bolt_measurements(tmp_path, monkeypatch):
+    from paranam import bolt_benchmark, fast_cpu_options
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.delenv("PARANAM_FORCE_CPU", raising=False)
+    monkeypatch.delenv("PNAM_GPU", raising=False)
+    monkeypatch.setattr(bench, "signature", lambda: {"test": 1})
+    monkeypatch.setattr(bolt_benchmark, "signature", lambda: {"test": 1})
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Bolt")
+    monkeypatch.setattr(bench, "query_bolt", lambda device: cpu_data() if device == "cpu" else bolt_data())
+    bench.run()
+    prefs = dict(capture_type="parametric", batch_size=16,
+                 advanced_training=dict(ny=8192, a2_flavor="packed", fast_cpu_vulkan_16bit=True))
+    assert fast_cpu_options.resolve_automatic_device(prefs) == "cpu"
+    for overrides in (dict(batch_size=8), dict(capture_type="static"), dict(advanced_training=dict(ny=4096)),
+                      dict(advanced_training=dict(ny=8192, a2_activation="Fasttanh")),
+                      dict(advanced_training=dict(ny=8192, fast_cpu_threads=4))):
+        assert fast_cpu_options.resolve_automatic_device({**prefs, **overrides}) == "gpu"
+    monkeypatch.setattr(bench, "query_bolt", lambda device: cpu_data(10.1) if device == "cpu" else bolt_data())
+    bench.run()
+    assert fast_cpu_options.resolve_automatic_device(prefs) == "gpu"  # noisy/tied results
+    monkeypatch.setattr(bolt_benchmark, "signature", lambda: {"test": 2})
+    assert fast_cpu_options.resolve_automatic_device(prefs) == "gpu"
+    monkeypatch.setenv("PARANAM_FORCE_CPU", "1")
+    assert fast_cpu_options.resolve_automatic_device(prefs) == "cpu"
+
+
+def test_cpu_only_benchmark_on_no_graphics_card(tmp_path, monkeypatch):
+    from paranam.bolt_training import NoGraphicsCard
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setattr(bench, "signature", lambda: {"test": 1})
+    def query(device):
+        if device == "gpu":
+            raise NoGraphicsCard("no card")
+        return cpu_data()
+    monkeypatch.setattr(bench, "query_bolt", query)
+    bench.run()
+    report = bench.load_results()
+    assert report["gpu_unavailable"] and len(report["results"]) == 3
+    assert "no usable graphics card" in bench.format_results(report)
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires actual bundled Bolt")
+def test_real_bolt_cpu_benchmark(monkeypatch):
+    monkeypatch.delenv("PARANAM_BOLT", raising=False)
+    data = bench.query_bolt("cpu", seconds=1)
+    report = bench.bolt_report(data)
+    assert data["device"] == "cpu" and data["threads"] > 0
+    assert len(report["results"]) == 3
+    assert all(r["it_per_s"] > 0 and r["bits"] == 32 for r in report["results"])

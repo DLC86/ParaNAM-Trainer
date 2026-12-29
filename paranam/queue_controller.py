@@ -569,7 +569,7 @@ class QueueController(QObject):
                 self.store.update(current, automatic_vulkan_unavailable=True,
                                   automatic_vulkan_selected=False)
                 progress = training.job_progress(entry["job"])
-                progress["message"] = "GPU unavailable; Automatic resolved to CPU (cpugrad)"
+                progress["message"] = "GPU unavailable; Automatic resolved to CPU"
                 atomic_write_json(Path(entry["job"]) / "progress.json", progress)
             except Exception as error:
                 # A conversion which cannot preserve a checkpoint must never
@@ -595,7 +595,11 @@ class QueueController(QObject):
             # Do not undo a Stop or an already-issued Pause. The desired
             # device is applied only once that worker has exited.
             if not already_exiting:
-                training.command(entry["job"], "switch_device")
+                from . import bolt_training
+                from .workspace import read_json as read
+                spec = read(Path(entry["job"]) / "spec.json", {})
+                # Bolt knows only pause and stop. The device changes once it has saved its state and left.
+                training.command(entry["job"], "pause" if bolt_training.trains(entry["job"], spec) else "switch_device")
         elif entry["state"] in ACTIVE:
             raise ValueError("Wait for the current worker to exit.")
         else:

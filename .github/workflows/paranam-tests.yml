@@ -1,7 +1,7 @@
 name: ParaNAM tests
 on:
   push:
-    branches: [main, dev/0.10.3, dev/0.10.3-cpugrad, dev/0.11.0, dev/0.10.2, dev/0.10.1, release/0.9.2-cloud, feature/0.9.3-training-capture, release/0.9.4-anchor, feature/0.9.7-capture-recheck, feature/0.9.7, feature/0.10.0, 'vulkan-*', 'fast-cpu-*']
+    branches: [main, dev/0.10.3, dev/0.10.3-cpugrad, dev/0.11.0, dev/0.11.0-modular, dev/0.10.2, dev/0.10.1, release/0.9.2-cloud, feature/0.9.3-training-capture, release/0.9.4-anchor, feature/0.9.7-capture-recheck, feature/0.9.7, feature/0.10.0, 'vulkan-*', 'fast-cpu-*']
     # Pure packaging/installer workflow fixes do not change application
     # behavior. Do not repeat the full ~816-test suite for those commits.
     paths-ignore:
@@ -164,3 +164,58 @@ jobs:
           python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install 'PySide6==6.12.1' -e '.[test,cloud]'
           PYTHONPATH="$GITHUB_WORKSPACE" python tests/checkpoint_python_migration.py resume "$RUNNER_TEMP/migration"
+
+  bolt-build:
+    name: Bolt build and job check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PARANAM_TEST_BOLT_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Fetch pinned Bolt and its dependencies
+        run: |
+          git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
+          git submodule update --init --recursive external/bolt
+      - name: Linux build and runtime tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends g++-13 ninja-build libvulkan1 mesa-vulkan-drivers libportaudio2 libegl1 libopengl0
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+      - name: Verify Windows LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
+            throw "LLVM clang-cl is required by Bolt build.cmd"
+          }
+      - name: Vulkan SDK
+        run: python packaging/install_vulkan_sdk.py "${{ runner.temp }}/vulkan-sdk"
+      - name: Build and stage the pinned Bolt
+        run: python packaging/build_bolt.py
+      - name: Check external module registration (JSON catalog)
+        run: python packaging/test_bolt_modules.py
+      - name: Run external module CPU and GPU gradient tests (Vulkan software device)
+        if: runner.os == 'Linux'
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: python packaging/test_bolt_modules.py --run-tests
+      - name: Install CPU Python test dependencies
+        run: |
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'PySide6==6.12.1' -e '.[test]'
+      - name: Check a ParaNAM job with the built executable (no GPU required)
+        run: python -m pytest tests/paranam/test_bolt_training.py::test_built_program_checks_paranam_job -v -o addopts=
+      - name: Measure CPU with the real Bolt benchmark
+        if: runner.os == 'Linux'
+        run: python -m pytest tests/paranam/test_performance_benchmark.py::test_real_bolt_cpu_benchmark -v -o addopts=

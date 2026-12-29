@@ -74,7 +74,7 @@ def load(backend):
 
 
 def reset():
-    for backend in ("cpu", "vulkan"):
+    for backend in ("cpu", "vulkan", "performance-benchmark"):
         (root() / (backend + ".json")).unlink(missing_ok=True)
     # Readers from another process may still own a generation; do not delete
     # their files. They are small, and orphan generations can be cleaned later.
