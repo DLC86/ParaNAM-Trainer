@@ -50,7 +50,7 @@ def test_combined_benchmark_reuses_cpu_measurements(monkeypatch, tmp_path, gpu_s
         assert profile is None
 
 
-def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
+def test_auto_ignores_the_benchmark_of_the_previous_engine(monkeypatch, tmp_path):
     from paranam.fast_cpu_training import effective_engine
     monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
     monkeypatch.setattr(opt, "identity", lambda _: [opt.SCHEMA, "host", "engine"])
@@ -62,8 +62,7 @@ def test_auto_uses_complete_matching_benchmark(monkeypatch, tmp_path):
                  uniform=False, max_sums=0) for c in (3, 8)]
     with __import__("tempfile").TemporaryDirectory() as folder:
         opt._publish("vulkan", rows, folder, engine="cpugrad")
-    assert devices.resolve_automatic_device(prefs) == "cpu"
-    assert effective_engine(prefs["advanced_training"], "auto", prefs) == "cpu"
+    assert devices.resolve_automatic_device(prefs) == "gpu"
     assert opt.gpu_tuning(8192, 16, 3, True, "Test GPU", None) == (False, 0)
     assert opt.gpu_tuning(4096, 16, 3, True, "Test GPU", None) is None
     assert devices.resolve_automatic_device(dict(prefs, batch_size=8)) == "gpu"
