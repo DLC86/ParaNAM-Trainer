@@ -117,6 +117,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Where: `paranam/wizard.py`; the choices go to `learning.bolt_modules` in `spec.json`, for example `{"rms_level": {"weight": 0.01}}`.
   - Done when: a new module shows up with its options without changing the page, and a job with it trains.
   - Taken by: Codex (`bolt-p7-module-options`)
+  - Implemented: versioned JSON catalog, dynamically generated opt-in widgets, per-project settings frozen in `learning.bolt_modules`, explicit refusal of legacy engine and duplicate RMS level settings. Pending: CI UI regression and real CPU Bolt job with a discovered module.
 - [ ] **P8. `segment_esr` as a module.** Needs P5. The hook is ready: a module can take the place of the waveform loss.
   - How: `modules/AGENTS.md` in Bolt, "In place of the waveform loss"; example: `tests/modules/window_mse`. The job must have `waveform_loss` = `mse`
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
