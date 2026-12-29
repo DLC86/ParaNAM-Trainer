@@ -2887,6 +2887,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         last_report = time.monotonic()
 
                 last_check = 0.
+                # Preserve the exact shuffled dataset order and LR schedule;
+                # move native window packing and eligibility checks outside
+                # the per-step loop, including partial-residency fallbacks.
+                native_schedule = native_parametric.prepare_schedule(batches) if native_parametric is not None else None
                 next_batch = prefetch_pool.submit(prepare, batches[0], 0) if prefetch_pool is not None and batches else None
                 for done, windows in enumerate(batches, 1):
                     # interrupted() reads two request files (~0.1 ms, about 0.5% of a GPU step): at each epoch's
@@ -2906,11 +2910,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             interrupted()
                             return
                     batch_started = time.perf_counter()
-                    if native_parametric is not None and native_parametric.can_step(windows):
+                    native_batch = native_schedule[done-1] if native_schedule is not None else None
+                    if native_batch is not None:
                         audio_lr, hyper_lr = rates_for_update(
                             model_config.get("lr_scheduler"), base_rates, epoch, schedule_step)
                         with timer("native parametric step"):
-                            updated = native_parametric.step(windows, step + 1, audio_lr, hyper_lr,
+                            updated = native_parametric.step_positions(*native_batch, step + 1, audio_lr, hyper_lr,
                                 optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY), clip,
                                 optimizer.get("class") == "AdamW")
                         if updated:

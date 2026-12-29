@@ -1357,13 +1357,27 @@ class NativeHostParametric:
         return (len(windows) == self.pair.batch and windows[0][0] in self.eligible
                 and all(i == windows[0][0] for i, _ in windows))
 
+    def prepare_schedule(self, batches):
+        """Pack the exact epoch schedule once, retaining unsupported batches."""
+        schedule = [None] * len(batches)
+        for i, windows in enumerate(batches):
+            if self.can_step(windows):
+                positions = np.fromiter((pos for _, pos in windows),
+                                        dtype=np.uint32, count=self.pair.batch)
+                schedule[i] = (windows[0][0], positions)
+        return schedule
+
     def step(self, windows, step, audio_rate, hyper_rate, decay, clip, adamw):
         for j, (_, pos) in enumerate(windows):
             self.positions[j] = pos
+        return self.step_positions(windows[0][0], self.positions, step,
+                                   audio_rate, hyper_rate, decay, clip, adamw)
+
+    def step_positions(self, capture, positions, step, audio_rate, hyper_rate, decay, clip, adamw):
         for side in self.pair.active_sides:
             self.pair.engines[side]._last_weights = None
-        status = self.lib.symbols["pnam_host_parametric_step"](self.handle, windows[0][0],
-            self.positions, len(windows), step, audio_rate, hyper_rate, decay, clip or 0., int(adamw))
+        status = self.lib.symbols["pnam_host_parametric_step"](self.handle, capture,
+            positions, len(positions), step, audio_rate, hyper_rate, decay, clip or 0., int(adamw))
         if status == -2:
             return False
         self.lib.check(status, "native host parametric step")

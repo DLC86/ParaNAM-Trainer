@@ -163,3 +163,19 @@ def test_bolt_round_prefers_native_sampler(monkeypatch):
     assert trial.calls == [.02]*5
     assert trial.count == 58
     assert len(result["round_rates"]) == 5
+
+def test_native_schedule_preserves_order_and_fallbacks():
+    from types import SimpleNamespace
+    from paranam.gpugrad_model import NativeHostParametric
+    batches = [[(0, 9), (0, 2)], [(0, 3), (1, 4)], [(2, 1), (2, 0)]]
+    class Session:
+        pair = SimpleNamespace(batch=2)
+        eligible = {0, 2}
+        can_step = NativeHostParametric.can_step
+        prepare_schedule = NativeHostParametric.prepare_schedule
+    schedule = Session().prepare_schedule(batches)
+    assert schedule[0][0] == 0
+    np.testing.assert_array_equal(schedule[0][1], [9, 2])
+    assert schedule[1] is None
+    assert schedule[2][0] == 2
+    np.testing.assert_array_equal(schedule[2][1], [1, 0])

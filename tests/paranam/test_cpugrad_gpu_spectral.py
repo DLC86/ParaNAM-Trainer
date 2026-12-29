@@ -770,18 +770,27 @@ def test_resident_dual_esr_defers_host_targets_without_changing_loss(monkeypatch
 def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
     frames, batch = 1153, 2
     rng = np.random.default_rng(43)
+    # Reference-shader selection is fixed when each context is created,
+    # so test both routes with separate contexts rather than changing the
+    # environment of an already-created engine.
+    monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "0")
+    ref = gm.GpugradPair(frames, batch, (1., 1.), active_sides=sides, half=False,
+                         use_profile=False, shared_packed=True, spectral_convergence=True)
+    monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "1")
     pair = gm.GpugradPair(frames, batch, (1., 1.), active_sides=sides, half=False,
                           use_profile=False, shared_packed=True, spectral_convergence=True)
     try:
         if not pair.lib.has("pnam_gpu_step_times"):
             pytest.skip("reference shader ABI unavailable")
-        pair.attach_spectral(-300., spectral_convergence=True)
-        pair.set_packed_cache_limit(16)
-        for engine in pair.engines:
-            if engine is not None:
-                engine.step_options(reuse=True)
+        for p in (ref, pair):
+            p.attach_spectral(-300., spectral_convergence=True)
+            p.set_packed_cache_limit(16)
+            for engine in p.engines:
+                if engine is not None:
+                    engine.step_options(reuse=True)
         n = gm.RECEPTIVE_FIELD + 4*frames
         data = rng.normal(0, .1, 3*n).astype(np.float32)
+        ref.attach_data(data)
         pair.attach_data(data)
         weights = [rng.normal(0, .03, gm.weight_count(c)).astype(np.float32) for c in (3, 8)]
         starts = np.array([0, frames], np.uint32)
@@ -789,9 +798,7 @@ def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
                    for j in (1, 2)]
         co = np.zeros((batch, 8), np.float32)
         co[:, 0], co[:, 1], co[:, 2], co[:, 3], co[:, 6] = .001, .0005, .85, .0005, 1.
-        monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "0")
-        expected = [pair.step_resident(weights, o, co) for o in offsets]
-        monkeypatch.setenv("PARANAM_CPUGRAD_REFERENCE_SHADERS", "1")
+        expected = [ref.step_resident(weights, o, co) for o in offsets]
         pair.native_step_times(reset=True)
         for i in (0, 1, 0, 1):
             actual = pair.step_resident(weights, offsets[i], co)
@@ -801,6 +808,7 @@ def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
         assert timings and all(row["reused"] >= 2 for row in timings)
     finally:
         pair.close()
+        ref.close()
 
 
 @requires_gpu
