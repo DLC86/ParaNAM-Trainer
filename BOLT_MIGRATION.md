@@ -106,11 +106,12 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
   - UI decision (2026-12-29, DLC86): keep Active Learning hidden and Normal forced in the interface for now, even after the Bolt backend is validated. The outstanding UI/behavior corrections and re-enabling are deferred to a separate future task.
   - Taken by: Codex (`bolt-p4-active-learning`)
-- [ ] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
+- [x] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
   - Done when: a small module kept only in this repository is listed by `bolt help modules` of the program built by the CI.
   - Taken by: Codex (`bolt-p5-modules`)
+  - Implemented: external probe module and JSON registration; adapted to pinned Bolt `809da83` after B4, with both `Record()` and `AddGradient()` tested against finite differences. Verified at `ac418162ef9d294bfcf3a5d25e8b685ebdcdebd4`: [CI 52598259025](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52598259025) passed on Windows and Linux; JSON catalog registration on both and CPU/Vulkan gradient tests on Linux.
 - [ ] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
   - Taken by: Codex (`bolt-p6-hardware-validation`)
 - [ ] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
