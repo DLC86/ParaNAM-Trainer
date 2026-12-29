@@ -41,13 +41,12 @@ here. Do not add features to them.
 - [x] **GPU device on this computer.** Parametric and static, Full, Lite or both, queue, pause, resume, export. Commit `8534515`;
   29 tests, 15 of them with the real program (`09f4380`) on an RX 7600 (Windows).
 
-## Decisions (DLC86)
+## Decisions
 
-- [ ] **D1. Which of the options in B3 must Bolt have before PNAM-Engine goes away, and which can be dropped?** Answer:
-- [ ] **D2. Trainings started with PNAM-Engine:** today they go on with that engine, which will be removed.
-  Convert their checkpoints for Bolt, or ask the user to start again? Answer:
-- [ ] **D3. Bolt is a submodule** (`external/bolt`), built by the CI together with `bolt_modules/`. Chosen by IllusionFpv on 2026-12-29;
-  tick it when DLC86 agrees. Reasons, as of that day:
+- [x] **D1. Missing options:** the goal is to bring all of those in B3 into Bolt, none is dropped (2026-12-29).
+- [x] **D2. Trainings started with an earlier engine** are converted, so they go on with Bolt (2026-12-29). No published version has PNAM-Engine,
+  but the published ones (0.10.x) leave unfinished trainings too. See B7 and P9.
+- [x] **D3. Bolt is a submodule** to begin with (`external/bolt`), built by the CI together with `bolt_modules/`. Reasons, as of 2026-12-29:
   - The modules of this repository are built into the program. One downloaded from a Bolt release cannot contain them.
   - Bolt changes every day. A fixed commit gives everybody the same version, and a change in Bolt reaches ParaNAM only when somebody moves it.
   - Bolt has no stable release yet (only pre-releases), and the artifacts of its CI expire: neither is a good base for installers.
@@ -74,9 +73,9 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
 | Step | ParaNAM side | Bolt side |
 |---|---|---|
-| 1 | D1, D2, D3, then P0; P1 can start at once with the Linux program of the Bolt CI | B1, B5, B6 |
-| 2 | P2, P5, P1 with the program built by P0 | B2, B3, B4 (after B1) |
-| 3 | P3, P4, P6, P7 (after B5), P8 | what P5-P8 find missing in the interface of the modules |
+| 1 | P0; P1 can start at once with the Linux program of the Bolt CI | B1, B5, B6 |
+| 2 | P2, P5, P1 with the program built by P0 | B2, B3, B4 (after B1), B7 |
+| 3 | P3, P4, P6, P7 (after B5), P8, P9 (after B7) | what P5-P8 find missing in the interface of the modules |
 | 4 | L1, L2, L3 | a Bolt release with everything; the submodule moves to it |
 
 ## ParaNAM side (proposed: DLC86)
@@ -119,6 +118,12 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
   - Done when: its test passes and a real project trains with it.
   - Taken by:
+- [ ] **P9. Go on with old trainings.** Needs B7. Before Bolt starts, convert the `resume-*.ckpt` of the job, once, and keep the original.
+  - Where: `trains()` and `run()` in `paranam/bolt_training.py`, `training.py` (`job_can_resume`), `training_queue.py`, `device_transfer.py`.
+  - Note: `native_transfer.py` already turns the older PyTorch checkpoints into the native format, so one conversion to Bolt is enough for all.
+  - Done when: a training paused in 0.10.2 and one paused with PNAM-Engine, parametric and static, go on with Bolt from the next epoch; what cannot be
+    converted is refused with a message that offers to start again.
+  - Taken by:
 
 ## Bolt side (IllusionFpv)
 
@@ -144,6 +149,20 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
     Speed: 176-178 it/s against 192. Full: no clear winner, the seed matters more than the engine. Three seeds are not proof.
   - Still to do: another real project, recorded from hardware.
+- [ ] **B7. Read the checkpoints of the earlier engines.** They are NumPy archives with everything Bolt needs: weights (`w#`), Adam moments
+  (`m#`, `v#`), `epoch`, `step`, `schedule_step`, `best`, `history`. `pnam-resume.bin` can be written only by Bolt, so the program has to import them.
+
+  | | In `resume-*.ckpt` | In `pnam-resume.bin` | Conversion |
+  |---|---|---|---|
+  | Weights, Adam moments, epoch, step | yes | yes | copy; check first that the order is the same |
+  | Best ESR of Lite and Full | yes | yes, with its epoch | copy; the epoch is in `history` |
+  | Best model | no, it is in `member-0` | yes | read it from `member-0`, or the old best is lost |
+  | History of the ESR | yes | no, it is in `progress.json` | move it there, or the chart starts from zero |
+  | Candidates of the other checkpoint methods (`frontier`) | yes | no | after those methods are in Bolt (B3) |
+  | Fingerprint of the network and of the validations | not seen | yes | Bolt computes it from the job |
+
+  The job itself (`spec.json`, `fast-cpu-template.json`) does not change.
+  - Done when: right after the import the validation ESR is that of the old checkpoint, up to rounding, and the training goes on without a jump.
 
 ## Last
 
