@@ -10,3 +10,7 @@
 	path = native/cpugrad
 	url = https://github.com/DLC86/PNAM-Engine.git
 	branch = main
+[submodule "external/bolt"]
+	path = external/bolt
+	url = https://github.com/IllusionFpv/bolt-trainer.git
+	branch = modules

@@ -12,7 +12,7 @@ from paranam.fast_cpu_prepare import build_template
 from paranam.fast_cpu_training import read, save
 
 STAND_IN = '''
-import json, sys
+import json, os, sys
 from pathlib import Path
 command, job = sys.argv[1], Path(sys.argv[2])
 plan = json.loads(next(p for p in (job / "plan.json", job.parent / "plan.json") if p.exists()).read_text())
@@ -20,6 +20,12 @@ if command == "check":
     print(json.dumps(dict(ok=not plan["problems"], problems=plan["problems"])))
     sys.exit(3 if plan["problems"] else 0)
 (job / "arguments.json").write_text(json.dumps(sys.argv[1:]))
+if plan["status"] == "no card" and "cpu" not in sys.argv:
+    print("no usable graphics card", flush=True)
+    sys.exit(4)
+if plan["status"] == "no card":
+    (job / "threads").write_text(os.environ.get("BOLT_THREADS", ""))
+    plan["status"] = "completed"
 print("epoch 1: trained", flush=True)
 saved = job / "progress.json"
 progress = json.loads(saved.read_text()) if saved.exists() else {}
@@ -217,21 +223,87 @@ def test_missing_program(tmp_path, monkeypatch):
         bolt_training.run(make_job(tmp_path))
 
 
-def test_the_device_can_change_only_before_bolt_trains(stand_in):
+def test_what_bolt_started_can_change_device_only_on_this_computer(stand_in):
     from paranam.device_transfer import switch_options
     job = stand_in()
     entry = dict(id="a", job=str(job), device="gpu", state="queued")
-    assert "cpu" in switch_options(entry)
-    assert switch_options(dict(entry, state="running")) == []
+    assert {"cpu", "kaggle"} <= set(switch_options(entry))
+    assert switch_options(dict(entry, state="running")) == ["auto", "cpu"]
     (job / bolt_training.CHECKPOINT).write_bytes(b"state")
-    assert switch_options(dict(entry, state="paused")) == []
+    assert switch_options(dict(entry, state="paused")) == ["auto", "cpu"]
+    assert switch_options(dict(entry, state="paused", device="fast_cpu")) == ["auto", "gpu"]
+
+
+def set_device(job, device, **options):
+    spec = read(job / "spec.json")
+    spec["preferences"]["device"] = device
+    spec["preferences"]["advanced_training"].update(options)
+    save(job / "spec.json", spec)
+    return spec
+
+
+@pytest.mark.parametrize("arguments, code", [([], 1), (["--automatic-vulkan"], 76)])
+def test_without_a_graphics_card(stand_in, monkeypatch, arguments, code):
+    from paranam.__main__ import main
+    job = stand_in("no card")
+    monkeypatch.setattr(sys, "argv", ["paranam", "--train-worker", str(job), *arguments])
+    assert main() == code
+    progress = read(job / "progress.json")
+    if code == 1:
+        assert progress["status"] == "failed" and "Choose the CPU device" in progress["message"]
+    else:
+        assert progress["status"] != "failed"  # the queue moves it to the CPU
+
+
+def test_the_worker_starts_bolt_for_the_cpu(stand_in, monkeypatch):
+    from paranam.__main__ import main
+    job = stand_in("no card")
+    set_device(job, "cpu", fast_cpu_threads=3)
+    monkeypatch.setattr(sys, "argv", ["paranam", "--train-worker", str(job)])
+    assert main() == 0, (job / "worker.log").read_text(encoding="utf-8")
+    arguments = read(job / "arguments.json")
+    assert arguments[2:4] == ["--device", "cpu"] and (job / "threads").read_text() == "3"
+    assert read(job / "progress.json")["device"] == "cpu"
+
+
+def test_auto_in_the_queue_goes_to_the_cpu_when_no_card_can_train(stand_in, workspace, tmp_path, qapp):
+    stand_in()
+    controller, entry, job, wait = queued(workspace, tmp_path, qapp, "parametric", device="auto")
+    save(job / "plan.json", dict(status="no card", problems=[]))
+    controller.start()
+    wait(lambda: controller.store.get(entry["id"])["state"] in ("completed", "failed"))
+    log = (job / "worker.log").read_text(encoding="utf-8")
+    assert controller.store.get(entry["id"])["state"] == "completed", log
+    assert controller.store.get(entry["id"])["device"] == "cpu" and "no usable graphics card" in log
+    assert read(job / "arguments.json")[2:4] == ["--device", "cpu"]
+
+
+def test_a_last_update_that_bolt_could_not_write_is_not_lost(tmp_path):
+    save(tmp_path / "progress.json", dict(status="running"))
+    (tmp_path / "progress.json.tmp").write_text('{"status": "completed"}')
+    (tmp_path / "resume-0.json.tmp").write_text('{"completed_ep')  # killed while writing
+    bolt_training.finish_writing(tmp_path)
+    assert read(tmp_path / "progress.json") == dict(status="completed")
+    assert not (tmp_path / "progress.json.tmp").exists() and not (tmp_path / "resume-0.json").exists()
+
+
+def test_auto_is_the_gpu_unless_the_queue_gave_the_cpu(stand_in, monkeypatch, tmp_path):
+    from paranam.fast_cpu_options import resolve_automatic_device
+    stand_in()
+    assert resolve_automatic_device() == "gpu"
+    monkeypatch.setenv("PARANAM_FORCE_CPU", "1")
+    assert resolve_automatic_device() == "cpu"
+    monkeypatch.delenv("PARANAM_FORCE_CPU")
+    monkeypatch.setenv("PARANAM_BOLT", str(tmp_path / "nowhere"))
+    assert resolve_automatic_device() == "cpu"
 
 
 def test_a_job_of_the_previous_engine_goes_on_with_it(stand_in):
     job = stand_in()
     spec = read(job / "spec.json")
     assert bolt_training.trains(job, spec)
-    assert not bolt_training.trains(job, dict(spec, preferences=dict(spec["preferences"], device="cpu")))
+    assert bolt_training.trains(job, dict(spec, preferences=dict(spec["preferences"], device="cpu")))
+    assert not bolt_training.trains(job, dict(spec, preferences=dict(spec["preferences"], device="kaggle")))
     assert not bolt_training.trains(job, dict(spec, restore_colab_checkpoint=True))
     (job / "resume-0.ckpt").write_bytes(b"state")
     assert not bolt_training.trains(job, spec)
@@ -270,6 +342,42 @@ def test_menu_explains_when_bolt_is_missing(window, tmp_path, monkeypatch):
     monkeypatch.setenv("PARANAM_BOLT", sys.executable)
     window._refresh_local_training_devices()
     assert item.isEnabled()
+
+
+def queued(workspace, tmp_path, qapp, kind, device="gpu"):
+    """A job in the queue, long enough to be interrupted."""
+    import time
+    from paranam.queue_controller import QueueController
+    from paranam.workspace import Workspace
+    import soundfile as sf
+    from nam.data import np_to_wav
+    from paranam.workspace import new_project_training_defaults
+    from tests.paranam.test_queue import small_ready
+
+    small_ready(workspace, kind)
+    x = np.random.default_rng(1).normal(0, .1, 48000 * 60).astype("float32")
+    np_to_wav(x, workspace.directory / workspace.project.train_input, rate=48000)
+    for capture in workspace.project.entries:  # validations have their own input signal, already written with the plan
+        signal = sf.read(workspace.directory / workspace.project.input_for_split(capture.split), dtype="float32")[0]
+        np_to_wav(np.tanh(3 * signal), workspace.directory / capture.y_path, rate=48000)
+    for window in (workspace.project.train_window, workspace.project.validation_window):
+        window.start_seconds, window.stop_seconds, window.ny = 0, None, 8192
+    workspace.preferences.update(device=device, epochs=400, batch_size=2, static_batch_size=2, static_epochs=400,
+                                 **{"advanced_" + kind: new_project_training_defaults(kind)[1]})
+    workspace.save()
+    controller = QueueController(tmp_path / "queue")
+    entry = controller.store.add(workspace)
+    job = Path(entry["job"])
+
+    def wait(condition, seconds=60):
+        limit = time.monotonic() + seconds
+        while not condition():
+            assert time.monotonic() < limit, (job / "worker.log").read_text(encoding="utf-8")[-2000:]
+            qapp.processEvents()
+            controller.tick()  # in the app, a timer of the window
+            time.sleep(.02)
+
+    return controller, entry, job, wait
 
 
 @pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
@@ -337,39 +445,45 @@ def test_real_program_trains_a_static_batch(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("make", [make_job, make_static_job])
+def test_real_program_goes_from_cpu_to_gpu_and_back(tmp_path, monkeypatch, make):
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = make(tmp_path)
+    for epochs, device in enumerate(("cpu", "gpu", "cpu"), 1):
+        set_device(job, device)
+        save(job / "epoch-target.json", dict(epochs=epochs))
+        bolt_training.run(job)
+        progress = read(job / "progress.json")
+        assert progress["status"] == "completed" and progress["completed_epoch"] == epochs
+        assert [row["epoch"] for row in progress["esr_history"]] == list(range(1, epochs + 1))
+        assert Path(progress["export"]).is_file()
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+def test_real_program_changes_device_from_the_queue(workspace, tmp_path, qapp, monkeypatch):
+    """Running on the GPU, the user picks the CPU: Bolt saves its state, leaves, and goes on there."""
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    controller, entry, job, wait = queued(workspace, tmp_path, qapp, "parametric")
+    controller.start()
+    wait(lambda: (read(job / "progress.json", {}).get("completed_epoch") or 0) >= 1)
+    controller.switch_device(entry["id"], "cpu")
+    current = lambda: controller.store.get(entry["id"])
+    wait(lambda: current()["device"] == "cpu")
+    done = read(job / "resume-0.json")["completed_epoch"]
+    save(job / "epoch-target.json", dict(epochs=done + 1))
+    wait(lambda: current()["state"] in ("completed", "failed"), 120)
+    log = (job / "worker.log").read_text(encoding="utf-8")
+    progress = read(job / "progress.json")
+    assert current()["state"] == "completed", log[-2000:]
+    assert progress["completed_epoch"] == done + 1 and len(progress["esr_history"]) == done + 1
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
 @pytest.mark.parametrize("kind", ["parametric", "static"])
 def test_real_program_from_the_queue_pauses_and_resumes(workspace, tmp_path, qapp, monkeypatch, kind):
     """The whole path: queued instance, separate worker process, pause from the queue, resume, export."""
-    import time
-    from paranam.queue_controller import QueueController
-    from paranam.workspace import Workspace
-    import soundfile as sf
-    from nam.data import np_to_wav
-    from paranam.workspace import new_project_training_defaults
-    from tests.paranam.test_queue import small_ready
-
     monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
-    small_ready(workspace, kind)
-    x = np.random.default_rng(1).normal(0, .1, 48000 * 60).astype("float32")
-    np_to_wav(x, workspace.directory / workspace.project.train_input, rate=48000)
-    for capture in workspace.project.entries:  # validations have their own input signal, already written with the plan
-        signal = sf.read(workspace.directory / workspace.project.input_for_split(capture.split), dtype="float32")[0]
-        np_to_wav(np.tanh(3 * signal), workspace.directory / capture.y_path, rate=48000)
-    for window in (workspace.project.train_window, workspace.project.validation_window):
-        window.start_seconds, window.stop_seconds, window.ny = 0, None, 8192
-    workspace.preferences.update(device="gpu", epochs=400, batch_size=2, static_batch_size=2, static_epochs=400,
-                                 **{"advanced_" + kind: new_project_training_defaults(kind)[1]})
-    workspace.save()
-    controller = QueueController(tmp_path / "queue")
-    entry = controller.store.add(workspace)
-    job = Path(entry["job"])
-
-    def wait(condition, seconds=60):
-        limit = time.monotonic() + seconds
-        while not condition():
-            assert time.monotonic() < limit, (job / "worker.log").read_text(encoding="utf-8")[-2000:]
-            qapp.processEvents()
-            time.sleep(.02)
+    controller, entry, job, wait = queued(workspace, tmp_path, qapp, kind)
 
     def state():
         return controller.store.get(entry["id"])["state"]
@@ -423,3 +537,15 @@ def test_real_program_trains_queued_jobs_with_other_options(workspace, tmp_path,
     bolt_training.run(job)
     progress = read(job / "progress.json")
     assert progress["status"] == "completed" and progress["completed_epoch"] == 2 and np.isfinite(progress["best_esr"])
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires the bundled Bolt build")
+def test_built_program_checks_paranam_job(tmp_path, monkeypatch):
+    """The staged, real Bolt accepts a ParaNAM-generated job without a GPU."""
+    monkeypatch.delenv("PARANAM_BOLT", raising=False)
+    executable = bolt_training.BUNDLED
+    assert executable.is_file(), f"missing built Bolt: {executable}"
+    assert (executable.parent / "loudness_input.wav").is_file()
+    assert bolt_training.program() == executable
+    job = make_job(tmp_path)
+    assert bolt_training.check(executable, job, tmp_path) is None

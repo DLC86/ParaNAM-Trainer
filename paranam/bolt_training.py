@@ -1,4 +1,4 @@
-"""Run Bolt, a C++/Vulkan trainer: the engine of the GPU device on this computer.
+"""Run Bolt, a C++/Vulkan trainer: the engine of the GPU and CPU devices on this computer.
 
 Bolt is a separate program (GPL-3.0) that this app starts and never links or imports.
 The two only share the files of the job folder: Bolt reads spec.json and fast-cpu-template.json, obeys command.json and
@@ -23,11 +23,17 @@ from filelock import FileLock
 
 CHECKPOINT = "pnam-resume.bin"
 BUNDLED = Path(__file__).resolve().parent / "bolt" / ("bolt.exe" if sys.platform == "win32" else "bolt")
-UNAVAILABLE = ("This installation does not include Bolt, the GPU training engine. "
+UNAVAILABLE = ("This installation does not include Bolt, the training engine. "
                "To use your own build, set PARANAM_BOLT to its full path.")
 # What a static batch shows of the capture that Bolt is training (its status and exports are decided here).
-MIRRORED = ("device", "device_name", "epoch", "completed_epoch", "epochs", "train_batches", "batches_completed",
+MIRRORED = ("device_name", "epoch", "completed_epoch", "epochs", "train_batches", "batches_completed",
             "batch_fraction", "iterations_per_second", "eta", "global_step", "best_esr", "esr_history", "resume_available")
+
+NO_GRAPHICS_CARD = 4  # exit code of Bolt
+
+
+class NoGraphicsCard(RuntimeError):
+    """No graphics card of this computer can train."""
 
 
 def program():
@@ -58,12 +64,19 @@ def has_state(job):
 
 
 def trains(job, spec):
-    """Does Bolt train this local job? The GPU device is Bolt, but a job that already has a checkpoint of the
+    """Does Bolt train this local job? Both GPU and CPU are Bolt, but a job that already has a checkpoint of the
     previous engine goes on with that engine: Bolt cannot read it."""
-    from .fast_cpu_options import canonical_device
-    if canonical_device(spec.get("preferences", {}).get("device", "gpu"))[0] != "gpu":
+    if local_device(spec) not in ("gpu", "cpu"):
         return False
     return has_state(job) or not (any(Path(job).glob("resume-*.ckpt*")) or spec.get("restore_colab_checkpoint"))
+
+
+def local_device(spec):
+    """The device of this job, with the old names and Auto resolved."""
+    from .fast_cpu_options import migrate_preferences
+    preferences = dict(spec.get("preferences", {}))
+    migrate_preferences(preferences)
+    return preferences["device"]
 
 
 def _stop_with_parent(process):
@@ -148,6 +161,7 @@ def check(executable, job, project):
 
 def run(job):
     from .training import job_progress
+    from .training_queue import complete_old_snapshot
     from .workspace import read_json
 
     job = Path(job).resolve()
@@ -167,7 +181,9 @@ def run(job):
 
     (project / "training").mkdir(parents=True, exist_ok=True)
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
-        progress_write(status="running", message="Preparing Bolt training", device="vulkan", device_name="Bolt", eta=None)
+        progress_write(status="running", message="Preparing Bolt training", device_name="Bolt", eta=None,
+                       device="cpu" if local_device(spec) == "cpu" else "vulkan")
+        complete_old_snapshot(job, spec)
         with answering_exports(job, spec):
             if spec.get("static_captures"):
                 run_static(executable, job, spec, project, progress_write)
@@ -175,6 +191,19 @@ def run(job):
             state = train(executable, job, spec, project, job)
         if state == "completed":
             publish(job, spec, progress_write)
+
+
+def finish_writing(folder):
+    """Windows: Bolt cannot replace a file while someone reads it, and leaves the last version next to it."""
+    from .fast_cpu_training import save
+    for name in ("progress.json", "resume-0.json"):
+        left = Path(folder) / (name + ".tmp")
+        try:
+            value = json.loads(left.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # nothing left, or Bolt was killed while writing it
+            continue
+        save(Path(folder) / name, value)
+        left.unlink(missing_ok=True)
 
 
 def train(executable, job, spec, project, folder):
@@ -185,25 +214,33 @@ def train(executable, job, spec, project, folder):
     if problem:
         raise ValueError(f"Bolt cannot train this job: {problem}")
     epochs = requested_total_epochs(job, spec)
-    args = [str(executable), "train", str(folder), "--epochs", str(epochs)]
+    options, where = _options(), []
     if spec.get("remote_engine") == "bolt":
         count = os.environ.get("PARANAM_BOLT_CLOUD_GPUS", "1")
         if count not in ("1", "2"):
             raise ValueError("Invalid Bolt cloud GPU count")
-        args += ["--gpus", count]
-    process = subprocess.Popen(args, cwd=project,
+        where = ["--gpus", count]
+    elif local_device(spec) == "cpu":
+        where = ["--device", "cpu"]
+        if threads := int(spec["preferences"].get("advanced_training", {}).get("fast_cpu_threads") or 0):
+            options["env"]["BOLT_THREADS"] = str(threads)
+    process = subprocess.Popen([str(executable), "train", str(folder), *where, "--epochs", str(epochs)], cwd=project,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, encoding="utf-8", errors="replace", **_options())
+                               text=True, encoding="utf-8", errors="replace", **options)
     tied = _stop_with_parent(process)  # noqa: F841 - the handle must live as long as the training
     last = ""
     for line in process.stdout:
         print(line, end="", flush=True)
         last = line.strip() or last
     code = process.wait()
+    finish_writing(folder)
+    if code == NO_GRAPHICS_CARD:
+        raise NoGraphicsCard("No graphics card of this computer can train" + (f" ({last})" if last else "")
+                             + ". Choose the CPU device.")
     progress = job_progress(folder)
     state = progress.get("status")
     if code or state not in ("completed", "paused", "stopped"):
-        raise RuntimeError(progress.get("error") or last or f"Bolt ended with code {code}")
+        raise RuntimeError(progress.get("error") or f"Bolt ended with code {code}, status {state}: {last}")
     return state
 
 
@@ -411,3 +448,4 @@ def publish(job, spec, progress_write, member=0, folder=None):
     if not capture:
         changes.update(status="completed", completed_at=time.time(), eta=0, message="Bolt training completed")
     progress_write(**changes)
+

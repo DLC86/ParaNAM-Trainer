@@ -13,6 +13,7 @@ from .workspace import Workspace, read_json
 from . import bolt_training, training
 
 DEVICES = ("auto", "gpu", "cpu", "kaggle", "colab_auto")
+LOCAL_DEVICES = ("auto", "gpu", "cpu")
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
 INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
 CLOUD = {"colab_auto", "kaggle", "colab"}
@@ -57,10 +58,12 @@ def switch_options(entry):
         return []
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
-    # Only Bolt reads its checkpoints, so what it started stays on the GPU of this computer.
-    if (bolt_training.has_state(job) or (active and bolt_training.trains(job, spec))
-            or (spec.get("remote_engine") == "bolt" and (active or trained))):
+    # Remote Bolt state stays with its provider for now; local Bolt checkpoints
+    # can be resumed on either GPU or CPU (B4), not transferred to the cloud yet.
+    if spec.get("remote_engine") == "bolt" and (active or trained):
         return []
+    if bolt_training.has_state(job) or (active and bolt_training.trains(job, spec)):
+        return [device for device in LOCAL_DEVICES if device != (old if old == "auto" else _canonical_target(old))]
     # GPU/CPU/Kaggle/Colab are always offered, exactly as in the device
     # menu.  Gating the switch on the local cpugrad library being present
     # in this checkout made GPU unswitchable in source/dev builds while
@@ -336,7 +339,7 @@ def automatic_cpu_fallback(store, entry):
         return entry
     from . import gpugrad_model
     from .fast_cpu_model import available
-    if not (gpugrad_model.cpu_available() or available()):
+    if not (bolt_training.available() or gpugrad_model.cpu_available() or available()):
         return entry
     try:
         updated = store.switch_device(entry["id"], "cpu")
@@ -346,7 +349,7 @@ def automatic_cpu_fallback(store, entry):
             log.write("Automatic: Fast CPU unavailable for this recipe: " + str(error) + "\n")
         return store.get(entry["id"])
     with (job / "worker.log").open("a", encoding="utf-8") as log:
-        log.write("Automatic: no usable GPU; resolved to CPU (cpugrad).\n")
+        log.write("Automatic: no usable GPU; resolved to CPU.\n")
     return updated
 
 
@@ -540,3 +543,4 @@ def restore_colab_checkpoint(job, spec):
         atomic_write_json(job / "progress.json", {**progress, "status": "queued"})
         spec.pop("restore_colab_checkpoint", None)
         atomic_write_json(job / "spec.json", spec)
+

@@ -163,3 +163,6 @@ paranam/native/
 # Vulkan A2 engine built by packaging/build_vulkan_a2.py
 paranam/paranam_vulkan_a2.dll
 paranam/libparanam_vulkan_a2.dylib
+
+# Bolt's locally built executable and runtime resources
+/paranam/bolt/
