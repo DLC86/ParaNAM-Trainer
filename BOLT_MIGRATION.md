@@ -106,11 +106,12 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
   - UI decision (2026-12-29, DLC86): keep Active Learning hidden and Normal forced in the interface for now, even after the Bolt backend is validated. The outstanding UI/behavior corrections and re-enabling are deferred to a separate future task.
   - Taken by: Codex (`bolt-p4-active-learning`)
-- [ ] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
+- [x] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
   - Done when: a small module kept only in this repository is listed by `bolt help modules` of the program built by the CI.
   - Taken by: Codex (`bolt-p5-modules`)
+  - Implemented: external probe module and JSON registration; adapted to pinned Bolt `809da83` after B4, with both `Record()` and `AddGradient()` tested against finite differences. Verified at `ac418162ef9d294bfcf3a5d25e8b685ebdcdebd4`: [CI 52598259025](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52598259025) passed on Windows and Linux; JSON catalog registration on both and CPU/Vulkan gradient tests on Linux.
 - [x] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
   - Taken by: Codex (`bolt-p6-hardware-validation`)
   - Verified 2026-12-29 on Windows with Bolt 0.3.2 at `09f438091de3fb38ee79b5956e6386058f65eed9`, upstream CI artifact `52576875353` / `18169390879`, SHA-256 `e8420236e1c08b451dad896470fe9c94e9ae9121334fd3292e925dc3ab32e9b4` (verified before execution).
@@ -121,7 +122,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 - [ ] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
   - Where: `paranam/wizard.py`; the choices go to `learning.bolt_modules` in `spec.json`, for example `{"rms_level": {"weight": 0.01}}`.
   - Done when: a new module shows up with its options without changing the page, and a job with it trains.
-  - Taken by:
+  - Taken by: Codex (`bolt-p7-module-options`)
 - [ ] **P8. `segment_esr` as a module.** Needs P5. The hook is ready: a module can take the place of the waveform loss.
   - How: `modules/AGENTS.md` in Bolt, "In place of the waveform loss"; example: `tests/modules/window_mse`. The job must have `waveform_loss` = `mse`
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
@@ -153,8 +154,11 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - [ ] The hook for FiLM. The module is P11.
   - [x] MRSTFT soft floor, MRSTFT without spectral convergence, deterministic training: in `09f4380`. The gradients were compared with ParaNAM's;
     quality on real captures not measured.
-- [ ] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). Same files as `8534515`: `__main__.py`, `device_transfer.py`, `training.py`,
-  `training_queue.py`, `wizard.py`. Tell each other before changing these. Done when: a checkpoint also moves between GPU and CPU.
+- [x] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). CPU trains with `--device cpu`. Auto tries the GPU, and when Bolt
+  ends with code 4 the queue moves the job to the CPU; it does not use the saved benchmark, which measured PNAM-Engine (see P3). A training
+  that Bolt started moves between GPU and CPU, not to the cloud (see P1). Needs Bolt `1c5ed35` or later: the submodule moved to `809da83` with it.
+  Checked with `809da83` on Windows (RX 7600, Ryzen 5 5600X), small jobs, parametric and static: CPU, then GPU, then CPU again, and the change
+  from the queue while it trains. Five tests of `test_queue.py` that really train now need `PARANAM_TEST_BOLT` too.
 - [x] **B5. List of modules for programs:** `bolt help modules --json` since `809da83`: names, options, defaults and limits. Format in Bolt's
   `modules/README.md`.
 - [ ] **B6. Quality against PNAM-Engine.** Same jobs, seeds and starting weights, real captures. Write the results here.

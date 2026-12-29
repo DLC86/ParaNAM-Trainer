@@ -647,7 +647,8 @@ def test_cpu_advanced_options_visibility_persistence_and_reset(window, workspace
         assert not form.isRowVisible(fields[key])
     engine.setCurrentIndex(index)
     for key in keys:
-        assert form.isRowVisible(fields[key])
+        assert not form.isRowVisible(fields[key])  # options of the previous engine
+    assert form.isRowVisible(fields["fast_cpu_threads"]) and not form.isRowVisible(fields["fast_cpu_profile"])
     assert not form.isRowVisible(fields["fast_cpu_vulkan_16bit"])
     assert not form.isRowVisible(fields["fast_cpu_vulkan_mrstft_residual"])
     assert "fast_cpu_vulkan_on_device" not in fields
@@ -704,7 +705,8 @@ def test_four_device_menu_persists_and_uses_correct_options(window, workspace, m
     assert engine.model().item(engine.findData(device)).isEnabled()
     window.advanced_toggle.setChecked(True)
     form = window.advanced_panel.layout()
-    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"]) == (device != "gpu")
+    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"]) == (device in ("kaggle", "colab_auto"))
+    assert form.isRowVisible(window.advanced_fields["fast_cpu_threads"]) == (device != "gpu")
     assert not form.isRowVisible(window.advanced_fields["cudnn_benchmark"])
     assert Workspace(workspace.directory).preferences["device"] == device
     if device in ("gpu", "cpu"):
@@ -712,12 +714,10 @@ def test_four_device_menu_persists_and_uses_correct_options(window, workspace, m
     assert window.queue_controller._local_slot({"device": "auto"}) == "gpu"
 
 
-def test_unavailable_gpu_device_is_disabled_and_auto_resolves(window, workspace, monkeypatch):
-    from paranam import gpugrad_model, fast_cpu_options
+def test_without_bolt_local_devices_are_disabled_and_auto_stays_selected(window, workspace, monkeypatch):
+    from paranam import bolt_training, fast_cpu_options
     from paranam.queue_controller import QueueController
-    monkeypatch.setattr(gpugrad_model, "gpu_available", lambda: False)
-    monkeypatch.setattr(gpugrad_model, "available", lambda: False)
-    monkeypatch.setattr(gpugrad_model, "cpu_available", lambda: True)
+    monkeypatch.setattr(bolt_training, "available", lambda: False)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: False))
     monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: None)
     workspace.preferences["device"] = "auto"
@@ -727,7 +727,7 @@ def test_unavailable_gpu_device_is_disabled_and_auto_resolves(window, workspace,
     assert engine.currentData() == "auto"
     assert fast_cpu_options.resolve_automatic_device(workspace.preferences) == "cpu"
     assert not engine.model().item(engine.findData("gpu")).isEnabled()
-    assert engine.model().item(engine.findData("cpu")).isEnabled()
+    assert not engine.model().item(engine.findData("cpu")).isEnabled()
 
 
 def test_cloud_cpugrad_default_on_new_projects(window, tmp_path, monkeypatch):

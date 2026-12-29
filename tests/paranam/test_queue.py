@@ -1,3 +1,4 @@
+import os
 import time
 from pathlib import Path
 
@@ -11,12 +12,16 @@ from paranam.workspace import Workspace, read_json
 from paranam import training
 
 
-def small_ready(workspace, kind="parametric"):
+# The CPU of this computer is Bolt, a separate program that the tests do not build.
+needs_bolt = pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt")
+
+
+def small_ready(workspace, kind="parametric", ny=32):
     workspace.preferences.update(
         capture_type=kind, epochs=2, batch_size=1, static_batch_size=1, device="cpu"
     )
-    workspace.preferences["advanced_parametric"] = dict(ny=32, fit_mrstft=False)
-    workspace.preferences["advanced_static"] = dict(ny=32, fit_mrstft=False)
+    workspace.preferences["advanced_parametric"] = dict(ny=ny, fit_mrstft=False)
+    workspace.preferences["advanced_static"] = dict(ny=ny, fit_mrstft=False)
     workspace.generate_plan()
     x = (0.05 * np.sin(np.arange(7000) * 0.03)).astype(np.float32)
     for path in (workspace.project.train_input,):
@@ -26,7 +31,7 @@ def small_ready(workspace, kind="parametric"):
         target.parent.mkdir(parents=True, exist_ok=True)
         np_to_wav(np.tanh(2 * x), target, rate=48000)
         entry.status, entry.delay = "captured", 0
-    workspace.project.train_window.ny = workspace.project.validation_window.ny = 32
+    workspace.project.train_window.ny = workspace.project.validation_window.ny = ny
     workspace.save()
     return workspace
 
@@ -478,12 +483,14 @@ def test_capture_another_project_while_training_queue_runs(
         window.queue_controller.active_id = None
 
 
+@needs_bolt
 def test_checkpoint_resume_after_first_epoch_survives_project_edits(
-    workspace, tmp_path, qapp
+    workspace, tmp_path, qapp, monkeypatch
 ):
     from paranam.queue_controller import QueueController
 
-    small_ready(workspace)
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    small_ready(workspace, ny=512)  # Bolt validates in windows of NY: 32 takes a minute
     workspace.preferences["epochs"] = 8
     workspace.save()
     controller = QueueController(tmp_path / "queue")
@@ -525,7 +532,7 @@ def test_checkpoint_resume_after_first_epoch_survives_project_edits(
     controller.pause(entry["id"])
     wait_until(lambda: controller.active_id is None)
     assert training.job_progress(job)["status"] == "paused"
-    assert (job / "resume-0.ckpt").is_file()
+    assert (job / "pnam-resume.bin").is_file()
     workspace.preferences["epochs"] = 91
     workspace.project.user_metadata = {"modeled_by": "A different training"}
     workspace.save()
@@ -538,16 +545,18 @@ def test_checkpoint_resume_after_first_epoch_survives_project_edits(
     assert read_json(job / "spec.json")["learning"]["val_dataloader"]["batch_size"] == 1
 
 
+@needs_bolt
 @pytest.mark.parametrize(
     "kind,snr_mode",
     [("static", None), ("parametric", None), ("parametric", "frozen"), ("parametric", "legacy")],
 )
 def test_actual_queue_worker_finishes_and_resumes_its_frozen_instance(
-    workspace, tmp_path, qapp, kind, snr_mode
+    workspace, tmp_path, qapp, kind, snr_mode, monkeypatch
 ):
     from paranam.queue_controller import QueueController
 
-    small_ready(workspace, kind)
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    small_ready(workspace, kind, ny=512)  # Bolt validates in windows of NY: 32 takes a minute
     raw_dir = enable_snr(workspace) if snr_mode else None
     workspace.project.user_metadata["name"] = "Named Capture"
     workspace.save()

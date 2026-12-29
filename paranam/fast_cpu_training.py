@@ -1807,27 +1807,8 @@ def run(job, *, require_vulkan=False):
         for note in migrate_preferences(spec["preferences"]):
             print(f"Device migration: {note}", flush=True)
         learning = spec.setdefault("learning", {})
-        if (spec.get("queue_snapshot")
-                and learning.get("snr_weighted_loss_normalization")
-                and "snr_noise_powers" not in learning):
-            # Older queue snapshots renamed recordings without keeping
-            # the noise measurement, and the frozen paths no longer
-            # match the original captures_raw manifest. Recover it
-            # only from matching source WAVs, as the PyTorch worker
-            # did; recomputing from the frozen path cannot match.
-            from .training_queue import freeze_snr_noise
-            from .workspace import Workspace
-
-            learning["snr_noise_powers"] = freeze_snr_noise(
-                spec["original_project"], Workspace(Path(spec["project"]))
-            )
-            save(job / "spec.json", spec)
-        if (spec.get("static_captures") is None
-                and "rms_loss_normalization" not in learning
-                and learning.get("waveform_loss", "mse") == "mse"):
-            # Legacy parametric specs predate the RMS toggle; the
-            # PyTorch worker defaulted it on for MSE.
-            learning["rms_loss_normalization"] = True
+        from .training_queue import complete_old_snapshot
+        complete_old_snapshot(job, spec)
         print("cpugrad: preparing training data", flush=True)
         # Progress must go through recovery, not a raw JSON read: a blackout
         # can leave progress.json as NUL bytes while the native checkpoint

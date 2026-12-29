@@ -122,15 +122,20 @@ def main():
                             f"({preferences.get('device')!r}) and has no cpugrad template; "
                             "requeue it from the project so it is converted explicitly "
                             "instead of silently changing backend")
-                    if device == "gpu":
-                        from . import bolt_training
-                        spec = json.loads((job / "spec.json").read_text(encoding="utf-8"))
-                        spec["preferences"] = migrated
-                        if bolt_training.trains(job, spec):
+                    from . import bolt_training
+                    spec = json.loads((job / "spec.json").read_text(encoding="utf-8"))
+                    spec["preferences"] = migrated
+                    if bolt_training.trains(job, spec):
+                        try:
                             bolt_training.run(job)
-                            return 0
-                        print("This training started before Bolt became the GPU engine: "
-                              "it goes on with the engine that wrote its checkpoint.", flush=True)
+                        except bolt_training.NoGraphicsCard as error:
+                            if "--automatic-vulkan" in args:
+                                print(f"Automatic: {error}; returning to queue for fallback.", flush=True)
+                                return 76
+                            raise
+                        return 0
+                    print("This training started before Bolt became the training engine: "
+                          "it goes on with the engine that wrote its checkpoint.", flush=True)
                     from .fast_cpu_training import run, VulkanUnavailable
                     try:
                         run(job, require_vulkan=(device == "gpu"))
