@@ -145,7 +145,7 @@ def test_settings_bolt_would_ignore_are_refused(stand_in):
     spec["preferences"].update(mode="active_learning")
     spec["preferences"]["advanced_training"].update(a2_activation="SiLU")
     save(job / "spec.json", spec)
-    with pytest.raises(ValueError, match=r"does not support active learning outside a local Full \\+ Lite ensemble, .*this A2 activation"):
+    with pytest.raises(ValueError, match=r"does not support active learning outside a local Full \+ Lite ensemble, .*this A2 activation"):
         bolt_training.run(job)
     assert not (job / "arguments.json").exists()
 
