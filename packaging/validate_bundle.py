@@ -30,6 +30,51 @@ def clean_environment():
 
 
 
+def validate_bolt_bundle(executable, bundle, build_directory, *, train=False):
+    """Check the packaged runtime; optionally train through the frozen worker."""
+    import math
+    import runpy
+    from paranam.fast_cpu_training import read
+
+    suffix = ".exe" if sys.platform == "win32" else ""
+    programs = [p for p in Path(bundle).rglob("bolt" + suffix)
+                if p.is_file() and p.parent.name == "bolt"]
+    if len(programs) != 1:
+        raise RuntimeError("Expected exactly one packaged Bolt program")
+    bolt = programs[0].resolve()
+    if sys.platform == "linux":
+        # PyInstaller's data-file collection may normalize the executable mode.
+        bolt.chmod(bolt.stat().st_mode | 0o111)
+    assert (bolt.parent / "loudness_input.wav").is_file()
+    licenses = list(Path(bundle).rglob("licenses/bolt/LICENSE.txt"))
+    assert len(licenses) == 1 and (licenses[0].parent / "THIRD_PARTY.md").is_file()
+    environment = clean_environment()
+    environment.pop("PARANAM_BOLT", None)
+    environment["PNAM_SCREEN"] = "0"
+    environment["PNAM_SOUND"] = "0"
+    print(subprocess.check_output([str(bolt), "--version"], env=environment, text=True))
+    root = Path(build_directory).resolve() / ("bundle-bolt-" + uuid.uuid4().hex[:8])
+    root.mkdir(parents=True)
+    # Reuse the same minimal valid job as the P0 check.
+    test_file = Path(__file__).resolve().parents[1] / "tests/paranam/test_bolt_training.py"
+    job = runpy.run_path(str(test_file))["make_job"](root)
+    checked = subprocess.run([str(bolt), "check", str(job), "--json"],
+                             cwd=root, env=environment, capture_output=True, text=True, timeout=60)
+    if checked.returncode or not json.loads(checked.stdout)["ok"]:
+        raise RuntimeError(f"Packaged Bolt rejected its diagnostic job: {checked.stdout} {checked.stderr}")
+    if train:
+        result = subprocess.run([str(executable.resolve()), "--train-worker", str(job)],
+                                env=environment, timeout=240)
+        progress = read(job / "progress.json")
+        if result.returncode or progress.get("status") != "completed":
+            _print_worker_log(job)
+            raise RuntimeError(f"Packaged Bolt worker failed: {progress}")
+        assert progress["completed_epoch"] == 2 and math.isfinite(progress["best_esr"])
+        model = read(Path(progress["export"]))
+        assert model["metadata"]["training"]["backend"] == "Bolt"
+    print("Bundled Bolt check passed" + ("; frozen GPU worker trained successfully" if train else ""))
+
+
 def validate_playback(executable, model):
     report = model.parent / "playback-check.json"
     result = subprocess.run(
