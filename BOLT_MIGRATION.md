@@ -111,7 +111,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
   - Done when: a small module kept only in this repository is listed by `bolt help modules` of the program built by the CI.
   - Taken by: Codex (`bolt-p5-modules`)
-  - Implemented: external probe module and CI registration/gradient tests; pending Windows/Linux CI before ticking P5.
+  - Implemented: external probe module and JSON registration; adapted to pinned Bolt `809da83` after B4, with both `Record()` and `AddGradient()` tested against finite differences. Pending Windows/Linux CI before ticking P5.
 - [ ] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
   - Taken by: Codex (`bolt-p6-hardware-validation`)
 - [ ] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
@@ -149,8 +149,11 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - [ ] The hook for FiLM. The module is P11.
   - [x] MRSTFT soft floor, MRSTFT without spectral convergence, deterministic training: in `09f4380`. The gradients were compared with ParaNAM's;
     quality on real captures not measured.
-- [ ] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). Same files as `8534515`: `__main__.py`, `device_transfer.py`, `training.py`,
-  `training_queue.py`, `wizard.py`. Tell each other before changing these. Done when: a checkpoint also moves between GPU and CPU.
+- [x] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). CPU trains with `--device cpu`. Auto tries the GPU, and when Bolt
+  ends with code 4 the queue moves the job to the CPU; it does not use the saved benchmark, which measured PNAM-Engine (see P3). A training
+  that Bolt started moves between GPU and CPU, not to the cloud (see P1). Needs Bolt `1c5ed35` or later: the submodule moved to `809da83` with it.
+  Checked with `809da83` on Windows (RX 7600, Ryzen 5 5600X), small jobs, parametric and static: CPU, then GPU, then CPU again, and the change
+  from the queue while it trains. Five tests of `test_queue.py` that really train now need `PARANAM_TEST_BOLT` too.
 - [x] **B5. List of modules for programs:** `bolt help modules --json` since `809da83`: names, options, defaults and limits. Format in Bolt's
   `modules/README.md`.
 - [ ] **B6. Quality against PNAM-Engine.** Same jobs, seeds and starting weights, real captures. Write the results here.

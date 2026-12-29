@@ -336,6 +336,24 @@ def _discard_instance_files(job, retained):
     shutil.rmtree(staged)
 
 
+def complete_old_snapshot(job, spec):
+    """Give a job queued by an older version what the training engines now expect in its recipe."""
+    learning = spec.setdefault("learning", {})
+    before = dict(learning)
+    if (spec.get("queue_snapshot") and learning.get("snr_weighted_loss_normalization")
+            and "snr_noise_powers" not in learning):
+        # Older queue snapshots renamed recordings without keeping the noise measurement, and the frozen paths no
+        # longer match the original captures_raw manifest. Recover it only from matching source WAVs, as the PyTorch
+        # worker did; recomputing from the frozen path cannot match.
+        learning["snr_noise_powers"] = freeze_snr_noise(spec["original_project"], Workspace(Path(spec["project"])))
+    if (spec.get("static_captures") is None and "rms_loss_normalization" not in learning
+            and learning.get("waveform_loss", "mse") == "mse"):
+        # Legacy parametric specs predate the RMS toggle; the PyTorch worker defaulted it on for MSE.
+        learning["rms_loss_normalization"] = True
+    if learning != before:
+        atomic_write_json(Path(job) / "spec.json", spec)
+
+
 def freeze_snr_noise(source, snapshot, source_project=None):
     """Bind raw pre-blip noise to the frozen training WAVs in a queue instance."""
     import soundfile as sf
@@ -1152,10 +1170,6 @@ class TrainingQueue:
         from . import bolt_training
 
         on_bolt = bolt_training.has_state(job)
-        if on_bolt:
-            if target_device == "cpu":
-                raise ValueError("This training was started on the GPU by Bolt and can only resume there.")
-            target_device = "gpu"
         from .recovery import ensure_resume_checkpoint
 
         ensure_resume_checkpoint(job)

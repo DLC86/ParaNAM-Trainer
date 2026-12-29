@@ -203,9 +203,9 @@ jobs:
         run: python packaging/install_vulkan_sdk.py "${{ runner.temp }}/vulkan-sdk"
       - name: Build and stage the pinned Bolt
         run: python packaging/build_bolt.py
-      - name: Check external module registration
+      - name: Check external module registration (JSON catalog)
         run: python packaging/test_bolt_modules.py
-      - name: Run external module GPU gradient tests (Vulkan software device)
+      - name: Run external module CPU and GPU gradient tests (Vulkan software device)
         if: runner.os == 'Linux'
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json

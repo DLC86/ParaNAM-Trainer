@@ -21,7 +21,7 @@ static double loss(const std::vector<float>& signal, size_t move, double delta, 
 
 int main()
 {
-    std::vector<float> output(Windows * Frames), before(output.size()), after(output.size());
+    std::vector<float> output(Windows * Frames), before(output.size()), after(output.size()), cpu(output.size());
     std::vector<const float*> targets;
     for (size_t i = 0; i < output.size(); ++i) {
         output[i] = float(std::sin(i * .17) * .3);
@@ -45,16 +45,24 @@ int main()
         module.Record(*context, {at, out, gradient, Frames, Windows, 0, 0});
         context->Submit();
         context->Download(gradient, after.data());
+        cpu = before;
+        for (size_t w = 0; w < Windows; ++w) {
+            module.AddGradient({std::span(table).subspan(w * module.WordsPerWindow(), module.WordsPerWindow()),
+                                output.data() + w * Frames, targets[w], cpu.data() + w * Frames, Frames});
+        }
         for (size_t i = 0; i < output.size(); ++i) {
             const double h = 1e-4;
             const double wanted = (loss(output, i, h, mute) - loss(output, i, -h, mute)) / (2 * h);
             const double got = double(after[i]) - before[i];
-            if (!std::isfinite(got) || std::abs(got - wanted) > 2e-8) {
-                std::fprintf(stderr, "gradient mismatch sample %zu mute=%d: %g != %g\n", i, mute, got, wanted);
+            const double gotCpu = double(cpu[i]) - before[i];
+            if (!std::isfinite(got) || !std::isfinite(gotCpu) ||
+                std::abs(got - wanted) > 2e-8 || std::abs(gotCpu - wanted) > 2e-8 ||
+                std::abs(got - gotCpu) > 2e-8) {
+                std::fprintf(stderr, "gradient mismatch sample %zu mute=%d: GPU=%g CPU=%g expected=%g\n", i, mute, got, gotCpu, wanted);
                 return 1;
             }
         }
     }
-    std::puts("ParaNAM module probe: gradient and mute tests passed");
+    std::puts("ParaNAM module probe: CPU and GPU gradient and mute tests passed");
     return 0;
 }

@@ -1,5 +1,6 @@
 """Check external module registration and, on Linux, run all GPU gradient tests."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -17,15 +18,20 @@ def main():
         raise RuntimeError("No external Bolt modules found")
     suffix = ".exe" if sys.platform == "win32" else ""
     executable = ROOT / "paranam" / "bolt" / ("bolt" + suffix)
-    help_text = subprocess.check_output([str(executable), "help", "modules"], text=True)
+    help_text = subprocess.check_output([str(executable), "help", "modules", "--json"], text=True)
     print(help_text)
+    catalog = json.loads(help_text)
+    if catalog.get("version") != 1:
+        raise RuntimeError("Unknown Bolt module catalog version")
+    registered = {entry["name"] for entry in catalog["modules"]}
     for module in modules:
-        if module.name not in help_text:
+        if module.name not in registered:
             raise RuntimeError(f"Bolt did not register {module.name}")
     if args.run_tests:
-        targets = [p.name + "_test" for p in modules if (p / "test.cpp").is_file()]
-        if not targets:
-            raise RuntimeError("No external module tests found")
+        missing = [p.name for p in modules if not (p / "test.cpp").is_file()]
+        if missing:
+            raise RuntimeError(f"Modules without gradient tests: {missing}")
+        targets = [p.name + "_test" for p in modules]
         build = ROOT / "build" / "bolt"
         subprocess.run(["cmake", "--build", str(build), "--target", *targets, "--parallel"], check=True)
         for target in targets:

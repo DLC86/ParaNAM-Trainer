@@ -29,6 +29,12 @@ public:
         context.Dispatch("paranam_module_probe", {}, push,
                          gpugrad::NumGroups(at.frames), uint32_t(at.windows));
     }
+    void AddGradient(const LossWindow& at) const override
+    {
+        const float factor = at.table[0];
+        for (size_t t = 0; t < at.frames; ++t)
+            at.gradient[t] += factor * at.output[t];
+    }
 private:
     double weight;
 };
