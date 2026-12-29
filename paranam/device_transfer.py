@@ -10,7 +10,7 @@ from nam.capture.project import atomic_write_json
 from .fast_cpu_options import (NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES,
                                MAC_VULKAN_DEVICES, uses_cloud_vulkan, uses_native_training)
 from .workspace import Workspace, read_json
-from . import training
+from . import bolt_training, training
 
 DEVICES = ("auto", "gpu", "cpu", "kaggle", "colab_auto")
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
@@ -25,6 +25,7 @@ def _has_training_state(job, spec):
         or any(job.glob("resume-*.ckpt")) or any(job.glob("resume-*.ckpt.bak"))
         or any(job.glob("member-*/*.ckpt"))
         or spec.get("restore_colab_checkpoint")
+        or bolt_training.has_state(job)
     )
 
 
@@ -56,6 +57,9 @@ def switch_options(entry):
         return []
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
+    # Only Bolt reads its checkpoints, so what it started stays on the GPU of this computer.
+    if bolt_training.has_state(job) or (active and bolt_training.trains(job, spec)):
+        return []
     # GPU/CPU/Kaggle/Colab are always offered, exactly as in the device
     # menu.  Gating the switch on the local cpugrad library being present
     # in this checkout made GPU unswitchable in source/dev builds while
@@ -304,8 +308,7 @@ def automatic_vulkan_fallback(store, entry):
     if entry.get("device") != "auto" or entry.get("state") != "queued":
         return entry
     job = Path(entry["job"])
-    from . import gpugrad_model
-    if not gpugrad_model.gpu_available() or "gpu" not in switch_options(entry):
+    if not bolt_training.available() or "gpu" not in switch_options(entry):
         return store.update(entry["id"], automatic_vulkan_unavailable=True)
     try:
         updated = store.switch_device(entry["id"], "gpu")
@@ -314,7 +317,7 @@ def automatic_vulkan_fallback(store, entry):
             log.write("Automatic: Vulkan unavailable for this recipe: " + str(error) + "\n")
         return store.update(entry["id"], automatic_vulkan_unavailable=True)
     with (job / "worker.log").open("a", encoding="utf-8") as log:
-        log.write("Automatic: resolved to GPU (cpugrad) first.\n")
+        log.write("Automatic: resolved to GPU first.\n")
     return store.update(updated["id"], automatic_vulkan_selected=True)
 
 

@@ -688,10 +688,10 @@ def test_cpu_advanced_options_visibility_persistence_and_reset(window, workspace
 
 @pytest.mark.parametrize("device", ["gpu", "cpu", "kaggle", "colab_auto"])
 def test_four_device_menu_persists_and_uses_correct_options(window, workspace, monkeypatch, device):
-    from paranam import fast_cpu_model, gpugrad_model, fast_cpu_options
+    from paranam import bolt_training, fast_cpu_model, fast_cpu_options
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    monkeypatch.setattr(gpugrad_model, "gpu_available", lambda: True)
+    monkeypatch.setattr(bolt_training, "available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
     monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     workspace.preferences["device"] = device
@@ -704,7 +704,7 @@ def test_four_device_menu_persists_and_uses_correct_options(window, workspace, m
     assert engine.model().item(engine.findData(device)).isEnabled()
     window.advanced_toggle.setChecked(True)
     form = window.advanced_panel.layout()
-    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"])
+    assert form.isRowVisible(window.advanced_fields["fast_cpu_profile"]) == (device != "gpu")
     assert not form.isRowVisible(window.advanced_fields["cudnn_benchmark"])
     assert Workspace(workspace.directory).preferences["device"] == device
     if device in ("gpu", "cpu"):
@@ -773,10 +773,10 @@ def test_decay_factor_selectors_fit_longest_current_value(window):
 @pytest.mark.parametrize("key", ["fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                                    "fast_cpu_vulkan_async_validation"])
 def test_gpu_option_default_and_visible_for_gpu(window, workspace, monkeypatch, key):
-    from paranam import fast_cpu_model, gpugrad_model, cloud_vulkan, fast_cpu_options
+    from paranam import bolt_training, fast_cpu_model, cloud_vulkan, fast_cpu_options
     from paranam.queue_controller import QueueController
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
-    monkeypatch.setattr(gpugrad_model, "gpu_available", lambda: True)
+    monkeypatch.setattr(bolt_training, "available", lambda: True)
     monkeypatch.setattr(cloud_vulkan, "available", lambda: True)
     monkeypatch.setattr(QueueController, "_auto_has_gpu", staticmethod(lambda: True))
     monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
@@ -787,14 +787,15 @@ def test_gpu_option_default_and_visible_for_gpu(window, workspace, monkeypatch, 
     form = window.advanced_panel.layout()
     # Fixture workspace is parametric: residual defaults on only for static.
     default = key == "fast_cpu_vulkan_16bit"
-    assert form.isRowVisible(field) and field.isChecked() == default
+    # On this computer the GPU is Bolt, which has only the 16-bit option; the others are for Kaggle and Colab.
+    assert form.isRowVisible(field) == default and field.isChecked() == default
     if key == "fast_cpu_vulkan_16bit":
         assert field.text() == "16-bit GPU training"
         field.setChecked(False)
         assert Workspace(workspace.directory).training_options()[key] is False
     field.setChecked(True)
     assert Workspace(workspace.directory).training_options()[key] is True
-    for device, visible in (("gpu", True), ("cpu", False)):
+    for device, visible in (("gpu", default), ("cpu", False)):
         window.accelerator.setCurrentIndex(window.accelerator.findData(device))
         assert form.isRowVisible(field) == visible
         assert field.isChecked()

@@ -377,7 +377,7 @@ def test_queue_state_colors_match_batch_and_parent(window):
 
 def test_automatic_gpu_is_first_and_falls_back_to_cpu(workspace, tmp_path, monkeypatch):
     from paranam import fast_cpu_options
-    from paranam import fast_cpu_model, fast_cpu_prepare, gpugrad_model
+    from paranam import bolt_training, fast_cpu_model, fast_cpu_prepare
     from paranam.device_transfer import automatic_vulkan_fallback
     small_ready(workspace)
     workspace.preferences["device"] = "auto"
@@ -385,7 +385,7 @@ def test_automatic_gpu_is_first_and_falls_back_to_cpu(workspace, tmp_path, monke
     controller = QueueController(tmp_path / "queue")
     entry = controller.store.add(workspace)
     identifier = entry["id"]
-    monkeypatch.setattr(gpugrad_model, "gpu_available", lambda: True)
+    monkeypatch.setattr(bolt_training, "available", lambda: True)
     monkeypatch.setattr(fast_cpu_model, "available", lambda: True)
     monkeypatch.setattr(fast_cpu_prepare, "prepare_switch_template", lambda *args, **kwargs: None)
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)

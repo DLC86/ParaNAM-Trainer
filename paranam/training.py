@@ -425,8 +425,10 @@ def job_can_resume(workspace, job):
         ):
             return False
     member = progress.get("member", 0)
+    from . import bolt_training
     return (
         (Path(job) / f"resume-{member}.ckpt").is_file()
+        or bolt_training.has_state(job)
         or member >= spec.get("members", 1)
         or any((Path(job) / f"member-{member}" / "checkpoints").glob("*.ckpt"))
     )
@@ -1252,6 +1254,14 @@ def export_saved_best(job, target, *, measure_train_esr=True):
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
+    from . import bolt_training
+    if bolt_training.has_state(job):
+        try:
+            model = bolt_training.finished_model(job, spec, member, intermediate=True)
+        except FileNotFoundError as error:
+            raise ValueError("No complete validation epoch is available yet") from error
+        atomic_write_json(Path(target), model)
+        return str(target)
     if uses_native_training(spec["preferences"]):
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name

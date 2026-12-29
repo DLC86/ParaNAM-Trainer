@@ -161,6 +161,8 @@ def test_worker_routes_deterministic_job_to_cpugrad_without_gpu_runtime(
         "paranam.fast_cpu_training.run",
         lambda job, require_vulkan=False: calls.append((job, require_vulkan)),
     )
+    # The GPU of this computer is Bolt.
+    monkeypatch.setattr("paranam.bolt_training.run", lambda job: calls.append((job, True)))
     monkeypatch.setattr(
         sys, "argv", ["paranam", "--train-worker", str(tmp_path), "--gpu-runtime"]
     )

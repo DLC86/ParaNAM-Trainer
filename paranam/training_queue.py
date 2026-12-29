@@ -1149,11 +1149,19 @@ class TrainingQueue:
             spec["preferences"].get("device", "gpu"))
         if target_device not in ("auto", "gpu", "cpu"):
             raise ValueError("Choose Auto, GPU or CPU for this instance")
+        from . import bolt_training
+
+        on_bolt = bolt_training.has_state(job)
+        if on_bolt:
+            if target_device == "cpu":
+                raise ValueError("This training was started on the GPU by Bolt and can only resume there.")
+            target_device = "gpu"
         from .recovery import ensure_resume_checkpoint
 
         ensure_resume_checkpoint(job)
         saved_progress = training.job_progress(job)
-        checkpoint = job / f"resume-{saved_progress.get('member', 0)}.ckpt"
+        checkpoint = (bolt_training.checkpoint_path(job, saved_progress.get("member", 0)) if on_bolt
+                      else job / f"resume-{saved_progress.get('member', 0)}.ckpt")
         if not checkpoint.exists() and (
                 saved_progress.get("completed_epoch",
                                    saved_progress.get("epoch", 0)) > 0):

@@ -2409,13 +2409,11 @@ class WizardWindow(
         layout.addWidget(self.training_tabs, 1)
 
     def _refresh_local_training_devices(self):
-        from . import gpugrad_model
+        from . import bolt_training, gpugrad_model
         from .fast_cpu_model import available as native_available
 
         choices = (
-            ("gpu", gpugrad_model.gpu_available(),
-             "Train on this computer's GPU (cpugrad/Vulkan).",
-             "GPU training engine unavailable on this installation or processor."),
+            ("gpu", bolt_training.available(), "Train on this computer's GPU.", bolt_training.UNAVAILABLE),
             ("cpu", gpugrad_model.cpu_available() or native_available(),
              "Train on this computer's CPU (cpugrad).",
              "CPU training engine unavailable on this installation or processor."),
@@ -2444,7 +2442,7 @@ class WizardWindow(
             self.advanced_fields["deterministic_training"].isChecked())
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["snr_weighted_loss_normalization"], True)
         for key in ("fast_cpu_threads", "fast_cpu_profile"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native)
+            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], native and device != "gpu")
         local_device = device
         if device == "auto":
             from .fast_cpu_options import resolve_automatic_device
@@ -2454,7 +2452,9 @@ class WizardWindow(
         vulkan = local_device == "gpu" or cloud
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                     "fast_cpu_vulkan_async_validation"):
-            self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
+            # Of these, Bolt has only the 16-bit one; the others are for the engine of the cloud devices.
+            self.advanced_panel.layout().setRowVisible(
+                self.advanced_fields[key], cloud or (vulkan and key == "fast_cpu_vulkan_16bit"))
         self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
         self.refresh_checkpoint_controls()
 
