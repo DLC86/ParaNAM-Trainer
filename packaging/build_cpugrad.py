@@ -1,7 +1,8 @@
 """Build the cpugrad engine from the pinned ParaNAM ``pnam`` source.
 
 The engine replaces the separate Fast CPU and Vulkan A2 libraries: one DSO
-(``paranam_cpugrad``) built from ``native/cpugrad`` against the cpugrad /
+(``paranam_cpugrad``) built from the pinned PNAM-Engine submodule at
+``native/cpugrad`` against the cpugrad /
 gpugrad header-only INTERFACE libraries of the pinned tree. The source
 lives in the ``external/cpugrad`` submodule; when it is checked out at
 exactly ``PIN`` it is used as-is. CI checkouts do not fetch submodules,
@@ -34,7 +35,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "191eeca6f2aba77da290db81ed0e181b032f5cc6"
+PIN = "e6f6df1300b6d9598f325c28290774b91d8f57dc"
+ENGINE_PIN = "859a82cf4ffa0af01735ed3f877defe7a0b0f913"
+ENGINE_SUBMODULE = ROOT / "native" / "cpugrad"
 URL = "https://github.com/DLC86/cpugrad-PNAM.git"
 BRANCH = "pnam"  # the branch PIN was taken from; the pin, not the tip, is fetched
 SOURCE = ROOT / "build" / "cpugrad-pnam"
@@ -107,6 +110,32 @@ def _run(*cmd, env=None):
 def _head(source):
     return subprocess.check_output(
         ["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+
+
+def engine_source(submodule=ENGINE_SUBMODULE, head=_head, run=None):
+    """Populate only the tracked PNAM-Engine gitlink and enforce its pin."""
+    submodule = Path(submodule)
+    if not (submodule / "engine.cpp").is_file():
+        fetch_with_retry(run or _run, ROOT, "submodule", "update", "--init",
+                         "--depth", "1", "native/cpugrad", shallow_fallback=True)
+    actual = head(submodule)
+    if actual != ENGINE_PIN:
+        raise RuntimeError(
+            f"native/cpugrad PNAM-Engine submodule must be {ENGINE_PIN}, found "
+            f"{actual}; run git submodule update --init native/cpugrad")
+    return submodule
+
+
+def harvest_engine_licenses(source, output):
+    """Keep the GPL engine notices distinct from the MIT dependency notices."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name in ("LICENSE", "NOTICE.md"):
+        target = output / f"LICENSE-PNAM-Engine-{name}.txt"
+        shutil.copyfile(Path(source) / name, target)
+        paths.append(target)
+    return paths
 
 
 def submodule_source(submodule=SUBMODULE, head=_head):
@@ -296,6 +325,7 @@ def build(required=False, gpu=None, force=False):
         print("Vulkan SDK not found: skipping the cpugrad engine "
               f"({GPU_ENV}=ON in an optional build)", flush=True)
         return False
+    engine = engine_source()
     source = submodule_source()
     if source is None:
         source = fetch_pinned()
@@ -316,17 +346,17 @@ def build(required=False, gpu=None, force=False):
             if compiler:
                 options.append(f"-DCMAKE_CXX_COMPILER={compiler}")
     output = ROOT / "build" / folder
-    _run("cmake", "-S", ROOT / "native/cpugrad", "-B", output,
+    _run("cmake", "-S", engine, "-B", output,
          *cmake_options(source, enabled), *options, env=env)
     _run("cmake", "--build", output, "--config", "Release", "--parallel", "2", env=env)
     _run("cmake", "--install", output, "--config", "Release",
          "--prefix", ROOT / "paranam", env=env)
-    licenses = harvest_licenses(source, output)
+    licenses = harvest_licenses(source, output) + harvest_engine_licenses(engine, output)
     if enabled and sys.platform == "linux":
         stage_cloud_library(licenses)
     _BUILT = True
     print(f"cpugrad engine built ({'GPU+CPU' if enabled else 'CPU-only'}, "
-          f"DLC86/cpugrad-PNAM@{PIN[:7]})", flush=True)
+          f"DLC86/PNAM-Engine@{ENGINE_PIN[:7]}, DLC86/cpugrad-PNAM@{PIN[:7]})", flush=True)
     return True
 
 

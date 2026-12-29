@@ -186,6 +186,8 @@ def test_build_cpu_only_and_in_process_guard(script, monkeypatch, tmp_path):
                         lambda: (["-DCMAKE_BUILD_TYPE=Release"], None, "fast-cpu"))
     monkeypatch.setattr(script, "linux_compiler", lambda: None)
     monkeypatch.setattr(script, "fetch_pinned", lambda: tmp_path / "cpugrad-pnam")
+    monkeypatch.setattr(script, "engine_source", lambda: ROOT / "native/cpugrad")
+    monkeypatch.setattr(script, "harvest_engine_licenses", lambda source, output: [])
     monkeypatch.setattr(script, "_run", lambda *cmd, env=None: calls.append(cmd))
     monkeypatch.setattr(script, "harvest_licenses",
                         lambda source, output: [output / "LICENSE-LICENSE.txt"])
@@ -260,3 +262,21 @@ def test_submodule_source_requires_pin(script, tmp_path):
     assert script.submodule_source(sub, head=lambda _: script.PIN) == sub
     with pytest.raises(RuntimeError, match="submodule must be"):
         script.submodule_source(sub, head=lambda _: "0" * 40)
+
+
+def test_engine_pin_matches_tracked_submodule(script):
+    record = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-files", "--stage", "--", "native/cpugrad"],
+        text=True).strip()
+    mode, sha, stage, path = record.split()
+    assert (mode, stage, path) == ("160000", "0", "native/cpugrad")
+    assert sha == script.ENGINE_PIN
+
+
+def test_engine_source_requires_pin(script, tmp_path):
+    source = tmp_path / "engine"
+    source.mkdir()
+    (source / "engine.cpp").write_text("// pinned engine")
+    assert script.engine_source(source, head=lambda _: script.ENGINE_PIN) == source
+    with pytest.raises(RuntimeError, match="PNAM-Engine submodule must be"):
+        script.engine_source(source, head=lambda _: "0" * 40)

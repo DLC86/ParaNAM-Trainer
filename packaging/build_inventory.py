@@ -69,7 +69,7 @@ def main():
     # (no submodule checkout) build_cpugrad.py fetches the same pin into
     # build/cpugrad-pnam. An empty submodule directory must not be read
     # as a checkout: git -C would report the parent repository instead.
-    for prefix in ("", "external/cpugrad", "build/cpugrad-pnam"):
+    for prefix in ("", "native/cpugrad", "external/cpugrad", "build/cpugrad-pnam"):
         if prefix and not (Path(prefix) / ".git").exists():
             continue
         args = ["-C", prefix] if prefix else []
