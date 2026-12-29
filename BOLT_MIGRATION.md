@@ -98,6 +98,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. The CPU part and Auto need B1.
   - Taken by: Codex (`bolt-p3-benchmark`)
+  - In progress: Run benchmark invokes the actual `bolt bench --json`, validates cases and displays device, driver, geometry, width and precision without changing tuning profiles. Existing PNAM-Engine tuning remains for the fallback until B1. Pending: GPU run, CPU and Auto recommendation work after B1.
 - [ ] **P4. Active learning.** Refused for now. Rounds and ensemble members have to be driven from ParaNAM, one Bolt training per member.
   - Where: `paranam/bolt_training.py`, `training.py`, `fast_cpu_training.py` (what happens at the end of a round).
   - Done when: a two-round job with two members finishes, also after a pause in the middle.

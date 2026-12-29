@@ -1,12 +1,15 @@
 """Read-only throughput benchmark, separate from hardware tuning.
 
-Bolt GPU benchmark geometry and timing, with dual-file ESR + MRSTFT instead of MSE.
+The live GPU measurement comes from Bolt itself. Legacy workload helpers remain
+for the PNAM-Engine reference and regression tests.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import lru_cache
 import json
+import math
 import os
+import subprocess
 import time
 from statistics import median
 import tempfile
@@ -309,7 +312,8 @@ def format_results(report, phases=True):
         name = opt.CPUGRAD_WORKLOAD_LABELS[row["workload"]]
         width = "Full+Lite" if len(row["sides"]) == 2 else ("Lite" if row["sides"] == [0] else "Full")
         device = "CPU" if row["backend"] == "cpu" else f"GPU {row['bits']}-bit"
-        prefix = f"{name} {width} — {device}: "
+        engine = "Bolt " if row.get("engine") == "bolt" else ""
+        prefix = f"{engine}{name} {width} — {device}: "
         if "error" in row:
             lines.append(prefix + row["error"])
             continue
@@ -348,38 +352,93 @@ def format_results(report, phases=True):
                     values.append(f"{min(samples):g}–{max(samples):g} {unit}")
             if values:
                 lines.append("    NVIDIA telemetry: " + " | ".join(values))
+    if report and report.get("engine") == "bolt":
+        info = report["bolt"]
+        lines.insert(0, f"Bolt | {' + '.join(info['gpus'])} | driver {info.get('driver', '?')} | "
+                        f"batch {info['batch']}, NY {info['window']} | MSE benchmark")
     return "\n".join(lines)
 
 
+def query_bolt():
+    """Measure the real pinned Bolt executable. Never substitute cpugrad timings."""
+    from . import bolt_training
+
+    executable = bolt_training.program()
+    if executable is None:
+        raise RuntimeError(bolt_training.UNAVAILABLE)
+    selection = (os.environ.get("PARANAM_VULKAN_DEVICES") or
+                 os.environ.get("PARANAM_VULKAN_DEVICE") or "0").strip()
+    if selection not in ("0", "0,1"):
+        raise ValueError("Bolt benchmark supports GPU 0 or the pair 0,1.")
+    args = [str(executable), "bench", "--json", "--gpus", "2" if selection == "0,1" else "1"]
+    print("Measuring Bolt GPU training throughput…", flush=True)
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace", **bolt_training._options()) as process:
+        tied = bolt_training._stop_with_parent(process)  # keep Windows job object alive
+        try:
+            stdout, stderr = process.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise RuntimeError("Bolt benchmark timed out.") from None
+        if process.returncode:
+            raise RuntimeError(f"Bolt benchmark failed: {(stderr or stdout).strip()[-2000:]}")
+    try:
+        return json.loads(stdout)
+    except ValueError as error:
+        raise RuntimeError("Bolt benchmark did not return valid JSON.") from error
+
+
+def bolt_report(data):
+    """Validate the JSON contract and preserve the device, precision and fixed workload geometry."""
+    networks = {"full+lite": [0, 1], "full": [1], "lite": [0]}
+    try:
+        names = data["gpus"]
+        if not isinstance(names, list) or not names or not all(isinstance(name, str) and name for name in names):
+            raise ValueError("GPU names")
+        batch, window = data["batch"], data["window"]
+        if type(batch) is not int or type(window) is not int or min(batch, window) <= 0:
+            raise ValueError("workload geometry")
+        half = data["half_precision"]
+        if type(half) is not bool:
+            raise ValueError("half_precision")
+        expected = {(net, bits) for net in networks for bits in ((32, 16) if half else (32,))}
+        seen = set()
+        rows = []
+        for result in data["results"]:
+            net, bits = result["network"], result["bits"]
+            key = (net, bits)
+            speed, spread = float(result["it_per_s"]), float(result["spread"])
+            if (key not in expected or key in seen or not math.isfinite(speed) or speed <= 0
+                    or not math.isfinite(spread) or spread < 0):
+                raise ValueError("invalid or duplicate benchmark case")
+            seen.add(key)
+            rows.append(dict(workload="hyper", sides=networks[net], backend="vulkan", engine="bolt",
+                             bits=bits, it_per_s=speed, spread=spread, device=" + ".join(names),
+                             batch=batch, frames=window))
+        if seen != expected:
+            raise ValueError("incomplete benchmark")
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Unexpected Bolt benchmark JSON: {error}") from error
+    return dict(completed=time.time(), engine="bolt", bolt=data, results=rows,
+                methodology="Bolt's built-in GPU benchmark (MSE, fixed batch and window). "
+                            "Not a measurement of a specific project or a CPU tuning profile.")
+
+
 def run():
-    devices = [int(x) for x in os.environ.get("PARANAM_VULKAN_DEVICES", "").split(",") if x.strip()]
-    if not devices and (device := os.environ.get("PARANAM_VULKAN_DEVICE", "").strip()):
-        devices = [int(device)]
-    devices = [d for d in dict.fromkeys(devices or [None]) if gpu.device_name(d)]
-    if not devices:
-        raise RuntimeError("The Vulkan GPU backend is required for the Bolt performance benchmark")
-    rows = []
-    for device in devices:
-        for sides in ((0, 1), (1,), (0,)):
-            for half in (False, True):
-                print(f"Benchmark HyperA2 {sides} on Vulkan {16 if half else 32}-bit", flush=True)
-                try:
-                    row = measure(BoltWork("hyper", sides), "vulkan", device, half)
-                except tuning.ERRORS as exc:
-                    row = dict(workload="hyper", sides=list(sides), backend="vulkan",
-                               bits=16 if half else 32, device=gpu.device_name(device), error=str(exc))
-                rows.append(row)
-                print(format_results({"results":[row]}), flush=True)
-    if not any("it_per_s" in r for r in rows):
-        raise RuntimeError("No benchmark case completed")
-    report = dict(completed=time.time(), results=rows,
-                  methodology="GPU HyperA2: Bolt 4x30s, 3 knobs, 5 timed rounds, dual file ESR + MRSTFT .0005.")
+    report = bolt_report(query_bolt())
     path = results_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Independent file; never publish or change the CPU/GPU tuning profiles.
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
-        json.dump(report, out, indent=2, allow_nan=False)
-        temp = out.name
-    os.replace(temp, path)
-    print("Performance benchmark completed.", flush=True)
+    # A failed or interrupted measurement retains the previous successful report.
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+            temp = out.name
+            json.dump(report, out, indent=2, allow_nan=False)
+        os.replace(temp, path)
+    finally:
+        if temp and os.path.exists(temp):
+            os.unlink(temp)
+    print(format_results(report), flush=True)
+    print("Bolt performance benchmark completed.", flush=True)
     return 0

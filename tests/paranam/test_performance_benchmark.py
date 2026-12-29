@@ -39,21 +39,15 @@ def test_bolt_reference_geometry_and_deterministic_sampling():
 
 
 def test_benchmark_does_not_publish_tuning_profiles(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from paranam import fast_cpu_training
     monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
-    monkeypatch.setattr(fast_cpu_training, "cpugrad_cpu_selected", lambda: True)
-    monkeypatch.setattr(bench.gpu, "device_name", lambda device=None: "Test GPU")
-    monkeypatch.setattr(bench, "StaticWork", lambda side: SimpleNamespace(name="static", active_sides=(side,)))
-    monkeypatch.setattr(bench, "BoltWork", lambda name, sides: SimpleNamespace(name=name, active_sides=sides))
-    monkeypatch.setattr(bench, "measure", lambda w, b, d, h: dict(
-        workload=w.name, sides=list(w.active_sides), backend=b, bits=16 if h else 32, it_per_s=10.))
+    monkeypatch.setattr(bench, "query_bolt", lambda: bolt_data())
     for file in ("cpu.json", "vulkan.json"):
         (tmp_path / file).write_text("unchanged", encoding="utf-8")
     assert bench.run() == 0
     rows = bench.load_results()["results"]
     assert [(r["workload"], r["backend"], r["sides"], r["bits"]) for r in rows] == [
         ("hyper", "vulkan", list(sides), bits) for sides in ((0,1), (1,), (0,)) for bits in (32,16)]
+    assert "Bolt" in bench.format_results(bench.load_results())
     assert "Full+Lite" in bench.format_results(bench.load_results())
     for file in ("cpu.json", "vulkan.json"):
         assert (tmp_path / file).read_text(encoding="utf-8") == "unchanged"
@@ -179,3 +173,36 @@ def test_native_schedule_preserves_order_and_fallbacks():
     assert schedule[1] is None
     assert schedule[2][0] == 2
     np.testing.assert_array_equal(schedule[2][1], [1, 0])
+
+
+def bolt_data(half=True):
+    return dict(gpus=["Test GPU"], type="discrete", driver="test-driver", vulkan="1.3",
+                half_precision=half, uniform_weights=True, batch=16, window=8192,
+                results=[dict(network=network, bits=bits, it_per_s=10., spread=.02)
+                         for network in ("full+lite", "full", "lite")
+                         for bits in ((32, 16) if half else (32,))])
+
+
+def test_bolt_report_no_fp16_and_invalid_results():
+    report = bench.bolt_report(bolt_data(False))
+    assert len(report["results"]) == 3
+    assert {row["bits"] for row in report["results"]} == {32}
+    assert "test-driver" in bench.format_results(report)
+    invalid = bolt_data()
+    invalid["results"][0]["it_per_s"] = float("nan")
+    with pytest.raises(ValueError, match="Unexpected Bolt"):
+        bench.bolt_report(invalid)
+    invalid = bolt_data()
+    invalid["results"].pop()
+    with pytest.raises(ValueError, match="incomplete benchmark"):
+        bench.bolt_report(invalid)
+
+
+def test_failed_bolt_benchmark_keeps_previous_report(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARANAM_HARDWARE_PROFILE_DIR", str(tmp_path))
+    path = bench.results_path()
+    path.write_text('{"previous": true}', encoding="utf-8")
+    monkeypatch.setattr(bench, "query_bolt", lambda: {})
+    with pytest.raises(ValueError, match="Unexpected Bolt"):
+        bench.run()
+    assert bench.load_results() == {"previous": True}
