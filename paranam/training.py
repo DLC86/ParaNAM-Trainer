@@ -1930,6 +1930,11 @@ def _native_member_net(job, spec, member):
     from copy import deepcopy
     from nam.models.parametric import FiLMA2, HyperA2
     source = job / f"member-{member}" / "model_parametric.pnam"
+    bolt_source = job / f"bolt-{member}" / "member-0" / "model_parametric.pnam"
+    if (job / f"bolt-{member}" / "pnam-resume.bin").is_file():
+        if not bolt_source.is_file():
+            raise ValueError(f"No Bolt best model for ensemble member {member}")
+        source = bolt_source
     if not source.exists():
         from .fast_cpu_training import checkpoint_payload
         payload = checkpoint_payload(job, spec, member)
@@ -1992,8 +1997,8 @@ def _propose_captures(workspace, job, spec, shared):
     models = []
     for member in range(spec["members"]):
         checkpoint = job / f"resume-{member}.ckpt"
-        if _is_native_checkpoint(checkpoint):
-            # cpugrad members: score the exported best model, the same
+        if _is_native_checkpoint(checkpoint) or (job / f"bolt-{member}" / "pnam-resume.bin").is_file():
+            # Native/Bolt members: score the exported best model, the same
             # weights a completed job publishes.
             models.append(_native_member_net(job, spec, member))
         else:
