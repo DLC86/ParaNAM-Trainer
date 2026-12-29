@@ -97,7 +97,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 - [ ] **P3. Hardware optimization page.** Measure Bolt (`bolt bench --json`) instead of PNAM-Engine, and use the result for Auto.
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. The CPU part and Auto need B1.
-  - Taken by:
+  - Taken by: Codex (`bolt-p3-benchmark`)
 - [ ] **P4. Active learning.** Refused for now. Rounds and ensemble members have to be driven from ParaNAM, one Bolt training per member.
   - Where: `paranam/bolt_training.py`, `training.py`, `fast_cpu_training.py` (what happens at the end of a round).
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
