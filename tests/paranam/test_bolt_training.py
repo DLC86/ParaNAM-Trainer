@@ -559,6 +559,26 @@ def test_real_program_trains_fasttanh(workspace, tmp_path, monkeypatch, kind, de
         assert [acoustic_activation(config) for config in branches] == ["Fasttanh"] * 2
 
 
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("method, device", [("validation", "gpu"), ("tolerance", "gpu"), ("combined", "gpu"), ("combined", "cpu")])
+def test_real_program_chooses_the_epochs_like_paranam(workspace, tmp_path, monkeypatch, method, device):
+    from paranam.checkpoint_selection import select_candidate
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = frozen_job(workspace, tmp_path, dict(checkpoint_method=method, checkpoint_alpha=.4, train_esr_every=1), device=device)
+    save(job / "epoch-target.json", dict(epochs=6))
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    history = progress["esr_history"]
+    assert [row["epoch"] for row in history] == list(range(1, 7))
+    assert progress["best_train_esr"] == pytest.approx(min(row["train_full"] for row in history))
+    assert progress["member_results"]["0"]["best_train_esr"] == progress["best_train_esr"]
+    training = read(Path(progress["export"]))["metadata"]["training"]
+    assert training["checkpoint_method"] == method
+    for size in ("full", "lite"):
+        entries = [dict(epoch=row["epoch"], val=row[size], train=row["train_" + size]) for row in history]
+        assert training["epoch_" + size] == select_candidate(entries, method, .4)["epoch"]
+
+
 @pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires the bundled Bolt build")
 def test_built_program_checks_paranam_job(tmp_path, monkeypatch):
     """The staged, real Bolt accepts a ParaNAM-generated job without a GPU."""
