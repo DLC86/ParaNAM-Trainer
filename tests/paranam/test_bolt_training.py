@@ -537,3 +537,15 @@ def test_real_program_trains_queued_jobs_with_other_options(workspace, tmp_path,
     bolt_training.run(job)
     progress = read(job / "progress.json")
     assert progress["status"] == "completed" and progress["completed_epoch"] == 2 and np.isfinite(progress["best_esr"])
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires the bundled Bolt build")
+def test_built_program_checks_paranam_job(tmp_path, monkeypatch):
+    """The staged, real Bolt accepts a ParaNAM-generated job without a GPU."""
+    monkeypatch.delenv("PARANAM_BOLT", raising=False)
+    executable = bolt_training.BUNDLED
+    assert executable.is_file(), f"missing built Bolt: {executable}"
+    assert (executable.parent / "loudness_input.wav").is_file()
+    assert bolt_training.program() == executable
+    job = make_job(tmp_path)
+    assert bolt_training.check(executable, job, tmp_path) is None

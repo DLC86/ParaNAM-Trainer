@@ -82,11 +82,12 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
 ## ParaNAM side (proposed: DLC86)
 
-- [ ] **P0. Bolt as a submodule, built by the CI.** Needs D3. `external/bolt` at a fixed commit of its branch `modules` (or `main`, once merged).
+- [x] **P0. Bolt as a submodule, built by the CI.** Needs D3. `external/bolt` at a fixed commit of its branch `modules` (or `main`, once merged).
   - Where: `.gitmodules`, a new `packaging/build_bolt.py` that puts the program in `paranam/bolt/`, `.github/workflows/paranam-tests.yml`.
   - Note: clone with `--recursive`. Needs the Vulkan SDK; on Windows also LLVM. On Linux build with `-DBOLT_PORTABLE=ON`. See "Building" in Bolt's README.
   - Done when: the CI builds it on Windows and Linux, and `bolt check` accepts a job made by the tests.
   - Taken by: Codex (`bolt-p0-submodule`)
+  - Verified: implementation `4f8037907a37c5f13dbe55da5958a4dbd6555ef3`, pinned Bolt `09f4380` (upstream CI `52576875353`). ParaNAM CI [52591057050](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52591057050) passed all five jobs, including both Windows/Linux Bolt builds and real job checks.
 - [ ] **P1. Kaggle and Colab.** Send the Linux program with the job and start it on the remote machine.
   - Where: `paranam/cloud_vulkan.py`, `remote_training.py`, `remote_worker.py`, `device_transfer.py`, `.github/workflows/build-cloud-vulkan.yml`.
   - Note: Bolt needs glibc 2.35 or later and `libvulkan.so.1`; `loudness_input.wav` must stay next to it. Two T4: `--gpus 2`.
@@ -95,7 +96,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 - [ ] **P2. Installers.** Needs P0. Ship the program of P0 with its licenses, on Windows and Linux (macOS after B2).
   - Where: `packaging/build.py`, `packaging/ParaNAM.spec`, `packaging/build_inventory.py`, `.github/workflows/paranam-installers.yml`, `THIRD_PARTY_NOTICES.md`.
   - Done when: an installed app trains on the GPU without `PARANAM_BOLT`.
-  - Taken by:
+  - Taken by: Codex (`bolt-p2-installers`)
 - [ ] **P3. Hardware optimization page.** Measure Bolt (`bolt bench --json`) instead of PNAM-Engine, and use the result for Auto.
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. Auto needs B4.
@@ -109,7 +110,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
   - Done when: a small module kept only in this repository is listed by `bolt help modules` of the program built by the CI.
-  - Taken by:
+  - Taken by: Codex (`bolt-p5-modules`)
 - [ ] **P6. Other cards.** Train a real project on NVIDIA and on Intel; write here card, driver, it/s and ESR.
   - Taken by: Codex (`bolt-p6-hardware-validation`)
 - [ ] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
