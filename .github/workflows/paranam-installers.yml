@@ -22,6 +22,7 @@ on:
     branches: [dev/0.11.0-modular]
     paths:
       - 'packaging/build_bolt.py'
+      - 'packaging/native_engine.py'
       - 'packaging/build.py'
       - 'packaging/ParaNAM.spec'
       - 'packaging/build_inventory.py'
