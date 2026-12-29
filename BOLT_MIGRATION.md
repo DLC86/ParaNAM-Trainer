@@ -32,7 +32,7 @@ here. Do not add features to them.
   `fast-cpu-template.json` and `command.json`; it writes `progress.json`, `pnam-resume.bin`, `resume-0.json` and the best model in `member-0`.
 - The program is searched in this order: `PARANAM_BOLT` (full path), `paranam/bolt/bolt[.exe]`, `PATH`.
 - `bolt check JOB --json` says whether a job can be trained, without a GPU.
-- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `809da83` or later: it also trains on the CPU. An older one
+- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `2f74fc6` or later. An older one
   refuses, with a message, the options it does not have.
 - Tests: `python -m pytest tests/paranam/test_bolt_training.py`. The ones that really train are skipped unless `PARANAM_TEST_BOLT` is
   the path of the program.
@@ -135,14 +135,16 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
 ## Bolt side (IllusionFpv)
 
-- [ ] **B1. CPU training.** In `modules` since `1c5ed35`: `--device cpu` for `bolt train` and `bolt bench`; exit code 4 = no usable graphics card.
+- [x] **B1. CPU training.** In `modules` since `1c5ed35`: `--device cpu` for `bolt train` and `bolt bench`; exit code 4 = no usable graphics card.
   About 12 it/s on a Ryzen 5 5600X (default recipe, Lite + Full; measured on `30ed3a9`). Since `809da83` `progress.json` says
-  `"device": "cpu"` there. Known problem, on Windows: if a program has a file of the job open when Bolt replaces it, the last `progress.json`
-  stays in `progress.json.tmp`; if the file is the checkpoint or the best model, the training stops with an error. Do not keep them open.
-  Done when: a real project has been trained on the CPU to the end.
+  `"device": "cpu"` there.
+  Since `2f74fc6` Bolt waits up to 5 s when another program keeps a file of the job open on Windows.
+  Checked with `809da83` from ParaNAM's worker on the TS808 project of B6, 10 epochs, one seed, with the export: 12 it/s on a Ryzen 5 5600X (466 s in all) and
+  190 it/s on an RX 7600 (49 s). Mean ESR of the exported models, CPU and GPU: Full 0.132 and 0.144, Lite 0.119 and 0.096.
 - [ ] **B2. macOS.** Not started. Done when: the CI builds it and a real project trains on a Mac.
 - [ ] **B3. Missing options** (all wanted, see D1). `modules/HOOKS.md` in Bolt says what each one needs. Taken by: IllusionFpv. In this order:
-  - [ ] Fasttanh: inside the engine, it cannot be a module.
+  - [x] Fasttanh: in `2f74fc6`, also in ParaNAM. Checked on Windows, small jobs, parametric and static, on the card and on the processor. Slower than
+    LeakyReLU: 150 it/s instead of 181 on an RX 7600 at 16 bit. Quality on real captures and the model on a pedal not checked.
   - [ ] The other checkpoint methods, with the ESR on the training captures: inside the engine, it cannot be a module.
   - [ ] The hook for the trainable IR. The module is P10.
   - [ ] The hook for FiLM. The module is P11.
