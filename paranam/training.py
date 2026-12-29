@@ -223,6 +223,11 @@ def job_can_resume(workspace, job):
     if not job:
         return False
     spec = read_json(Path(job) / "spec.json", {})
+    from .bolt_segment_esr import logical_spec
+    try:
+        spec = logical_spec(spec)
+    except (ValueError, KeyError, TypeError):
+        return False
     from .evaluation import PROTOCOL
 
     if spec.get("evaluation_protocol") != PROTOCOL:

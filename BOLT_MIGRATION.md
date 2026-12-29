@@ -128,6 +128,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
   - Done when: its test passes and a real project trains with it.
   - Taken by: Codex (`bolt-p8-segment-esr`)
+  - Implemented: external waveform-replacement module, original eligible-window ESR and synthetic-mute MSE, CPU and Vulkan gradients, frozen spec translation and logical resume checks. Pending CI gradient and training tests plus real capture validation.
 - [ ] **P9. Go on with old trainings.** Needs B7. Before Bolt starts, convert the `resume-*.ckpt` of the job, once, and keep the original.
   - Where: `trains()` and `run()` in `paranam/bolt_training.py`, `training.py` (`job_can_resume`), `training_queue.py`, `device_transfer.py`.
   - Note: `native_transfer.py` already turns the older PyTorch checkpoints into the native format, so one conversion to Bolt is enough for all.

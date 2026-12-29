@@ -210,6 +210,14 @@ def train(executable, job, spec, project, folder):
     """Run Bolt on one job folder (the job itself, or the part of a static batch) up to the end or a pause."""
     from .training import job_progress, requested_total_epochs
 
+    # Freeze the replacement waveform recipe in the folder Bolt actually reads.
+    from nam.capture.project import atomic_write_json
+    from .bolt_segment_esr import for_bolt
+    from .workspace import read_json
+    frozen = read_json(Path(folder) / "spec.json")
+    translated = for_bolt(frozen)
+    if translated is not frozen:
+        atomic_write_json(Path(folder) / "spec.json", translated)
     problem = check(executable, folder, project)
     if problem:
         raise ValueError(f"Bolt cannot train this job: {problem}")
