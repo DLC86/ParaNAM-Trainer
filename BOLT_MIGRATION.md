@@ -80,12 +80,12 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
 ## ParaNAM side (proposed: DLC86)
 
-- [ ] **P0. Bolt as a submodule, built by the CI.** Needs D3. `external/bolt` at a fixed commit of its branch `modules` (or `main`, once merged).
+- [x] **P0. Bolt as a submodule, built by the CI.** Needs D3. `external/bolt` at a fixed commit of its branch `modules` (or `main`, once merged).
   - Where: `.gitmodules`, a new `packaging/build_bolt.py` that puts the program in `paranam/bolt/`, `.github/workflows/paranam-tests.yml`.
   - Note: clone with `--recursive`. Needs the Vulkan SDK; on Windows also LLVM. On Linux build with `-DBOLT_PORTABLE=ON`. See "Building" in Bolt's README.
   - Done when: the CI builds it on Windows and Linux, and `bolt check` accepts a job made by the tests.
   - Taken by: Codex (`bolt-p0-submodule`)
-  - In progress: pinned Bolt `09f4380` (upstream CI run `52576875353` passed), added the staging script and a Windows/Linux CI job that checks a ParaNAM-generated job. Pending: success of the new CI jobs before ticking P0.
+  - Verified: implementation `4f8037907a37c5f13dbe55da5958a4dbd6555ef3`, pinned Bolt `09f4380` (upstream CI `52576875353`). ParaNAM CI [52591057050](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52591057050) passed all five jobs, including both Windows/Linux Bolt builds and real job checks.
 - [ ] **P1. Kaggle and Colab.** Send the Linux program with the job and start it on the remote machine.
   - Where: `paranam/cloud_vulkan.py`, `remote_training.py`, `remote_worker.py`, `device_transfer.py`, `.github/workflows/build-cloud-vulkan.yml`.
   - Note: Bolt needs glibc 2.35 or later and `libvulkan.so.1`; `loudness_input.wav` must stay next to it. Two T4: `--gpus 2`.
