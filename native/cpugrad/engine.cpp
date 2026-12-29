@@ -4097,6 +4097,7 @@ struct PnamHostParametric {
     std::vector<size_t> sizes;
     std::vector<double> rates;
     std::vector<uint8_t> baseRate;
+    std::vector<float> adamScratch;
     std::array<double, 6> times{};
     void bindOptimizer() {
         params.clear(); moments.clear(); variances.clear(); gradPtrs.clear();
@@ -4110,6 +4111,7 @@ struct PnamHostParametric {
                 sizes.push_back(g.sizes[j]); rates.push_back(0.); baseRate.push_back(j == 0);
             }
         }
+        if (!sizes.empty()) adamScratch.resize(*std::max_element(sizes.begin(), sizes.end()));
     }
 #endif
 };
@@ -4247,31 +4249,28 @@ PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
                    p->hyperRows[side], p->gradients[side].data(), p->groups[side].gradient.data());
         const auto backward = GpuStepTiming::Clock::now();
         for (size_t j = 0; j < p->rates.size(); ++j) p->rates[j] = p->baseRate[j] ? audioRate : hyperRate;
-        if (!adamw)
-            status = pnam_adam_eigen(p->params.data(), p->gradPtrs.data(), p->moments.data(), p->variances.data(),
-                p->sizes.data(), p->rates.data(), p->sizes.size(), step, decay, clip);
-        else {
-            // AdamW, global clipping before decoupled weight decay; keep FP32
-            // moments in the same arrays as the ordinary native optimizer.
-            double norm = 0.;
-            for (size_t j = 0; j < p->sizes.size(); ++j)
-                norm += Mlp::CVec(p->gradPtrs[j], Eigen::Index(p->sizes[j])).cast<double>().squaredNorm();
-            if (!std::isfinite(norm)) return PNAM_ERR_NONFINITE;
-            const float factor = float(clip > 0. ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.);
-            const float bias2 = float(1.-std::pow(.999,double(step)));
-            const double bias1 = 1.-std::pow(.9,double(step));
-            for (size_t j = 0; j < p->sizes.size(); ++j) {
-                const Eigen::Index n = Eigen::Index(p->sizes[j]);
-                Mlp::Vec w(p->params[j],n), m(p->moments[j],n), v(p->variances[j],n);
-                const Mlp::CVec grad(p->gradPtrs[j],n);
-                const auto g = grad*factor;
-                w *= float(1.-p->rates[j]*decay);
-                m = .9f*m + .1f*g;
-                v = (.999f*v.array()+.001f*g.array().square()).matrix();
-                w.array() -= float(p->rates[j]/bias1)*m.array()/((v.array()/bias2).sqrt()+1e-8f);
-            }
-            status = PNAM_OK;
+        // Same global clip and coupled Adam as Bolt. Unlike the standalone ABI,
+        // keep a max-sized gradient scratch allocation for the session, so
+        // differently shaped parameter tensors never cause heap churn.
+        double norm = 0.;
+        for (size_t j = 0; j < p->sizes.size(); ++j)
+            norm += Mlp::CVec(p->gradPtrs[j], Eigen::Index(p->sizes[j])).cast<double>().squaredNorm();
+        if (!std::isfinite(norm)) return PNAM_ERR_NONFINITE;
+        const float factor = float(clip > 0. ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.);
+        const float bias2 = float(1.-std::pow(.999,double(step)));
+        const double bias1 = 1.-std::pow(.9,double(step));
+        for (size_t j = 0; j < p->sizes.size(); ++j) {
+            const Eigen::Index n = Eigen::Index(p->sizes[j]);
+            Mlp::Vec w(p->params[j],n), m(p->moments[j],n), v(p->variances[j],n);
+            Mlp::Vec value(p->adamScratch.data(), n);
+            value = Mlp::CVec(p->gradPtrs[j],n)*factor;
+            if (adamw) w *= float(1.-p->rates[j]*decay);
+            else if (decay != 0.) value += float(decay)*w;
+            m = .9f*m + .1f*value;
+            v = (.999f*v.array()+.001f*value.array().square()).matrix();
+            w.array() -= float(p->rates[j]/bias1)*m.array()/((v.array()/bias2).sqrt()+1e-8f);
         }
+        status = PNAM_OK;
         const auto done = GpuStepTiming::Clock::now();
         if (status == PNAM_OK) {
             p->times[0] += 1;
