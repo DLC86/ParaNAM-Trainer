@@ -46,7 +46,7 @@ here. Do not add features to them.
 
 - [x] **D1. Missing options:** the goal is to bring all of those in B3 into Bolt, none is dropped (2026-12-29).
 - [x] **D2. Trainings started with an earlier engine** are converted, so they go on with Bolt (2026-12-29). No published version has PNAM-Engine,
-  but the published ones (0.10.x) leave unfinished trainings too. See B7 and P9.
+  but the published ones (0.10.x) leave unfinished trainings too. ParaNAM converts them (P9); Bolt documents its format (B7).
 - [x] **D3. Bolt is a submodule** to begin with (`external/bolt`), built by the CI together with `bolt_modules/`. Reasons, as of 2026-12-29:
   - The modules of this repository are built into the program. One downloaded from a Bolt release cannot contain them.
   - Bolt changes every day. A fixed commit gives everybody the same version, and a change in Bolt reaches ParaNAM only when somebody moves it.
@@ -122,15 +122,29 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
   - Done when: its test passes and a real project trains with it.
   - Taken by:
-- [ ] **P9. Go on with old trainings.** Needs B7. Before Bolt starts, convert the `resume-*.ckpt` of the job, once, and keep the original.
+- [x] **P9. Go on with old trainings.** Needs the page of B7. Before Bolt starts, read the `resume-*.ckpt` of the job and write `pnam-resume.bin`, in
+  Python, once, and keep the original.
   - Where: `trains()` and `run()` in `paranam/bolt_training.py`, `training.py` (`job_can_resume`), `training_queue.py`, `device_transfer.py`.
   - Note: `native_transfer.py` already turns the older PyTorch checkpoints into the native format, so one conversion to Bolt is enough for all.
-  - Done when: a training paused in 0.10.2 and one paused with PNAM-Engine, parametric and static, go on with Bolt from the next epoch; what cannot be
+  - Done when: a training paused with PNAM-Engine, parametric and static, goes on with Bolt from the next epoch (0.10.2: see P12); what cannot be
     converted is refused with a message that offers to start again.
+  - Written: `paranam/bolt_convert.py`, the originals go to `before-bolt` in the job. Tried on copies of real trainings, on an RX 7600: PNAM-Engine
+    Lite + Full parametric (100 epochs), static Lite + Full, only Full and only Lite; PyTorch parametric (20 epochs). `tolerance`, `combined`
+    and static batches only on small generated jobs.
+  - The trainable IR and FiLM go on with the engine that started them, until P10 and P11. After those, `only_old_engine()` goes away.
+  - Taken by: IllusionFpv (`bolt-p9-old-trainings`)
+- [ ] **P10. Trainable IR as a module.** Its hook is ready (B3). Done when: its test passes, a real project trains with it and the exported model plays.
   - Taken by:
-- [ ] **P10. Trainable IR as a module.** Needs its hook in B3. Done when: its test passes, a real project trains with it and the exported model plays.
+- [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Its hook is ready (B3). Done when: as for P10.
   - Taken by:
-- [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Needs its hook in B3. Done when: as for P10.
+- [ ] **P12. Check P9 with a real 0.10.2.** Proposed: DLC86. Needs P9 and the program of P0. Use projects with real captures, and keep a copy of them:
+  the conversion moves files inside the job.
+  1. Install the published 0.10.2 and start a parametric training on the GPU. Pause it after 5 epochs or more and write down the last ESR of Full
+     and Lite. Do the same with a static batch of two captures or more, paused at the second one.
+  2. Close it, open the same projects with this branch and press Resume.
+  3. Look at `worker.log` ("Old checkpoint converted for Bolt"), at the ESR of the next epochs and at the exported model.
+  - Done when: both go on from the next epoch without a jump of the ESR, the chart keeps the old epochs, the files of 0.10.2 are in `before-bolt`, and
+    the exported models load and play. Write card, epochs and ESR before and after here. If it fails, attach `worker.log` to the pull request.
   - Taken by:
 
 ## Bolt side (IllusionFpv)
@@ -149,8 +163,10 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     card and on the processor: Bolt chooses the same epochs as `checkpoint_selection.py`. On the TS808 of B6 (Lite + Full, 16-bit, RX 7600) the steps keep
     their speed, 189 it/s, and measuring that ESR at every epoch makes an epoch about 10% longer (`train_esr_every`). Whether the other methods give
     better models on real captures is not known.
-  - [ ] The hook for the trainable IR. The module is P10.
-  - [ ] The hook for FiLM. The module is P11.
+  - The next two are not in the commit used here (`798df62`): the submodule moves when their CI is green.
+  - [x] The hook for the trainable IR: `modules/filter_module.h`, static models only. Ready in Bolt `0fea707`, the module is to be written (P10). Guide:
+    `modules/AGENTS.md` in Bolt, "A filter after the network".
+  - [x] The hook for FiLM: `modules/conditioner_module.h`. Ready in Bolt `8add789`, the module is to be written (P11). Guide: `modules/AGENTS.md`, "Another conditioner".
   - [x] MRSTFT soft floor, MRSTFT without spectral convergence, deterministic training: in `09f4380`. The gradients were compared with ParaNAM's;
     quality on real captures not measured.
 - [x] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). CPU trains with `--device cpu`. Auto tries the GPU, and when Bolt
@@ -172,20 +188,22 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
     Speed: 176-178 it/s against 192. Full: no clear winner, the seed matters more than the engine. Three seeds are not proof.
   - Still to do: another real project, recorded from hardware.
-- [ ] **B7. Read the checkpoints of the earlier engines.** They are NumPy archives with everything Bolt needs: weights (`w#`), Adam moments
-  (`m#`, `v#`), `epoch`, `step`, `schedule_step`, `best`, `history`. `pnam-resume.bin` can be written only by Bolt, so the program has to import them.
+- [ ] **B7. Document `pnam-resume.bin`,** and check that a file written by another program resumes. ParaNAM does the conversion (P9). What it has to move:
 
   | | In `resume-*.ckpt` | In `pnam-resume.bin` | Conversion |
   |---|---|---|---|
-  | Weights, Adam moments, epoch, step | yes | yes | copy; check first that the order is the same |
+  | Weights, Adam moments, epoch, step | yes | yes | copy, in the order below |
   | Best ESR of Lite and Full | yes | yes, with its epoch | copy; the epoch is in `history` |
   | Best model | no, it is in `member-0` | yes | read it from `member-0`, or the old best is lost |
   | History of the ESR | yes | no, it is in `progress.json` | move it there, or the chart starts from zero |
-  | Candidates of the other checkpoint methods (`frontier`) | yes | no | after those methods are in Bolt (B3) |
-  | Fingerprint of the network and of the validations | not seen | yes | Bolt computes it from the job |
+  | Candidates of the other checkpoint methods (`frontier`) | yes | yes, with their models | copy; needed with `tolerance` and `combined` |
+  | Fingerprint of the network and of the validations | no | yes | write 0: not checked |
 
   The job itself (`spec.json`, `fast-cpu-template.json`) does not change.
-  - Done when: right after the import the validation ESR is that of the old checkpoint, up to rounding, and the training goes on without a jump.
+  - Order of `w#`, `m#` and `v#`, checked on a real Lite + Full job of PNAM-Engine: first Lite (`w0`-`w4`), then Full (`w5`-`w9`); in each width the
+    audio weights, then weights and bias of the first layer of the hypernetwork, then weights and bias of the output layer. Static jobs, a
+    single width and FiLM not checked.
+  - Done when: right after the conversion the validation ESR is that of the old checkpoint, up to rounding, and the training goes on without a jump.
 
 ## Last
 
