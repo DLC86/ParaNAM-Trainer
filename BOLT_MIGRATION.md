@@ -32,7 +32,7 @@ here. Do not add features to them.
   `fast-cpu-template.json` and `command.json`; it writes `progress.json`, `pnam-resume.bin`, `resume-0.json` and the best model in `member-0`.
 - The program is searched in this order: `PARANAM_BOLT` (full path), `paranam/bolt/bolt[.exe]`, `PATH`.
 - `bolt check JOB --json` says whether a job can be trained, without a GPU.
-- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `798df62` or later. An older one
+- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `7b913d3` or later. An older one
   refuses, with a message, the options it does not have.
 - Tests: `python -m pytest tests/paranam/test_bolt_training.py`. The ones that really train are skipped unless `PARANAM_TEST_BOLT` is
   the path of the program.
@@ -140,8 +140,12 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - The trainable IR and FiLM go on with the engine that started them, until P10 and P11. After those, `only_old_engine()` goes away.
   - Taken by: IllusionFpv (`bolt-p9-old-trainings`)
 - [ ] **P10. Trainable IR as a module.** Its hook is ready (B3). Done when: its test passes, a real project trains with it and the exported model plays.
+  - Resume: Bolt does not check the options of these modules in ParaNAM jobs, so ParaNAM has to refuse to resume when they change
+    (`job_can_resume` in `training.py`). Then take this case out of `only_old_engine()` in `bolt_convert.py`: the old trainings need their
+    conversion too (docs/checkpoint.md in Bolt).
   - Taken by:
 - [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Its hook is ready (B3). Done when: as for P10.
+  - Resume and old trainings: as for P10.
   - Taken by:
 - [ ] **P12. Check P9 with a real 0.10.2.** Proposed: DLC86. Needs P9 and the program of P0. Use projects with real captures, and keep a copy of them:
   the conversion moves files inside the job.
@@ -169,10 +173,9 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     card and on the processor: Bolt chooses the same epochs as `checkpoint_selection.py`. On the TS808 of B6 (Lite + Full, 16-bit, RX 7600) the steps keep
     their speed, 189 it/s, and measuring that ESR at every epoch makes an epoch about 10% longer (`train_esr_every`). Whether the other methods give
     better models on real captures is not known.
-  - The next two are not in the commit used here (`798df62`): the submodule moves when their CI is green.
-  - [x] The hook for the trainable IR: `modules/filter_module.h`, static models only. Ready in Bolt `0fea707`, the module is to be written (P10). Guide:
+  - [x] The hook for the trainable IR: `modules/filter_module.h`, static models only. In the commit used here since `7b913d3`, the module is to be written (P10). Guide:
     `modules/AGENTS.md` in Bolt, "A filter after the network".
-  - [x] The hook for FiLM: `modules/conditioner_module.h`. Ready in Bolt `8add789`, the module is to be written (P11). Guide: `modules/AGENTS.md`, "Another conditioner".
+  - [x] The hook for FiLM: `modules/conditioner_module.h`. In the commit used here since `7b913d3`, the module is to be written (P11). Guide: `modules/AGENTS.md`, "Another conditioner".
   - [x] MRSTFT soft floor, MRSTFT without spectral convergence, deterministic training: in `09f4380`. The gradients were compared with ParaNAM's;
     quality on real captures not measured.
 - [x] **B4. "CPU" and "Auto" in ParaNAM.** Taken by: IllusionFpv (`bolt-b4-cpu-auto`). CPU trains with `--device cpu`. Auto tries the GPU, and when Bolt
@@ -194,7 +197,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 
     Speed: 176-178 it/s against 192. Full: no clear winner, the seed matters more than the engine. Three seeds are not proof.
   - Still to do: another real project, recorded from hardware.
-- [ ] **B7. Document `pnam-resume.bin`,** and check that a file written by another program resumes. ParaNAM does the conversion (P9). What it has to move:
+- [x] **B7. Document `pnam-resume.bin`,** and check that a file written by another program resumes: `docs/checkpoint.md` in Bolt, with its test. ParaNAM does the conversion (P9). What it has to move:
 
   | | In `resume-*.ckpt` | In `pnam-resume.bin` | Conversion |
   |---|---|---|---|
