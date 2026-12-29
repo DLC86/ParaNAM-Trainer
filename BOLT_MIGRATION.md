@@ -32,7 +32,7 @@ here. Do not add features to them.
   `fast-cpu-template.json` and `command.json`; it writes `progress.json`, `pnam-resume.bin`, `resume-0.json` and the best model in `member-0`.
 - The program is searched in this order: `PARANAM_BOLT` (full path), `paranam/bolt/bolt[.exe]`, `PATH`.
 - `bolt check JOB --json` says whether a job can be trained, without a GPU.
-- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `2f74fc6` or later. An older one
+- Programs to try: artifacts `bolt-windows-x64` and `bolt-linux-x64` of the Bolt CI, branch `modules`, commit `798df62` or later. An older one
   refuses, with a message, the options it does not have.
 - Tests: `python -m pytest tests/paranam/test_bolt_training.py`. The ones that really train are skipped unless `PARANAM_TEST_BOLT` is
   the path of the program.
@@ -151,7 +151,10 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
 - [ ] **B3. Missing options** (all wanted, see D1). `modules/HOOKS.md` in Bolt says what each one needs. Taken by: IllusionFpv. In this order:
   - [x] Fasttanh: in `2f74fc6`, also in ParaNAM. Checked on Windows, small jobs, parametric and static, on the card and on the processor. Slower than
     LeakyReLU: 150 it/s instead of 181 on an RX 7600 at 16 bit. Quality on real captures and the model on a pedal not checked.
-  - [ ] The other checkpoint methods, with the ESR on the training captures: inside the engine, it cannot be a module.
+  - [x] The other checkpoint methods, with the ESR on the training captures: in `798df62`, for parametric jobs. Checked on Windows with small jobs, on the
+    card and on the processor: Bolt chooses the same epochs as `checkpoint_selection.py`. On the TS808 of B6 (Lite + Full, 16-bit, RX 7600) the steps keep
+    their speed, 189 it/s, and measuring that ESR at every epoch makes an epoch about 10% longer (`train_esr_every`). Whether the other methods give
+    better models on real captures is not known.
   - [ ] The hook for the trainable IR. The module is P10.
   - [ ] The hook for FiLM. The module is P11.
   - [x] MRSTFT soft floor, MRSTFT without spectral convergence, deterministic training: in `09f4380`. The gradients were compared with ParaNAM's;

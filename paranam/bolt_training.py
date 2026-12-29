@@ -436,7 +436,7 @@ def publish(job, spec, progress_write, member=0, folder=None):
     exports[str(member)] = str(target)
     results = dict(progress.get("member_results", {}))
     results[str(member)] = dict(completed_at=time.time(), completed_epoch=progress.get("completed_epoch"),
-                                best_esr=progress.get("best_esr"), best_train_esr=None,
+                                best_esr=progress.get("best_esr"), best_train_esr=progress.get("best_train_esr"),
                                 esr_history=progress.get("esr_history", []))
     changes = dict(completed_members=sorted({*progress.get("completed_members", []), member}), member_results=results,
                    export=str(target), member_exports=exports, exports=[exports[key] for key in sorted(exports, key=int)])
