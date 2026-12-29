@@ -64,11 +64,13 @@ def has_state(job):
 
 
 def trains(job, spec):
-    """Does Bolt train this local job? Both GPU and CPU are Bolt, but a job that already has a checkpoint of the
-    previous engine goes on with that engine: Bolt cannot read it."""
+    """Does Bolt train this local job? Both GPU and CPU are Bolt, also for a job that an earlier engine started: its
+    checkpoint is converted. Only what Bolt has no module for yet goes on with the engine that started it."""
+    from .bolt_convert import only_old_engine
     if local_device(spec) not in ("gpu", "cpu"):
         return False
-    return has_state(job) or not (any(Path(job).glob("resume-*.ckpt*")) or spec.get("restore_colab_checkpoint"))
+    started = any(Path(job).glob("resume-*.ckpt*")) or spec.get("restore_colab_checkpoint")
+    return has_state(job) or not (started and only_old_engine(spec))
 
 
 def local_device(spec):
@@ -160,6 +162,7 @@ def check(executable, job, project):
 
 
 def run(job):
+    from .bolt_convert import convert
     from .training import job_progress
     from .training_queue import complete_old_snapshot
     from .workspace import read_json
@@ -184,6 +187,7 @@ def run(job):
         progress_write(status="running", message="Preparing Bolt training", device_name="Bolt", eta=None,
                        device="cpu" if local_device(spec) == "cpu" else "vulkan")
         complete_old_snapshot(job, spec)
+        spec = convert(job, spec, executable, project)
         with answering_exports(job, spec):
             if spec.get("static_captures"):
                 run_static(executable, job, spec, project, progress_write)
@@ -241,11 +245,12 @@ def train(executable, job, spec, project, folder):
 
 def static_part(job, spec, member):
     """The folder where Bolt trains one capture of a static batch: the same frozen job, with that capture only."""
+    from .bolt_convert import member_template
     from .fast_cpu_training import save
     from .workspace import read_json
 
     folder = job / f"bolt-{member}"
-    template = read_json(job / "fast-cpu-template.json")
+    template = member_template(job, member)
     capture = spec["static_captures"][member]
     paths = template["capture_paths"][capture["id"]]
     part = copy.deepcopy(spec)
