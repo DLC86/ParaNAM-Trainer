@@ -2,8 +2,8 @@
 
 Final device model: exactly four training devices.
 
-* ``gpu`` -- cpugrad GPU engine (Vulkan/gpugrad) on this computer
-* ``cpu`` -- cpugrad CPU engine on this computer
+* ``gpu`` -- Bolt on a graphics card of this computer (Vulkan)
+* ``cpu`` -- Bolt on the processor of this computer
 * ``kaggle`` -- Kaggle notebook, cpugrad GPU engine
 * ``colab_auto`` -- Colab notebook (automatic controller), cpugrad GPU
   engine; the menu label is simply "Colab"
@@ -20,6 +20,7 @@ is reported to the user/log, never applied silently to a frozen job):
 ``auto`` uses the benchmark recommendation when it matches the training
 settings. Otherwise it prefers a usable GPU and falls back to CPU.
 """
+import os
 
 # Legacy macOS driver choices, retained only to label/migrate old jobs.
 MAC_VULKAN_DEVICES = {"kosmickrisp": "KosmicKrisp GPU", "moltenvk": "MoltenVK GPU"}
@@ -71,22 +72,18 @@ def canonical_device(device, preferences=None):
 
 
 def resolve_automatic_device(preferences=None):
-    """Prefer a compatible measured recommendation, then GPU, then CPU."""
-    from .hardware_optimization import benchmark_device
-    try:
-        name = _automatic_gpu_name()
-    except (RuntimeError, OSError):
-        name = None
-    return (benchmark_device(preferences, name) or "gpu") if name else "cpu"
+    """GPU first: if Bolt then finds no card that can train, the queue moves the job to the CPU.
+
+    The saved benchmark measures the previous engine, so it says nothing about Bolt."""
+    if os.environ.get("PARANAM_FORCE_CPU") == "1":  # the queue gave this worker the CPU slot
+        return "cpu"
+    return "gpu" if _automatic_gpu_name() else "cpu"
 
 
-from functools import lru_cache
-
-
-@lru_cache(maxsize=1)
 def _automatic_gpu_name():
-    from . import gpugrad_model
-    return gpugrad_model.device_name()
+    """Something to try on the GPU, or None. Which card there is, only Bolt knows, when it starts."""
+    from . import bolt_training
+    return "Bolt" if bolt_training.available() else None
 
 
 def migrate_preferences(preferences, *, resolve_auto=True):
