@@ -84,7 +84,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Where: `.gitmodules`, a new `packaging/build_bolt.py` that puts the program in `paranam/bolt/`, `.github/workflows/paranam-tests.yml`.
   - Note: clone with `--recursive`. Needs the Vulkan SDK; on Windows also LLVM. On Linux build with `-DBOLT_PORTABLE=ON`. See "Building" in Bolt's README.
   - Done when: the CI builds it on Windows and Linux, and `bolt check` accepts a job made by the tests.
-  - Taken by:
+  - Taken by: Codex (`bolt-p0-submodule`)
 - [ ] **P1. Kaggle and Colab.** Send the Linux program with the job and start it on the remote machine.
   - Where: `paranam/cloud_vulkan.py`, `remote_training.py`, `remote_worker.py`, `device_transfer.py`, `.github/workflows/build-cloud-vulkan.yml`.
   - Note: Bolt needs glibc 2.35 or later and `libvulkan.so.1`; `loudness_input.wav` must stay next to it. Two T4: `--gpus 2`.
