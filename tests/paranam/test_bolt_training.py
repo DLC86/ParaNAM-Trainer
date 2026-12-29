@@ -686,15 +686,19 @@ def test_real_program_goes_on_with_a_training_of_the_earlier_engine(workspace, t
     sizes = ["full", "lite"] if flavor == "packed" else [flavor]
     assert progress["completed_epoch"] == 3 and progress["esr_history"] == before
     assert [training["epoch_" + size] for size in sizes] == [old["epoch_" + size] for size in sizes]
-    save(job / "epoch-target.json", dict(epochs=5))
-    bolt_training.run(job)
+    spec = read(job / "spec.json")
+    still = json.loads(json.dumps(spec))
+    still["preferences"]["advanced_training"].update(learning_rate=1e-12, hypernetwork_learning_rate=1e-12)
+    for epochs, changed in ((4, still), (5, spec)):  # an epoch that changes nothing, then a real one
+        save(job / "spec.json", changed)
+        save(job / "epoch-target.json", dict(epochs=epochs))
+        bolt_training.run(job)
     progress = read(job / "progress.json")
     history = progress["esr_history"]
     assert [row["epoch"] for row in history] == [1, 2, 3, 4, 5] and history[:3] == before
     training = read(Path(progress["export"]))["metadata"]["training"]
     for size in sizes:
-        # On so little audio the ESR goes up and down: this only finds weights that make no sense.
-        assert history[3][size] < 1.5 * max(row[size] for row in before)
+        assert history[3][size] == pytest.approx(before[2][size], rel=.02)  # the weights are those of the old checkpoint
         entries = [dict(epoch=row["epoch"], val=row[size], train=row.get("train_" + size)) for row in history]
         assert training["epoch_" + size] == select_candidate(entries, options.get("checkpoint_method", "validation"))["epoch"]
 

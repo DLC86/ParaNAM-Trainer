@@ -1,0 +1,19 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-only
+#include "common.glsl"
+layout(push_constant) uniform Push {
+    uint outputOffset;
+    uint outputStride;
+    uint gradientOffset;
+    uint gradientStride;
+    uint table;
+    uint frames;
+} p;
+void main()
+{
+    const uint t = gl_GlobalInvocationID.x;
+    const uint w = gl_WorkGroupID.y;
+    if (t >= p.frames) return;
+    arena[p.gradientOffset + w * p.gradientStride + t] +=
+        arena[p.table + w] * arena[p.outputOffset + w * p.outputStride + t];
+}
