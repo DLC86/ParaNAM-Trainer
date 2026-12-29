@@ -136,7 +136,7 @@ def unsupported(spec):
     rules = (
         (spec["model"].get("net", {}).get("config", {}).get("trainable_ir_taps"), "the trainable IR"),
         (spec["preferences"].get("mode") == "active_learning", "active learning"),
-        (options.get("a2_activation", "LeakyReLU") != "LeakyReLU", "this A2 activation"),
+        (options.get("a2_activation", "LeakyReLU") not in ("LeakyReLU", "Fasttanh"), "this A2 activation"),
     )
     return [name for condition, name in rules if condition]
 
