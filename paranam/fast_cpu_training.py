@@ -139,6 +139,7 @@ class Model:
         self.film = bool(template["layout"])
         self.workload = "static" if self.static else "film" if self.film else "hyper"
         self.bases, self.scales, self.groups, self.branches = [], [], [], []
+        self.group_storage = []
         self.channels = []
         packed = np.asarray(self.payload["weights"], np.float32)
         for i, sub in enumerate(self.children):
@@ -163,16 +164,23 @@ class Model:
             self.bases.append(base)
             if self.film and i == 0:
                 continue
+            # One allocation for the trainable base and conditioner, excluding
+            # the serialized head scale. Views remain writable for checkpoint,
+            # Python fallback and native Adam, without a gather on each step.
+            storage = base if self.static else np.concatenate((base, flat[count:]))
+            base = storage[:base.size]
+            self.bases[-1] = base
             group = [base]
             if not self.static:
                 shapes = template["shapes"][0 if self.film else i]
                 slope = 0. if self.film else hidden_slope(sub["config"]["hypernet"].get("activation"))
-                net = Conditioner(flat[count:].copy(), shapes, slope)
+                net = Conditioner(storage[base.size:], shapes, slope)
                 branch = (FilmBranch(base, net, template["layout"]) if self.film else
                           HyperBranch(base, net, sub["config"]["hypernet"]["delta_map"]))
                 self.branches.append(branch)
                 group.extend(net.params)
             self.groups.append(group)
+            self.group_storage.append(storage[:sum(v.size for v in group)])
         self.channels = tuple(self.channels)
         self.params = [v for group in self.groups for v in group]
 

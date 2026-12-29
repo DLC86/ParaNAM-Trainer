@@ -268,6 +268,7 @@ _SYMBOLS = (
     "pnam_film_create", "pnam_film_destroy", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_step",
     "pnam_host_parametric_times", "pnam_host_parametric_destroy",
+    "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
     "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
@@ -380,6 +381,11 @@ class _Library:
         sig("pnam_film_destroy", [handle], None)
         sig("pnam_host_parametric_create", [handle, handle, handle, handle, ctypes.c_uint], handle)
         sig("pnam_host_parametric_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_host_parametric_contiguous", [handle, ctypes.c_int, flat, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_host_parametric_sampled", [handle, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
         sig("pnam_host_parametric_capture", [handle, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
                                             ctypes.c_uint32, flat, ctypes.c_size_t, flat], ctypes.c_int)
         sig("pnam_host_parametric_step", [handle, ctypes.c_size_t, u32, ctypes.c_size_t, ctypes.c_size_t,
@@ -1249,6 +1255,7 @@ class NativeHostParametric:
         self.pair, self.model, self.moments = pair, model, moments
         self.lib = lib = pair.lib
         self.eligible = set()
+        self.positions = np.empty(pair.batch, np.uint32)
         active = tuple(pair.active_sides)
         engine = pair.engines[active[0]]
         if (pair.devices or pair.ir_taps or engine.deterministic or
@@ -1296,6 +1303,19 @@ class NativeHostParametric:
                 lib.check(lib.symbols["pnam_host_parametric_bind"](self.handle, group,
                     ptrs(params), ptrs(m), ptrs(v), np.asarray([a.size for a in params], np.uintp), len(params)),
                     "native host parametric binding")
+                storage = getattr(model, "group_storage", ())
+                if group < len(storage) and lib.has("pnam_host_parametric_contiguous"):
+                    block = storage[group]
+                    # Deep-copied/custom models may not preserve the view graph.
+                    # Only opt in when the original parameter views really alias.
+                    offsets = np.cumsum([0, *[a.nbytes for a in params[:-1]]])
+                    if (block.dtype == np.float32 and block.flags.c_contiguous
+                            and block.size == sum(a.size for a in params)
+                            and all(a.ctypes.data == block.ctypes.data + off
+                                    for a, off in zip(params, offsets))):
+                        lib.check(lib.symbols["pnam_host_parametric_contiguous"](
+                            self.handle, group, block, block.size),
+                            "native contiguous parametric binding")
             dummy = np.broadcast_to(np.float32(0), (pair.batch, pair.frames))
             for i, (x, y, controls) in enumerate(train):
                 if i in synthetic_indices or cache[0][i] < 0 or cache[1][i] < 0:
@@ -1338,15 +1358,31 @@ class NativeHostParametric:
                 and all(i == windows[0][0] for i, _ in windows))
 
     def step(self, windows, step, audio_rate, hyper_rate, decay, clip, adamw):
-        positions = np.fromiter((pos for _, pos in windows), dtype=np.uint32, count=len(windows))
+        for j, (_, pos) in enumerate(windows):
+            self.positions[j] = pos
         for side in self.pair.active_sides:
             self.pair.engines[side]._last_weights = None
         status = self.lib.symbols["pnam_host_parametric_step"](self.handle, windows[0][0],
-            positions, len(windows), step, audio_rate, hyper_rate, decay, clip or 0., int(adamw))
+            self.positions, len(windows), step, audio_rate, hyper_rate, decay, clip or 0., int(adamw))
         if status == -2:
             return False
         self.lib.check(status, "native host parametric step")
         return True
+
+    def can_sample(self, captures):
+        return (self.lib.has("pnam_host_parametric_sampled")
+                and self.eligible.issuperset(range(captures)))
+
+    def sampled(self, first_step, captures, windows, stride, seconds,
+                audio_rate, hyper_rate, decay, clip, adamw):
+        completed = ctypes.c_size_t()
+        for side in self.pair.active_sides:
+            self.pair.engines[side]._last_weights = None
+        status = self.lib.symbols["pnam_host_parametric_sampled"](
+            self.handle, first_step, captures, windows, stride, seconds,
+            audio_rate, hyper_rate, decay, clip or 0., int(adamw), ctypes.byref(completed))
+        self.lib.check(status, "native sampled parametric round")
+        return completed.value
 
     def times(self, reset=False):
         totals = np.zeros(6, np.float64)

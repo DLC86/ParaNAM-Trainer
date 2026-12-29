@@ -274,7 +274,22 @@ class Trial:
             tickets = self.pair.prefetch_batch(x, y, n % 2)
         return prepared, tickets
 
+    def native_sampled_round(self, seconds):
+        w = self.w
+        native = getattr(self, "native_parametric", None)
+        if (native is None or self.batch_rng is None or not hasattr(w, "nwindows")
+                or not native.can_sample(len(w.train))):
+            return None
+        with self.phase_timer("native parametric step"):
+            count = native.sampled(self.count + 1, len(w.train), w.nwindows, w.frames,
+                seconds, self.rates[0], self.rates[1], w.optimizer["weight_decay"],
+                w.clip, w.optimizer["class"] == "AdamW")
+        self.count += count
+        return count
+
     def step(self):
+        if self.native_sampled_round(0.) is not None:
+            return
         w, m, pair = self.w, self.model, self.pair
         windows = None
         native = getattr(self, "native_parametric", None)

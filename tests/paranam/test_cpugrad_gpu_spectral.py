@@ -809,7 +809,6 @@ def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
     ("hyper", (1,), "Adam"), ("film", (0, 1), "AdamW"),
 ])
 def test_native_host_parametric_step_matches_separate_step(workload, sides, kind):
-    from copy import deepcopy
     from paranam.cpugrad_tuning import ParametricProbe
     from paranam.fast_cpu_training import optimize
     from paranam.fast_cpu_loss import waveform_coefficients
@@ -817,7 +816,7 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
 
     source = ParametricProbe(workload, 8)
     model = source.model
-    actual = deepcopy(model)
+    actual = ParametricProbe(workload, 8).model
     frames, batch = 1153, 2
     rng = np.random.default_rng(128)
     n = gm.RECEPTIVE_FIELD + 3*frames
@@ -863,7 +862,16 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
             settings, energies, scales, scales, 1., spectral, set())
         assert session.can_step(windows)
         assert not session.can_step(windows[:1])
+        sampled = session.can_sample(1)
+        if sampled:
+            # std::mt19937 and NumPy's legacy MT19937 use the same uint32
+            # sequence for the fixed Bolt benchmark seed.
+            sample_rng = np.random.RandomState(1)
         for step in (1, 2):
+            if sampled and step == 2:
+                positions = sample_rng.randint(0, 2**32, size=batch, dtype=np.uint32) % 3
+                windows = [(0, int(pos)*frames) for pos in positions]
+                offsets = gm.cache_offsets(cache, 0, windows, model.context)
             weights = model.forward(controls)
             gradients = ref.step_resident(weights, offsets, co)
             if workload == "hyper" and len(sides) == 1:
@@ -875,7 +883,10 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
             optimize(model.params, gradients, moments, step, rates,
                      {"class": kind, "weight_decay": .0001}, 1., active_views=active_views,
                      reference_host=True)
-            assert session.step(windows, step, .001, .0003, .0001, 1., kind == "AdamW")
+            if sampled and step == 2:
+                assert session.sampled(step, 1, 3, frames, 0., .001, .0003, .0001, 1., kind == "AdamW") == 1
+            else:
+                assert session.step(windows, step, .001, .0003, .0001, 1., kind == "AdamW")
         for got, expected in zip(actual.params, model.params):
             assert relative_error(got, expected) < .002
         for (m, v), (em, ev) in zip(actual_moments, moments):

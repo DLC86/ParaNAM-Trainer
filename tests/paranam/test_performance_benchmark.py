@@ -117,3 +117,49 @@ def test_native_host_hyper_keeps_capture_weights_and_matches_numpy():
         np.testing.assert_allclose(w[0], before-.004*adjusted/(np.abs(adjusted)+1e-8), atol=1e-7)
     finally:
         native.close()
+
+@pytest.mark.parametrize("kind", ["hyper", "film"])
+def test_model_groups_share_contiguous_parameter_storage(kind):
+    from paranam.fast_cpu_training import Model
+    work = bench.BoltWork(kind, (0, 1))
+    model = Model(work.template)
+    for group, block in zip(model.groups, model.group_storage):
+        assert block.size == sum(p.size for p in group)
+        offset = 0
+        for p in group:
+            assert np.shares_memory(p, block)
+            assert p.ctypes.data == block.ctypes.data + offset
+            offset += p.nbytes
+        before = group[0].flat[0]
+        block[0] = before + 1.
+        assert group[0].flat[0] == block[0]
+        block[0] = before
+
+
+def test_bolt_round_prefers_native_sampler(monkeypatch):
+    from types import SimpleNamespace
+    from itertools import count
+    tick = count()
+    monkeypatch.setattr(bench.time, "perf_counter", lambda: next(tick)*.01)
+    monkeypatch.setattr(bench.tuning, "warmup", lambda *a, **k: True)
+    class Trial:
+        is_gpu = False
+        count = 8
+        phase_timer = SimpleNamespace(totals={})
+        model = SimpleNamespace(params=[np.array([1.])])
+        calls = []
+        def native_sampled_round(self, seconds):
+            self.calls.append(seconds)
+            self.count += 10
+            return 10
+        def step(self):
+            raise AssertionError("Python iteration should not be used")
+        def sync(self):
+            pass
+        def drain(self):
+            pass
+    trial = Trial()
+    result = bench.bolt_measure(trial, .1)
+    assert trial.calls == [.02]*5
+    assert trial.count == 58
+    assert len(result["round_rates"]) == 5

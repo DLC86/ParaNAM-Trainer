@@ -249,10 +249,12 @@ def bolt_measure(trial, seconds):
     rates = []
     for _ in range(5):
         start = time.perf_counter()
-        n = 0
-        while n == 0 or time.perf_counter()-start < seconds/5:
-            trial.step()
-            n += 1
+        n = trial.native_sampled_round(seconds/5) if hasattr(trial, "native_sampled_round") else None
+        if n is None:
+            n = 0
+            while n == 0 or time.perf_counter()-start < seconds/5:
+                trial.step()
+                n += 1
         trial.sync()
         rates.append(n/(time.perf_counter()-start))
         if telemetry_probe:
