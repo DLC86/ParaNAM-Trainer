@@ -58,7 +58,8 @@ def switch_options(entry):
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
     # Only Bolt reads its checkpoints, so what it started stays on the GPU of this computer.
-    if bolt_training.has_state(job) or (active and bolt_training.trains(job, spec)):
+    if (bolt_training.has_state(job) or (active and bolt_training.trains(job, spec))
+            or (spec.get("remote_engine") == "bolt" and (active or trained))):
         return []
     # GPU/CPU/Kaggle/Colab are always offered, exactly as in the device
     # menu.  Gating the switch on the local cpugrad library being present
@@ -388,6 +389,7 @@ def _rebase_files(root, old, new, *, native=False):
     paths = list(root.glob("resume-*.json")) + list(root.glob("resume-*.ckpt"))
     paths += [p for folder in root.glob("member-*") for p in folder.rglob("*")
               if p.is_file() and p.suffix in (".json", ".ckpt")]
+    paths += [p for folder in root.glob("bolt-*") for p in (folder / "progress.json", folder / "resume-0.json") if p.is_file()]
     paths.append(root / "progress.json")
     for path in paths:
         if not path.is_file():
@@ -447,6 +449,10 @@ def write_local_checkpoint(job, spec, target):
     target = Path(target)
     progress = training.job_progress(job)
     checkpoints = sorted(job.glob("resume-*.ckpt"))
+    bolt = list(job.glob("pnam-resume.bin")) + sorted(job.glob("bolt-*/pnam-resume.bin"))
+    if checkpoints and bolt:
+        raise ValueError("Mixed training-engine checkpoints cannot be transferred.")
+    checkpoints += bolt
     if not checkpoints:
         if progress.get("completed_epoch") or progress.get("completed_members"):
             raise ValueError("No local checkpoint is available for this device switch.")
@@ -463,7 +469,16 @@ def write_local_checkpoint(job, spec, target):
                                                            "source_status": progress.get("status")}))
             archive.writestr("transfer-paths.json", json.dumps(_paths(job, spec)))
             for path in checkpoints + sorted(job.glob("resume-*.json")):
-                archive.write(path, path.name)
+                archive.write(path, path.relative_to(job).as_posix())
+            for checkpoint in bolt:
+                if checkpoint.parent != job:
+                    for name in ("resume-0.json", "progress.json"):
+                        path = checkpoint.parent / name
+                        if path.is_file():
+                            archive.write(path, path.relative_to(job).as_posix())
+                    for path in (checkpoint.parent / "member-0").rglob("*"):
+                        if path.is_file() and not path.is_symlink():
+                            archive.write(path, path.relative_to(job).as_posix())
             for folder in job.glob("member-*"):
                 for path in folder.rglob("*"):
                     if path.is_file() and not path.is_symlink():

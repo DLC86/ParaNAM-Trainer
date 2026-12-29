@@ -23,9 +23,17 @@ def main(job):
     for note in migrate_preferences(spec["preferences"]):
         print(f"Device migration: {note}", flush=True)
     if uses_cloud_vulkan(spec["preferences"]):
-        from .cloud_vulkan import probe_compute
-        from .fast_cpu_training import run as run_job
-        probe_compute()
+        if spec.get("remote_engine") == "bolt":
+            from .bolt_training import run as run_job, available
+            if not available():
+                raise RuntimeError("The Linux Bolt executable is missing from the training package.")
+            if any(job.glob("resume-*.ckpt*")):
+                raise RuntimeError("Bolt cannot resume a previous engine's checkpoint.")
+            print("Remote training engine: Bolt", flush=True)
+        else:
+            from .cloud_vulkan import probe_compute
+            from .fast_cpu_training import run as run_job
+            probe_compute()
     else:
         raise RuntimeError(
             "Remote training now runs only on Kaggle/Colab with the cpugrad "

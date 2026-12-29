@@ -185,7 +185,13 @@ def train(executable, job, spec, project, folder):
     if problem:
         raise ValueError(f"Bolt cannot train this job: {problem}")
     epochs = requested_total_epochs(job, spec)
-    process = subprocess.Popen([str(executable), "train", str(folder), "--epochs", str(epochs)], cwd=project,
+    args = [str(executable), "train", str(folder), "--epochs", str(epochs)]
+    if spec.get("remote_engine") == "bolt":
+        count = os.environ.get("PARANAM_BOLT_CLOUD_GPUS", "1")
+        if count not in ("1", "2"):
+            raise ValueError("Invalid Bolt cloud GPU count")
+        args += ["--gpus", count]
+    process = subprocess.Popen(args, cwd=project,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, encoding="utf-8", errors="replace", **_options())
     tied = _stop_with_parent(process)  # noqa: F841 - the handle must live as long as the training
