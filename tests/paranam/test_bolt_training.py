@@ -506,20 +506,15 @@ def test_real_program_from_the_queue_pauses_and_resumes(workspace, tmp_path, qap
     assert Path(progress["export"]).is_file()
 
 
-@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
-@pytest.mark.parametrize("options", [dict(optimizer="AdamW"), dict(branch_loss_reduction="mean"), dict(snr_weighted_loss_normalization=True),
-                                     dict(rate_preset="manual", hypernetwork_rate_preset="manual"), dict(mrstft_floor_dbfs=-90.0),
-                                     dict(mrstft_spectral_convergence=False), dict(deterministic_training=True)], ids=lambda o: next(iter(o)))
-def test_real_program_trains_queued_jobs_with_other_options(workspace, tmp_path, monkeypatch, options):
-    """Jobs as the queue freezes them, so also with the noise of each capture."""
+def frozen_job(workspace, tmp_path, options, kind="parametric", device="gpu"):
+    """A job as the queue freezes it, so also with the noise of each capture."""
     import soundfile as sf
     from nam.data import np_to_wav
     from paranam.training_queue import TrainingQueue
     from paranam.workspace import new_project_training_defaults
     from tests.paranam.test_queue import enable_snr, small_ready
 
-    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
-    small_ready(workspace)
+    small_ready(workspace, kind)
     x = np.random.default_rng(1).normal(0, .1, 48000 * 40).astype("float32")
     np_to_wav(x, workspace.directory / workspace.project.train_input, rate=48000)
     for capture in workspace.project.entries:
@@ -529,15 +524,57 @@ def test_real_program_trains_queued_jobs_with_other_options(workspace, tmp_path,
         window.start_seconds, window.stop_seconds, window.ny = 0, None, 8192
     if options.get("snr_weighted_loss_normalization"):
         enable_snr(workspace)
-    workspace.preferences.update(device="gpu", epochs=2, batch_size=4,
-                                 advanced_parametric={**new_project_training_defaults("parametric")[1], **options})
+    workspace.preferences.update(device=device, epochs=2, static_epochs=2, batch_size=4, static_batch_size=4,
+                                 **{"advanced_" + kind: {**new_project_training_defaults(kind)[1], **options}})
     workspace.save()
-    job = Path(TrainingQueue(tmp_path / "queue").add(workspace)["job"])
+    return Path(TrainingQueue(tmp_path / "queue").add(workspace)["job"])
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("options", [dict(optimizer="AdamW"), dict(branch_loss_reduction="mean"), dict(snr_weighted_loss_normalization=True),
+                                     dict(rate_preset="manual", hypernetwork_rate_preset="manual"), dict(mrstft_floor_dbfs=-90.0),
+                                     dict(mrstft_spectral_convergence=False), dict(deterministic_training=True)], ids=lambda o: next(iter(o)))
+def test_real_program_trains_queued_jobs_with_other_options(workspace, tmp_path, monkeypatch, options):
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = frozen_job(workspace, tmp_path, options)
     if options.get("snr_weighted_loss_normalization"):
         assert any(read(job / "spec.json")["learning"]["snr_noise_powers"].values())
     bolt_training.run(job)
     progress = read(job / "progress.json")
     assert progress["status"] == "completed" and progress["completed_epoch"] == 2 and np.isfinite(progress["best_esr"])
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("device", ["gpu", "cpu"])
+@pytest.mark.parametrize("kind", ["parametric", "static"])
+def test_real_program_trains_fasttanh(workspace, tmp_path, monkeypatch, kind, device):
+    from nam._a2_options import acoustic_activation
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = frozen_job(workspace, tmp_path, dict(a2_activation="Fasttanh"), kind, device)
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed" and np.isfinite(progress["best_esr"])
+    for path in progress["exports"]:
+        branches = [branch.get("model", branch)["config"] for branch in read(Path(path))["config"]["submodels"]]
+        # Only the acoustic networks: the hypernetwork stays with LeakyReLU.
+        assert [acoustic_activation(config) for config in branches] == ["Fasttanh"] * 2
+
+
+@pytest.mark.parametrize("count", ["1", "2"])
+def test_bolt_cloud_gpu_count_does_not_override_local_cpu(stand_in, monkeypatch, count):
+    job = stand_in()
+    spec = read(job / "spec.json")
+    spec["remote_engine"] = "bolt"
+    spec["preferences"]["device"] = "kaggle"
+    monkeypatch.setenv("PARANAM_BOLT_CLOUD_GPUS", count)
+    save(job / "spec.json", spec)
+    bolt_training.run(job)
+    assert read(job / "arguments.json")[2:4] == ["--gpus", count]
+    spec.pop("remote_engine")
+    spec["preferences"]["device"] = "cpu"
+    save(job / "spec.json", spec)
+    bolt_training.run(job)
+    assert read(job / "arguments.json")[2:4] == ["--device", "cpu"]
 
 
 def test_active_learning_ensemble_uses_member_templates_and_resumes(stand_in, monkeypatch):
@@ -610,4 +647,3 @@ def test_built_program_checks_paranam_job(tmp_path, monkeypatch):
     assert bolt_training.program() == executable
     job = make_job(tmp_path)
     assert bolt_training.check(executable, job, tmp_path) is None
-

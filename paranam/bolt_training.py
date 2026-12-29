@@ -143,7 +143,7 @@ def unsupported(spec):
     rules = (
         (spec["model"].get("net", {}).get("config", {}).get("trainable_ir_taps"), "the trainable IR"),
         (active_unsupported, "active learning outside a local Full + Lite ensemble"),
-        (options.get("a2_activation", "LeakyReLU") != "LeakyReLU", "this A2 activation"),
+        (options.get("a2_activation", "LeakyReLU") not in ("LeakyReLU", "Fasttanh"), "this A2 activation"),
     )
     return [name for condition, name in rules if condition]
 
@@ -227,7 +227,12 @@ def train(executable, job, spec, project, folder):
         raise ValueError(f"Bolt cannot train this job: {problem}")
     epochs = requested_total_epochs(job, spec)
     options, where = _options(), []
-    if local_device(spec) == "cpu":
+    if spec.get("remote_engine") == "bolt":
+        count = os.environ.get("PARANAM_BOLT_CLOUD_GPUS", "1")
+        if count not in ("1", "2"):
+            raise ValueError("Invalid Bolt cloud GPU count")
+        where = ["--gpus", count]
+    elif local_device(spec) == "cpu":
         where = ["--device", "cpu"]
         if threads := int(spec["preferences"].get("advanced_training", {}).get("fast_cpu_threads") or 0):
             options["env"]["BOLT_THREADS"] = str(threads)
