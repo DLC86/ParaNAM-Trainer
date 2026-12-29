@@ -102,7 +102,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Where: `paranam/bolt_training.py`, `training.py`, `fast_cpu_training.py` (what happens at the end of a round).
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
   - Taken by: Codex (`bolt-p4-active-learning`)
-  - In progress: drive independent frozen Bolt member jobs with separate checkpoints, parent pause/resume, best-member export and existing uncertainty scoring. Added mock regression coverage. The GUI currently forces Normal and hides the Active Learning controls; re-enable these after the local worker is validated. Pending: full two-round/two-member real training and pause/resume; cloud ensemble capture transfer is not enabled.
+  - In progress: drive independent frozen Bolt member jobs with separate checkpoints, parent pause/resume, best-member export and existing uncertainty scoring. Added mock regression coverage. The GUI must continue forcing Normal and hiding the Active Learning controls even after the local worker is validated; UI/behavior corrections and re-enabling are deferred at DLC86's request. Pending: full two-round/two-member real training and pause/resume; cloud ensemble capture transfer is not enabled.
 - [ ] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
