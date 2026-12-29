@@ -468,6 +468,24 @@ PNAM_PUBLIC int pnam_gpu_step_begin_resident(PnamGpuEngine* e, int side, const f
 PNAM_PUBLIC int pnam_gpu_step_finish(PnamGpuEngine* e, int side, const float* global_norms /*[6]*/,
                                      float* gradient, double* stats);
 
+
+/* Fully native host conditioner + GPU acoustic gradient + host Adam update.
+ * The bound parameter and moment arrays must outlive the session. Capture
+ * offsets refer to the attached resident audio (before receptive-field shift).
+ * No changes to the linked arrays occur on a rejected/nonfinite gradient. */
+typedef struct PnamHostParametric PnamHostParametric;
+PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* engine,
+    const PnamHyper* lite, const PnamHyper* full, const PnamFilm* film, unsigned mask);
+PNAM_PUBLIC void pnam_host_parametric_destroy(PnamHostParametric* session);
+PNAM_PUBLIC int pnam_host_parametric_bind(PnamHostParametric* session, int group,
+    float* const* params, float* const* moments, float* const* variances, const size_t* sizes, size_t count);
+PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* session, size_t index,
+    uint32_t input, uint32_t target, uint32_t max_start, const float* controls, size_t control_count, const float* coeffs);
+PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* session, size_t capture,
+    const uint32_t* positions, size_t count, size_t step, double audio_rate, double hyper_rate,
+    double decay, double clip, int adamw);
+PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* session, double* totals, int reset);
+
 #ifdef __cplusplus
 }
 #endif

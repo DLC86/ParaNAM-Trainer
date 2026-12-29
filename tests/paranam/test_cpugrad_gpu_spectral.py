@@ -801,3 +801,90 @@ def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
         assert timings and all(row["reused"] >= 2 for row in timings)
     finally:
         pair.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("workload,sides,kind", [
+    ("hyper", (0, 1), "Adam"), ("hyper", (0,), "AdamW"),
+    ("hyper", (1,), "Adam"), ("film", (0, 1), "AdamW"),
+])
+def test_native_host_parametric_step_matches_separate_step(workload, sides, kind):
+    from copy import deepcopy
+    from paranam.cpugrad_tuning import ParametricProbe
+    from paranam.fast_cpu_training import optimize
+    from paranam.fast_cpu_loss import waveform_coefficients
+    from paranam.hardware_optimization import relative_error
+
+    source = ParametricProbe(workload, 8)
+    model = source.model
+    actual = deepcopy(model)
+    frames, batch = 1153, 2
+    rng = np.random.default_rng(128)
+    n = gm.RECEPTIVE_FIELD + 3*frames
+    x = rng.normal(0, .1, n).astype(np.float32)
+    y = rng.normal(0, .1, n).astype(np.float32)
+    controls = source.controls.copy()
+    train = [(x, y, controls)]
+    data = np.concatenate((x, y))
+    cache = ([0], [n])
+    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85)
+    energies, scales = [(.01, .02)], [1.]
+    spectral = .0005
+    windows = [(0, 0), (0, frames)]
+    co = waveform_coefficients(np.zeros((batch, frames), np.float32), settings, energies[0], False, 1.)
+    co[:, 3], co[:, 6] = spectral, 1.
+    offsets = gm.cache_offsets(cache, 0, windows, model.context)
+    moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+    actual_moments = [(np.zeros_like(p), np.zeros_like(p)) for p in actual.params]
+    rates = [rate for group in model.groups for rate in [.001] + [.0003]*(len(group)-1)]
+    active_views = None
+    if len(sides) == 1:
+        side = sides[0]
+        start = sum(len(g) for g in model.groups[:side])
+        active_views = [(i, slice(None)) for i in range(start, start+len(model.groups[side]))]
+    ref = gm.GpugradPair(frames, batch, model.scales, active_sides=sides, use_profile=False,
+                         shared_packed=True, spectral=True)
+    pair = gm.GpugradPair(frames, batch, actual.scales, active_sides=sides, use_profile=False,
+                          shared_packed=True, spectral=True)
+    session = None
+    try:
+        if not pair.lib.has("pnam_host_parametric_step"):
+            pytest.skip("requires native host parametric ABI")
+        for p in (ref, pair):
+            p.attach_spectral(-300., spectral_convergence=True)
+            p.attach_data(data)
+            for e in p.engines:
+                if e is not None:
+                    e.tuning(True, 0)
+                    e.step_options(reuse=True)
+        if workload == "hyper":
+            assert model.enable_host_hyper()
+        session = gm.NativeHostParametric(pair, actual, actual_moments, train, cache,
+            settings, energies, scales, scales, 1., spectral, set())
+        assert session.can_step(windows)
+        assert not session.can_step(windows[:1])
+        for step in (1, 2):
+            weights = model.forward(controls)
+            gradients = ref.step_resident(weights, offsets, co)
+            if workload == "hyper" and len(sides) == 1:
+                grads = model.branches[sides[0]].backward(gradients[sides[0]])
+                gradients = [g for j, group in enumerate(model.groups)
+                             for g in (grads if j == sides[0] else [np.zeros_like(p) for p in group])]
+            else:
+                gradients = model.backward(gradients)
+            optimize(model.params, gradients, moments, step, rates,
+                     {"class": kind, "weight_decay": .0001}, 1., active_views=active_views,
+                     reference_host=True)
+            assert session.step(windows, step, .001, .0003, .0001, 1., kind == "AdamW")
+        for got, expected in zip(actual.params, model.params):
+            assert relative_error(got, expected) < .002
+        for (m, v), (em, ev) in zip(actual_moments, moments):
+            np.testing.assert_allclose(m, em, rtol=.01, atol=1e-6)
+            np.testing.assert_allclose(v, ev, rtol=.02, atol=1e-8)
+        assert session.times(reset=True)["acoustic GPU step"] > 0
+        assert session.times() == {}
+    finally:
+        if session is not None:
+            session.close()
+        pair.close()
+        ref.close()

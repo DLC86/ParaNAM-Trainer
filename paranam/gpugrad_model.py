@@ -265,6 +265,9 @@ _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
     "pnam_cpugrad_has_gpu", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_gpu_step_times",
+    "pnam_film_create", "pnam_film_destroy", "pnam_host_parametric_create",
+    "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_step",
+    "pnam_host_parametric_times", "pnam_host_parametric_destroy",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
     "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
@@ -372,6 +375,17 @@ class _Library:
         ints = np.ctypeslib.ndpointer(np.int32, ndim=1, flags="C_CONTIGUOUS")
         target = ctypes.POINTER(_GpuHyperTarget)
         sig("pnam_hyper_create", [ctypes.c_int, ints, ctypes.c_int, ctypes.c_float, flat, target, ctypes.c_int], handle)
+        sig("pnam_film_create", [ctypes.c_int, ctypes.c_int, ints, ints, ctypes.c_int,
+                                 ctypes.c_float, ints, ints, ctypes.c_int, ints, ints, ctypes.c_int], handle)
+        sig("pnam_film_destroy", [handle], None)
+        sig("pnam_host_parametric_create", [handle, handle, handle, handle, ctypes.c_uint], handle)
+        sig("pnam_host_parametric_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_host_parametric_capture", [handle, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
+                                            ctypes.c_uint32, flat, ctypes.c_size_t, flat], ctypes.c_int)
+        sig("pnam_host_parametric_step", [handle, ctypes.c_size_t, u32, ctypes.c_size_t, ctypes.c_size_t,
+                                         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int], ctypes.c_int)
+        sig("pnam_host_parametric_times", [handle, f64, ctypes.c_int], ctypes.c_int)
+        sig("pnam_host_parametric_destroy", [handle], None)
         sig("pnam_hyper_enable_eigen", [handle], ctypes.c_int)
         sig("pnam_hyper_destroy", [handle], None)
         sig("pnam_hyper_forward", [handle, flat, flat, flat], ctypes.c_int)
@@ -1092,8 +1106,8 @@ class _Engine:
 
 class NativeHostHyper:
     """Native FP32 HyperA2 path; source arrays stay checkpoint-compatible."""
-    def __init__(self, branch):
-        self.lib = lib = _library()
+    def __init__(self, branch, library=None):
+        self.lib = lib = library if library is not None else _library()
         symbols = ("pnam_hyper_create", "pnam_hyper_enable_eigen", "pnam_hyper_destroy",
                    "pnam_hyper_forward", "pnam_hyper_backward")
         lib.require(symbols, "native host HyperA2")
@@ -1223,6 +1237,131 @@ class GpugradSpectral:
 
     def gpu_ms(self):
         return 0.0
+
+
+class NativeHostParametric:
+    """One native host/GPU step; Python owns scheduling, arrays and checkpoints."""
+
+    def __init__(self, pair, model, moments, train, cache, learning, energies,
+                 scales, spectral_scales, reduction, spectral, synthetic_indices):
+        from .fast_cpu_loss import waveform_coefficients
+        self.handle = None
+        self.pair, self.model, self.moments = pair, model, moments
+        self.lib = lib = pair.lib
+        self.eligible = set()
+        active = tuple(pair.active_sides)
+        engine = pair.engines[active[0]]
+        if (pair.devices or pair.ir_taps or engine.deterministic or
+                (len(active) == 2 and not pair.shared_packed)):
+            raise CpugradUnavailable("native host step requires a single GPU context")
+        lib.require(tuple("pnam_host_parametric_" + n for n in
+                          ("create", "bind", "capture", "step", "times", "destroy")),
+                    "native host parametric step")
+        hyper = [None, None]
+        film = None
+        try:
+            if model.film:
+                lib.require(("pnam_film_create", "pnam_film_destroy"), "native FiLM")
+                branch = model.branches[0]
+                widths = pair._conditioner_shape(branch)
+                gi = np.ascontiguousarray(np.concatenate([ix for ix, _ in branch.gamma]), np.int32)
+                gs = np.ascontiguousarray(np.concatenate([slot for _, slot in branch.gamma]), np.int32)
+                bi = np.ascontiguousarray(np.concatenate([ix for ix, _ in branch.beta]), np.int32)
+                bs = np.ascontiguousarray(np.concatenate([slot for _, slot in branch.beta]), np.int32)
+                lite = np.ascontiguousarray(branch.lite, np.int32)
+                film = lib.symbols["pnam_film_create"](branch.base.size, lite.size, lite,
+                    widths, len(widths), branch.net.slope, gi, gs, gi.size, bi, bs, bi.size)
+                if not film:
+                    lib.fail("native host FiLM creation")
+            else:
+                for side in active:
+                    hyper[side] = NativeHostHyper(model.branches[side], library=lib)
+            self.handle = lib.symbols["pnam_host_parametric_create"](
+                engine.handle, *[(h.handle if h else None) for h in hyper],
+                film, sum(1 << side for side in active))
+            if not self.handle:
+                lib.fail("native host parametric creation")
+            offset = 0
+            for group, params in enumerate(model.groups):
+                state = moments[offset:offset+len(params)]
+                offset += len(params)
+                if not model.film and group not in active:
+                    continue
+                m, v = zip(*state)
+                if any(a.dtype != np.float32 or not a.flags.c_contiguous or not a.flags.writeable
+                       for a in (*params, *m, *v)) or any(
+                           p.shape != a.shape or p.shape != b.shape for p, a, b in zip(params, m, v)):
+                    raise ValueError("native optimizer arrays must be writable contiguous FP32")
+                ptrs = lambda arrays: np.asarray([a.ctypes.data for a in arrays], np.uintp)
+                lib.check(lib.symbols["pnam_host_parametric_bind"](self.handle, group,
+                    ptrs(params), ptrs(m), ptrs(v), np.asarray([a.size for a in params], np.uintp), len(params)),
+                    "native host parametric binding")
+            dummy = np.broadcast_to(np.float32(0), (pair.batch, pair.frames))
+            for i, (x, y, controls) in enumerate(train):
+                if i in synthetic_indices or cache[0][i] < 0 or cache[1][i] < 0:
+                    continue
+                maximum = min(len(x), len(y)) - model.context - pair.frames
+                if maximum < 0:
+                    continue
+                co = waveform_coefficients(dummy, learning, energies[i], False, scales[i])
+                co[:, 3], co[:, 6] = spectral * spectral_scales[i], reduction
+                controls = np.ascontiguousarray(controls, np.float32).reshape(-1)
+                lib.check(lib.symbols["pnam_host_parametric_capture"](self.handle, i,
+                    int(cache[0][i]), int(cache[1][i]), maximum, controls, controls.size,
+                    np.ascontiguousarray(co[0])), "native host parametric capture")
+                self.eligible.add(i)
+            if not self.eligible:
+                raise CpugradUnavailable("no compatible resident captures")
+        except Exception:
+            self.close()
+            raise
+        finally:
+            for h in hyper:
+                if h is not None:
+                    h.close()
+            if film:
+                lib.symbols["pnam_film_destroy"](film)
+
+    @classmethod
+    def try_create(cls, *args, **kwargs):
+        if (os.environ.get("PARANAM_CPUGRAD_NATIVE_PARAMETRIC") == "0" or
+                os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") == "0"):
+            return None
+        try:
+            return cls(*args, **kwargs)
+        except (RuntimeError, ValueError, MemoryError, AttributeError) as error:
+            print(f"Native host parametric step unavailable: {error}", flush=True)
+            return None
+
+    def can_step(self, windows):
+        return (len(windows) == self.pair.batch and windows[0][0] in self.eligible
+                and all(i == windows[0][0] for i, _ in windows))
+
+    def step(self, windows, step, audio_rate, hyper_rate, decay, clip, adamw):
+        positions = np.fromiter((pos for _, pos in windows), dtype=np.uint32, count=len(windows))
+        for side in self.pair.active_sides:
+            self.pair.engines[side]._last_weights = None
+        status = self.lib.symbols["pnam_host_parametric_step"](self.handle, windows[0][0],
+            positions, len(windows), step, audio_rate, hyper_rate, decay, clip or 0., int(adamw))
+        if status == -2:
+            return False
+        self.lib.check(status, "native host parametric step")
+        return True
+
+    def times(self, reset=False):
+        totals = np.zeros(6, np.float64)
+        self.lib.check(self.lib.symbols["pnam_host_parametric_times"](self.handle, totals, int(reset)),
+                       "native host parametric timings")
+        names = ("preparation", "conditioner forward", "acoustic GPU step", "conditioner backward", "Adam")
+        return {name: float(value / totals[0]) for name, value in zip(names, totals[1:])} if totals[0] else {}
+
+    def close(self):
+        if self.handle:
+            self.lib.symbols["pnam_host_parametric_destroy"](self.handle)
+            self.handle = None
+
+    def __del__(self):
+        self.close()
 
 
 class GpugradPair:

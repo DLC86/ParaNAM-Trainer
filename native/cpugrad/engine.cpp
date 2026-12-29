@@ -4038,3 +4038,265 @@ PNAM_PUBLIC int pnam_gpu_step_finish(PnamGpuEngine* e, int side, const float* gl
 }
 
 }  // extern "C"
+
+/* Native host-side parametric training session. The parameter/moment arrays
+ * are owned by Python and remain authoritative for validation/checkpoints.
+ * Only temporary acoustic weights, gradients and conditioner state live here. */
+struct PnamHostParametric {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    PnamGpuEngine* engine = nullptr;
+    unsigned mask = 0;
+    std::unique_ptr<PnamHyper> hyper[2];
+    std::unique_ptr<PnamFilm> film;
+    struct Group {
+        std::vector<float*> params, moments, variances;
+        std::vector<size_t> sizes;
+        std::vector<float> packed, gradient;
+        std::vector<const float*> gradPtrs;
+        bool bound = false;
+        void bind(float* const* p, float* const* m, float* const* v,
+                  const size_t* n, size_t count, size_t expected) {
+            require(p && m && v && n && count && count <= 1024, "invalid native parametric group");
+            size_t total = 0;
+            for (size_t i = 0; i < count; ++i) {
+                require(p[i] && m[i] && v[i] && n[i] && n[i] <= expected-total,
+                        "native parametric group shape");
+                total += n[i];
+            }
+            require(total == expected, "native parametric parameter count mismatch");
+            params.assign(p, p+count); moments.assign(m, m+count); variances.assign(v, v+count);
+            sizes.assign(n, n+count);
+            packed.resize(total); gradient.resize(total); gradPtrs.resize(count);
+            size_t pos = 0;
+            for (size_t i = 0; i < count; ++i) {
+                gradPtrs[i] = gradient.data()+pos; pos += sizes[i];
+            }
+            bound = true;
+        }
+        void gather() {
+            size_t pos = 0;
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                std::copy_n(params[i], sizes[i], packed.data()+pos); pos += sizes[i];
+            }
+            std::fill(gradient.begin(), gradient.end(), 0.f);
+        }
+    };
+    Group groups[2];
+    PnamHyper::Row hyperRows[2];
+    PnamFilm::Row filmRow;
+    std::vector<float> acoustic[2], gradients[2];
+    struct Capture {
+        uint32_t input = 0, target = 0, maxStart = 0;
+        std::vector<float> controls, coeffs;
+        bool valid = false;
+    };
+    std::vector<Capture> captures;
+    std::vector<uint32_t> offsets;
+    std::vector<float*> params, moments, variances;
+    std::vector<const float*> gradPtrs;
+    std::vector<size_t> sizes;
+    std::vector<double> rates;
+    std::vector<uint8_t> baseRate;
+    std::array<double, 6> times{};
+    void bindOptimizer() {
+        params.clear(); moments.clear(); variances.clear(); gradPtrs.clear();
+        sizes.clear(); rates.clear(); baseRate.clear();
+        for (int i = 0; i < 2; ++i) {
+            auto& g = groups[i];
+            if (!g.bound) continue;
+            for (size_t j = 0; j < g.sizes.size(); ++j) {
+                params.push_back(g.params[j]); moments.push_back(g.moments[j]);
+                variances.push_back(g.variances[j]); gradPtrs.push_back(g.gradPtrs[j]);
+                sizes.push_back(g.sizes[j]); rates.push_back(0.); baseRate.push_back(j == 0);
+            }
+        }
+    }
+#endif
+};
+
+extern "C" {
+
+PNAM_PUBLIC PnamHostParametric* pnam_host_parametric_create(PnamGpuEngine* e,
+        const PnamHyper* lite, const PnamHyper* full, const PnamFilm* film, unsigned mask) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    try {
+        g_error.clear();
+        require(e && mask && mask <= 3 && !e->options.deterministic &&
+                ((mask == 3 && e->packed && e->sides.size() == 2) ||
+                 (mask != 3 && !e->packed && e->sides.size() == 1)),
+                "native parametric step requires one packed or single-width GPU engine");
+        require(film ? (!lite && !full) : ((bool(lite) == bool(mask&1)) && (bool(full) == bool(mask&2))),
+                "native parametric conditioner layout");
+        auto p = std::make_unique<PnamHostParametric>();
+        p->engine = e; p->mask = mask;
+        if (film) {
+            p->film = std::make_unique<PnamFilm>(*film);
+            p->film->mlp.eigen = true;
+        } else {
+            if (lite) { p->hyper[0] = std::make_unique<PnamHyper>(*lite); p->hyper[0]->mlp.eigen = true; }
+            if (full) { p->hyper[1] = std::make_unique<PnamHyper>(*full); p->hyper[1]->mlp.eigen = true; }
+        }
+        for (int side = 0; side < 2; ++side) {
+            if (!(mask & (1u<<side))) continue;
+            const size_t n = sideAt(e, e->packed ? side : 0).count();
+            const size_t expected = film ? (side ? film->fullCount : film->liteCount) : p->hyper[side]->count;
+            require(n == expected, "native parametric acoustic dimensions");
+            p->acoustic[side].resize(n); p->gradients[side].resize(n);
+        }
+        p->offsets.resize(size_t(e->options.batch)*2);
+        return p.release();
+    } catch (const std::exception& ex) { g_error = ex.what(); return nullptr; }
+#else
+    (void)e; (void)lite; (void)full; (void)film; (void)mask;
+    fail("native host parametric step unavailable"); return nullptr;
+#endif
+}
+PNAM_PUBLIC void pnam_host_parametric_destroy(PnamHostParametric* p) { delete p; }
+
+PNAM_PUBLIC int pnam_host_parametric_bind(PnamHostParametric* p, int group,
+        float* const* params, float* const* moments, float* const* variances,
+        const size_t* sizes, size_t count) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&] {
+        require(p && group >= 0 && group < 2, "native parametric group missing");
+        require(p->film ? group == 0 : bool(p->hyper[group]), "native parametric inactive group");
+        const size_t n = p->film ? p->film->paramCount() : p->hyper[group]->paramCount();
+        p->groups[group].bind(params, moments, variances, sizes, count, n);
+        p->bindOptimizer();
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)group; (void)params; (void)moments; (void)variances; (void)sizes; (void)count;
+    return fail("native host parametric step unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_capture(PnamHostParametric* p, size_t index,
+        uint32_t input, uint32_t target, uint32_t maxStart, const float* controls,
+        size_t controlCount, const float* coeffs) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&] {
+        require(p && controls && coeffs && index < (1u<<20), "invalid native parametric capture");
+        const size_t n = p->film ? p->film->mlp.inputCount() : p->hyper[(p->mask&1) ? 0 : 1]->mlp.inputCount();
+        require(controlCount == n && coeffs_valid(coeffs, 1) && coeffs[4] == 0.f,
+                "native parametric capture coefficients or controls");
+        require(uint64_t(input)+maxStart <= UINT32_MAX &&
+                uint64_t(target)+maxStart+PNAM_RECEPTIVE_FIELD <= UINT32_MAX, "native capture offset overflow");
+        if (p->captures.size() <= index) p->captures.resize(index+1);
+        auto& c = p->captures[index];
+        c.input = input; c.target = target; c.maxStart = maxStart;
+        c.controls.assign(controls, controls+n);
+        c.coeffs.resize(size_t(p->engine->options.batch)*PNAM_COEFFS);
+        for (int w = 0; w < p->engine->options.batch; ++w)
+            std::copy_n(coeffs, PNAM_COEFFS, c.coeffs.data()+size_t(w)*PNAM_COEFFS);
+        c.valid = true; return PNAM_OK;
+    });
+#else
+    (void)p; (void)index; (void)input; (void)target; (void)maxStart; (void)controls; (void)controlCount; (void)coeffs;
+    return fail("native host parametric step unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_step(PnamHostParametric* p, size_t capture,
+        const uint32_t* positions, size_t count, size_t step, double audioRate,
+        double hyperRate, double decay, double clip, int adamw) {
+#if !defined(PNAM_CPUGRAD_NO_GPU) && !defined(PNAM_CPUGRAD_NO_GRAPH)
+    return guard([&]() -> int {
+        require(p && positions && step && count == size_t(p->engine->options.batch) &&
+                capture < p->captures.size() && p->captures[capture].valid, "native parametric invalid batch");
+        require(isFinite(audioRate) && isFinite(hyperRate) && isFinite(decay) && isFinite(clip),
+                "native parametric invalid optimizer settings");
+        const auto started = GpuStepTiming::Clock::now();
+        auto& c = p->captures[capture];
+        for (size_t w = 0; w < count; ++w) {
+            require(positions[w] <= c.maxStart, "native parametric window outside capture");
+            p->offsets[2*w] = c.input + positions[w];
+            p->offsets[2*w+1] = c.target + positions[w] + PNAM_RECEPTIVE_FIELD;
+        }
+        for (int side = 0; side < 2; ++side)
+            if (p->film ? side == 0 : bool(p->hyper[side])) {
+                require(p->groups[side].bound, "native parametric group unbound");
+                p->groups[side].gather();
+            }
+        const auto prepared = GpuStepTiming::Clock::now();
+        if (p->film)
+            p->film->forwardRow(p->groups[0].packed.data(), c.controls.data(), p->filmRow,
+                                p->acoustic[0].empty() ? nullptr : p->acoustic[0].data(),
+                                p->acoustic[1].empty() ? nullptr : p->acoustic[1].data());
+        else
+            for (int side = 0; side < 2; ++side)
+                if (p->hyper[side]) p->hyper[side]->forwardRow(p->groups[side].packed.data(),
+                    c.controls.data(), p->hyperRows[side], p->acoustic[side].data());
+        const auto conditioned = GpuStepTiming::Clock::now();
+        int status;
+        if (p->mask == 3)
+            status = pnam_gpu_packed_step(p->engine, p->acoustic[0].data(), p->acoustic[1].data(),
+                nullptr, nullptr, p->offsets.data(), c.coeffs.data(), p->gradients[0].data(), p->gradients[1].data());
+        else {
+            const int side = p->mask == 1 ? 0 : 1;
+            status = pnam_gpu_step_resident(p->engine, 0, p->acoustic[side].data(),
+                p->offsets.data(), c.coeffs.data(), p->gradients[side].data());
+        }
+        if (status != PNAM_OK) return status;
+        const auto acoustic = GpuStepTiming::Clock::now();
+        if (p->film)
+            p->film->backwardRow(p->groups[0].packed.data(), p->filmRow,
+                p->gradients[0].empty() ? nullptr : p->gradients[0].data(),
+                p->gradients[1].empty() ? nullptr : p->gradients[1].data(), p->groups[0].gradient.data());
+        else
+            for (int side = 0; side < 2; ++side)
+                if (p->hyper[side]) p->hyper[side]->backwardRow(p->groups[side].packed.data(),
+                   p->hyperRows[side], p->gradients[side].data(), p->groups[side].gradient.data());
+        const auto backward = GpuStepTiming::Clock::now();
+        for (size_t j = 0; j < p->rates.size(); ++j) p->rates[j] = p->baseRate[j] ? audioRate : hyperRate;
+        if (!adamw)
+            status = pnam_adam_eigen(p->params.data(), p->gradPtrs.data(), p->moments.data(), p->variances.data(),
+                p->sizes.data(), p->rates.data(), p->sizes.size(), step, decay, clip);
+        else {
+            // AdamW, global clipping before decoupled weight decay; keep FP32
+            // moments in the same arrays as the ordinary native optimizer.
+            double norm = 0.;
+            for (size_t j = 0; j < p->sizes.size(); ++j)
+                norm += Mlp::CVec(p->gradPtrs[j], Eigen::Index(p->sizes[j])).cast<double>().squaredNorm();
+            if (!std::isfinite(norm)) return PNAM_ERR_NONFINITE;
+            const float factor = float(clip > 0. ? std::min(1.,clip/(std::sqrt(norm)+1e-6)) : 1.);
+            const float bias2 = float(1.-std::pow(.999,double(step)));
+            const double bias1 = 1.-std::pow(.9,double(step));
+            for (size_t j = 0; j < p->sizes.size(); ++j) {
+                const Eigen::Index n = Eigen::Index(p->sizes[j]);
+                Mlp::Vec w(p->params[j],n), m(p->moments[j],n), v(p->variances[j],n);
+                const Mlp::CVec grad(p->gradPtrs[j],n);
+                const auto g = grad*factor;
+                w *= float(1.-p->rates[j]*decay);
+                m = .9f*m + .1f*g;
+                v = (.999f*v.array()+.001f*g.array().square()).matrix();
+                w.array() -= float(p->rates[j]/bias1)*m.array()/((v.array()/bias2).sqrt()+1e-8f);
+            }
+            status = PNAM_OK;
+        }
+        const auto done = GpuStepTiming::Clock::now();
+        if (status == PNAM_OK) {
+            p->times[0] += 1;
+            p->times[1] += GpuStepTiming::ms(started, prepared);
+            p->times[2] += GpuStepTiming::ms(prepared, conditioned);
+            p->times[3] += GpuStepTiming::ms(conditioned, acoustic);
+            p->times[4] += GpuStepTiming::ms(acoustic, backward);
+            p->times[5] += GpuStepTiming::ms(backward, done);
+        }
+        return status;
+    });
+#else
+    (void)p; (void)capture; (void)positions; (void)count; (void)step; (void)audioRate; (void)hyperRate; (void)decay; (void)clip; (void)adamw;
+    return fail("native host parametric step unavailable");
+#endif
+}
+PNAM_PUBLIC int pnam_host_parametric_times(PnamHostParametric* p, double* totals, int reset) {
+#ifndef PNAM_CPUGRAD_NO_GPU
+    return guard([&] { require(p && totals, "native parametric timing output missing");
+        std::copy(p->times.begin(), p->times.end(), totals);
+        if (reset) p->times.fill(0.);
+        return PNAM_OK;
+    });
+#else
+    (void)p; (void)totals; (void)reset; return fail("native host parametric step unavailable");
+#endif
+}
+} // extern "C"

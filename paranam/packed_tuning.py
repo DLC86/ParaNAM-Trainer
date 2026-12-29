@@ -243,12 +243,24 @@ class Trial:
                                    and os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") != "0")
         if self.reference_host and not self.conditioner:
             model.enable_host_hyper()
+        self.native_parametric = None
+        if (self.is_gpu and work.name != "static" and self.resident is None and not self.conditioner
+                and not self.adam and not prefetch and not cfg.get("activation_reuse")
+                and self.cache is not None and not work.template.get("inactive_adam_count")
+                and work.waveform in ("dual_file_esr", "mse") and work.spectral
+                and audio.gpu_spectral is not None and self.pair.spectral_on_device
+                and work.optimizer.get("class") in ("Adam", "AdamW") and (work.clip is None or work.clip > 0)):
+            self.native_parametric = gpu.NativeHostParametric.try_create(
+                self.pair, model, self.moments, work.train, self.cache, work.learning, work.energies,
+                work.scales, work.spectral_scales, work.reduction, work.spectral, set())
+            if self.native_parametric is not None:
+                stack.callback(self.native_parametric.close)
         self.producer = stack.enter_context(ThreadPoolExecutor(1)) if prefetch else None
 
-    def prepare(self, n):
+    def prepare(self, n, windows=None):
         w = self.w
         prepared = prepare_training_batch(
-            w.batch_at(n, self.batch_rng) if self.batch_rng is not None else w.batches[n % len(w.batches)],
+            windows if windows is not None else (w.batch_at(n, self.batch_rng) if self.batch_rng is not None else w.batches[n % len(w.batches)]),
             w.train, self.model.context, w.frames, w.batch,
             gpu=self.pair, gpu_spectral=self.audio.gpu_spectral is not None,
             hyper_data=None, device_hyper=False, resident_data=self.cache,
@@ -264,11 +276,23 @@ class Trial:
 
     def step(self):
         w, m, pair = self.w, self.model, self.pair
+        windows = None
+        native = getattr(self, "native_parametric", None)
+        if native is not None:
+            windows = w.batch_at(self.count, self.batch_rng) if self.batch_rng is not None else w.batches[self.count % len(w.batches)]
+            if native.can_step(windows):
+                self.count += 1
+                with self.phase_timer("native parametric step"):
+                    if not native.step(windows, self.count, self.rates[0], self.rates[1],
+                                       w.optimizer["weight_decay"], w.clip, w.optimizer["class"] == "AdamW"):
+                        raise ValueError("nonfinite native parametric gradients")
+                return
         # The producer overlaps packing and transfers with preceding compute.
         if self.next is None and self.producer:
             self.next = self.producer.submit(self.prepare, self.count)
         with self.phase_timer("batch preparation"):
-            prepared, tickets = self.next.result() if self.next is not None else self.prepare(self.count)
+            prepared, tickets = (self.next.result() if self.next is not None else
+                                 self.prepare(self.count) if windows is None else self.prepare(self.count, windows))
             i, controls, x, y, offsets, co, _ = prepared
         if self.defer:
             with self.phase_timer("Adam wait"):

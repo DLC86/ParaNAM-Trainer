@@ -242,6 +242,9 @@ def bolt_measure(trial, seconds):
     native = getattr(getattr(trial, "pair", None), "native_step_times", None)
     if native:
         native(reset=True)
+    host = getattr(trial, "native_parametric", None)
+    if host is not None:
+        host.times(reset=True)
     telemetry = [telemetry_probe()] if telemetry_probe else []
     rates = []
     for _ in range(5):
@@ -256,13 +259,14 @@ def bolt_measure(trial, seconds):
             telemetry.append(telemetry_probe())
     phases = phase_ms(trial, trial.count-begin_count)
     native_times = native(reset=True) if native else []
+    host_times = host.times(reset=True) if host is not None else {}
     trial.drain()
     if not all(np.isfinite(v).all() for v in trial.model.params):
         raise ValueError("nonfinite benchmark parameters")
     rate = median(rates)
     return dict(it_per_s=rate, spread=(max(rates)-min(rates))/rate, warmup_stable=warmed,
                 round_rates=rates, phase_ms=phases, native_step_times=native_times,
-                gpu_telemetry=telemetry)
+                native_host_step_times=host_times, gpu_telemetry=telemetry)
 
 
 def measure(work, backend, device=None, half=None, *, epochs=STATIC_EPOCHS, seconds=PARAMETRIC_SECONDS):
@@ -315,6 +319,9 @@ def format_results(report, phases=True):
         if row.get("warmup_stable") is False:
             value += " | warm-up not stable"
         lines.append(prefix + value)
+        if phases and row.get("native_host_step_times"):
+            lines.append("    Native host: " + " | ".join(
+                f"{k}: {v:.3f} ms/batch" for k, v in row["native_host_step_times"].items()))
         if phases and row.get("phase_ms"):
             lines.append("    " + " | ".join(f"{k}: {v:.3f} ms/batch" for k,v in row["phase_ms"].items()))
             if "validation_s" in row:

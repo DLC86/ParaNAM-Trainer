@@ -2758,11 +2758,26 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             return owner, count > 0
 
         upload_owner, gpu_uploads = configure_uploads()
+        native_parametric = None
+        if (modern and use_recipe and not deterministic and not profile and not model.static
+                and getattr(audio.gpu, "backend", None) == "cpugrad" and gpu_resident is None
+                and gpu_conditioner is None and gpu_adam is None and device_net is None and film_net is None
+                and not prefetch_enabled and not gpu_reuse_enabled(audio.gpu) and not inactive_count
+                and resident_data is not None and waveform in ("dual_file_esr", "mse")
+                and spectral_weight and audio.gpu_spectral is not None and audio.gpu.spectral_on_device
+                and optimizer.get("class") in ("Adam", "AdamW") and (clip is None or clip > 0)):
+            from .gpugrad_model import NativeHostParametric
+            native_parametric = NativeHostParametric.try_create(
+                audio.gpu, model, moments, train, resident_data, learning, energies, scales,
+                spectral_scales, reduction, spectral_weight, synthetic_indices)
+            if native_parametric is not None:
+                print(f"Native C++ parametric step: {len(native_parametric.eligible)}/{len(train)} resident captures (host conditioner + GPU A2 + host Adam)", flush=True)
         if audio.gpu is not None:
             print("cpugrad effective GPU options: " + json.dumps(dict(
                 saved=getattr(audio.gpu,"benchmark_options",{}),
                 host_workers=workers,
                 resident_parameters=gpu_resident is not None,
+                native_host_parametric=native_parametric is not None,
                 resident_audio_precision=getattr(getattr(audio.gpu, "_resident_audio", None), "dtype", np.dtype("float32")).name,
                 gpu_conditioner=gpu_conditioner_enabled or gpu_resident is not None,
                 gpu_adam=gpu_adam is not None or gpu_resident is not None,
@@ -2883,6 +2898,20 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             interrupted()
                             return
                     batch_started = time.perf_counter()
+                    if native_parametric is not None and native_parametric.can_step(windows):
+                        audio_lr, hyper_lr = rates_for_update(
+                            model_config.get("lr_scheduler"), base_rates, epoch, schedule_step)
+                        with timer("native parametric step"):
+                            updated = native_parametric.step(windows, step + 1, audio_lr, hyper_lr,
+                                optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY), clip,
+                                optimizer.get("class") == "AdamW")
+                        if updated:
+                            step += 1
+                        else:
+                            skipped += 1
+                        schedule_step += 1
+                        report_batch(done, batch_started)
+                        continue
                     # Consume the prepared host slot and immediately launch the
                     # next one. At most one future is in flight, and the GPU sees
                     # batches in exactly the original shuffled order.
