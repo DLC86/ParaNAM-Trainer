@@ -224,3 +224,6 @@ jobs:
       - name: Train and load FiLMA2 on Windows CPU
         if: runner.os == 'Windows'
         run: python -m pytest tests/paranam/test_bolt_training.py -k 'test_film_checkpoint_arrays or (test_real_bolt_film and cpu)' -v -o addopts=
+      - name: Train a real job with a discovered Bolt module on CPU
+        if: runner.os == 'Linux'
+        run: python -m pytest tests/paranam/test_bolt_module_options.py::test_built_module_trains_on_cpu -v -o addopts=

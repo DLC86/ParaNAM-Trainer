@@ -119,10 +119,11 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     - NVIDIA GeForce RTX 3070 Laptop GPU, driver 621.47: epoch speeds 59.7 / 78.1 / 78.1 it/s; epoch 3 ESR Full 0.06492274, Lite 0.07755155, mean 0.07123714.
     - Intel Iris Xe Graphics, Vulkan driver 101.4502: epoch speeds 10.5 / 11.2 / 11.1 it/s; epoch 3 ESR Full 0.06911308, Lite 0.09306958, mean 0.08109133.
     - Both returned completed, exported a `.pnam` whose metadata matches the final ESRs, and wrote `pnam-resume.bin`. This is a real hardware smoke test, not a convergence comparison. No capture audio or personal paths are published.
-- [ ] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
+- [x] **P7. Modules in the advanced options.** Needs B5. Ask the program which modules it has and build the fields from that.
   - Where: `paranam/wizard.py`; the choices go to `learning.bolt_modules` in `spec.json`, for example `{"rms_level": {"weight": 0.01}}`.
   - Done when: a new module shows up with its options without changing the page, and a job with it trains.
   - Taken by: Codex (`bolt-p7-module-options`)
+  - Implemented and verified: versioned JSON catalog, dynamically generated opt-in widgets, per-project settings frozen in `learning.bolt_modules`, explicit refusal of legacy engine and duplicate RMS level settings. [CI 52599666305](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52599666305) and [CI 52604799335](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52604799335) passed including real CPU Bolt module job. Updated to Fasttanh pin.
 - [ ] **P8. `segment_esr` as a module.** Needs P5. The hook is ready: a module can take the place of the waveform loss.
   - How: `modules/AGENTS.md` in Bolt, "In place of the waveform loss"; example: `tests/modules/window_mse`. The job must have `waveform_loss` = `mse`
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
