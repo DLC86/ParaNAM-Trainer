@@ -62,6 +62,14 @@ class _FFTIR:
     correlations since both operands are zero padded.
     """
     def __init__(self, raw, tail):
+        self.native = None
+        try:
+            from .gpugrad_model import NativeFirFFT
+            self.native = NativeFirFFT(raw, tail)
+        except (RuntimeError, ValueError, MemoryError, OSError, AttributeError):
+            pass
+        if self.native is not None:
+            return
         from scipy.fft import next_fast_len, rfft
         self.raw_size = len(raw)
         self.taps = len(tail)+1
@@ -71,11 +79,15 @@ class _FFTIR:
         self.filter = rfft(coefficients(tail), self.size, workers=1)
 
     def forward(self):
+        if self.native is not None:
+            return self.native.forward()
         from scipy.fft import irfft
         start = self.taps-1
         return irfft(self.signal*self.filter, self.size, workers=1)[start:start+self.frames].copy()
 
     def backward(self, error):
+        if self.native is not None:
+            return self.native.backward(error)
         from scipy.fft import rfft, irfft
         spectrum = rfft(error, self.size, workers=1)
         correlation = irfft(spectrum*self.filter.conj(), self.size, workers=1)
@@ -171,3 +183,4 @@ class IRKernel:
         else:
             dx,dh=backward(self.raw,self.tail,error)
         return np.concatenate((self.kernel.backward(dx), dh))
+

@@ -274,12 +274,13 @@ _SYMBOLS = (
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
     "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_capture_host", "pnam_host_parametric_step",
-    "pnam_host_parametric_times", "pnam_host_parametric_destroy",
+    "pnam_host_parametric_times", "pnam_host_parametric_destroy", "pnam_host_parametric_options", "pnam_host_parametric_create_split", "pnam_host_parametric_prefetch_options", "pnam_host_parametric_activation_options",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
     "pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
-    "pnam_host_cpu_create", "pnam_host_cpu_destroy", "pnam_host_cpu_bind", "pnam_host_cpu_capture", "pnam_host_cpu_capture_ex", "pnam_host_cpu_step",
+    "pnam_fir_fft_create", "pnam_fir_fft_destroy", "pnam_fir_fft_forward", "pnam_fir_fft_backward",
+    "pnam_host_cpu_options", "pnam_host_cpu_create", "pnam_host_cpu_destroy", "pnam_host_cpu_bind", "pnam_host_cpu_capture", "pnam_host_cpu_capture_ex", "pnam_host_cpu_step",
     "pnam_cpu_pool_mse", "pnam_cpu_pool_loss",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
     "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
@@ -394,6 +395,12 @@ class _Library:
         sig("pnam_film_forward", [handle, flat, flat, flat, flat], ctypes.c_int)
         sig("pnam_film_backward", [handle, flat, flat, flat], ctypes.c_int)
         sig("pnam_host_parametric_create", [handle, handle, handle, handle, ctypes.c_uint], handle)
+        sig("pnam_host_parametric_create_split", [sizes, ints, ctypes.c_size_t, ctypes.c_size_t,
+            handle, handle, handle, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_int], handle)
+        sig("pnam_host_parametric_activation_options", [handle, ctypes.c_int], ctypes.c_int)
+        sig("pnam_host_parametric_prefetch_options", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+        sig("pnam_host_parametric_options", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_host_parametric_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t], ctypes.c_int)
         sig("pnam_host_parametric_contiguous", [handle, ctypes.c_int, flat, ctypes.c_size_t], ctypes.c_int)
         sig("pnam_host_parametric_sampled", [handle, ctypes.c_size_t, ctypes.c_size_t,
@@ -414,6 +421,11 @@ class _Library:
         sig("pnam_host_cpu_create", [ctypes.c_int, ctypes.c_int, ctypes.c_int, ints, flat,
             ctypes.c_int, ctypes.c_int, handle, handle, handle, ctypes.c_int, ctypes.c_int,
             ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_int, ctypes.c_int], handle)
+        sig("pnam_fir_fft_create", [ctypes.c_size_t, ctypes.c_size_t], handle)
+        sig("pnam_fir_fft_destroy", [handle], None)
+        sig("pnam_fir_fft_forward", [handle, flat, flat, flat], ctypes.c_int)
+        sig("pnam_fir_fft_backward", [handle, flat, flat, flat], ctypes.c_int)
+        sig("pnam_host_cpu_options", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_host_cpu_destroy", [handle], None)
         sig("pnam_host_cpu_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t, handle], ctypes.c_int)
         sig("pnam_host_cpu_capture", [handle, ctypes.c_size_t, flat, flat, ctypes.c_size_t, flat, ctypes.c_size_t, flat], ctypes.c_int)
@@ -1380,8 +1392,16 @@ class NativeHostParametric:
     """Native host/GPU session; borrowed parameters remain checkpoint-compatible."""
 
     def __init__(self, pair, model, moments, train, cache, learning, energies,
-                 scales, spectral_scales, reduction, spectral, synthetic_indices):
+                 scales, spectral_scales, reduction, spectral, synthetic_indices,
+                 *, resident_optimizer=False, device_conditioner=False, device_adam=False, async_adam=False,
+                 host_prefetch=False, device_prefetch=False, activation_reuse=False, ir_workers=1, gpu_spectral=True):
         from .fast_cpu_loss import waveform_coefficients
+        self.resident_optimizer = resident_optimizer
+        self.device_conditioner = device_conditioner
+        self.device_adam = device_adam
+        self.strict_native_schedule = resident_optimizer or device_conditioner or device_adam or host_prefetch
+        self.activation_reuse = activation_reuse and not pair.ir_taps
+        self.streamed_mse = set()
         self.handle = None
         self.pair, self.model, self.moments = pair, model, moments
         self.lib = lib = pair.lib
@@ -1389,9 +1409,32 @@ class NativeHostParametric:
         self.positions = np.empty(pair.batch, np.uint32)
         active = tuple(pair.active_sides)
         engine = pair.engines[active[0]]
-        if (pair.devices or pair.ir_taps or engine.deterministic or
-                (len(active) == 2 and not pair.shared_packed)):
-            raise CpugradUnavailable("native host step requires a single GPU context")
+
+        host_loss = bool(spectral and not gpu_spectral)
+        split = bool(host_loss or pair.ir_taps or pair.devices or engine.deterministic or (len(active)==2 and not pair.shared_packed))
+        ir_tail = max(0, int(pair.ir_taps)-1)
+        host_ir, fft_ir = host_loss, False
+        selected = {side: pair.parts[side] for side in active}
+        if ir_tail:
+            if not model.static:
+                raise CpugradUnavailable("native Trainable IR requires static acoustic weights")
+            # Preserve the explicit GPU FIR choice. Host/FFT FIR uses the
+            # raw A2 graph, with both loss and adjoints inside the C++ step.
+            fused = ({side: pair._fused_ir_parts(side) for side in active}
+                     if not spectral or gpu_spectral else {})
+            host_ir = not fused or any(parts is None for parts in fused.values())
+            if not host_ir:
+                selected = fused
+            else:
+                from .trainable_ir import ir_method
+                method = ir_method(pair.frames, pair.ir_taps)
+                if method == "legacy":
+                    from scipy.signal import choose_conv_method
+                    method = choose_conv_method(np.zeros(pair.frames+ir_tail,np.float32),
+                        np.ones(pair.ir_taps,np.float32),mode="valid") if pair.ir_taps>=256 else "direct"
+                fft_ir = method == "fft"
+        if split:
+            lib.require(("pnam_host_parametric_create_split",),"native separate GPU contexts")
         lib.require(tuple("pnam_host_parametric_" + n for n in
                           ("create", "bind", "capture", "step", "times", "destroy")),
                     "native host parametric step")
@@ -1421,10 +1464,19 @@ class NativeHostParametric:
             else:
                 for side in active:
                     hyper[side] = NativeHostHyper(model.branches[side], library=lib)
-            self.handle = lib.symbols["pnam_host_parametric_create"](
-                engine.handle, *[(static_handles[i] if model.static else h.handle if h else None)
-                                  for i,h in enumerate(hyper)],
-                film, sum(1 << side for side in active))
+
+            handles=[static_handles[i] if model.static else h.handle if h else None for i,h in enumerate(hyper)]
+            mask=sum(1 << side for side in active)
+            if split:
+                parts=[(side,part) for side in active for part in selected[side]]
+                self.handle=lib.symbols["pnam_host_parametric_create_split"](
+                    np.asarray([part.handle for _,part in parts],np.uintp),np.asarray([side for side,_ in parts],np.int32),
+                    len(parts),pair.batch,*handles,film,mask,
+                    int(np.result_type(np.empty(1,np.float32),np.float64(.5))==np.float64),
+                    ir_tail,int(host_ir),int(fft_ir),float(getattr(pair,"floor_dbfs",-300.)),
+                    int(getattr(pair,"residual_requested",False)),int(getattr(pair,"spectral_convergence",True)),int(ir_workers))
+            else:
+                self.handle=lib.symbols["pnam_host_parametric_create"](engine.handle,*handles,film,mask)
             if not self.handle:
                 lib.fail("native host parametric creation")
             offset = 0
@@ -1455,12 +1507,26 @@ class NativeHostParametric:
                         lib.check(lib.symbols["pnam_host_parametric_contiguous"](
                             self.handle, group, block, block.size),
                             "native contiguous parametric binding")
+            self.native_activation_reuse = bool(self.activation_reuse and not pair.devices and lib.has("pnam_host_parametric_activation_options"))
+            if self.native_activation_reuse:
+                lib.check(lib.symbols["pnam_host_parametric_activation_options"](self.handle,1),"native activation reuse")
+            if host_prefetch:
+                lib.require(("pnam_host_parametric_prefetch_options",),"native host prefetch")
+                lib.check(lib.symbols["pnam_host_parametric_prefetch_options"](self.handle,1,int(device_prefetch and not host_ir)),
+                          "native prefetch settings")
+            if resident_optimizer or device_conditioner or device_adam:
+                lib.require(("pnam_host_parametric_options",), "native GPU optimization session")
+
+                if (resident_optimizer or device_conditioner) and len(active)!=2:
+                    raise CpugradUnavailable("native GPU conditioner requires both widths")
+                lib.check(lib.symbols["pnam_host_parametric_options"](self.handle,int(resident_optimizer),
+                    int(device_conditioner),int(device_adam),int(async_adam)), "native GPU training options")
             self.streamed_buffers = []
             self.resident_count = 0
             dummy = np.broadcast_to(np.float32(0), (pair.batch, pair.frames))
             for i, (x, y, controls) in enumerate(train):
                 synthetic = i in synthetic_indices
-                resident = (not synthetic and cache is not None and cache[0][i] >= 0 and cache[1][i] >= 0)
+                resident = (not host_ir and not ir_tail and not synthetic and cache is not None and cache[0][i] >= 0 and cache[1][i] >= 0)
                 if not resident and not lib.has("pnam_host_parametric_capture_host"):
                     continue
                 maximum = min(len(x), len(y)) - model.context - pair.frames
@@ -1476,6 +1542,10 @@ class NativeHostParametric:
                         np.ascontiguousarray(co[0]))
                     self.resident_count += 1
                 else:
+                    if cache is not None and (spectral and not synthetic):
+                        dtype = resident_audio_dtype(pair)
+                        x = rounded_audio(x,dtype)
+                        y = rounded_audio(y,dtype)
                     x = np.ascontiguousarray(x,np.float32)
                     y = np.ascontiguousarray(y[model.context:],np.float32)
                     self.streamed_buffers.append((x,y))
@@ -1483,6 +1553,8 @@ class NativeHostParametric:
                         controls,controls.size,np.ascontiguousarray(co[0]))
                 lib.check(rc,"native host GPU capture")
                 self.eligible.add(i)
+                if not resident and (learning.get("waveform_loss")=="mse" or synthetic) and not co[0,3]:
+                    self.streamed_mse.add(i)
             if not self.eligible:
                 raise CpugradUnavailable("no compatible native GPU captures")
         except Exception:
@@ -1510,8 +1582,16 @@ class NativeHostParametric:
             return None
 
     def can_step(self, windows):
-        return (len(windows) == self.pair.batch and windows[0][0] in self.eligible
-                and all(i == windows[0][0] for i, _ in windows))
+        if not (len(windows) == self.pair.batch and windows[0][0] in self.eligible
+                and all(i == windows[0][0] for i, _ in windows)):
+            return False
+        # The existing joined-window GPU MSE route has its own geometry;
+        # avoid overriding it when that option is enabled and there is a pair.
+        if self.activation_reuse and not self.native_activation_reuse and windows[0][0] in self.streamed_mse:
+            positions={pos for _,pos in windows}
+            if any(pos+self.pair.frames in positions for pos in positions):
+                return False
+        return True
 
     def prepare_schedule(self, batches):
         """Pack the exact epoch schedule once, retaining unsupported batches."""
@@ -2299,20 +2379,30 @@ class GpugradPair:
             return raw, errors
         if not self.ir_taps:
             return raw
-        from .trainable_ir import forward
+        from .trainable_ir import forward, _FFTIR, ir_method
         tail = np.asarray(weights[side], np.float32)[..., weight_count(self.channels[side]):]
         tails = np.zeros((self.batch, self.ir_taps - 1), np.float32)
         tails[:count] = tail if tail.ndim == 2 else tail[None, :]
-        self.ir_state[side] = (raw, tails)
-        return np.stack([forward(y, h) for y, h in zip(raw, tails)])
+
+        method=ir_method(self.frames,self.ir_taps)
+        if method=="legacy" and self.ir_taps>=256:
+            from scipy.signal import choose_conv_method
+            method=choose_conv_method(raw[0],np.r_[np.float32(1),tails[0]],mode="valid")
+        ffts=[_FFTIR(y,h) if method=="fft" and np.isfinite(y).all() and np.isfinite(h).all()
+              else None for y,h in zip(raw,tails)]
+        self.ir_state[side] = (raw, tails, ffts)
+        return np.stack([f.forward() if f is not None else forward(y,h)
+                         for y,h,f in zip(raw,tails,ffts)])
 
     def _backward_side(self, side, error, count, summed):
         e = np.zeros((self.batch, self.engine_frames), np.float32)
         ir_grads = None
         if self.ir_taps:
             from .trainable_ir import backward
-            raw, tails = self.ir_state[side]
-            values = [backward(raw[i], tails[i], error[i]) for i in range(count)]
+
+            raw, tails, ffts = self.ir_state[side]
+            values = [ffts[i].backward(error[i]) if ffts[i] is not None and np.isfinite(error[i]).all()
+                      else backward(raw[i], tails[i], error[i]) for i in range(count)]
             e[:count] = np.stack([dx for dx, _ in values])
             ir_grads = np.stack([dh for _, dh in values])
         else:
@@ -2874,13 +2964,56 @@ class ResidentParametric:
 
 
 
+class NativeFirFFT:
+    """Reusable native FFT convolution and both adjoints (fixed leading tap)."""
+
+    def __init__(self, raw, tail):
+        raw,tail = np.ascontiguousarray(raw,np.float32),np.ascontiguousarray(tail,np.float32)
+        self.frames,self.taps = raw.size-tail.size,tail.size+1
+        self.lib = lib = _library(cpu_library_path())
+        lib.require(("pnam_fir_fft_create","pnam_fir_fft_forward",
+                     "pnam_fir_fft_backward","pnam_fir_fft_destroy"),"native Trainable IR FFT")
+        self.handle = lib.symbols["pnam_fir_fft_create"](self.frames,self.taps)
+        if not self.handle:
+            lib.fail("native Trainable IR FFT allocation")
+        self.output=np.empty(self.frames,np.float32)
+        try:
+            lib.check(lib.symbols["pnam_fir_fft_forward"](self.handle,raw,tail,self.output),"native IR forward")
+        except Exception:
+            self.close()
+            raise
+
+    def forward(self):
+        return self.output
+
+    def backward(self,error):
+        error=np.ascontiguousarray(error,np.float32)
+        if error.shape!=(self.frames,):
+            raise ValueError("Invalid trainable IR error shape")
+        dx=np.empty(self.frames+self.taps-1,np.float32)
+        dh=np.empty(self.taps-1,np.float32)
+        self.lib.check(self.lib.symbols["pnam_fir_fft_backward"](self.handle,error,dx,dh),"native IR backward")
+        return dx,dh
+
+    def close(self):
+        if getattr(self,"handle",None):
+            self.lib.symbols["pnam_fir_fft_destroy"](self.handle)
+            self.handle=None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class NativeHostCpu:
     """Full static/HyperA2/FiLM CPU step; captures and checkpoint views stay alive."""
     cpu = True
 
     def __init__(self, audio, model, moments, train, learning, energies, scales,
                  spectral_scales, reduction, spectral, synthetic_indices, batch, workers,
-                 reuse, check_nonfinite):
+                 reuse, check_nonfinite, *, deterministic=False):
         from .fast_cpu_loss import waveform_coefficients
         from .fast_cpu_model import spectral_cache_budget
         self.handle = None
@@ -2906,6 +3039,19 @@ class NativeHostCpu:
                 int(check_nonfinite),int(np.result_type(np.empty(1,np.float32),np.float64(.5))==np.float64))
             if not self.handle:
                 lib.fail("native CPU training session creation")
+            if deterministic or model.ir_taps:
+                lib.require(("pnam_host_cpu_options",),"native CPU deterministic/IR training")
+                fft = False
+                if model.ir_taps:
+                    from .trainable_ir import ir_method
+                    method=ir_method(audio.frames,model.ir_taps)
+                    if method=="legacy":
+                        from scipy.signal import choose_conv_method
+                        method=choose_conv_method(np.zeros(audio.frames+model.ir_taps-1,np.float32),
+                            np.ones(model.ir_taps,np.float32),mode="valid") if model.ir_taps>=256 else "direct"
+                    fft=method=="fft"
+                lib.check(lib.symbols["pnam_host_cpu_options"](self.handle,int(deterministic),
+                    int(model.ir_taps),int(fft)),"native CPU training options")
             self.model,self.moments,self.train = model,moments,train
             self.eligible = set()
             self.capture_buffers = []
@@ -3474,3 +3620,4 @@ def adam_update():
     except CpugradUnavailable:
         return None
     return lib.symbols.get("adam_update")
+

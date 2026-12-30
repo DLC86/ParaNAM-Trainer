@@ -2903,23 +2903,30 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
         upload_owner, gpu_uploads = configure_uploads()
         native_parametric = None
-        if (modern and use_recipe and not deterministic and not profile and not model.ir_taps
+        if (modern and use_recipe and not profile and (not model.ir_taps or model.static)
                 and (not model.static or tuple(audio.active_sides)==(0,1))
-                and getattr(audio.gpu, "backend", None) == "cpugrad" and gpu_resident is None
-                and gpu_conditioner is None and gpu_adam is None and device_net is None and film_net is None
-                and not prefetch_enabled and not gpu_reuse_enabled(audio.gpu) and not inactive_count
+                and getattr(audio.gpu, "backend", None) == "cpugrad"
+                and device_net is None and film_net is None
+                and not inactive_count
                 and waveform in ("dual_file_esr", "mse")
-                and (not spectral_weight or (audio.gpu_spectral is not None and audio.gpu.spectral_on_device))
+                and (not spectral_weight or backend == "native-audiofft")
                 and optimizer.get("class") in ("Adam", "AdamW") and (clip is None or clip > 0)):
             from .gpugrad_model import NativeHostParametric
             native_parametric = NativeHostParametric.try_create(
                 audio.gpu, model, moments, train, resident_data, learning, energies, scales,
-                spectral_scales, reduction, spectral_weight, synthetic_indices)
+                spectral_scales, reduction, spectral_weight, synthetic_indices,
+                resident_optimizer=gpu_resident is not None, device_conditioner=gpu_conditioner is not None,
+                device_adam=gpu_adam is not None, async_adam=defer_gpu_adam,
+                host_prefetch=prefetch_enabled, device_prefetch=gpu_uploads,
+                activation_reuse=gpu_reuse_enabled(audio.gpu), ir_workers=workers,
+                gpu_spectral=bool(audio.gpu_spectral is not None and audio.gpu.spectral_on_device))
             if native_parametric is not None:
                 print(f"Native C++ GPU step: {len(native_parametric.eligible)}/{len(train)} compatible captures "
-                      f"({native_parametric.resident_count} resident; host conditioner + GPU A2 + host Adam)",flush=True)
-        if (audio.gpu is None and modern and use_recipe and not deterministic and not profile
-                and not model.ir_taps and tuple(audio.active_sides) == (0,1) and not inactive_count
+                      f"({native_parametric.resident_count} audio resident; "
+                      f"resident optimizer={native_parametric.resident_optimizer}, device conditioner={native_parametric.device_conditioner}, "
+                      f"device Adam={native_parametric.device_adam})",flush=True)
+        if (audio.gpu is None and modern and use_recipe and not profile
+                and (not model.ir_taps or model.static) and tuple(audio.active_sides) == (0,1) and not inactive_count
                 and cpugrad_cpu_selected() and backend in ("native-audiofft","native-pffft")
                 and waveform in ("mse","dual_file_esr","dual_file_esr_level","segment_esr")
                 and optimizer.get("class") in ("Adam","AdamW")):
@@ -2929,7 +2936,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 audio,model,moments,train,learning,energies,scales,spectral_scales,reduction,
                 spectral_weight,synthetic_indices,batch,workers,
                 reuse=="1" or (reuse=="auto" and getattr(audio,"_cpu_reuse",True)),
-                bool(model_config.get("check_nonfinite_gradients")))
+                bool(model_config.get("check_nonfinite_gradients")),deterministic=deterministic)
             if native_parametric is not None:
                 # The native CPU session reads directly from registered captures.
                 # No host prepare/prefetch thread is needed.
@@ -3048,10 +3055,17 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 # The engine dispatches the complete resident schedule, while
                 # Python only prepares input for batches requiring a fallback.
                 native_schedule = native_parametric.prepare_schedule(batches) if native_parametric is not None else None
+                if native_schedule is not None and getattr(native_parametric,"strict_native_schedule",False):
+                    # An optimized device session owns state across updates. Do not mix
+                    # it with an incompatible batch that may deactivate that session.
+                    if (any(item is None for item in native_schedule) or
+                        (native_parametric.resident_optimizer and gpu_resident is None) or
+                        (native_parametric.device_conditioner and not gpu_conditioner_enabled)):
+                        native_schedule = None
                 native_rates = ([rates_for_update(model_config.get("lr_scheduler"), base_rates,
                                                  epoch, schedule_step+i) for i in range(total)]
                                 if native_schedule is not None else None)
-                next_batch = prefetch_pool.submit(prepare, batches[0], 0) if prefetch_pool is not None and batches else None
+                next_batch = prefetch_pool.submit(prepare, batches[0], 0) if prefetch_pool is not None and batches and native_schedule is None else None
 
                 def poll_batches(_done):
                     action = member_action() if pending_epoch is not None else None
@@ -3260,7 +3274,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     return step-previous_step
 
                 if not training_driver.batches(total, batch, step+1, poll_batches,
-                        execute_fallback, native_progress, native=native_parametric,
+                        execute_fallback, native_progress, native=native_parametric if native_schedule is not None else None,
                         schedule=native_schedule, rates=native_rates,
                         decay=optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY),
                         clip=clip, adamw=optimizer.get("class") == "AdamW"):
@@ -3471,5 +3485,6 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         epoch = int(read(job / f"resume-{next_member}.json", {}).get("completed_epoch") or 0)
         progress_write(member=next_member, epoch=epoch, completed_epoch=epoch, batch_fraction=0)
     progress_write(status=state, completed_at=time.time() if state == "completed" else None, eta=0, message="Fast CPU training " + state)
+
 
 

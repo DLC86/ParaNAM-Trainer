@@ -507,7 +507,11 @@ def test_worker_uses_resident_parameters_and_writes_complete_checkpoint(kind, tm
     spec["preferences"]["advanced_training"]["fast_cpu_vulkan_16bit"] = False
     save(job / "spec.json", spec)
     run(job, require_vulkan=True)
-    assert "parameters, gradients and Adam resident on GPU" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "parameters, gradients and Adam resident on GPU" in output
+    assert "Training throughput epoch" not in output
+    assert "Training step timing epoch" not in output
+    assert " | Validation ESR | " in output
     with np.load(job / "resume-0.ckpt", allow_pickle=False) as checkpoint:
         previous_step = int(checkpoint["step"])
         assert previous_step > 0
@@ -1085,3 +1089,139 @@ def test_full_native_cpu_step_matches_host(workload,waveform,spectral):
             np.testing.assert_allclose(v,ev,rtol=.04,atol=1e-8)
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("frames,taps", [(17,2),(1153,19),(8192,513),(8192,8192)])
+def test_native_trainable_ir_fft_forward_and_both_adjoints(frames,taps):
+    from scipy.signal import convolve, correlate
+    rng=np.random.default_rng(42)
+    raw=rng.normal(0,.1,frames+taps-1).astype(np.float32)
+    tail=rng.normal(0,.01,taps-1).astype(np.float32)
+    error=rng.normal(0,.01,frames).astype(np.float32)
+    try:
+        native=gm.NativeFirFFT(raw,tail)
+    except gm.CpugradUnavailable:
+        pytest.skip("native FFT FIR ABI unavailable")
+    try:
+        w=np.r_[np.float32(1),tail]
+        np.testing.assert_allclose(native.forward(),convolve(raw,w,"valid"),rtol=3e-4,atol=2e-6)
+        dx,dh=native.backward(error)
+        np.testing.assert_allclose(dx,convolve(error,w[::-1],"full"),rtol=3e-4,atol=2e-6)
+        np.testing.assert_allclose(dh,correlate(raw,error,"valid")[::-1][1:],rtol=3e-4,atol=2e-6)
+        dx2,dh2=native.backward(error)
+        np.testing.assert_array_equal(dx,dx2)
+        np.testing.assert_array_equal(dh,dh2)
+    finally:
+        native.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("taps,fft", [(0,False),(19,False),(513,True)])
+def test_deterministic_native_gpu_step_and_trainable_ir(taps,fft,monkeypatch):
+    from paranam.fast_cpu_training import Model
+    from paranam import packed_tuning as tuning
+    from paranam.trainable_ir import wrap_nam
+
+    monkeypatch.setenv("PARANAM_CPUGRAD_GPU_IR","0")
+    monkeypatch.setenv("PARANAM_FAST_CPU_IR_FFT","1" if fft else "0")
+    _,options=tuning.defaults("static")
+    template=tuning.template("static",options)
+    if taps:
+        for sub in template["model"]["config"]["submodels"]:
+            sub["model"]=wrap_nam(sub["model"],np.zeros(taps-1,np.float32))
+    frames,batch=1153,2
+    rng=np.random.default_rng(45)
+    model=Model(template)
+    x=rng.normal(0,.1,model.context+3*frames).astype(np.float32)
+    y=rng.normal(0,.1,len(x)).astype(np.float32)
+    train=[(x,y,np.empty(0,np.float32))]
+    results=[]
+    for repeat in range(2):
+        actual=Model(template,native_storage=True)
+        moments=[(np.zeros_like(p),np.zeros_like(p)) for p in actual.params]
+        pair=gm.GpugradPair(frames,batch,actual.scales,ir_taps=taps,deterministic=True,
+                            use_profile=False,spectral=True)
+        session=None
+        try:
+            session=gm.NativeHostParametric(pair,actual,moments,train,None,
+                {"waveform_loss":"mse"},[None],[1.],[1.],1.,.0005,set(),gpu_spectral=not taps)
+            windows=[(0,0),(0,frames)]
+            assert session.can_step(windows)
+            assert session.step(windows,1,.001,.001,0.,1.,True)
+            results.append([p.copy() for p in actual.params])
+            if taps:
+                assert any(np.any(p[-(taps-1):] != 0) for p in actual.bases)
+        finally:
+            if session is not None:
+                session.close()
+            pair.close()
+    for a,b in zip(*results):
+        np.testing.assert_array_equal(a,b)
+
+
+@requires_gpu
+@pytest.mark.parametrize("mode", ["conditioner","adam","resident","prefetch"])
+def test_native_optimized_schedule_matches_host_step(mode):
+    from paranam.cpugrad_tuning import ParametricProbe
+    from paranam.fast_cpu_training import optimize
+    from paranam.fast_cpu_loss import waveform_coefficients
+    from paranam.hardware_optimization import relative_error
+
+    source=ParametricProbe("hyper",8)
+    ref,actual=source.model,ParametricProbe("hyper",8).model
+    for target,value in zip(actual.params,ref.params):
+        target[:]=value
+    frames,batch=1153,2
+    rng=np.random.default_rng(202)
+    x=rng.normal(0,.1,ref.context+3*frames).astype(np.float32)
+    y=rng.normal(0,.1,len(x)).astype(np.float32)
+    train=[(x,y,source.controls)]
+    settings={"waveform_loss":"dual_file_esr","dual_pre_emphasis":.85}
+    energies=[(.01,.02)]
+    co=waveform_coefficients(np.zeros((batch,frames),np.float32),settings,energies[0],False,1.)
+    co[:,3],co[:,6]=.0005,1.
+    moments=[(np.zeros_like(p),np.zeros_like(p)) for p in actual.params]
+    ref_moments=[(np.zeros_like(p),np.zeros_like(p)) for p in ref.params]
+    rates=[r for group in ref.groups for r in [.001]+[.0003]*(len(group)-1)]
+    reference=gm.GpugradPair(frames,batch,ref.scales,use_profile=False,spectral=True)
+    pair=gm.GpugradPair(frames,batch,actual.scales,use_profile=False,spectral=True,
+                         shared_packed=mode!="prefetch",prefetch=mode=="prefetch")
+    session=None
+    resident=None
+    try:
+        for engine in (reference,pair):
+            for side in engine.active_sides:
+                engine.engines[side].tuning(True,0)
+        if mode=="conditioner":
+            assert pair.configure_conditioner(actual)
+        elif mode=="adam":
+            pair.configure_gpu_adam(actual.params,moments)
+        elif mode=="resident":
+            resident=gm.ResidentParametric(pair,actual,moments)
+        session=gm.NativeHostParametric(pair,actual,moments,train,None,settings,energies,
+            [1.],[1.],1.,.0005,set(),resident_optimizer=mode=="resident",
+            device_conditioner=mode=="conditioner",device_adam=mode=="adam",
+            async_adam=mode=="adam",host_prefetch=mode=="prefetch")
+        windows=[(0,0),(0,frames)]
+        samples=[x[pos:pos+frames+ref.context] for _,pos in windows]
+        targets=np.stack([y[pos+ref.context:pos+ref.context+frames] for _,pos in windows])
+        for step in (1,2):
+            gradients=reference.spectral_step(ref.forward(source.controls),samples,targets,co)
+            optimize(ref.params,ref.backward(gradients),ref_moments,step,rates,
+                {"class":"AdamW","weight_decay":.0001},1.,reference_host=True)
+        schedule=session.prepare_schedule([windows,windows])
+        assert session.run_schedule(schedule,1,[[.001,.0003]]*2,.0001,1.,True,seconds=60.)==(2,0)
+        if resident is not None:
+            resident.sync()
+        if mode=="adam":
+            pair.get_gpu_adam_state(moments)
+        for actual_param,expected in zip(actual.params,ref.params):
+            assert relative_error(actual_param,expected)<.003
+        for (m,v),(em,ev) in zip(moments,ref_moments):
+            np.testing.assert_allclose(m,em,rtol=.03,atol=2e-6)
+            np.testing.assert_allclose(v,ev,rtol=.05,atol=1e-8)
+    finally:
+        if session is not None:
+            session.close()
+        pair.close()
+        reference.close()
