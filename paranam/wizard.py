@@ -2358,6 +2358,7 @@ class WizardWindow(
                 ("epoch", "EPOCH"),
                 ("esr", "BEST VALIDATION ESR"),
                 ("train_esr", "BEST TRAIN ESR"),
+                ("speed_avg", "SPEED AVG"),
                 ("elapsed", "ELAPSED"),
                 ("eta", "REMAINING"),
             )
@@ -5832,6 +5833,11 @@ class WizardWindow(
         train_esr = progress.get("best_train_esr")
         self.metrics["train_esr"].setText(
             "—" if train_esr is None else f"{train_esr:.5f}"
+        )
+        speed_avg = progress.get("iterations_per_second")
+        self.metrics["speed_avg"].setText(
+            f"{speed_avg:.2f} it/s" if isinstance(speed_avg, (int, float))
+            and math.isfinite(speed_avg) and speed_avg > 0 else "—"
         )
         running = (
             active and status in ("starting", "running", "scoring", "pausing", "stopping")

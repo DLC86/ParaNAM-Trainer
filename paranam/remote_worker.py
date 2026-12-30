@@ -49,7 +49,7 @@ def main(job):
             except (OSError, ValueError):
                 continue
             if line != previous:
-                print(PROGRESS_LINE + line, flush=True)
+                print("\n" + PROGRESS_LINE + line, flush=True)
                 previous = line
 
     observer = Thread(target=report_progress, daemon=True)

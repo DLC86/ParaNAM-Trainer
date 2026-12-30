@@ -122,6 +122,9 @@ def _progress(job, **changes):
     else:
         progress = _read(path) if path.exists() else {}
         old_message = progress.get("message")
+        if "elapsed" in changes:
+            changes["remote_elapsed"] = changes["elapsed"]
+            changes["elapsed"] = max(float(progress.get("elapsed") or 0), float(changes["elapsed"] or 0))
         progress.update(changes)
         _write(path, progress)
     if "message" in changes and changes["message"] != old_message:
@@ -134,8 +137,17 @@ def report_remote_metrics(job, data, provider):
     _progress(job, **metrics, status="running", message=f"{provider} training")
     if metrics.get("epoch") and metrics.get("epochs") and not (Path(job) / "remote-output.log").exists():
         fraction = metrics.get("batch_fraction", 0)
-        _append_log(job, "\r" + epoch_line(metrics["epoch"], metrics["epochs"], provider, fraction,
-                                            "Training", metrics.get("iterations_per_second")))
+        label = metrics.get("training_label") or provider
+        phase = metrics.get("training_phase") or "Training"
+        speed = metrics.get("epoch_iterations_per_second", metrics.get("iterations_per_second"))
+        line = epoch_line(metrics["epoch"], metrics["epochs"], label, fraction, phase, speed)
+        if (phase == "Validation ESR" and metrics.get("completed_epoch") == metrics["epoch"]
+                and metrics.get("validation_esr_full") is not None and metrics.get("validation_esr_lite") is not None):
+            line += f" | Full={metrics['validation_esr_full']:.6g} | Lite={metrics['validation_esr_lite']:.6g}"
+            if metrics.get("train_esr_full") is not None and metrics.get("train_esr_lite") is not None:
+                line += f" | Train ESR Full={metrics['train_esr_full']:.6g} | Lite={metrics['train_esr_lite']:.6g}"
+            line += "\n"
+        _append_log(job, "\r" + line)
 
 
 def sync_remote_log(job, content):
@@ -467,7 +479,9 @@ def public_progress(progress):
     # Remote paths and worker control flags never become local queue state.
     keys = ("epoch", "epochs", "member", "members", "elapsed", "eta", "best_esr",
             "best_train_esr", "best_validation", "esr_history", "esr_history_member",
-            "batch_fraction", "batches_completed", "iterations_per_second", "batch_size",
+            "batch_fraction", "batches_completed", "iterations_per_second", "epoch_iterations_per_second",
+            "training_label", "training_phase", "validation_esr_full", "validation_esr_lite",
+            "train_esr_full", "train_esr_lite", "batch_size",
             "train_batches", "completed_epoch", "device_name", "completed_at",
             "completed_members", "member_results")
     return {key: progress[key] for key in keys if key in progress}
@@ -678,7 +692,7 @@ def _prepare_failed_kaggle_retry(job, state, reference):
     # Do not replay old logs or display the previous version's progress.
     (job / "remote-output.log").unlink(missing_ok=True)
     _progress(job, status="running", epoch=0, completed_epoch=0, batch_fraction=0,
-              iterations_per_second=None, best_esr=None, best_train_esr=None,
+              iterations_per_second=None, epoch_iterations_per_second=None, best_esr=None, best_train_esr=None,
               esr_history=[], eta=None, message="Restarting failed Kaggle notebook with updated training code")
 
 

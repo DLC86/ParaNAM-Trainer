@@ -519,6 +519,11 @@ def restore_colab_checkpoint(job, spec):
             finally:
                 temporary.unlink(missing_ok=True)
         progress = read_json(root / "progress.json")
+        local_progress = training.job_progress(job)
+        # The local clock includes setup and previous sessions. Never replace
+        # it with the older timestamp in a portable cloud checkpoint.
+        progress["elapsed"] = max(float(progress.get("elapsed") or 0),
+                                  float(local_progress.get("elapsed") or 0))
         atomic_write_json(job / "progress.json", {**progress, "status": "queued"})
         spec.pop("restore_colab_checkpoint", None)
         atomic_write_json(job / "spec.json", spec)

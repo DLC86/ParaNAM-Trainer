@@ -1438,3 +1438,17 @@ def test_static_complete_window_worker_matches_separate_phases(monkeypatch):
         actual = parametric_gradients(pool, *args)
     assert np.linalg.norm(actual[0]-expected[0]) <= 1e-5*max(np.linalg.norm(expected[0]), 1e-12)
     np.testing.assert_array_equal(actual[1], expected[1])
+
+
+def test_batch_timing_restores_cumulative_speed_and_eta():
+    from paranam.batch_timing import BatchTiming
+    timing = BatchTiming()
+    timing.record(.1)
+    timing.record(.3)
+    timing.validation_times.extend([2., 4.])
+    resumed = BatchTiming(*timing.snapshot())
+    resumed.validation_times.extend(timing.validation_times)
+    assert resumed.iterations_per_second == pytest.approx(5.)
+    assert resumed.remaining(10, 2) == pytest.approx(8.)
+    resumed.record(.2)
+    assert resumed.iterations_per_second == pytest.approx(5.)

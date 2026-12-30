@@ -1952,7 +1952,7 @@ def run(job, *, require_vulkan=False):
             )
         require_resolved(job / "progress.json")
         with reporter:
-            reporter.write(status="running", message="Preparing Fast CPU training", eta=None,
+            reporter.write(status="running", message="Preparing Fast CPU training",
                            device_name="CPU (cpugrad)")
             return _run(job, spec, project, reporter, require_vulkan=require_vulkan or device in MAC_VULKAN_DEVICES
                         or spec["preferences"].get("device") in ("gpu", "kaggle", "colab_auto"))
@@ -2163,7 +2163,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                  read(job / f"resume-{member}.json", {}).get("completed_epoch") or 0)
             except NameError:
                 done_epoch = int(progress.get("completed_epoch") or 0)
-            progress_write(status="paused" if action == "pause" else "stopped", eta=None,
+            saved = read(job / f"resume-{progress.get('member', 0)}.json", {})
+            progress_write(status="paused" if action == "pause" else "stopped",
+                           eta=saved.get("eta", progress.get("eta")) if action == "pause" else None,
+                           iterations_per_second=saved.get("iterations_per_second", progress.get("iterations_per_second")),
                            batch_fraction=0, completed_epoch=done_epoch)
             return True
         return False
@@ -2237,7 +2240,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         label = (f"A2 Full + Lite: {capture['name']}" if capture else
                  template["model"]["architecture"] +
                  (f" member {member + 1}/{len(members)}" if len(members) > 1 else ""))
-        progress_write(member=member, message=f"Loading captures for {label}")
+        progress_write(member=member, training_label=label, training_phase="Preparing",
+                       epoch_iterations_per_second=None,
+                       message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
         print(f"Training seed: {training_seed} | Deterministic training: {'on' if deterministic else 'off'}"
               + (f" | Batch-order seed: {training_seed + member}" if member else ""), flush=True)
@@ -2400,6 +2405,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             start = sum(len(group) for group in model.groups[:side])
             optimizer_views = [(i, slice(None)) for i in range(start, start + len(model.groups[side]))]
         epoch = step = schedule_step = 0
+        previous_batches, previous_seconds, previous_validation = 0, 0., []
         best = float("inf")
         lite_best = float("inf")
         frontier = {"full": [], "lite": []}
@@ -2407,6 +2413,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if checkpoint.exists():
             with np.load(checkpoint, allow_pickle=False) as state:
                 epoch, step, best = int(state["epoch"]), int(state["step"]), float(state["best"])
+                previous_batches = int(state.get("timing_batches", 0))
+                previous_seconds = float(state.get("timing_seconds", 0.))
+                previous_validation = np.asarray(state.get("timing_validation", []), dtype=float).tolist()
                 schedule_step = int(state["schedule_step"]) if "schedule_step" in state else step
                 lite_best = float(state["lite_best"]) if "lite_best" in state else float("inf")
                 if modern:
@@ -2501,7 +2510,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         from contextlib import nullcontext
         if deterministic:
             from threadpoolctl import threadpool_limits
-        timing = BatchTiming()
+        timing = BatchTiming(previous_batches, previous_seconds)
+        timing.validation_times.extend(v for v in previous_validation if np.isfinite(v) and v >= 0)
+        progress_write(iterations_per_second=timing.iterations_per_second)
         timer = PhaseTimer(enabled=profile)
         # A2 and its training audio use cpugrad. GPU conditioner and Adam
         # sessions are optional companions; the host implementations remain
@@ -2618,14 +2629,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         separate_lite = use_recipe and not model.film
         pending_epoch = None
 
-        def evaluate(model, audio, pool, epoch, limit, timer, background=False, train_only=False):
+        def evaluate(model, audio, pool, epoch, limit, timer, background=False, train_only=False, epoch_rate=None):
             def report(**updates):
                 if not background:
                     progress_write(**updates)
             def show(message):
                 if not background:
                     print("\r" + epoch_line(epoch+1, epoch_limit(), label, 1, message,
-                                            timing.iterations_per_second), end="", flush=True)
+                                            epoch_rate if epoch_rate is not None else progress.get("epoch_iterations_per_second")), end="", flush=True)
             def cancelled():
                 return not background and interrupted()
             metrics = {}
@@ -2636,7 +2647,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         continue
                 split_started = time.perf_counter()
                 phase = "Validation ESR" if split == "validation" else "Train ESR"
-                report(message=phase, batch_fraction=1)
+                report(message=phase, training_phase=phase, batch_fraction=1)
                 show(phase)
                 # Every window of every capture is queued at once so all
                 # workers stay busy; errors are summed afterwards in the
@@ -2724,7 +2735,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 timer.add(split, time.perf_counter()-split_started)
             return metrics
 
-        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None):
+        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None, timing_snapshot=None):
             nonlocal best, lite_best, frontier, history, completed_epoch
             checkpoint_started = time.perf_counter()
             progress_write(message="Saving checkpoint")
@@ -2795,6 +2806,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             history = [r for r in history if r["epoch"] < epoch] + [record]
             state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best,
                          history=json.dumps(history), normalization=normalization)
+            if timing_snapshot is not None:
+                state["timing_batches"], state["timing_seconds"] = timing_snapshot
+                state["timing_validation"] = np.asarray(timing.validation_times, dtype=np.float64)
             if modern:
                 state["frontier"] = json.dumps(frontier)
                 state["schedule_step"] = schedule_step
@@ -2810,7 +2824,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if path.name not in retained:
                         path.unlink(missing_ok=True)
             resume_info = dict(completed_epoch=epoch, restart_epoch=epoch+1,
-                global_step=schedule_step, adam_step=step, best_esr=best)
+                global_step=schedule_step, adam_step=step, best_esr=best,
+                iterations_per_second=cumulative_rate, epoch_iterations_per_second=epoch_rate,
+                elapsed=progress.get("elapsed", 0),
+                eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)))
             if spec.get("static_captures") is not None:
                 resume_info.update(esr_history=list(history),
                                    best_train_esr=min((r["train_full"] for r in history if not model.static and "train_full" in r),
@@ -2819,6 +2836,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             timer.add("checkpoint", time.perf_counter()-checkpoint_started)
             timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
             progress_write(epoch=epoch, completed_epoch=epoch, batch_fraction=1,
+                           epoch_iterations_per_second=epoch_rate,
+                           iterations_per_second=timing.iterations_per_second,
+                           training_phase="Validation ESR", validation_esr_full=full, validation_esr_lite=lite,
                            best_esr=best,
                            train_esr_full=tf, train_esr_lite=tl,
                            best_train_esr=min((r["train_full"] for r in history if not model.static and "train_full" in r),
@@ -2835,7 +2855,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 except (OSError, ValueError, RuntimeError) as error:
                     print("Colab checkpoint backup unavailable: " + type(error).__name__, flush=True)
             print("\r" + epoch_line(epoch, epoch_limit(), label, 1, "Validation ESR",
-                                    cumulative_rate if cumulative_rate is not None else timing.iterations_per_second)
+                                    epoch_rate)
                   + f" | Full={full:.6g} | Lite={lite:.6g}"
                   + (f" | Train ESR Full={tf:.6g} | Lite={tl:.6g}" if tf is not None else "")
                   + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
@@ -2989,18 +3009,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 skipped = 0
                 epoch_batch_seconds = 0.
                 epoch_batch_count = 0
-                # These are host wall times only; no Vulkan timestamp queries,
-                # extra submissions, synchronization or profile files.
-                if audio.gpu is not None and not profile:
-                    timer = PhaseTimer(enabled=True)
+                # Phase timing is enabled only by Performance profiling.
                 gpu_ms_total, gpu_ms_count = {}, {}
                 last_report = 0.
                 progress_write(status="running", member=member, epoch=epoch+1, completed_epoch=completed_epoch,
                                epochs=epoch_limit(), train_batches=total, batch_fraction=0,
                                batches_completed=0, iterations_per_second=timing.iterations_per_second,
+                               epoch_iterations_per_second=None, training_phase="Training",
+                               eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
                                message="Training " + label)
-                print("\r" + epoch_line(epoch+1, epoch_limit(), label, 0, "Training",
-                                        timing.iterations_per_second), end="", flush=True)
+                print("\r" + epoch_line(epoch+1, epoch_limit(), label, 0, "Training"), end="", flush=True)
 
                 def report_batch(done, started, count=1, elapsed=None):
                     nonlocal last_report, epoch_batch_seconds, epoch_batch_count
@@ -3016,12 +3034,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if now-last_report >= .5 or done == total:
                         fraction = done / total
                         remaining = total-done + max(0, epoch_limit()-epoch-1)*total
+                        epoch_rate = epoch_batch_count / epoch_batch_seconds if epoch_batch_seconds > 0 else None
                         progress_write(batch_fraction=fraction, batches_completed=done,
+                                       epoch_iterations_per_second=epoch_rate,
                                        epochs=epoch_limit(), iterations_per_second=timing.iterations_per_second,
                                        eta=timing.remaining(remaining, max(1, epoch_limit()-epoch)),
                                        skipped_batches=skipped)
                         print("\r" + epoch_line(epoch+1, epoch_limit(), label, fraction, "Training",
-                                                timing.iterations_per_second), end="", flush=True)
+                                                epoch_rate), end="", flush=True)
                         last_report = time.monotonic()
 
 
@@ -3038,7 +3058,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if action in ("stop", "pause", "switch_device"):
                         finish_pending()
                         if action == "switch_device":
-                            progress_write(status="paused", eta=None, batch_fraction=0,
+                            progress_write(status="paused", batch_fraction=0,
                                            message="Device switch: complete native epoch checkpoint saved")
                             return False
                     if interrupted():
@@ -3262,23 +3282,20 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     print(f"Fast CPU MRSTFT cache: {stats['hits']} hits, {stats['misses']} misses, "
                           f"{stats['entries']} windows, {stats['bytes']/1048576:.1f} MiB", flush=True)
                 epoch_rate = epoch_batch_count / epoch_batch_seconds if epoch_batch_seconds > 0 else None
-                # Report as soon as the training batches finish, independently
-                # of the autotuner and of deferred/asynchronous validation.
-                if epoch_rate is not None:
-                    print(f"\nTraining throughput epoch {epoch+1}: {epoch_rate:.2f} it/s (epoch average)",flush=True)
-                    if audio.gpu is not None:
-                        phases = {name: 1000 * seconds / epoch_batch_count
-                                  for name, seconds in timer.totals.items()}
-                        # The phase timers are disjoint during training. Report
-                        # unmatched host time as well, excluding validation.
-                        total_ms = 1000 * epoch_batch_seconds / epoch_batch_count
-                        details = [f"{name} {ms:.3f}" for name, ms in phases.items()]
-                        details.append(f"other {max(0., total_ms - sum(phases.values())):.3f}")
-                        print(f"Training step timing epoch {epoch+1} (host wall ms/batch, total {total_ms:.3f}): "
-                              + " | ".join(details), flush=True)
-                if audio.gpu is not None and not profile:
-                    timer = PhaseTimer(enabled=False)
+                # The epoch line already reports this average; detailed timing
+                # belongs exclusively to explicit Performance profiling.
+                if profile and epoch_rate is not None and audio.gpu is not None:
+                    phases = {name: 1000 * seconds / epoch_batch_count
+                              for name, seconds in timer.totals.items()}
+                    # The phase timers are disjoint during training. Report
+                    # unmatched host time as well, excluding validation.
+                    total_ms = 1000 * epoch_batch_seconds / epoch_batch_count
+                    details = [f"{name} {ms:.3f}" for name, ms in phases.items()]
+                    details.append(f"other {max(0., total_ms - sum(phases.values())):.3f}")
+                    print(f"\nTraining step timing epoch {epoch+1} (host wall ms/batch, total {total_ms:.3f}): "
+                          + " | ".join(details), flush=True)
                 cumulative_rate = timing.iterations_per_second
+                timing_snapshot = timing.snapshot()
                 # Finalize the previous epoch before deciding this epoch's Train ESR
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
                 finish_pending()
@@ -3291,7 +3308,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     snapshot_audio.active_sides = audio.active_sides
                     args = (epoch+1, snapshot, [(m.copy(), v.copy()) for m, v in moments],
                             step, schedule_step, None if inactive_steps is None else inactive_steps.copy(),
-                            timer, total, skipped, epoch_rate, cumulative_rate)
+                            timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot)
                     future = coordinator.submit(evaluate, snapshot, snapshot_audio, validation_pool,
                                                 epoch, limit, timer, True)
                     pending_epoch = (future, args)
@@ -3302,16 +3319,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if cpu_validation:
                         validation_audio = Audio(model, frames)
                         validation_audio.active_sides = audio.active_sides
-                        metrics = evaluate(model, validation_audio, validation_pool, epoch, limit, timer)
+                        metrics = evaluate(model, validation_audio, validation_pool, epoch, limit, timer, epoch_rate=epoch_rate)
                     else:
-                        metrics = evaluate(model, audio, pool, epoch, limit, timer)
+                        metrics = evaluate(model, audio, pool, epoch, limit, timer, epoch_rate=epoch_rate)
                     if metrics is None:
                         return False
                     elapsed = time.monotonic()-validation_started
                     timing.validation_times.append(elapsed)
                     epoch += 1
                     commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps,
-                                 metrics, timer, total, skipped, epoch_rate, cumulative_rate)
+                                 metrics, timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot)
                 action = member_action()
                 if action in ("stop", "pause", "switch_device") or epoch >= epoch_limit():
                     finish_pending()
@@ -3320,7 +3337,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     interrupted()
                     return False
                 if action == "switch_device" and epoch < epoch_limit():
-                    progress_write(status="paused", eta=None, batch_fraction=1,
+                    progress_write(status="paused", batch_fraction=1,
                                    message="Device switch: complete native epoch checkpoint saved")
                     return False
                 return True

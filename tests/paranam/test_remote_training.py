@@ -1111,3 +1111,24 @@ def test_kaggle_uses_an_existing_dataset_before_creating_the_private_notebook(tm
     assert interactive._ensure_notebook(tmp_path, state)
     assert pushes == [state["kernel_reference"]]
     assert state["notebook_saved"] is True
+
+
+@pytest.mark.parametrize("provider", ["Colab", "Kaggle"])
+def test_remote_epoch_and_cumulative_speed_are_distinct(tmp_path, provider):
+    from paranam.training_log import epoch_line, TrainingLog
+    metrics = dict(epoch=2, epochs=4, completed_epoch=2, batch_fraction=1,
+                   iterations_per_second=40., epoch_iterations_per_second=55.,
+                   training_phase="Validation ESR", training_label="ParametricSlimmableContainer",
+                   validation_esr_full=.1, validation_esr_lite=.2)
+    remote.report_remote_metrics(tmp_path, metrics, provider)
+    progress = remote._read(tmp_path / "progress.json")
+    assert progress["iterations_per_second"] == 40.
+    assert progress["epoch_iterations_per_second"] == 55.
+    expected = epoch_line(2, 4, metrics["training_label"], 1, "Validation ESR", 55.) + " | Full=0.1 | Lite=0.2"
+    assert expected in TrainingLog(tmp_path / "worker.log").read()
+
+
+def test_remote_elapsed_does_not_replace_longer_local_clock(tmp_path):
+    remote._write(tmp_path / "progress.json", {"elapsed": 125.})
+    remote.report_remote_metrics(tmp_path, {"elapsed": 42.}, "Colab")
+    assert remote._read(tmp_path / "progress.json")["elapsed"] == 125.
