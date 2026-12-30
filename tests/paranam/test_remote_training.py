@@ -1090,3 +1090,35 @@ def test_kaggle_uses_an_existing_dataset_before_creating_the_private_notebook(tm
     assert interactive._ensure_notebook(tmp_path, state)
     assert pushes == [state["kernel_reference"]]
     assert state["notebook_saved"] is True
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_bolt_cloud_package_freezes_engine_and_ships_runtime(workspace, tmp_path, monkeypatch, flat):
+    from paranam import cloud_vulkan
+    artifact = tmp_path / "bolt-artifact"
+    artifact.mkdir()
+    for name in cloud_vulkan.BOLT_FILES:
+        (artifact / name).write_bytes(b"test artifact")
+    monkeypatch.setattr(cloud_vulkan, "bolt_directory", lambda root: artifact)
+    monkeypatch.setattr(cloud_vulkan, "library_files", lambda root: ())
+    if Path(remote.__file__).with_name("paranam-source.zip").is_file():
+        pytest.skip("test requires a source checkout")
+    ready(workspace)
+    workspace.preferences["device"] = "kaggle" if flat else "colab_auto"
+    entry = TrainingQueue(tmp_path / "queue").add(workspace)
+    job = Path(entry["job"])
+    bundle = remote.prepare(job, flat_source=flat)
+    with zipfile.ZipFile(bundle) as archive:
+        assert json.loads(archive.read("spec.json"))["remote_engine"] == "bolt"
+        if flat:
+            for name in cloud_vulkan.BOLT_FILES:
+                assert archive.read("source/paranam/bolt/" + name) == b"test artifact"
+        else:
+            import io
+            with zipfile.ZipFile(io.BytesIO(archive.read("source.zip"))) as source:
+                for name in cloud_vulkan.BOLT_FILES:
+                    assert source.read("paranam/bolt/" + name) == b"test artifact"
+    assert remote._read(job / "spec.json")["remote_engine"] == "bolt"
+    monkeypatch.setattr(cloud_vulkan, "bolt_directory", lambda root: None)
+    with pytest.raises(ValueError, match="requires the Linux Bolt runtime"):
+        remote.prepare(job, flat_source=flat)

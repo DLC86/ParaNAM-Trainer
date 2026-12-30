@@ -93,19 +93,23 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Note: Bolt needs glibc 2.35 or later and `libvulkan.so.1`; `loudness_input.wav` must stay next to it. Two T4: `--gpus 2`.
   - Done when: a parametric job trains, pauses, resumes and comes back with its model on both Kaggle and Colab.
   - Taken by: Codex (`bolt-p1-cloud`)
+  - Implemented: stage Bolt cloud runtime; select homogeneous GPU count, archive/restore opaque Bolt checkpoints. CI 52598094304 passed before the Fasttanh update. Merge current modular and retain CPU flags and Fasttanh support; test cloud/local CLI arguments. Pending real Kaggle and Colab training, pause, resume, export.
 - [ ] **P2. Installers.** Needs P0. Ship the program of P0 with its licenses, on Windows and Linux (macOS after B2).
   - Where: `packaging/build.py`, `packaging/ParaNAM.spec`, `packaging/build_inventory.py`, `.github/workflows/paranam-installers.yml`, `THIRD_PARTY_NOTICES.md`.
   - Done when: an installed app trains on the GPU without `PARANAM_BOLT`.
   - Taken by: Codex (`bolt-p2-installers`)
+  - Implemented: Windows/Linux staging, license and SBOM packaging, frozen-bundle check and Linux GPU worker smoke test. Linux CI found Clang 14 incompatible with GCC 13 headers, then clang-16 unavailable on Jammy; select installed GCC 11 headers only for Clang playback and add an early C++20 chrono smoke test. Pending installer CI and installed-app GPU validation.
 - [ ] **P3. Hardware optimization page.** Measure Bolt (`bolt bench --json`) instead of PNAM-Engine, and use the result for Auto.
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. Auto needs B4.
   - Taken by: Codex (`bolt-p3-benchmark`)
+  - Implemented: Bolt CPU and GPU JSON benchmark, all widths and supported precisions, report provenance and no-GPU handling; Auto uses a clearly faster CPU only for matching local HyperA2 geometry/precision/thread count and compatible host/executable/environment, otherwise GPU-first with B4 fallback. Existing legacy tuning stays for legacy jobs. Pending updated CI, real GPU speed measurement and Auto validation.
 - [ ] **P4. Active learning.** Refused for now. Rounds and ensemble members have to be driven from ParaNAM, one Bolt training per member.
   - Where: `paranam/bolt_training.py`, `training.py`, `fast_cpu_training.py` (what happens at the end of a round).
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
   - UI decision (2026-12-29, DLC86): keep Active Learning hidden and Normal forced in the interface for now, even after the Bolt backend is validated. The outstanding UI/behavior corrections and re-enabling are deferred to a separate future task.
   - Taken by: Codex (`bolt-p4-active-learning`)
+  - Implemented: independent frozen member jobs, parent pause/resume, best-member export and existing scoring. CI 52598128554 passed before Fasttanh. Updated base with Fasttanh, local CPU and cloud GPU arguments. Pending real two-round and two-member training; cloud ensembles refused. Keep Active Learning hidden in UI.
 - [x] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
@@ -129,6 +133,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
   - Done when: its test passes and a real project trains with it.
   - Taken by: Codex (`bolt-p8-segment-esr`)
+  - Implemented: external waveform-replacement module, original eligible-window ESR and synthetic-mute MSE, CPU and Vulkan gradients, frozen spec translation and logical resume checks. Previous CI gradient and CPU/Vulkan job tests passed; rerun against the updated pin and real capture validation pending.
 - [x] **P9. Go on with old trainings.** Needs the page of B7. Before Bolt starts, read the `resume-*.ckpt` of the job and write `pnam-resume.bin`, in
   Python, once, and keep the original.
   - Where: `trains()` and `run()` in `paranam/bolt_training.py`, `training.py` (`job_can_resume`), `training_queue.py`, `device_transfer.py`.
@@ -145,6 +150,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     (`job_can_resume` in `training.py`). Then take this case out of `only_old_engine()` in `bolt_convert.py`: the old trainings need their
     conversion too (docs/checkpoint.md in Bolt).
   - Taken by: Codex (`bolt-p10-trainable-ir`)
+  - Implemented: fixed-unity tap zero causal IR; CPU/GPU direct convolution and gradients; existing Sequential format; old checkpoint shape/weight mapping and tap-count resume guard. Pending gradient CI, real Bolt training/export/playback and physical capture/performance validation.
 - [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Its hook is ready (B3). Done when: as for P10.
   - Resume and old trainings: as for P10.
   - Taken by: Codex (`bolt-p11-film`)

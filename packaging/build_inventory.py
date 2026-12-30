@@ -53,6 +53,22 @@ def main():
                 if match:
                     item["properties"] = [{"name": "paranam:embedded:openssl", "value": match.group().decode("ascii")}]
             components.append(item)
+    # Identify Bolt as an application component, not merely an anonymous native file.
+    if sys.platform in ("win32", "linux"):
+        programs = [p for p in root.rglob("bolt.exe" if sys.platform == "win32" else "bolt")
+                    if p.is_file() and p.parent.name == "bolt"]
+        if len(programs) != 1:
+            raise RuntimeError("Frozen bundle must contain exactly one Bolt executable")
+        version = subprocess.check_output([str(programs[0].resolve()), "--version"], text=True).strip()
+        match = re.search(r"Bolt\s+(\S+)", version)
+        if not match:
+            raise RuntimeError(f"Unrecognized Bolt version: {version}")
+        pin = git("-C", "external/bolt", "rev-parse", "HEAD")
+        components.append({"type": "application", "name": "Bolt", "version": match.group(1),
+                           "licenses": [{"license": {"id": "GPL-3.0-only"}}],
+                           "externalReferences": [{"type": "vcs", "url": "https://github.com/IllusionFpv/bolt-trainer"}],
+                           "properties": [{"name": "paranam:git:source", "value": pin},
+                                          {"name": "paranam:evidence", "value": programs[0].relative_to(root).as_posix()}]})
     for installer in sorted(Path("installers").iterdir()):
         if installer.is_file() and installer.name.endswith((".exe", ".dmg", ".deb", ".tar.gz")):
             with installer.open("rb") as source:

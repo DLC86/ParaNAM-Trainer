@@ -1,0 +1,25 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-only
+#include "common.glsl"
+layout(push_constant) uniform Push
+{
+    uint outOffset;
+    uint outStride;
+    uint gradOffset;
+    uint gradStride;
+    uint table;
+    uint frames;
+    uint targetOffsets;
+    uint targetShift;
+} p;
+void main()
+{
+    const uint t = gl_GlobalInvocationID.x;
+    const uint w = gl_WorkGroupID.y;
+    if (t >= p.frames) return;
+    const float factor = arena[p.table + w];
+    if (factor == 0.0) return;
+    const float target = data[arenaWords[p.targetOffsets + w] + p.targetShift + t];
+    arena[p.gradOffset + w * p.gradStride + t] +=
+        (arena[p.outOffset + w * p.outStride + t] - target) * factor;
+}

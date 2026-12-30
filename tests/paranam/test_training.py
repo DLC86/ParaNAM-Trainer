@@ -57,6 +57,31 @@ def test_train_job_freezes_filma2_as_a_joint_checkpoint(workspace, conditioning)
     assert not spec["learning"]["separate_size_checkpoints"]
 
 
+@pytest.mark.parametrize("conditioning", ["Neural", "Linear"])
+def test_resume_filma2_accepts_only_implicit_frozen_module(workspace, conditioning):
+    ready(workspace)
+    options = workspace.training_options("parametric")
+    options["hypernetwork_recipe"] = f"FiLMA2 {conditioning}"
+    workspace.preferences["advanced_parametric"] = options
+    workspace.save()
+    job = training.make_job(workspace)
+    spec = read_json(job / "spec.json")
+    # Simulate the frozen module written by Bolt and a saved checkpoint.
+    spec["learning"]["bolt_modules"] = {"film": {}}
+    atomic_write_json(job / "spec.json", spec)
+    (job / "pnam-resume.bin").write_bytes(b"checkpoint")
+    assert training.job_can_resume(workspace, job)
+    spec["learning"]["bolt_modules"]["film"] = {"unexpected": 1}
+    atomic_write_json(job / "spec.json", spec)
+    assert not training.job_can_resume(workspace, job)
+    spec["learning"]["bolt_modules"]["film"] = {}
+    atomic_write_json(job / "spec.json", spec)
+    options["hypernetwork_recipe"] = "FiLMA2 " + ("Linear" if conditioning == "Neural" else "Neural")
+    workspace.preferences["advanced_parametric"] = options
+    workspace.save()
+    assert not training.job_can_resume(workspace, job)
+
+
 @pytest.mark.parametrize("capture_type", ["static", "parametric"])
 @pytest.mark.parametrize("loopback", [False, True])
 def test_training_retains_capture_safety_margin_once(workspace, capture_type, loopback):

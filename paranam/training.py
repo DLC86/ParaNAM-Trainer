@@ -223,6 +223,11 @@ def job_can_resume(workspace, job):
     if not job:
         return False
     spec = read_json(Path(job) / "spec.json", {})
+    from .bolt_segment_esr import logical_spec
+    try:
+        spec = logical_spec(spec)
+    except (ValueError, KeyError, TypeError):
+        return False
     from .evaluation import PROTOCOL
 
     if spec.get("evaluation_protocol") != PROTOCOL:
@@ -245,7 +250,17 @@ def job_can_resume(workspace, job):
     )
     legacy_safety = not any(key in (saved_options or {}) for key in safety_keys)
     options = workspace.training_options()
-    if spec.get("learning", {}).get("bolt_modules", {}) != options.get("bolt_modules", {}):
+    saved_taps = spec.get("model", {}).get("net", {}).get("config", {}).get("trainable_ir_taps", 0)
+    if saved_taps != options.get("trainable_ir_taps", 0):
+        return False
+    # FiLM is selected by the frozen model topology, not the generic module UI.
+    # Bolt writes this implicit module into the job before training; it must
+    # not appear as a user option when checking whether the job can resume.
+    saved_modules = dict(spec.get("learning", {}).get("bolt_modules", {}))
+    net = spec.get("model", {}).get("net", {})
+    if (str(net.get("name", "")).startswith("FiLM") or "conditioning" in net.get("config", {})) and saved_modules.get("film") == {}:
+        saved_modules.pop("film")
+    if saved_modules != options.get("bolt_modules", {}):
         return False  # Enabled modules change the training objective, even for legacy hashes.
     if workspace.project.capture_type == "parametric":
         saved_learning = spec.get("learning", {})
@@ -1938,6 +1953,11 @@ def _native_member_net(job, spec, member):
     from copy import deepcopy
     from nam.models.parametric import FiLMA2, HyperA2
     source = job / f"member-{member}" / "model_parametric.pnam"
+    bolt_source = job / f"bolt-{member}" / "member-0" / "model_parametric.pnam"
+    if (job / f"bolt-{member}" / "pnam-resume.bin").is_file():
+        if not bolt_source.is_file():
+            raise ValueError(f"No Bolt best model for ensemble member {member}")
+        source = bolt_source
     if not source.exists():
         from .fast_cpu_training import checkpoint_payload
         payload = checkpoint_payload(job, spec, member)
@@ -2000,8 +2020,8 @@ def _propose_captures(workspace, job, spec, shared):
     models = []
     for member in range(spec["members"]):
         checkpoint = job / f"resume-{member}.ckpt"
-        if _is_native_checkpoint(checkpoint):
-            # cpugrad members: score the exported best model, the same
+        if _is_native_checkpoint(checkpoint) or (job / f"bolt-{member}" / "pnam-resume.bin").is_file():
+            # Native/Bolt members: score the exported best model, the same
             # weights a completed job publishes.
             models.append(_native_member_net(job, spec, member))
         else:

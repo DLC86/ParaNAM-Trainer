@@ -1,0 +1,35 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-only
+#include "common.glsl"
+layout(constant_id=0) const uint OP=0;
+layout(push_constant) uniform Push {uint x,xStride,y,yStride,weight,gradient,frames,context,windows;} p;
+shared float partial[LOCAL_SIZE];
+void main(){
+    uint t=gl_GlobalInvocationID.x;
+    uint x=p.x+gl_WorkGroupID.y*p.xStride, y=p.y+gl_WorkGroupID.y*p.yStride;
+    if(OP==0){
+        if(t>=p.frames)return;
+        float sum=arena[x+t+p.context];
+        for(uint k=1;k<=p.context;++k)sum+=arena[p.weight+k-1]*arena[x+t+p.context-k];
+        arena[y+t]=sum;
+    }else if(OP==1){
+        if(t>=p.frames+p.context)return;
+        float sum=t>=p.context && t-p.context<p.frames?arena[y+t-p.context]:0.0;
+        uint k0=max(1u,p.context>t?p.context-t:0u),k1=min(p.context,p.frames+p.context-1-t);
+        for(uint k=k0;k<=k1;++k)sum+=arena[p.weight+k-1]*arena[y+t+k-p.context];
+        arena[x+t]=sum;
+    }else{
+        uint k=gl_WorkGroupID.x+1, lane=gl_LocalInvocationIndex;
+        float sum=0.0;
+        for(uint i=lane;i<p.windows*p.frames;i+=LOCAL_SIZE){
+            uint w=i/p.frames,j=i%p.frames;
+            sum+=arena[p.x+w*p.xStride+j+p.context-k]*arena[p.y+w*p.yStride+j];
+        }
+        partial[lane]=sum; barrier();
+        for(uint stride=LOCAL_SIZE/2;stride>0;stride>>=1){
+            if(lane<stride)partial[lane]+=partial[lane+stride];
+            barrier();
+        }
+        if(lane==0)arena[p.gradient+k-1]=partial[0];
+    }
+}

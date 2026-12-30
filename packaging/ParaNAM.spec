@@ -26,12 +26,27 @@ if sys.platform == "win32":
     # Make it available to Qt as well as the native launcher resource.
     data.append((str(root / "packaging" / "icon.ico"), "paranam/assets"))
 for package in ("nam", "paranam", "pytorch_lightning", "lightning_fabric", "librosa", "scipy"):
-    data += collect_data_files(package)
+    data += collect_data_files(package, excludes=["bolt/**"] if package == "paranam" else None)
 # Lightning checks these paths on disk before importing checkpoint version info.
 for package in ("pytorch_lightning", "lightning_fabric"):
     data += collect_data_files(package, includes=["__about__.py", "__version__.py"], include_py_files=True)
 binaries = []
 binaries += collect_dynamic_libs("paranam")
+if sys.platform in ("win32", "linux"):
+    # Bolt is a standalone executable, not a loaded library. Keep it as data
+    # so PyInstaller does not collect/rewrite its host Vulkan dependencies.
+    bolt = root / "paranam" / "bolt"
+    for name in ("bolt.exe" if sys.platform == "win32" else "bolt", "loudness_input.wav"):
+        path = bolt / name
+        if not path.is_file():
+            raise RuntimeError(f"Missing staged Bolt runtime: {path}")
+        data.append((str(path), "paranam/bolt"))
+    notices = root / "build" / "bolt" / "licenses-stage"
+    if not (notices / "LICENSE.txt").is_file() or not (notices / "THIRD_PARTY.md").is_file():
+        raise RuntimeError("Missing Bolt licenses; run build_bolt.py first")
+    for path in sorted(notices.rglob("*")):
+        if path.is_file():
+            data.append((str(path), str(Path("licenses/bolt") / path.relative_to(notices).parent)))
 for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
     data.append((str(path), "licenses/fast-cpu"))
 # cpugrad (ParaNAM pnam fork) licenses harvested by packaging/build_cpugrad.py;

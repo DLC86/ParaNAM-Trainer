@@ -209,7 +209,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v6
         with:
-          name: bolt-p11-windows-validation
+          name: bolt-windows-validation
           path: paranam/bolt/
           if-no-files-found: error
           retention-days: 7
@@ -232,6 +232,19 @@ jobs:
       - name: Train and load FiLMA2 on Windows CPU
         if: runner.os == 'Windows'
         run: python -m pytest tests/paranam/test_bolt_training.py -k 'test_film_checkpoint_arrays or (test_real_bolt_film and cpu)' -v -o addopts=
+      - name: Train and load static Trainable IR models on CPU and Vulkan
+        if: runner.os == 'Linux'
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: python -m pytest tests/paranam/test_bolt_training.py -k 'test_ir_checkpoint_layout_and_static_part or test_real_bolt_ir' -v -o addopts=
+      - name: Train Segment ESR on CPU and Vulkan with the built Bolt
+        if: runner.os == 'Linux'
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: python -m pytest tests/paranam/test_bolt_segment_esr.py -v -o addopts=
+      - name: Measure CPU with the real Bolt benchmark
+        if: runner.os == 'Linux'
+        run: python -m pytest tests/paranam/test_performance_benchmark.py::test_real_bolt_cpu_benchmark -v -o addopts=
       - name: Train a real job with a discovered Bolt module on CPU
         if: runner.os == 'Linux'
         run: python -m pytest tests/paranam/test_bolt_module_options.py::test_built_module_trains_on_cpu -v -o addopts=
