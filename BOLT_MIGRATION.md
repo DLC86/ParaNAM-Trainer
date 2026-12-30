@@ -143,10 +143,10 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Resume: Bolt does not check the options of these modules in ParaNAM jobs, so ParaNAM has to refuse to resume when they change
     (`job_can_resume` in `training.py`). Then take this case out of `only_old_engine()` in `bolt_convert.py`: the old trainings need their
     conversion too (docs/checkpoint.md in Bolt).
-  - Taken by:
+  - Taken by: Codex (`bolt-p10-trainable-ir`)
 - [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Its hook is ready (B3). Done when: as for P10.
   - Resume and old trainings: as for P10.
-  - Taken by:
+  - Taken by: Codex (`bolt-p11-film`)
 - [ ] **P12. Check P9 with a real 0.10.2.** Proposed: DLC86. Needs P9 and the program of P0. Use projects with real captures, and keep a copy of them:
   the conversion moves files inside the job.
   1. Install the published 0.10.2 and start a parametric training on the GPU. Pause it after 5 epochs or more and write down the last ESR of Full
