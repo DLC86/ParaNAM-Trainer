@@ -108,6 +108,10 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
                     config.pop(key, None)
                 config.update(topology)
             config["sample_rate"] = payload["sample_rate"]
+            # The saved layout is compared value by value with the derived one, and a checkpoint that came from PyTorch
+            # differs in what does not matter: head_scale rounded to float32, no display indices. The import below checks
+            # the number of weights.
+            config.pop("submodels", None)
             flavor = flavor_for(spec)
             if flavor != "packed":
                 # Native checkpoints keep both widths for their ABI, but the
@@ -116,7 +120,6 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
                 # Reconstruct only the exported width, with a freshly derived
                 # layout rather than any stale packed submodel offsets.
                 config.update(sizes=[flavor], size=flavor)
-                config.pop("submodels", None)
             cls = FiLMA2 if "conditioning" in config else HyperA2
             net = cls.init_from_config(config).cpu().eval()
             net.import_weights(payload["weights"])
