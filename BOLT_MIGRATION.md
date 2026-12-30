@@ -93,7 +93,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Note: Bolt needs glibc 2.35 or later and `libvulkan.so.1`; `loudness_input.wav` must stay next to it. Two T4: `--gpus 2`.
   - Done when: a parametric job trains, pauses, resumes and comes back with its model on both Kaggle and Colab.
   - Taken by: Codex (`bolt-p1-cloud`)
-  - Follow-up validation runtime packaging: Codex (`bolt-p1-cloud-validation-runtime`); real provider tests need a Linux Bolt artifact built from the integrated branch.
+  - Follow-up validation runtime packaging: Codex (`bolt-p1-cloud-validation-runtime`); real provider tests need a Linux Bolt artifact built from the integrated branch. PR #57 adds the integrated Linux Bolt artifact and checks cloud runtime presence/licensing in installer CI; real Kaggle/Colab authentication and runs pending.
   - Implemented: stage Bolt cloud runtime; select homogeneous GPU count, archive/restore opaque Bolt checkpoints. CI 52598094304 passed before the Fasttanh update. Merge current modular and retain CPU flags and Fasttanh support; test cloud/local CLI arguments. Pending real Kaggle and Colab training, pause, resume, export.
   - Integrated in [#42](https://github.com/DLC86/ParaNAM-Trainer/pull/42) (`17f1f14`); pre-integration CI 52655200490 passed. Final combined CI pending. Real Kaggle and Colab training, pause, resume and export still pending. **Not ticked until the Done when criteria are verified.**
 - [ ] **P2. Installers.** Needs P0. Ship the program of P0 with its licenses, on Windows and Linux (macOS after B2).
@@ -170,7 +170,8 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   3. Look at `worker.log` ("Old checkpoint converted for Bolt"), at the ESR of the next epochs and at the exported model.
   - Done when: both go on from the next epoch without a jump of the ESR, the chart keeps the old epochs, the files of 0.10.2 are in `before-bolt`, and
     the exported models load and play. Write card, epochs and ESR before and after here. If it fails, attach `worker.log` to the pull request.
-  - Taken by:
+  - Taken by: Codex (local physical validation; no other branch modified)
+  - Prepared two independent real-capture project copies and frozen jobs with the exact published v0.10.2 source (`572e09d543ae03d3e6497ed0fbd8676fd09417ca`): one parametric and one two-member static batch. Official Windows release installer downloaded; verified SHA-256 `81f2fa82fdd870a7f7a3f37f56d8edd06a5330ead1db3e71cd06fd1b8a30e691` against release manifest. Automated installation rolled back because Windows denied RegCreateKeyEx (code 5); manual installation requested. Actual GPU training and resume checks pending.
 
 ## Bolt side (IllusionFpv)
 
