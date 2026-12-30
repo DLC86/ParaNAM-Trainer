@@ -97,6 +97,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Where: `packaging/build.py`, `packaging/ParaNAM.spec`, `packaging/build_inventory.py`, `.github/workflows/paranam-installers.yml`, `THIRD_PARTY_NOTICES.md`.
   - Done when: an installed app trains on the GPU without `PARANAM_BOLT`.
   - Taken by: Codex (`bolt-p2-installers`)
+  - Implemented: Windows/Linux staging, license and SBOM packaging, frozen-bundle check and Linux GPU worker smoke test. Linux CI found Clang 14 incompatible with GCC 13 headers, then clang-16 unavailable on Jammy; select installed GCC 11 headers only for Clang playback and add an early C++20 chrono smoke test. Pending installer CI and installed-app GPU validation.
 - [ ] **P3. Hardware optimization page.** Measure Bolt (`bolt bench --json`) instead of PNAM-Engine, and use the result for Auto.
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. Auto needs B4.
