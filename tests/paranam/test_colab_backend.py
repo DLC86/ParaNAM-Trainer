@@ -352,3 +352,39 @@ def test_colab_does_not_replace_a_runtime_after_a_missed_refresh(tmp_path, monke
         assert not released
         assert remote._read(tmp_path / "colab.json")["endpoint"] == assignment.endpoint
     assert len(listings) > 2
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_bolt_cloud_checkpoint_round_trip(tmp_path, static):
+    from paranam import colab_backend as colab
+    import zipfile
+    import json
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "instance-id.txt").write_text("bolt-job")
+    (work / "progress.json").write_text(json.dumps({"status": "paused", "completed_epoch": 2}))
+    part = work / "bolt-0" if static else work
+    part.mkdir(exist_ok=True)
+    (part / "pnam-resume.bin").write_bytes(b"opaque Bolt state")
+    (part / "resume-0.json").write_text('{"completed_epoch": 2}')
+    (part / "member-0").mkdir()
+    (part / "member-0" / "model_parametric.pnam").write_bytes(b"best model")
+    exec(compile(colab._checkpoint_code(str(tmp_path)), "<checkpoint>", "exec"), {})
+    source = tmp_path / colab.CHECKPOINT
+    prefix = "bolt-0/" if static else ""
+    with zipfile.ZipFile(source) as archive:
+        names = colab._checkpoint_entries(archive, "bolt-job")
+        assert prefix + "pnam-resume.bin" in names
+        assert archive.read(prefix + "pnam-resume.bin") == b"opaque Bolt state"
+    bundle = tmp_path / "original.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr("spec.json", '{"remote_engine": "bolt"}')
+    restored = colab._resume_bundle(bundle, source, tmp_path / "restored.zip", "bolt-job")
+    with zipfile.ZipFile(restored) as archive:
+        assert archive.read(prefix + "pnam-resume.bin") == b"opaque Bolt state"
+        assert archive.read(prefix + "member-0/model_parametric.pnam") == b"best model"
+    with zipfile.ZipFile(source, "a") as archive:
+        archive.writestr("resume-0.ckpt", b"legacy state")
+    with zipfile.ZipFile(source) as archive:
+        with pytest.raises(colab.ColabJobError, match="incomplete"):
+            colab._checkpoint_entries(archive, "bolt-job")

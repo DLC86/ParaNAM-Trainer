@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import uuid
 
 
@@ -20,6 +21,7 @@ def clean_environment():
         "DYLD_LIBRARY_PATH",
         "QT_PLUGIN_PATH",
         "QT_QPA_PLATFORM_PLUGIN_PATH",
+        "PARANAM_BOLT",
     ):
         environment.pop(key, None)
     environment["QT_QPA_PLATFORM"] = "offscreen"
@@ -28,6 +30,51 @@ def clean_environment():
         environment["PATH"] = str(windows / "System32") + os.pathsep + str(windows)
     return environment
 
+
+
+def validate_bolt_bundle(executable, bundle, build_directory, *, train=False):
+    """Check the packaged runtime; optionally train through the frozen worker."""
+    import math
+    import runpy
+    from paranam.fast_cpu_training import read
+
+    suffix = ".exe" if sys.platform == "win32" else ""
+    programs = [p for p in Path(bundle).rglob("bolt" + suffix)
+                if p.is_file() and p.parent.name == "bolt"]
+    if len(programs) != 1:
+        raise RuntimeError("Expected exactly one packaged Bolt program")
+    bolt = programs[0].resolve()
+    if sys.platform == "linux":
+        # PyInstaller's data-file collection may normalize the executable mode.
+        bolt.chmod(bolt.stat().st_mode | 0o111)
+    assert (bolt.parent / "loudness_input.wav").is_file()
+    licenses = list(Path(bundle).rglob("licenses/bolt/LICENSE.txt"))
+    assert len(licenses) == 1 and (licenses[0].parent / "THIRD_PARTY.md").is_file()
+    environment = clean_environment()
+    environment.pop("PARANAM_BOLT", None)
+    environment["PNAM_SCREEN"] = "0"
+    environment["PNAM_SOUND"] = "0"
+    print(subprocess.check_output([str(bolt), "--version"], env=environment, text=True))
+    root = Path(build_directory).resolve() / ("bundle-bolt-" + uuid.uuid4().hex[:8])
+    root.mkdir(parents=True)
+    # Reuse the same minimal valid job as the P0 check.
+    test_file = Path(__file__).resolve().parents[1] / "tests/paranam/test_bolt_training.py"
+    job = runpy.run_path(str(test_file))["make_job"](root)
+    checked = subprocess.run([str(bolt), "check", str(job), "--json"],
+                             cwd=root, env=environment, capture_output=True, text=True, timeout=60)
+    if checked.returncode or not json.loads(checked.stdout)["ok"]:
+        raise RuntimeError(f"Packaged Bolt rejected its diagnostic job: {checked.stdout} {checked.stderr}")
+    if train:
+        result = subprocess.run([str(executable.resolve()), "--train-worker", str(job)],
+                                env=environment, timeout=240)
+        progress = read(job / "progress.json")
+        if result.returncode or progress.get("status") != "completed":
+            _print_worker_log(job)
+            raise RuntimeError(f"Packaged Bolt worker failed: {progress}")
+        assert progress["completed_epoch"] == 2 and math.isfinite(progress["best_esr"])
+        model = read(Path(progress["export"]))
+        assert model["metadata"]["training"]["backend"] == "Bolt"
+    print("Bundled Bolt check passed" + ("; frozen GPU worker trained successfully" if train else ""))
 
 
 def validate_playback(executable, model):
@@ -129,6 +176,47 @@ def validate_queue(executable, workspace, original_spec, build_directory):
     )
 
 
+def _pause_frozen_bolt(executable, job, *, static=False, timeout=180):
+    """Ask the live worker to pause after a complete Bolt epoch, not before launch.
+
+    Bolt intentionally removes stale commands at startup, and has no checkpoint
+    before its first validation. Give the tiny diagnostic enough headroom to
+    reliably pause on fast hosts and resume the same binary checkpoint.
+    """
+    from nam.capture.project import atomic_write_json
+    from paranam.training import command, job_progress
+
+    checkpoint = (job / "bolt-0" if static else job) / "pnam-resume.bin"
+    assert not checkpoint.exists(), "Pause test must start from a new job"
+    atomic_write_json(job / "epoch-target.json", {"epochs": 32})
+    worker = subprocess.Popen(
+        [str(executable), "--train-worker", str(job)], env=clean_environment()
+    )
+    deadline = time.monotonic() + timeout
+    requested = False
+    try:
+        while worker.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Frozen Bolt worker did not pause")
+            if not requested and checkpoint.is_file():
+                command(job, "pause")
+                requested = True
+            time.sleep(.025)
+        progress = job_progress(job)
+        if worker.returncode or not requested or progress.get("status") != "paused":
+            _print_worker_log(job)
+            raise RuntimeError(f"Frozen Bolt worker could not pause: {progress}")
+        assert checkpoint.is_file() and checkpoint.stat().st_size > 48
+        assert checkpoint.read_bytes()[:8] == b"PNAM02" + bytes(2)
+        assert 1 <= int(progress["completed_epoch"]) < 32
+        assert not progress.get("completed_members"), progress
+        return progress
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait()
+
+
 def validate_training(executable, build_directory, device="cpu"):
     import numpy as np
     import torch
@@ -195,33 +283,43 @@ def validate_training(executable, build_directory, device="cpu"):
         for entry in spec["data"][split]:
             entry.update(start_seconds=0, stop_seconds=None)
     atomic_write_json(job / "spec.json", spec)
-    # Exercise checkpoint writing AND reloading in two independent frozen processes.
-    command(job, "pause")
-    paused = subprocess.run(
-        [
-            str(executable),
-            "--train-worker",
-            str(job),
-        ],
-        env=clean_environment(),
-        timeout=180,
-    )
-    progress = job_progress(job)
-    if paused.returncode != 0 or progress.get("status") != "paused":
-        _print_worker_log(job)
-        raise RuntimeError(f"Frozen training worker could not pause: {progress}")
-    assert (job / "resume-0.ckpt").is_file()
-    assert (
-        progress["completed_epoch"] == 0
-    ), "Pause must not wait for an epoch to finish"
-    assert make_job(workspace, resume=True) == job
+    # Exercise checkpoint writing AND reloading in independent frozen processes.
+    bolt = sys.platform in ("win32", "linux")
+    if bolt:
+        progress = _pause_frozen_bolt(executable, job)
+        before = list(progress["esr_history"])
+        target_epoch = progress["completed_epoch"] + 1
+        assert make_job(workspace, resume=True) == job
+        atomic_write_json(job / "epoch-target.json", {"epochs": target_epoch})
+    else:
+        command(job, "pause")
+        paused = subprocess.run(
+            [
+                str(executable),
+                "--train-worker",
+                str(job),
+            ],
+            env=clean_environment(),
+            timeout=180,
+        )
+        progress = job_progress(job)
+        if paused.returncode != 0 or progress.get("status") != "paused":
+            _print_worker_log(job)
+            raise RuntimeError(f"Frozen training worker could not pause: {progress}")
+        assert (job / "resume-0.ckpt").is_file()
+        assert (
+            progress["completed_epoch"] == 0
+        ), "Pause must not wait for an epoch to finish"
+        assert make_job(workspace, resume=True) == job
     intermediate = directory / "intermediate.pnam"
     atomic_write_json(
         job / "export-request.json", dict(id="frozen-export", path=str(intermediate))
     )
-    # Simulate the observed blackout damage in the real frozen worker, not in
-    # this source-side validator. Its complete checkpoint must remain usable.
-    (job / "progress.json").write_bytes(b"\0" * 15098)
+    # Legacy recovery reads NumPy/Torch checkpoints. Keep that diagnostic for
+    # the legacy backend. Bolt has an opaque binary checkpoint; its recovery
+    # after corrupted progress is a separate protocol (not validated here).
+    if not bolt:
+        (job / "progress.json").write_bytes(b"\0" * 15098)
     result = subprocess.run(
         [
             str(executable),
@@ -235,10 +333,16 @@ def validate_training(executable, build_directory, device="cpu"):
     if result.returncode != 0 or progress.get("status") != "completed":
         _print_worker_log(job)
         raise RuntimeError(f"Frozen training worker failed: {progress}")
-    assert list(
-        job.glob("progress.json.corrupt-*")
-    ), "Frozen worker did not preserve the damaged state"
-    assert "State recovery:" in (job / "worker.log").read_text(encoding="utf-8")
+    if bolt:
+        assert progress["completed_epoch"] == target_epoch
+        assert progress["esr_history"][:len(before)] == before
+        assert len(progress["esr_history"]) == target_epoch
+        assert "Resumed from epoch" in (job / "worker.log").read_text(encoding="utf-8")
+    else:
+        assert list(
+            job.glob("progress.json.corrupt-*")
+        ), "Frozen worker did not preserve the damaged state"
+        assert "State recovery:" in (job / "worker.log").read_text(encoding="utf-8")
     model = read_json(Path(progress["export"]))
     assert model["architecture"] == "ParametricSlimmableContainer"
     assert [s["name"] for s in model["config"]["submodels"]] == ["lite", "full"]
@@ -252,6 +356,8 @@ def validate_training(executable, build_directory, device="cpu"):
     assert validation["train_esr_lite"] is not None
     assert validation["validation_esr_lite"] is not None
     assert validation["optimizer"] == "Adam"
+    if bolt:
+        assert validation["backend"] == "Bolt"
     assert validation["validation_esr_full"] == progress["best_esr"]
     assert progress["train_esr_full"] is not None
     assert progress["train_esr_lite"] is not None
@@ -308,21 +414,40 @@ def validate_static(executable, build_directory):
     spec["data"]["common"]["require_input_pre_silence"] = None
     spec["learning"]["trainer"].update(limit_train_batches=1, limit_val_batches=1)
     atomic_write_json(job / "spec.json", spec)
-    command(job, "pause")
-    for expected in ("paused", "completed"):
+    bolt = sys.platform in ("win32", "linux")
+    if bolt:
+        paused = _pause_frozen_bolt(executable, job, static=True, timeout=240)
+        before = list(paused["esr_history"])
+        target_epoch = paused["completed_epoch"] + 1
+        assert not (directory / "models").exists()
+        assert make_job(ws, resume=True) == job
+        atomic_write_json(job / "epoch-target.json", {"epochs": target_epoch})
         result = subprocess.run(
             [str(executable), "--train-worker", str(job)],
-            env=clean_environment(),
-            timeout=240,
+            env=clean_environment(), timeout=240,
         )
         progress = job_progress(job)
-        if result.returncode or progress.get("status") != expected:
+        if result.returncode or progress.get("status") != "completed":
             _print_worker_log(job)
             raise RuntimeError(f"Frozen static batch failed: {progress}")
-        if expected == "paused":
-            assert progress["completed_epoch"] == 0
-            assert not (directory / "models").exists()
-            assert make_job(ws, resume=True) == job
+        assert progress["member_results"]["0"]["esr_history"][:len(before)] == before
+        assert all(result["completed_epoch"] == target_epoch for result in progress["member_results"].values())
+    else:
+        command(job, "pause")
+        for expected in ("paused", "completed"):
+            result = subprocess.run(
+                [str(executable), "--train-worker", str(job)],
+                env=clean_environment(),
+                timeout=240,
+            )
+            progress = job_progress(job)
+            if result.returncode or progress.get("status") != expected:
+                _print_worker_log(job)
+                raise RuntimeError(f"Frozen static batch failed: {progress}")
+            if expected == "paused":
+                assert progress["completed_epoch"] == 0
+                assert not (directory / "models").exists()
+                assert make_job(ws, resume=True) == job
     assert len(progress["exports"]) == 2
     for path in progress["exports"]:
         model = read_json(Path(path))
@@ -338,6 +463,8 @@ def validate_static(executable, build_directory):
         assert validation["validation_esr"] == validation["validation_esr_full"]
         assert validation["validation_esr_lite"] is not None
         assert validation["optimizer"] == "Adam"
+        if bolt:
+            assert validation["backend"] == "Bolt"
         validate_playback(executable, Path(path))
         assert validation.get("train_esr_full") is None
         assert validation.get("train_esr_lite") is None

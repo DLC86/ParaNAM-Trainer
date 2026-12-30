@@ -225,7 +225,8 @@ def _checkpoint_member(name):
     parts = name.split("/")
     if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
         return False
-    return (name in ("progress.json", "transfer-paths.json") or
+    return (name in ("progress.json", "transfer-paths.json", "pnam-resume.bin") or
+            re.fullmatch(r"bolt-\d+/(?:pnam-resume\.bin|resume-0\.json|progress\.json|member-0/.+)", name) is not None or
             re.fullmatch(r"resume-\d+\.(?:ckpt|json)", name) is not None or
             (len(parts) > 1 and (re.fullmatch(r"member-\d+", parts[0]) is not None
                                  or parts[0] == "models")))
@@ -233,11 +234,15 @@ def _checkpoint_member(name):
 
 def _checkpoint_entries(archive, identifier):
     names = archive.namelist()
+    legacy = any(re.fullmatch(r"resume-\d+\.ckpt", name) for name in names)
+    bolt = any(re.fullmatch(r"(?:bolt-\d+/)?pnam-resume\.bin", name) for name in names)
     if (len(set(names)) != len(names) or "instance-id.txt" not in names
             or archive.getinfo("instance-id.txt").file_size > 128
             or archive.read("instance-id.txt").decode() != identifier
             or "progress.json" not in names
-            or not any(re.fullmatch(r"resume-\d+\.ckpt", name) for name in names)
+            or legacy == bolt  # require exactly one checkpoint format
+            or any(archive.getinfo(name).file_size == 0 for name in names
+                   if re.fullmatch(r"(?:bolt-\d+/)?pnam-resume\.bin|resume-\d+\.ckpt", name))
             or any(not _checkpoint_member(name) for name in names if name != "instance-id.txt")):
         raise ColabJobError("Colab checkpoint is incomplete or belongs to a different training instance.")
     if archive.getinfo("progress.json").file_size > 64 * 1024**2:
@@ -288,7 +293,7 @@ root = Path({directory!r})
 work = root / "work"
 progress = json.loads((work / "progress.json").read_text())
 assert progress["status"] in ("paused", "completed")
-assert list(work.glob("resume-*.ckpt")), "No durable checkpoint was saved"
+assert list(work.glob("resume-*.ckpt")) or (work / "pnam-resume.bin").is_file() or list(work.glob("bolt-*/pnam-resume.bin")), "No durable checkpoint was saved"
 source_status = progress["status"]
 progress["status"] = "paused"
 progress["source_status"] = source_status
@@ -299,6 +304,12 @@ with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("transfer-paths.json", json.dumps({{"job": str(work), "models": str(work / "models")}}))
     paths = [work / "instance-id.txt"]
     paths += list(work.glob("resume-*.ckpt")) + list(work.glob("resume-*.json"))
+    if (work / "pnam-resume.bin").is_file():
+        paths.append(work / "pnam-resume.bin")
+    for part in work.glob("bolt-*"):
+        if (part / "pnam-resume.bin").is_file():
+            paths += [p for p in (part / "pnam-resume.bin", part / "resume-0.json", part / "progress.json") if p.is_file()]
+            paths += [p for p in (part / "member-0").rglob("*") if p.is_file() and not p.is_symlink()]
     for folder in list(work.glob("member-*")) + [work / "models"]:
         if folder.is_dir():
             paths += [p for p in folder.rglob("*") if p.is_file() and not p.is_symlink()]
@@ -419,7 +430,7 @@ def run_colab(job):
     if not re.fullmatch(r"[a-f0-9]{32}", identifier):
         raise ColabJobError("Invalid training instance identifier.")
     spec = _read(job / "spec.json")
-    live_backups = uses_cloud_vulkan(spec.get("preferences", {}))
+    live_backups = uses_cloud_vulkan(spec.get("preferences", {})) and spec.get("remote_engine") != "bolt"
     remote = job / "remote"
     remote.mkdir(exist_ok=True)
     metadata = job / "colab.json"
@@ -517,6 +528,10 @@ def run_colab(job):
                     (live_backups and not _bundled_source_contains(
                         bundle, "paranam/fast_cpu_training.py", b"PARANAM_COLAB_LIVE_CHECKPOINT"))):
                 bundle = prepare(job)
+            # Bolt portable archives are taken at a stopped/paused boundary;
+            # the previous engine's live backup mechanism does not apply.
+            if _read(job / "spec.json").get("remote_engine") == "bolt":
+                live_backups = False
             _check_stop(job)
             if runtime is None:
                 runtime = ColabRuntime(connection.url, connection.token)

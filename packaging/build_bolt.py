@@ -5,6 +5,7 @@ and on Windows Visual Studio C++ tools plus LLVM. Linux needs CMake and Ninja.
 Run from any directory: python packaging/build_bolt.py
 """
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,24 @@ SOURCE = ROOT / "external" / "bolt"
 BUILD = ROOT / "build" / "bolt"
 DESTINATION = ROOT / "paranam" / "bolt"
 MODULES = ROOT / "bolt_modules"
+LICENSE_DESTINATION = BUILD / "licenses-stage"
+
+
+def stage_licenses():
+    # Use the pinned upstream packaging manifest, including nested notices.
+    # Do not package the optional sound effects, GIFs or standalone app docs.
+    manifest = runpy.run_path(str(SOURCE / "package.py"))["LICENSES"]
+    LICENSE_DESTINATION.mkdir(parents=True, exist_ok=True)
+    for name, source in (("LICENSE.txt", "LICENSE"), ("THIRD_PARTY.md", "THIRD_PARTY.md")):
+        shutil.copy2(SOURCE / source, LICENSE_DESTINATION / name)
+    for name, relative in manifest.items():
+        path = SOURCE / relative
+        if path.is_dir():
+            if not any(p.is_file() for p in path.rglob("*")):
+                raise RuntimeError(f"Missing Bolt dependency notices: {path}")
+            shutil.copytree(path, LICENSE_DESTINATION / name, dirs_exist_ok=True)
+        else:
+            shutil.copy2(path, LICENSE_DESTINATION / (name + ".txt"))
 
 
 def main():
@@ -47,6 +66,7 @@ def main():
     # The loudness stimulus is required for exported model metadata.
     for name in (program, "loudness_input.wav"):
         shutil.copy2(BUILD / name, DESTINATION / name)
+    stage_licenses()
     print(f"Bolt runtime: {DESTINATION / program}", flush=True)
 
 

@@ -117,6 +117,18 @@ build scripts and dependency retrieval information are available from
 [the ParaNAM Trainer repository](https://github.com/DLC86/ParaNAM-Trainer).
 See the bundled SBOM and original notices for the exact release dependency set.
 
+## Bolt GPU trainer
+
+[Bolt](https://github.com/IllusionFpv/bolt-trainer) by IllusionFpv and
+contributors (GPL-3.0-only) is shipped as a separate executable on Windows
+and Linux, built from the pinned `external/bolt` submodule.
+Its full license and third-party notices, including the dependency notices
+from its upstream `package.py` manifest, are retained in
+`licenses/bolt` (inside the frozen application). The executable and its
+loudness stimulus remain together in `paranam/bolt`. Bolt's optional sounds
+and standalone documentation are not included. The system Vulkan loader is
+required on Linux; the graphics driver is supplied by the user's system.
+
 ## Vulkan runtime on desktop and cloud
 
 Vulkan API headers and the loader from the Khronos Group and contributors
