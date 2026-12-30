@@ -1294,3 +1294,113 @@ def test_native_optimized_schedule_matches_host_step(mode):
             session.close()
         pair.close()
         reference.close()
+
+def test_native_cpu_legacy_clock_mask_and_profile():
+    from concurrent.futures import ThreadPoolExecutor
+    from paranam import gpugrad_model as gm, packed_tuning as tuning
+    from paranam.fast_cpu_training import Model, Audio, optimize
+    _, opts=tuning.defaults("static")
+    template=tuning.template("static",opts)
+    ref,actual=Model(template),Model(template,native_storage=True)
+    for a,b in zip(actual.params,ref.params): a[:]=b
+    frames,batch=1153,2
+    rng=np.random.default_rng(44)
+    x=rng.normal(0,.1,ref.context+3*frames).astype(np.float32)
+    y=rng.normal(0,.1,len(x)).astype(np.float32)
+    controls=np.empty(0,np.float32)
+    train=[(x,np.full_like(y,np.nan),controls),(x,y,controls)]
+    settings={"waveform_loss":"mse"}
+    # A legacy disconnected span and the nonselected Full branch must be
+    # untouched even with nonzero previous Adam moments and weight decay.
+    views=[(0,slice(3,None))]
+    state=[(np.full_like(p,.01),np.full_like(p,.02)) for p in actual.params]
+    ref_state=[(m.copy(),v.copy()) for m,v in state]
+    initial=[p.copy() for p in actual.params]
+    audio,ref_audio=Audio(actual,frames),Audio(ref,frames)
+    audio.active_sides=ref_audio.active_sides=(0,)
+    audio.mrstft_backend=ref_audio.mrstft_backend="native-audiofft"
+    session=gm.NativeHostCpu.try_create(audio,actual,state,train,settings,[None,None],[1.,1.],[1.,1.],
+                 1.,0.,set(),batch,2,False,True,optimizer_views=views,legacy_clock=True,profiling=True)
+    if session is None: pytest.skip("native legacy policy unavailable")
+    try:
+        # The valid short batch must use the first LR, not the second,
+        # because the preceding nonfinite update was rejected.
+        with ThreadPoolExecutor(2) as pool:
+            samples=[x[:ref.context+frames]]
+            target=np.stack([y[ref.context:ref.context+frames]])
+            gradients=ref.backward(ref_audio.cpu_mse_gradients(ref.forward(controls),samples,target,1.,pool))
+            optimize(ref.params,gradients,ref_state,1,[.001,.001],
+                     {"class":"AdamW","weight_decay":.1},1.,active_views=views,native_grouped=True)
+        driver=gm.NativeTrainingDriver(session.lib)
+        progress=[]
+        schedule=session.prepare_schedule([[(0,0),(0,frames)],[(1,0)]])
+        assert all(item is not None for item in schedule)
+        assert driver.batches(2,batch,1,lambda _:True,lambda _:pytest.fail("legacy Python fallback"),
+                 lambda d,c,s,t:progress.append((d,c,s)),native=session,schedule=schedule,
+                 rates=[[.001,.0003],[.03,.01]],decay=.1,clip=1.,adamw=True)
+        assert sum(row[2] for row in progress)==1
+        np.testing.assert_array_equal(actual.params[0][:3],initial[0][:3])
+        np.testing.assert_array_equal(actual.params[1],initial[1])
+        for a,b in zip(actual.params,ref.params): np.testing.assert_allclose(a,b,rtol=.003,atol=2e-6)
+        for (m,v),(em,ev) in zip(state,ref_state):
+            np.testing.assert_allclose(m,em,rtol=.02,atol=2e-6)
+            np.testing.assert_allclose(v,ev,rtol=.04,atol=1e-8)
+        phases=session.phase_totals()
+        assert phases["acoustic CPU step"]>0 and phases["adam"]>0
+        assert session.phase_totals()=={}
+    finally:
+        session.close()
+
+
+@requires_gpu
+def test_native_joined_partitioned_gpu_profile():
+    from paranam import packed_tuning as tuning
+    from paranam.fast_cpu_training import Model, optimize
+    from paranam.fast_cpu_loss import waveform_coefficients
+    _,opts=tuning.defaults("static")
+    template=tuning.template("static",opts)
+    ref,actual=Model(template),Model(template)
+    for a,b in zip(actual.params,ref.params):a[:]=b
+    # Two independent Vulkan contexts on one device exercise the same
+    # native partition dispatcher without needing two physical GPUs in CI.
+    frames,batch=1153,4
+    rng=np.random.default_rng(321)
+    x=rng.normal(0,.1,ref.context+5*frames).astype(np.float32)
+    y=rng.normal(0,.1,len(x)).astype(np.float32)
+    controls=np.empty(0,np.float32)
+    state=[(np.zeros_like(p),np.zeros_like(p)) for p in actual.params]
+    ref_state=[(np.zeros_like(p),np.zeros_like(p)) for p in ref.params]
+    pair=gm.GpugradPair(frames,batch,actual.scales,devices=[0,0],use_profile=False)
+    reference=gm.GpugradPair(frames,batch,ref.scales,use_profile=False)
+    session=None
+    try:
+        if not pair.lib.has("pnam_host_training_options"):
+            pytest.skip("native profiling policy unavailable")
+        settings={"waveform_loss":"mse"}
+        session=gm.NativeHostParametric(pair,actual,state,[(x,y,controls)],None,settings,
+                   [None],[1.],[1.],1.,0.,set(),activation_reuse=True,profiling=True)
+        positions=[0,3*frames,frames,4*frames]
+        windows=[(0,i) for i in positions]
+        xs=[x[i:i+frames+ref.context] for i in positions]
+        ys=np.stack([y[i+ref.context:i+ref.context+frames] for i in positions])
+        co=waveform_coefficients(ys,settings)
+        grad=reference.step(ref.forward(controls),xs,lambda side,pred:2*(pred-ys)/ys.size,summed=True)
+        optimize(ref.params,ref.backward(grad),ref_state,1,[.001,.001],
+                 {"class":"AdamW","weight_decay":.0001},1.)
+        assert session.native_activation_reuse
+        assert session.run_schedule(session.prepare_schedule([windows]),1,[[.001,.0003]],
+                                    .0001,1.,True,seconds=60.)==(1,0)
+        for (m,v),(em,ev) in zip(state,ref_state):
+            np.testing.assert_allclose(m,em,rtol=.03,atol=2e-6)
+            np.testing.assert_allclose(v,ev,rtol=.05,atol=1e-8)
+        assert session.phase_totals()["acoustic GPU step"]>0
+        stats=session.gpu_profile()
+        if stats:
+            assert any("GPU 0 joined" in key for key in stats)
+            assert any("GPU 1 joined" in key for key in stats)
+        assert session.gpu_profile()=={}
+    finally:
+        if session is not None: session.close()
+        pair.close()
+        reference.close()
+

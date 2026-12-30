@@ -274,7 +274,7 @@ _SYMBOLS = (
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
     "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_capture_host", "pnam_host_parametric_step",
-    "pnam_host_parametric_times", "pnam_host_parametric_destroy", "pnam_host_parametric_options", "pnam_host_parametric_create_split", "pnam_host_parametric_prefetch_options", "pnam_host_parametric_activation_options", "pnam_host_parametric_batch_options",
+    "pnam_host_parametric_times", "pnam_host_parametric_destroy", "pnam_host_parametric_options", "pnam_host_parametric_create_split", "pnam_host_parametric_prefetch_options", "pnam_host_parametric_activation_options", "pnam_host_parametric_batch_options", "pnam_host_training_options", "pnam_host_training_views", "pnam_host_cpu_times", "pnam_host_gpu_profile_at", "pnam_host_gpu_profile_reset",
     "pnam_host_parametric_capture_batch", "pnam_host_parametric_resident_active",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
@@ -400,6 +400,11 @@ class _Library:
             handle, handle, handle, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_int], handle)
         sig("pnam_host_parametric_activation_options", [handle, ctypes.c_int], ctypes.c_int)
+        sig("pnam_host_training_options", [handle,handle,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_uint,ctypes.c_int,ctypes.c_int],ctypes.c_int)
+        sig("pnam_host_training_views", [handle,handle,sizes,sizes,sizes,ctypes.c_size_t],ctypes.c_int)
+        sig("pnam_host_cpu_times", [handle,f64,ctypes.c_int],ctypes.c_int)
+        sig("pnam_host_gpu_profile_at", [handle,ctypes.c_size_t,ctypes.POINTER(ctypes.c_double),ctypes.POINTER(ctypes.c_size_t)],ctypes.c_char_p)
+        sig("pnam_host_gpu_profile_reset", [handle],None)
         sig("pnam_host_parametric_batch_options", [handle,ctypes.c_float,ctypes.c_int,ctypes.c_int,ctypes.c_int],ctypes.c_int)
         sig("pnam_host_parametric_capture_batch", [handle,ctypes.c_size_t,f32,f32,ctypes.c_int,ctypes.c_double,ctypes.c_double],ctypes.c_int)
         sig("pnam_host_parametric_resident_active", [handle],ctypes.c_int)
@@ -1392,13 +1397,66 @@ class GpugradSpectral:
         return 0.0
 
 
+def _native_session_options(session, model, active, views, *, legacy_clock=False,
+                            strict_finite=False, profiling=False, clip_zero=False):
+    cpu = bool(getattr(session,"cpu",False))
+    lib = session.lib
+    handles = (None,session.handle) if cpu else (session.handle,None)
+    scalar_arithmetic=os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN")=="0"
+    required = legacy_clock or strict_finite or profiling or clip_zero or scalar_arithmetic or views is not None or (cpu and len(active)!=2)
+    if not lib.has("pnam_host_training_options"):
+        if required:
+            raise CpugradUnavailable("native training policy ABI unavailable")
+        return
+    lib.check(lib.symbols["pnam_host_training_options"](*handles,int(legacy_clock),
+        int(strict_finite),int(profiling),sum(1<<int(side) for side in active),int(clip_zero),int(scalar_arithmetic)),
+        "native training policy")
+    if views is not None:
+        lib.require(("pnam_host_training_views",),"native optimizer views")
+        # GPU independent branches bind only the active groups; CPU binds both.
+        index_map = {}
+        global_index = bound_index = 0
+        for group, params in enumerate(model.groups):
+            for param in params:
+                if cpu or model.film or group in active:
+                    index_map[global_index] = bound_index
+                    bound_index += 1
+                global_index += 1
+        ranges=[]
+        for i, span in views:
+            if i not in index_map:
+                continue
+            start,stop,stride=span.indices(model.params[i].size)
+            if stride!=1:
+                raise ValueError("Noncontiguous native optimizer view")
+            if stop>start:
+                ranges.append((index_map[i],start,stop-start))
+        if not ranges:
+            raise ValueError("Empty native optimizer view")
+        indices,starts,lengths = (np.ascontiguousarray(v,np.uintp) for v in zip(*ranges))
+        lib.check(lib.symbols["pnam_host_training_views"](*handles,indices,starts,lengths,len(ranges)),
+                  "native optimizer views")
+
+
+def _native_phase_totals(session, kind, reset=True):
+    name="pnam_host_"+kind+"_times"
+    if not session.lib.has(name):
+        return {}
+    totals=np.zeros(6,np.float64)
+    session.lib.check(session.lib.symbols[name](session.handle,totals,int(reset)), "native training timings")
+    names=("batch preparation","conditioner forward","acoustic "+("CPU" if kind=="cpu" else "GPU")+" step",
+           "conditioner backward","adam")
+    return {name:float(value/1000.) for name,value in zip(names,totals[1:])} if totals[0] else {}
+
+
 class NativeHostParametric:
     """Native host/GPU session; borrowed parameters remain checkpoint-compatible."""
 
     def __init__(self, pair, model, moments, train, cache, learning, energies,
                  scales, spectral_scales, reduction, spectral, synthetic_indices,
                  *, resident_optimizer=False, device_conditioner=False, device_adam=False, async_adam=False,
-                 host_prefetch=False, device_prefetch=False, activation_reuse=False, ir_workers=1, gpu_spectral=True):
+                 host_prefetch=False, device_prefetch=False, activation_reuse=False, ir_workers=1, gpu_spectral=True,
+                 optimizer_views=None, legacy_clock=False, strict_finite=False, profiling=False, clip_zero=False):
         from .fast_cpu_loss import waveform_coefficients
         self.resident_optimizer = resident_optimizer
         self.device_conditioner = device_conditioner
@@ -1512,7 +1570,8 @@ class NativeHostParametric:
                         lib.check(lib.symbols["pnam_host_parametric_contiguous"](
                             self.handle, group, block, block.size),
                             "native contiguous parametric binding")
-            self.native_activation_reuse = bool(self.activation_reuse and not pair.devices and lib.has("pnam_host_parametric_activation_options"))
+            self.native_activation_reuse = bool(self.activation_reuse and lib.has("pnam_host_parametric_activation_options")
+                and (not pair.devices or lib.has("pnam_host_training_options")))
             if self.variable_batches:
                 lib.check(lib.symbols["pnam_host_parametric_batch_options"](self.handle,float(pair.floor_dbfs),
                     int(pair.residual_requested),int(pair.spectral_convergence),int(ir_workers)),"native batch options")
@@ -1525,10 +1584,12 @@ class NativeHostParametric:
             if resident_optimizer or device_conditioner or device_adam:
                 lib.require(("pnam_host_parametric_options",), "native GPU optimization session")
 
-                if (resident_optimizer or device_conditioner) and len(active)!=2:
-                    raise CpugradUnavailable("native GPU conditioner requires both widths")
+                if resident_optimizer and len(active)!=2:
+                    raise CpugradUnavailable("native resident optimizer requires both widths")
                 lib.check(lib.symbols["pnam_host_parametric_options"](self.handle,int(resident_optimizer),
                     int(device_conditioner),int(device_adam),int(async_adam)), "native GPU training options")
+            _native_session_options(self,model,active,optimizer_views,legacy_clock=legacy_clock,
+                                    strict_finite=strict_finite,profiling=profiling,clip_zero=clip_zero)
             self.streamed_buffers = []
             self.resident_count = 0
             dummy = np.broadcast_to(np.float32(0), (pair.batch, pair.frames))
@@ -1591,8 +1652,7 @@ class NativeHostParametric:
 
     @classmethod
     def try_create(cls, *args, **kwargs):
-        if (os.environ.get("PARANAM_CPUGRAD_NATIVE_PARAMETRIC") == "0" or
-                os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") == "0"):
+        if os.environ.get("PARANAM_CPUGRAD_NATIVE_PARAMETRIC") == "0":
             return None
         try:
             return cls(*args, **kwargs)
@@ -1678,6 +1738,24 @@ class NativeHostParametric:
             audio_rate, hyper_rate, decay, clip or 0., int(adamw), ctypes.byref(completed))
         self.lib.check(status, "native sampled parametric round")
         return completed.value
+
+    def phase_totals(self):
+        return _native_phase_totals(self,"parametric")
+
+    def gpu_profile(self):
+        if not self.lib.has("pnam_host_gpu_profile_at"):
+            return {}
+        result={}
+        total,count=ctypes.c_double(),ctypes.c_size_t()
+        i=0
+        while True:
+            name=self.lib.symbols["pnam_host_gpu_profile_at"](self.handle,i,ctypes.byref(total),ctypes.byref(count))
+            if not name:
+                break
+            result[name.decode(errors="replace")]=(total.value,count.value)
+            i+=1
+        self.lib.symbols["pnam_host_gpu_profile_reset"](self.handle)
+        return result
 
     def times(self, reset=False):
         totals = np.zeros(6, np.float64)
@@ -3038,7 +3116,8 @@ class NativeHostCpu:
 
     def __init__(self, audio, model, moments, train, learning, energies, scales,
                  spectral_scales, reduction, spectral, synthetic_indices, batch, workers,
-                 reuse, check_nonfinite, *, deterministic=False):
+                 reuse, check_nonfinite, *, deterministic=False, optimizer_views=None,
+                 legacy_clock=False, strict_finite=False, profiling=False):
         from .fast_cpu_loss import waveform_coefficients
         from .fast_cpu_model import spectral_cache_budget
         self.handle = None
@@ -3062,7 +3141,7 @@ class NativeHostCpu:
                 int(reuse),int(audio.mrstft_backend=="native-pffft"),float(audio.mrstft_floor_dbfs),
                 int(os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL")=="1"),
                 int(audio.mrstft_spectral_convergence),int(spectral_cache_budget()),
-                int(check_nonfinite),int(np.result_type(np.empty(1,np.float32),np.float64(.5))==np.float64))
+                int(check_nonfinite or strict_finite),int(np.result_type(np.empty(1,np.float32),np.float64(.5))==np.float64))
             if not self.handle:
                 lib.fail("native CPU training session creation")
             if deterministic or model.ir_taps:
@@ -3094,6 +3173,8 @@ class NativeHostCpu:
                 lib.check(lib.symbols["pnam_host_cpu_bind"](self.handle,i,ptrs(params),ptrs(m),ptrs(v),
                     np.asarray([a.size for a in params],np.uintp),len(params),storage.ctypes.data),
                     "native CPU training state binding")
+            _native_session_options(self,model,tuple(audio.active_sides),optimizer_views,
+                                    legacy_clock=legacy_clock,strict_finite=strict_finite,profiling=profiling)
             dummy=np.broadcast_to(np.float32(0),(batch,audio.frames))
             for i,(x,y,controls) in enumerate(train):
                 maximum=min(len(x),len(y))-model.context-audio.frames
@@ -3150,6 +3231,9 @@ class NativeHostCpu:
             else:
                 schedule.append(None)
         return schedule
+
+    def phase_totals(self):
+        return _native_phase_totals(self,"cpu")
 
     def close(self):
         if getattr(self,"handle",None):

@@ -69,7 +69,7 @@ desktop interface and audio streaming use Qt and PortAudio as before.
 
 ## Fast CPU and Vulkan native training
 
-The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.11.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/85b19e4f66e81c60d4165c53e2dd76ca06fecf18) at `85b19e4f66e81c60d4165c53e2dd76ca06fecf18` via the `native/cpugrad` gitlink; PNAM-Engine contains the GPL CPU conditioner, and derived trainer orchestration. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
+The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.11.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/97ad1cd3a76b4d8385e8a5bf49c890355ff625ee) at `97ad1cd3a76b4d8385e8a5bf49c890355ff625ee` via the `native/cpugrad` gitlink; PNAM-Engine contains the GPL CPU conditioner, and derived trainer orchestration. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
 the actual source revisions, not the latest upstream release:
 
 - [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer/tree/562e61e1bd4997d5114464164975747a5a2e4d4d),

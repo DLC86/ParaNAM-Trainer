@@ -2400,10 +2400,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         # Independent HyperA2 widths must stay frozen when not selected, also
         # during CPU fallback batches (including AdamW decay and old moments).
         optimizer_views = active_views
-        if not model.static and not model.film and len(audio.active_sides) == 1:
+        if not model.film and len(audio.active_sides) == 1:
             side = audio.active_sides[0]
             start = sum(len(group) for group in model.groups[:side])
-            optimizer_views = [(i, slice(None)) for i in range(start, start + len(model.groups[side]))]
+            end = start+len(model.groups[side])
+            optimizer_views = ([(i,s) for i,s in active_views if start<=i<end]
+                               if active_views is not None else [(i,slice(None)) for i in range(start,end)])
         epoch = step = schedule_step = 0
         previous_batches, previous_seconds, previous_validation = 0, 0., []
         best = float("inf")
@@ -2442,7 +2444,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         resident_requested = gpu_profile_option(audio.gpu, "parametric_resident",
             gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto"))
         if (resident_requested and audio.gpu is not None and not model.static and not model.ir_taps
-                and not deterministic and not profile and optimizer_views is None
+                and not deterministic and optimizer_views is None
                 and optimizer.get("class") in ("Adam", "AdamW")
                 and gpu_option_enabled("PARANAM_CPUGRAD_GPU_ADAM", "PARANAM_VULKAN_HYPER", "auto") is not False
                 and gpu_option_enabled("PARANAM_CPUGRAD_CONDITIONER",
@@ -2909,40 +2911,50 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
         upload_owner, gpu_uploads = configure_uploads()
         native_parametric = None
-        if (modern and use_recipe and not profile and (not model.ir_taps or model.static)
-                and (not model.static or tuple(audio.active_sides)==(0,1))
+        # The old, pre-recipe trainer used unweighted MSE including its short
+        # final batches. Recipe-v1 jobs keep their own loss and LR clock.
+        native_learning = learning if use_recipe else {"waveform_loss":"mse"}
+        native_scales = scales if use_recipe else [1.]*len(train)
+        native_spectral = spectral_weight if use_recipe else 0.
+        native_reduction = reduction if use_recipe else 1.
+        strict_finite = not modern and not bool(model_config.get("check_nonfinite_gradients"))
+        # GPU binds just the selected independent group, so only structural
+        # holes need explicit views; the CPU binds both groups.
+        gpu_views = optimizer_views if inactive_count else None
+        if ((not model.ir_taps or model.static)
                 and getattr(audio.gpu, "backend", None) == "cpugrad"
                 and device_net is None and film_net is None
-                and not inactive_count
                 and waveform in ("dual_file_esr", "mse", "dual_file_esr_level", "segment_esr")
-                and (not spectral_weight or backend == "native-audiofft")
-                and optimizer.get("class") in ("Adam", "AdamW") and (clip is None or clip > 0)):
+                and (not native_spectral or backend == "native-audiofft")
+                and optimizer.get("class","Adam") in ("Adam", "AdamW") and (clip is None or clip >= 0)):
             from .gpugrad_model import NativeHostParametric
             native_parametric = NativeHostParametric.try_create(
-                audio.gpu, model, moments, train, resident_data, learning, energies, scales,
-                spectral_scales, reduction, spectral_weight, synthetic_indices,
+                audio.gpu, model, moments, train, resident_data, native_learning, energies, native_scales,
+                spectral_scales, native_reduction, native_spectral, synthetic_indices,
                 resident_optimizer=gpu_resident is not None, device_conditioner=gpu_conditioner is not None,
                 device_adam=gpu_adam is not None, async_adam=defer_gpu_adam,
                 host_prefetch=prefetch_enabled, device_prefetch=gpu_uploads,
                 activation_reuse=gpu_reuse_enabled(audio.gpu), ir_workers=workers,
-                gpu_spectral=bool(audio.gpu_spectral is not None and audio.gpu.spectral_on_device))
+                gpu_spectral=bool(audio.gpu_spectral is not None and audio.gpu.spectral_on_device),
+                optimizer_views=gpu_views, legacy_clock=not modern, strict_finite=strict_finite,
+                profiling=profile, clip_zero=clip==0)
             if native_parametric is not None:
                 print(f"Native C++ GPU step: {len(native_parametric.eligible)}/{len(train)} compatible captures "
                       f"({native_parametric.resident_count} audio resident; "
                       f"resident optimizer={native_parametric.resident_optimizer}, device conditioner={native_parametric.device_conditioner}, "
                       f"device Adam={native_parametric.device_adam})",flush=True)
-        if (audio.gpu is None and modern and use_recipe and not profile
-                and (not model.ir_taps or model.static) and tuple(audio.active_sides) == (0,1) and not inactive_count
+        if (audio.gpu is None and (not model.ir_taps or model.static)
                 and cpugrad_cpu_selected() and backend in ("native-audiofft","native-pffft")
                 and waveform in ("mse","dual_file_esr","dual_file_esr_level","segment_esr")
-                and optimizer.get("class") in ("Adam","AdamW")):
+                and optimizer.get("class","Adam") in ("Adam","AdamW")):
             from .gpugrad_model import NativeHostCpu
             reuse = os.environ.get("PARANAM_FAST_CPU_REUSE_ACTIVATIONS","auto")
             native_parametric = NativeHostCpu.try_create(
-                audio,model,moments,train,learning,energies,scales,spectral_scales,reduction,
-                spectral_weight,synthetic_indices,batch,workers,
+                audio,model,moments,train,native_learning,energies,native_scales,spectral_scales,native_reduction,
+                native_spectral,synthetic_indices,batch,workers,
                 reuse=="1" or (reuse=="auto" and getattr(audio,"_cpu_reuse",True)),
-                bool(model_config.get("check_nonfinite_gradients")),deterministic=deterministic)
+                bool(model_config.get("check_nonfinite_gradients")),deterministic=deterministic,
+                optimizer_views=optimizer_views,legacy_clock=not modern,strict_finite=strict_finite,profiling=profile)
             if native_parametric is not None:
                 # The native CPU session reads directly from registered captures.
                 # No host prepare/prefetch thread is needed.
@@ -3069,7 +3081,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         (native_parametric.device_conditioner and not gpu_conditioner_enabled)):
                         native_schedule = None
                 native_rates = ([rates_for_update(model_config.get("lr_scheduler"), base_rates,
-                                                 epoch, schedule_step+i) for i in range(total)]
+                                                 epoch, (schedule_step if modern else step)+i) for i in range(total)]
                                 if native_schedule is not None else None)
                 next_batch = prefetch_pool.submit(prepare, batches[0], 0) if prefetch_pool is not None and batches and native_schedule is None else None
 
@@ -3090,9 +3102,17 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 def native_progress(done, count, rejected, elapsed):
                     nonlocal step, schedule_step, skipped
                     step += count-rejected
-                    schedule_step += count
+                    schedule_step += count if modern else count-rejected
                     skipped += rejected
-                    timer.add("native CPU step" if getattr(native_parametric,"cpu",False) else "native parametric step", elapsed)
+                    if profile:
+                        phases = native_parametric.phase_totals()
+                        for name, seconds in phases.items():
+                            timer.add(name,seconds)
+                        timer.add("native dispatch overhead",max(0.,elapsed-sum(phases.values())))
+                        if not getattr(native_parametric,"cpu",False):
+                            for phase,(ms,n) in native_parametric.gpu_profile().items():
+                                gpu_ms_total[phase]=gpu_ms_total.get(phase,0.)+ms
+                                gpu_ms_count[phase]=gpu_ms_count.get(phase,0)+n
                     report_batch(done, time.perf_counter(), count, elapsed=elapsed)
 
                 def execute_fallback(index_in_epoch):
