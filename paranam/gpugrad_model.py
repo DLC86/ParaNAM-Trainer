@@ -703,6 +703,24 @@ def device_name(device=None):
         lib.symbols["pnam_gpu_destroy"](handle)
 
 
+def require_native_training(lib=None, *, gpu=False):
+    """Reject missing or obsolete training engines before scheduling work."""
+    lib = _library(cpu_library_path()) if lib is None else lib
+    if not (int(lib.capabilities() or 0) & CAP_CPU_GRAPH):
+        raise CpugradUnavailable("PNAM-Engine with cpugrad CPU graph is required")
+    lib.require(("pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
+                 "pnam_host_training_options", "pnam_host_training_views",
+                 "pnam_host_cpu_create", "pnam_host_cpu_capture_ex", "pnam_host_cpu_options",
+                 "pnam_host_parametric_batch_options"), "current native training ABI")
+    if gpu:
+        if not lib.has_gpu():
+            raise CpugradUnavailable("PNAM-Engine was built without Vulkan GPU support")
+        lib.require(("pnam_host_parametric_create", "pnam_host_parametric_create_split",
+                     "pnam_host_parametric_capture_host", "pnam_host_parametric_capture_batch",
+                     "pnam_host_parametric_activation_options"), "current GPU training ABI")
+    return lib
+
+
 def cpu_available():
     if not available():
         return False
@@ -1652,8 +1670,6 @@ class NativeHostParametric:
 
     @classmethod
     def try_create(cls, *args, **kwargs):
-        if os.environ.get("PARANAM_CPUGRAD_NATIVE_PARAMETRIC") == "0":
-            return None
         try:
             return cls(*args, **kwargs)
         except (RuntimeError, ValueError, MemoryError, AttributeError) as error:
@@ -3212,8 +3228,6 @@ class NativeHostCpu:
 
     @classmethod
     def try_create(cls,*args,**kwargs):
-        if os.environ.get("PARANAM_CPUGRAD_NATIVE_CPU_TRAINER")=="0":
-            return None
         try:
             return cls(*args,**kwargs)
         except (RuntimeError, ValueError, MemoryError, AttributeError, OSError) as error:
@@ -3231,6 +3245,16 @@ class NativeHostCpu:
             else:
                 schedule.append(None)
         return schedule
+
+    def step(self, windows, step, audio_rate, hyper_rate, decay, clip, adamw):
+        positions = np.asarray([pos for _, pos in windows], np.uint32)
+        status = self.lib.symbols["pnam_host_cpu_step"](
+            self.handle, windows[0][0], positions, len(positions), step,
+            audio_rate, hyper_rate, decay, clip or 0., int(clip is not None), int(adamw))
+        if status == -2:
+            return False
+        self.lib.check(status, "native CPU training step")
+        return True
 
     def phase_totals(self):
         return _native_phase_totals(self,"cpu")
@@ -3252,10 +3276,13 @@ class NativeTrainingDriver:
 
     NumPy's RNG remains the compatibility source of shuffles, so every seed,
     old checkpoint and deterministic run keeps its previous window order.
-    Older libraries retain an equivalent compatibility driver.
+    The reference driver is available to isolated parity tests only.
+    Production must pass required=True.
     """
-    def __init__(self, library=None):
+    def __init__(self, library=None, *, required=False):
         self.lib = library
+        if required:
+            self.lib = require_native_training(library)
         if self.lib is None:
             try:
                 self.lib = _library(cpu_library_path())
@@ -3335,6 +3362,15 @@ class NativeTrainingDriver:
         if rc != 1:
             self.lib.check(rc, "native epoch loop")
         return rc == 0
+
+    def native_batches(self, total, batch, first_step, poll, progress, *, native, schedule, rates, **kwargs):
+        require_native_training(native.lib, gpu=not getattr(native, "cpu", False))
+        if len(schedule) != total or any(item is None for item in schedule):
+            raise ValueError("Incomplete native training schedule")
+        def unexpected(_index):
+            raise RuntimeError("PNAM-Engine requested an unsupported host training step")
+        return self.batches(total, batch, first_step, poll, unexpected, progress,
+                            native=native, schedule=schedule, rates=rates, **kwargs)
 
     def batches(self, total, batch, first_step, poll, fallback, progress, *,
                 native=None, schedule=None, rates=None, decay=0., clip=None, adamw=False):

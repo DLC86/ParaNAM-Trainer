@@ -1,4 +1,4 @@
-"""Build the optional Mike Oliphant A2 component from pinned source."""
+"""Shared native toolchain helpers (legacy build removed)."""
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -8,10 +8,6 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "562e61e1bd4997d5114464164975747a5a2e4d4d"
-URL = "https://github.com/mikeoliphant/nam-cpu-trainer.git"
-OPTIMIZED_GRAD_PIN = "c9d6e64e7a19797f07d7937599bf32dae1344a32"
-OPTIMIZED_GRAD_URL = "https://github.com/mikeoliphant/cpugrad.git"
 
 # On Windows the A2 backward pass is several times faster when built with a
 # recent clang-cl over the MSVC STL than with MSVC or older clang-cl (the
@@ -106,77 +102,10 @@ def fetch_with_retry(run, source, *args, shallow_fallback=False):
         except subprocess.CalledProcessError:
             if attempt == 3:
                 raise
-            print(f"Fast CPU dependency fetch failed (attempt {attempt}/3); retrying", flush=True)
+            print(f"Native dependency fetch failed (attempt {attempt}/3); retrying", flush=True)
             time.sleep(5 * attempt)
-
-
-def build():
-    source = ROOT / "build" / "nam-cpu-trainer"
-
-    def run(*cmd, env=None):
-        cmd = [str(x) for x in cmd]
-        if env is not None:
-            # Windows resolves the program on this process's PATH, not env's.
-            cmd[0] = shutil.which(cmd[0], path=env.get("PATH")) or cmd[0]
-        subprocess.run(cmd, cwd=ROOT, check=True, env=env)
-
-    if not source.exists():
-        run("git", "init", source)
-        run("git", "-C", source, "remote", "add", "origin", URL)
-    if not (source / "NAM.h").exists():
-        fetch_with_retry(run, source, "fetch", "--depth", "1", "origin", PIN)
-        run("git", "-C", source, "checkout", "--detach", PIN)
-    head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
-    if head != PIN:
-        raise RuntimeError(f"Fast CPU source must be {PIN}")
-    fetch_with_retry(run, source, "submodule", "update", "--init", "--recursive",
-                     "--depth", "1", "--jobs", "2", shallow_fallback=True)
-    # Keep the known A2 layout and Ooura/PFFFT loss backends from PIN, but
-    # compile the model with the optimized, pre-GPU-refactor cpugrad kernels.
-    grad = ROOT / "build" / "cpugrad-optimized"
-    if not grad.exists():
-        run("git", "init", grad)
-        run("git", "-C", grad, "remote", "add", "origin", OPTIMIZED_GRAD_URL)
-    if not (grad / "cpugrad" / "OuterProduct.h").exists():
-        fetch_with_retry(run, grad, "fetch", "--depth", "1", "origin", OPTIMIZED_GRAD_PIN)
-        run("git", "-C", grad, "checkout", "--detach", OPTIMIZED_GRAD_PIN)
-    grad_head = subprocess.check_output(["git", "-C", str(grad), "rev-parse", "HEAD"], text=True).strip()
-    if grad_head != OPTIMIZED_GRAD_PIN:
-        raise RuntimeError(f"Optimized cpugrad source must be {OPTIMIZED_GRAD_PIN}")
-    fetch_with_retry(run, grad, "submodule", "update", "--init", "--recursive",
-                     "--depth", "1", "--jobs", "2", shallow_fallback=True)
-    env, folder = None, "fast-cpu"
-    if sys.platform == "win32":
-        options, env, folder = windows_toolchain()
-    else:
-        options = ["-DCMAKE_BUILD_TYPE=Release",
-                   *(["-DCMAKE_CXX_COMPILER=clang++"] if sys.platform == "linux" else [])]
-    output = ROOT / "build" / folder
-    run("cmake", "-S", ROOT / "native/fast_cpu", "-B", output, f"-DMIKE_TRAINER={source}", f"-DOPTIMIZED_CPUGRAD={grad}", *options, env=env)
-    run("cmake", "--build", output, "--config", "Release", "--parallel", "2", env=env)
-    run("cmake", "--install", output, "--config", "Release", "--prefix", ROOT / "paranam", env=env)
-    shutil.copyfile(source / "LICENSE", output / "LICENSE-nam-cpu-trainer.txt")
-    shutil.copyfile(source / "deps/cpugrad/LICENSE", output / "LICENSE-cpugrad.txt")
-    shutil.copyfile(grad / "LICENSE", output / "LICENSE-cpugrad-optimized.txt")
-    # The FFT code and NeuralAudio/Eigen headers are compiled into the DSO.
-    # Preserve the actual pinned notices (including source-embedded notices).
-    dependencies = {
-        "AudioFFT": source / "deps/cpugrad/deps/AudioFFT",
-        "PFFFT": source / "deps/cpugrad/deps/pffft",
-        "NeuralAudio": grad / "deps/NeuralAudio",
-        "Eigen": grad / "deps/NeuralAudio/deps/eigen",
-    }
-    for name, folder in dependencies.items():
-        for path in sorted(folder.iterdir()):
-            if path.is_file() and path.name.lower().startswith(("license","copying","copyright","notice")):
-                shutil.copyfile(path, output / f"LICENSE-{name}-{path.name}.txt")
-    for name, path in (("AudioFFT", dependencies["AudioFFT"] / "AudioFFT.cpp"),
-                       ("PFFFT", dependencies["PFFFT"] / "pffft.c")):
-        # Some pinned FFT versions have copyright terms only in source.
-        # Keep the complete source file with its original notice intact.
-        shutil.copyfile(path, output / f"LICENSE-{name}-source-notice.txt")
 
 
 
 if __name__ == "__main__":
-    build()
+    raise SystemExit("The separate Fast CPU backend was removed. Use packaging/build_cpugrad.py.")

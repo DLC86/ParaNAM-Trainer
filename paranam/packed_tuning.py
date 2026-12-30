@@ -19,10 +19,9 @@ from . import gpugrad_model as gpu
 from . import cpugrad_tuning as legacy
 from . import hardware_optimization as opt
 from .fast_cpu_training import (
-    Audio, Model, available_cpu_workers, optimize, parametric_gradients,
-    prepare_training_batch,
+    Audio, Model, available_cpu_workers,
 )
-from .fast_cpu_loss import file_energies, waveform_coefficients
+from .fast_cpu_loss import file_energies
 
 WORKLOADS = ("static", "hyper", "film")
 ERRORS = (RuntimeError, ValueError, MemoryError, OSError)
@@ -127,7 +126,7 @@ class Workload:
 class Trial:
     def __init__(self, work, cfg, stack, device=None, half=None):
         self.w, self.cfg = work, cfg
-        self.model = model = Model(work.template)
+        self.model = model = Model(work.template, native_storage=True)
         self.audio = audio = Audio(model, work.frames)
         audio.active_sides = tuple(getattr(work, "active_sides", (0, 1)))
         self.batch_rng = np.random.RandomState(1) if hasattr(work, "batch_at") else None
@@ -136,10 +135,8 @@ class Trial:
         audio.mrstft_backend = cfg.get("fft", "native-audiofft")
         audio.mrstft_floor_dbfs = work.options["mrstft_floor_dbfs"]
         audio.mrstft_spectral_convergence = work.options["mrstft_spectral_convergence"]
-        self.pool = stack.enter_context(ThreadPoolExecutor(cfg["threads"]))
         self.moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
-        self.rates = [rate for group in model.groups for rate in
-                      [work.options["learning_rate"]] + [work.options["hypernetwork_learning_rate"]]*(len(group)-1)]
+        self.rates = (work.options["learning_rate"], work.options["hypernetwork_learning_rate"])
         self.count = 0
         self.active_views = None
         if work.template.get("inactive_adam_count"):
@@ -154,7 +151,6 @@ class Trial:
         self.pair = self.resident = self.cache = None
         self.validation_offsets = None
         self.conditioner = self.adam = self.defer = self.uploads = False
-        self.next = None
         self.is_gpu = half is not None
         self.device = None
         if self.is_gpu:
@@ -234,51 +230,33 @@ class Trial:
                 self.uploads = bool(pair.enable_batch_uploads())
                 if not self.uploads:
                     raise ValueError("double buffering unavailable")
-        else:
-            spare = max(0, available_cpu_workers() - cfg["threads"])
-            async_validation = spare >= 2
-            validation_workers = min(4, spare-1) if async_validation else 1
-            prefetch = cfg.get("prefetch", False) and spare > (validation_workers+1 if async_validation else 0)
-        self.reference_host = bool(self.is_gpu and work.name == "hyper" and self.resident is None
-                                   and os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") != "0")
-        if self.reference_host and not self.conditioner:
-            model.enable_host_hyper()
-        self.native_parametric = None
-        if (self.is_gpu and work.name != "static" and self.resident is None and not self.conditioner
-                and not self.adam and not prefetch and not cfg.get("activation_reuse")
-                and self.cache is not None and not work.template.get("inactive_adam_count")
-                and work.waveform in ("dual_file_esr", "mse") and work.spectral
-                and audio.gpu_spectral is not None and self.pair.spectral_on_device
-                and work.optimizer.get("class") in ("Adam", "AdamW") and (work.clip is None or work.clip > 0)):
-            self.native_parametric = gpu.NativeHostParametric.try_create(
+        if self.is_gpu:
+            gpu.require_native_training(self.pair.lib, gpu=True)
+            self.native_parametric = gpu.NativeHostParametric(
                 self.pair, model, self.moments, work.train, self.cache, work.learning, work.energies,
-                work.scales, work.spectral_scales, work.reduction, work.spectral, set())
-            if self.native_parametric is not None:
-                stack.callback(self.native_parametric.close)
-        self.producer = stack.enter_context(ThreadPoolExecutor(1)) if prefetch else None
-
-    def prepare(self, n, windows=None):
-        w = self.w
-        prepared = prepare_training_batch(
-            windows if windows is not None else (w.batch_at(n, self.batch_rng) if self.batch_rng is not None else w.batches[n % len(w.batches)]),
-            w.train, self.model.context, w.frames, w.batch,
-            gpu=self.pair, gpu_spectral=self.audio.gpu_spectral is not None,
-            hyper_data=None, device_hyper=False, resident_data=self.cache,
-            use_recipe=True, modern=True, waveform=w.waveform, spectral_weight=w.spectral,
-            synthetic_indices=set(), learning=w.learning, energies=w.energies,
-            scales=w.scales, spectral_scales=w.spectral_scales, reduction=w.reduction,
-            defer_resident_targets=self.resident is None)
-        _, _, x, y, offsets, _, _ = prepared
-        tickets = []
-        if self.uploads and offsets is None and not isinstance(x, list):
-            tickets = self.pair.prefetch_batch(x, y, n % 2)
-        return prepared, tickets
+                work.scales, work.spectral_scales, work.reduction, work.spectral, set(),
+                resident_optimizer=self.resident is not None, device_conditioner=bool(self.conditioner),
+                device_adam=self.adam, async_adam=self.defer,
+                host_prefetch=prefetch, device_prefetch=self.uploads,
+                activation_reuse=cfg.get("activation_reuse", False), ir_workers=cfg["threads"],
+                gpu_spectral=bool(audio.gpu_spectral is not None and self.pair.spectral_on_device),
+                optimizer_views=self.active_views, profiling=getattr(work, "speed_benchmark", False))
+        else:
+            gpu.require_native_training()
+            self.native_parametric = gpu.NativeHostCpu(
+                audio, model, self.moments, work.train, work.learning, work.energies, work.scales,
+                work.spectral_scales, work.reduction, work.spectral, set(), work.batch, cfg["threads"],
+                cfg.get("cpu_reuse", False), work.options["check_nonfinite_gradients"],
+                optimizer_views=self.active_views, profiling=getattr(work, "speed_benchmark", False))
+        stack.callback(self.native_parametric.close)
+        if not model.static:
+            model.require_host_conditioner()
 
     def native_sampled_round(self, seconds):
         w = self.w
         native = getattr(self, "native_parametric", None)
         if (native is None or self.batch_rng is None or not hasattr(w, "nwindows")
-                or not native.can_sample(len(w.train))):
+                or not hasattr(native, "can_sample") or not native.can_sample(len(w.train))):
             return None
         with self.phase_timer("native parametric step"):
             count = native.sampled(self.count + 1, len(w.train), w.nwindows, w.frames,
@@ -290,77 +268,23 @@ class Trial:
     def step(self):
         if self.native_sampled_round(0.) is not None:
             return
-        w, m, pair = self.w, self.model, self.pair
-        windows = None
-        native = getattr(self, "native_parametric", None)
-        if native is not None:
-            windows = w.batch_at(self.count, self.batch_rng) if self.batch_rng is not None else w.batches[self.count % len(w.batches)]
-            if native.can_step(windows):
-                self.count += 1
-                with self.phase_timer("native parametric step"):
-                    if not native.step(windows, self.count, self.rates[0], self.rates[1],
-                                       w.optimizer["weight_decay"], w.clip, w.optimizer["class"] == "AdamW"):
-                        raise ValueError("nonfinite native parametric gradients")
-                return
-        # The producer overlaps packing and transfers with preceding compute.
-        if self.next is None and self.producer:
-            self.next = self.producer.submit(self.prepare, self.count)
-        with self.phase_timer("batch preparation"):
-            prepared, tickets = (self.next.result() if self.next is not None else
-                                 self.prepare(self.count) if windows is None else self.prepare(self.count, windows))
-            i, controls, x, y, offsets, co, _ = prepared
-        if self.defer:
-            with self.phase_timer("Adam wait"):
-                pair.finish_gpu_adam(m.params)
-        if tickets:
-            pair.select_batch_uploads(tickets)
+        w, native = self.w, self.native_parametric
+        windows = w.batch_at(self.count, self.batch_rng) if self.batch_rng is not None else w.batches[self.count % len(w.batches)]
+        if native.prepare_schedule([windows])[0] is None:
+            raise ValueError("Unsupported native tuning batch")
         self.count += 1
-        self.next = self.producer.submit(self.prepare, self.count) if self.producer else None
-        try:
-            if self.resident is not None:
-                if co is None:
-                    co = waveform_coefficients(y, w.learning, w.energies[i], False, w.scales[i])
-                    co[:, 3], co[:, 6] = w.spectral*w.spectral_scales[i], w.reduction
-                with self.phase_timer("resident parametric step"):
-                    if not self.resident.step(controls, x, y, co, self.count,
-                            self.rates[0], self.rates[1], w.optimizer["weight_decay"],
-                            w.clip, w.optimizer["class"] == "AdamW", offsets):
-                        raise ValueError("nonfinite resident gradients")
-                return
-            single_hyper = not m.static and not m.film and len(self.audio.active_sides) == 1 and not self.conditioner
-            with self.phase_timer("conditioner forward"):
-                if single_hyper:
-                    side = self.audio.active_sides[0]
-                    weights = list(m.bases)
-                    weights[side] = m.branches[side].forward(controls)
-                else:
-                    weights = pair.conditioner_forward(m, controls) if self.conditioner else m.forward(controls)
-            with self.phase_timer("acoustic GPU step" if pair else "acoustic CPU step"):
-                gradients = parametric_gradients(self.pool, self.audio, weights, x, y,
-                            w.learning, w.energies[i], False, w.scales[i], w.spectral, w.reduction,
-                            w.spectral_scales[i], device_offsets=offsets, prepared_coefficients=co)
-            with self.phase_timer("conditioner backward"):
-                if single_hyper:
-                    active = m.branches[side].backward(gradients[side])
-                    gradients = [g for j, group in enumerate(m.groups) for g in
-                                 (active if j == side else [np.zeros_like(v) for v in group])]
-                else:
-                    gradients = pair.conditioner_backward(m, gradients) if self.conditioner else m.backward(gradients)
-            with self.phase_timer("Adam"):
-                if self.adam:
-                    pair.update_gpu_adam(m.params, gradients, self.moments, self.rates, self.count,
-                                         w.clip, w.optimizer, defer=self.defer)
-                else:
-                    optimize(m.params, gradients, self.moments, self.count, self.rates,
-                             w.optimizer, w.clip, validate=w.options["check_nonfinite_gradients"],
-                             active_views=self.active_views, reference_host=getattr(self, "reference_host", False))
-        finally:
-            if tickets:
-                pair.release_batch_uploads(tickets)
+        with self.phase_timer("native training step"):
+            if not native.step(windows, self.count, w.options["learning_rate"],
+                               w.options["hypernetwork_learning_rate"], w.optimizer["weight_decay"],
+                               w.clip, w.optimizer["class"] == "AdamW"):
+                raise ValueError("nonfinite native training gradients")
 
     def sync(self):
         if self.resident:
-            self.resident.sync()
+            if self.native_parametric.resident_active():
+                self.resident.sync()
+            else:
+                self.resident = None
         if self.adam:
             self.pair.finish_gpu_adam(self.model.params)
             self.pair.get_gpu_adam_state(self.moments)
@@ -397,11 +321,6 @@ class Trial:
             return np.asarray(list(pool.map(lambda job: audio.window(*job, False), jobs)))
 
     def drain(self):
-        if self.next is not None:
-            _, tickets = self.next.result()
-            if tickets:
-                self.pair.release_batch_uploads(tickets)
-            self.next = None
         self.sync()
 
 
@@ -578,8 +497,6 @@ def search(work, base, groups, reference, device=None, half=None, *, initial=Non
                 continue
             if name == "activation_reuse" and cfg.get("resident"):
                 continue
-            if name == "cpu_prefetch" and available_cpu_workers()-cfg["threads"] <= 4:
-                continue
             print(f"  {name}: {change}", flush=True)
             won, report = compare(work, cfg, candidate, reference, device, half,
                                   reverse=bool(len(history) % 2))
@@ -618,8 +535,7 @@ def cpu_case(work):
             if isa == "baseline" or gpu.cpu_library_path(isa) != gpu.cpu_library_path("baseline")]
     groups = [("cpu_isa", [{"isa":v} for v in isas if v != base["isa"]]),
               ("threads", [{"threads":max(1,base["threads"]//2)}] if base["threads"]>2 else []),
-              ("cpu_reuse", [{"cpu_reuse":True}]),
-              ("cpu_prefetch", [{"prefetch":True}])]
+              ("cpu_reuse", [{"cpu_reuse":True}])]
     if gpu._library(gpu.cpu_library_path("baseline")).has("paranam_amx_outer"):
         groups.insert(1, ("cpu_amx", [{"amx":True}]))
     cfg, reports, history = search(work, base, groups, reference, initial=initial)

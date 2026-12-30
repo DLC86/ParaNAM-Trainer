@@ -203,39 +203,6 @@ def test_full_step_benchmarks_all_arithmetic_and_publishes_only_winner(monkeypat
     json.dumps(rows,allow_nan=False)
 
 
-def test_benchmark_ignores_kernel_overrides_and_restores_them(monkeypatch, tmp_path):
-    names = ("PARANAM_VULKAN_WGRAD_ADAPTIVE_C8", "PARANAM_VULKAN_FORWARD_WG", "PARANAM_VULKAN_MRSTFT_WG",
-             "PARANAM_VULKAN_PACKED")
-    for name in names:
-        monkeypatch.setenv(name, "64")
-    seen = {}
-    order = []
-    deadlines = {}
-    clock = [0.]
-    monkeypatch.setattr(opt.time, "monotonic", lambda: clock[0])
-    def benchmark(deadline, directory):
-        seen.update({name: os.environ.get(name) for name in names})
-        order.append("acoustic")
-        deadlines["acoustic"] = deadline
-        clock[0] = deadline  # acoustic shapes consume their whole budget
-        return [{}]
-    def dense(directory, deadline):
-        order.append("dense")
-        deadlines["dense"] = deadline
-        return []
-    monkeypatch.setattr(opt, "_vulkan", benchmark)
-    monkeypatch.setattr(opt, "_dense_vulkan", dense)
-    monkeypatch.setattr(opt, "_publish", lambda *args: None)
-    assert opt._run_legacy("vulkan") == 0
-    assert seen == dict.fromkeys(names)
-    assert all(os.environ[name] == "64" for name in names)
-    # Acoustic shapes run first; the dense probe keeps its reserved budget
-    # at the end of the same soft deadline.
-    assert order == ["acoustic", "dense"]
-    assert deadlines["dense"] - deadlines["acoustic"] == pytest.approx(
-        opt.DENSE_BUDGET_SECONDS, abs=1)
-
-
 def test_vulkan_benchmark_cases_cover_packed_static_fp32_first():
     # Both packed branches at the default static geometry, FP32 before
     # 16-bit, ahead of every secondary shape.

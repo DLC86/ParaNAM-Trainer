@@ -73,9 +73,8 @@ The combined native training engine is distributed under **GPL-3.0-only**. ParaN
 the actual source revisions, not the latest upstream release:
 
 - [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer/tree/562e61e1bd4997d5114464164975747a5a2e4d4d),
-  copyright Mike Oliphant and contributors, GPL-3.0-only. The A2 model header
-  is compiled into ParaNAM's Fast CPU library; ParaNAM adapts its conditioning
-  and training integration for static and parametric Full/Lite models.
+  copyright Mike Oliphant and contributors, GPL-3.0-only. Historical source of the retired separate Fast CPU trainer; its relevant
+  GPL integration and attribution are retained in PNAM-Engine.
 - [cpugrad](https://github.com/mikeoliphant/cpugrad/tree/c9d6e64e7a19797f07d7937599bf32dae1344a32),
   copyright (c) 2026 Mike Oliphant, MIT. The optimized pinned math headers
   provide CPU activation, dense, convolution and weight-gradient kernels.
@@ -109,7 +108,7 @@ the actual source revisions, not the latest upstream release:
 
 Build instructions and pinned source retrieval are in
 `packaging/build_fast_cpu.py`, `packaging/build_vulkan_a2.py`,
-`packaging/build_cpugrad.py`, `native/fast_cpu/CMakeLists.txt`,
+`packaging/build_cpugrad.py`, 
 and `native/cpugrad/CMakeLists.txt`.
 The corresponding source of each released build is identified by its GitHub
 release/build commit and the pinned dependency revisions. Source, patches,

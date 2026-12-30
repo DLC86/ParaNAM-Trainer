@@ -136,14 +136,8 @@ def training_profile(preferences, deterministic=False):
 
 
 def apply_cpu_isa(preferences, deterministic=False):
-    if (deterministic or preferences.get("device") in ("kaggle","colab","colab_auto")
-            or os.environ.get("PARANAM_FAST_CPU_ISA")):
-        return
-    if profile := load("cpu"):
-        from .fast_cpu_model import _isa_path
-        isa = next((r.get("isa") for r in profile.get("results", [])), None)
-        if isa in ("baseline","avx512","sve","sve2") and _isa_path(isa) is not None:
-            os.environ["PARANAM_FAST_CPU_ISA"] = isa
+    """Retired legacy selector; cpugrad ISA is selected by cpu_choices."""
+    return None
 
 
 CPUGRAD_WORKLOAD_LABELS = {
@@ -319,50 +313,6 @@ def _weights(c, count, rng):
     if len(scale) != count:
         raise RuntimeError("Unsupported acoustic layout")
     return (rng.standard_normal(count)*scale).astype(np.float32)
-
-
-def _cpu(deadline):
-    import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
-    from . import native_autotune as tune
-    from .fast_cpu_model import Kernel, Spectral, SpectralCache, calibrate_native_isa
-    from .fast_cpu_loss import spectral_gradient
-    from .fast_cpu_training import available_cpu_workers
-    rng = np.random.default_rng(952401)
-    rows = []
-    # ISA selection is guarded against the baseline. Worker/FFT choices are
-    # measured in the selected native implementation.
-    isa, times = calibrate_native_isa([3,8], 2048, [.01,.01], "LeakyReLU")
-    for frames, batch, channels in ((8192,16,(8,)),(8192,16,(3,8)),(2048,4,(3,)),
-                                   (4096,8,(8,)),(8192,8,(8,)),(16384,16,(8,)),(2048,8,(16,))):
-        if time.monotonic() >= deadline:
-            break
-        workers = min(32,batch,available_cpu_workers())
-        default_workers = workers
-        x = rng.normal(0,.1,(batch,frames+6346)).astype(np.float32)
-        y = rng.normal(0,.1,(batch,frames)).astype(np.float32)
-        weights = [_weights(c, Kernel(c,frames,.01).count, rng) for c in channels]
-        def trial(n):
-            kernels=[[Kernel(c,frames,.01) for c in channels] for _ in range(batch)]
-            def one(i):
-                return np.concatenate([k.mse(w,x[i],y[i]) for k,w in zip(kernels[i],weights)])
-            with ThreadPoolExecutor(n) as pool:
-                return tune.measure(lambda: np.stack(list(pool.map(one,range(batch)))), repeats=3)
-        workers, timings = tune.choose("offline-cpu-workers", [frames,batch,channels], workers,
-            sorted({1,max(1,workers//2)}-{workers}), trial, cache=False, tolerance=2e-4)
-        prediction = y*.8
-        near = y + rng.normal(0,.0001,y.shape).astype(np.float32)
-        def fft_trial(choice):
-            states = None if choice=="numpy" else [Spectral(frames,choice=="native-pffft",
-                     cache=SpectralCache(32<<20)) for _ in range(batch)]
-            with ThreadPoolExecutor(workers) as pool:
-                return tune.measure(lambda: [spectral_gradient(p,y,pool.map,states) for p in (prediction,near)], repeats=7)
-        fft, ft = tune.choose("offline-cpu-fft",[frames,batch],"native-audiofft",
-                              ["native-pffft","numpy"],fft_trial,cache=False,tolerance=2e-4)
-        rows.append(dict(frames=frames,batch=batch,channels=channels,workers=workers,fft=fft,
-                         isa=isa, default_workers=default_workers, worker_seconds=timings, fft_seconds=ft))
-        print(f"Fast CPU: {frames}/{batch}: {workers} workers, {fft}",flush=True)
-    return rows
 
 
 def vulkan_step_tolerance(baseline_flags, candidate_flags):
@@ -725,36 +675,6 @@ VULKAN_KERNEL_KNOBS = tuple("PARANAM_VULKAN_"+k for k in (
 
 def without_kernel_overrides():
     return {k+suffix: None for k in VULKAN_KERNEL_KNOBS for suffix in ("", "_C3", "_C8", "_C16")}
-
-
-def _run_legacy(backend):
-    if backend not in ("cpu", "vulkan"):
-        raise ValueError("Invalid benchmark backend")
-    from . import native_autotune as tune
-    deadline=time.monotonic()+180
-    with tempfile.TemporaryDirectory(prefix="paranam-hardware-") as directory, tune.native_cache_scope(), env({
-        **without_kernel_overrides(), "PARANAM_NATIVE_AUTOTUNE":1, "PARANAM_VULKAN_AUTOTUNE":1,
-        "PARANAM_VULKAN_HEURISTIC":1, ENV_READONLY:None,
-        "PARANAM_VULKAN_BENCHMARK_ARITHMETIC":None, "PARANAM_VULKAN_RECORD_DEFAULTS":None, "PARANAM_VULKAN_VALIDATE_PROFILE":None, "PARANAM_VULKAN_PACKED":None,
-        # Benchmark coefficients never set the RMS level factor, matching
-        # the static MSE step training records.
-        "PARANAM_VULKAN_LEVEL_LOSS":0,
-        "PARANAM_VULKAN_COOP":None, "PARANAM_VULKAN_DETERMINISTIC":None,
-        "PARANAM_VULKAN_PRECISION_CHECK":1}):
-        if backend=="cpu":
-            rows = _cpu(deadline)
-        else:
-            # Reserve the dense probe's budget at the end: acoustic shapes
-            # (including both packed static branches) are measured first and
-            # cannot be crowded out by the HyperA2-only dense candidates.
-            rows = _vulkan(deadline-DENSE_BUDGET_SECONDS,directory)
-            dense = _dense_vulkan(directory,min(deadline,
-                                                time.monotonic()+DENSE_BUDGET_SECONDS))
-            if rows:
-                rows[0]["dense_candidates"]=dense
-        _publish(backend,rows,directory if backend=="vulkan" else None)
-    print("Hardware optimization completed.",flush=True)
-    return 0
 
 
 def run(backend="all", *, frames=8192, batch=16, ir_taps=32):

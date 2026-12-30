@@ -551,30 +551,19 @@ def test_native_export_uses_exact_shared_float32_compaction_and_metadata(monkeyp
                                       np.asarray(original["config"]["submodels"][index]["model"]["weights"], np.float32))
 
 
-def test_mrstft_switch_and_old_library_fallback(monkeypatch, capsys):
+def test_mrstft_switch_and_required_library(monkeypatch):
     from types import SimpleNamespace
     import paranam.fast_cpu_training as training
     audio = SimpleNamespace(spectral=[], frames=8192)
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "numpy")
-    assert training.Audio.spectral_states(audio, 4) is None
+    assert training.Audio.spectral_states(audio, 4) is None  # numerical reference
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "fft")
     with pytest.raises(ValueError):
         training.Audio.spectral_states(audio, 4)
-    # A library built before mrstft_* existed falls back to NumPy, warning once.
-    # (cpugrad is the engine now: simulate its absence for the legacy path.)
     monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT")
     monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: False)
-    monkeypatch.setattr(training, "has_native_mrstft", lambda: False)
-    assert training.Audio.spectral_states(audio, 4) is None
-    assert training.Audio.spectral_states(audio, 4) is None
-    assert capsys.readouterr().out.count("predates the native MRSTFT") == 1
-    if library_path().exists():
-        monkeypatch.setattr(training, "has_native_mrstft", lambda: True)
-        assert len(training.Audio.spectral_states(audio, 4)) == 4
-        for choice in ("native-pffft", "native-audiofft"):
-            monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", choice)
-            assert len(training.Audio.spectral_states(SimpleNamespace(spectral=[], frames=8192), 2)) == 2
-
+    with pytest.raises(RuntimeError, match="native MRSTFT is required"):
+        training.Audio.spectral_states(audio, 4)
 
 
 def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
@@ -1323,22 +1312,16 @@ def test_amx_outer_product_gate_and_numerics(monkeypatch):
     np.testing.assert_array_equal(out,saved)
 
 
-def test_cpu_library_resolution_falls_back_to_cpugrad(tmp_path, monkeypatch):
+def test_cpu_library_resolution_ignores_retired_fast_cpu(tmp_path, monkeypatch):
     from paranam import fast_cpu_model
     legacy = tmp_path / "libparanam_fast_cpu.so"
     cpugrad = tmp_path / "libparanam_cpugrad.so"
     cpugrad.write_bytes(b"cpugrad")
-    monkeypatch.delenv("PARANAM_FAST_CPU_LIBRARY", raising=False)
-    monkeypatch.delenv("PARANAM_FAST_CPU_ISA", raising=False)
-    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(cpugrad))
-    monkeypatch.setattr(fast_cpu_model, "_baseline_path", lambda: legacy)
-    # No legacy library installed: the cpugrad DSO is the CPU backend.
-    assert fast_cpu_model.library_path() == cpugrad
     legacy.write_bytes(b"legacy")
-    assert fast_cpu_model.library_path() == legacy
-    legacy.unlink()
+    monkeypatch.setenv("PARANAM_FAST_CPU_LIBRARY", str(legacy))
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(cpugrad))
+    assert fast_cpu_model.library_path() == cpugrad
     cpugrad.unlink()
-    # Neither installed: the error must name the required engine.
     assert fast_cpu_model.library_path() == cpugrad
 
 
@@ -1373,27 +1356,22 @@ def test_checkpoint_payload_exports_initial_pause_checkpoint(tmp_path):
     assert checkpoint_payload(job, spec, 0) is None
 
 
-def test_auto_isa_selection_uses_measured_speed_and_gradient_gate(monkeypatch):
-    from paranam import fast_cpu_model as module
-    from pathlib import Path
-    monkeypatch.delenv("PARANAM_FAST_CPU_LIBRARY",raising=False)
-    monkeypatch.delenv("PARANAM_FAST_CPU_AMX",raising=False)
-    monkeypatch.setenv("PARANAM_FAST_CPU_ISA","auto")
-    from paranam import native_autotune as tune
-    baseline=Path(__file__)
-    avx=baseline.parent / "native_avx512_test"
-    monkeypatch.setattr(module,"_isa_path",lambda isa: {"baseline":baseline,"avx512":avx}.get(isa))
-    class Fake:
-        count=4
-        def __init__(self,*args,**kwargs):
-            fixture[0]=kwargs.get("library")==avx
-        def forward(self,w,x): return w.copy()
-        def backward(self,g): return np.ones(4,np.float32)
-    fixture=[False]
-    monkeypatch.setattr(module,"Kernel",Fake)
-    monkeypatch.setattr(tune,"measure",lambda call:(call(),.2 if fixture[0] else 1.))
-    choice,timings=module.calibrate_native_isa([8],257,[.01],"LeakyReLU")
-    assert choice=="avx512" and timings["avx512"]<timings["baseline"]
+def test_old_native_library_cannot_start_training():
+    from paranam.gpugrad_model import require_native_training, CpugradUnavailable
+    from types import SimpleNamespace
+    with pytest.raises(CpugradUnavailable, match="PNAM-Engine"):
+        require_native_training(SimpleNamespace(capabilities=lambda: 0))
+
+
+def test_native_driver_rejects_partial_schedule_before_updates(monkeypatch):
+    from paranam import gpugrad_model as gm
+    from types import SimpleNamespace
+    monkeypatch.setattr(gm, "require_native_training", lambda *args, **kwargs: None)
+    native = SimpleNamespace(lib=object(), cpu=True)
+    driver = gm.NativeTrainingDriver(native.lib)
+    monkeypatch.setattr(driver, "batches", lambda *args, **kwargs: pytest.fail("dispatch was called"))
+    with pytest.raises(ValueError, match="Incomplete native training schedule"):
+        driver.native_batches(1, 16, 1, None, None, native=native, schedule=[None], rates=[(.01, .01)])
 
 
 @pytest.mark.parametrize("device",["fast_cpu","vulkan"])

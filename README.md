@@ -252,7 +252,7 @@ Selecting the CPU device reveals three additional **Advanced training settings**
 | Training threads | Automatic | Uses min(8, batch size, logical CPU count); manual values 1–256 are available. |
 | Enable performance profiling | Off | Writes per-epoch phase timings to the training log and `fast-cpu-profile.jsonl` in the job directory. |
 
-**Deterministic training** forces one native worker and disables the Training threads control without erasing its saved value. Results are reproducible only within the supported software/hardware environment. Settings are saved separately for static and parametric projects and frozen in new training jobs. Developer environment overrides remain available; native checkpoints are distinct from PyTorch checkpoints. See [Fast CPU implementation and build documentation](native/fast_cpu/README.md).
+**Deterministic training** forces one native worker and disables the Training threads control without erasing its saved value. Results are reproducible only within the supported software/hardware environment. Settings are saved separately for static and parametric projects and frozen in new training jobs. Developer environment overrides remain available; native checkpoints are distinct from PyTorch checkpoints. See [PNAM-Engine implementation and build documentation](https://github.com/DLC86/PNAM-Engine).
 
 **Train · add to queue** creates a new independent training instance. It does not
 replace an earlier run. See the [0.9.2 release notes](docs/release-0.9.2.md) for the current recipes and architecture details.
@@ -397,7 +397,7 @@ Models retain gear metadata, available level calibration and Full/Lite ESR infor
 
 - [0.9.2 release notes](docs/release-0.9.2.md) — current development features and training recipes
 - [0.9.1 release notes](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.1) — latest published release
-- [Fast CPU native training](native/fast_cpu/README.md)
+- [Native PNAM-Engine training](https://github.com/DLC86/PNAM-Engine)
 - [All published releases](https://github.com/DLC86/ParaNAM-Trainer/releases)
 - [External capture dataset format](docs/capture-dataset.md)
 - [Level calibration](docs/level_calibration.md)
@@ -424,7 +424,7 @@ and Linux uses `dpkg-deb`; the native installer workflow provisions these tools.
 Windows/Linux bundles ship the native cpugrad engine; no CUDA/ROCm PyTorch
 runtime is bundled or downloaded. Intel macOS uses the last official
 Intel-compatible PyTorch 2.2.2 for checkpoint/playback handling. The optional Fast CPU backend uses Mike Oliphant's native A2
-training kernels from [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer). The Windows Fast CPU engine requires AVX2; native builds prefer clang-cl 19 or newer with Ninja and fall back to MSVC. See [native build instructions](native/fast_cpu/README.md).
+training kernels from [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer). The Windows cpugrad engine requires AVX2; native builds prefer clang-cl 19 or newer with Ninja and fall back to MSVC. See [native build instructions](https://github.com/DLC86/PNAM-Engine).
 
 ParaNAM is based on DLC86's `Knobs+Switch` trainer branch. The original
 documentation is retained in [README_UPSTREAM.md](README_UPSTREAM.md).
