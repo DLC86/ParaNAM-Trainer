@@ -156,6 +156,10 @@ def unsupported(spec):
 def refuse_unsupported(spec):
     if names := unsupported(spec):
         raise ValueError("Bolt does not support " + ", ".join(names) + ". Change these settings or choose another training device.")
+    from .bolt_module_options import module_problem
+    learning = spec.get("learning", {})
+    if problem := module_problem(learning.get("bolt_modules", {}), learning.get("waveform_loss", "mse")):
+        raise ValueError(problem)
 
 
 def check(executable, job, project):

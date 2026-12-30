@@ -2214,6 +2214,11 @@ class WizardWindow(
             if isinstance(field, (QSpinBox, QDoubleSpinBox)):
                 field.valueChanged.connect(self.save_training_numeric_preferences)
         rank.valueChanged.connect(lambda *_: self.refresh_hypernetwork_controls())
+        from .bolt_module_ui import BoltModuleOptions
+        self.bolt_module_options = BoltModuleOptions()
+        self.bolt_module_options.changed.connect(self.save_training_numeric_preferences)
+        advanced_form.addRow("Bolt modules", self.bolt_module_options)
+        self.advanced_toggle.toggled.connect(self.bolt_module_options.ensure_catalog)
         self.build_training_presets(advanced_form)
         box.addWidget(self.advanced_panel)
         self.advanced_panel.hide()
@@ -2505,6 +2510,8 @@ class WizardWindow(
         parametric = (
             kind or self.workspace.preferences["capture_type"]
         ) == "parametric"
+        self.bolt_module_options.load(options.get("bolt_modules", {}), static=not parametric)
+        self.bolt_module_options.ensure_catalog(self.advanced_toggle.isChecked())
         self.refresh_loss_normalization_controls(parametric)
         ir = self.advanced_fields["trainable_ir_taps"]
         self.advanced_panel.layout().setRowVisible(ir, not parametric)
@@ -4505,6 +4512,9 @@ class WizardWindow(
             for key, field in self.advanced_fields.items()
         }
         prefs["advanced_" + previous_type]["training_seed"] = int(self.advanced_fields["training_seed"].value())
+        modules = self.bolt_module_options.choices()
+        if modules != {}:
+            prefs["advanced_" + previous_type]["bolt_modules"] = modules
         for key in ("fast_cpu_mrstft", "fast_cpu_autotune"):
             if key in old_options:
                 prefs["advanced_" + previous_type][key] = old_options[key]
