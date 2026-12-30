@@ -253,7 +253,14 @@ def job_can_resume(workspace, job):
     saved_taps = spec.get("model", {}).get("net", {}).get("config", {}).get("trainable_ir_taps", 0)
     if saved_taps != options.get("trainable_ir_taps", 0):
         return False
-    if spec.get("learning", {}).get("bolt_modules", {}) != options.get("bolt_modules", {}):
+    # FiLM is selected by the frozen model topology, not the generic module UI.
+    # Bolt writes this implicit module into the job before training; it must
+    # not appear as a user option when checking whether the job can resume.
+    saved_modules = dict(spec.get("learning", {}).get("bolt_modules", {}))
+    net = spec.get("model", {}).get("net", {})
+    if (str(net.get("name", "")).startswith("FiLM") or "conditioning" in net.get("config", {})) and saved_modules.get("film") == {}:
+        saved_modules.pop("film")
+    if saved_modules != options.get("bolt_modules", {}):
         return False  # Enabled modules change the training objective, even for legacy hashes.
     if workspace.project.capture_type == "parametric":
         saved_learning = spec.get("learning", {})

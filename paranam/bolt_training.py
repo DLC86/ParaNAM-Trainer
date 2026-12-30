@@ -189,6 +189,7 @@ def run(job):
         raise RuntimeError(UNAVAILABLE)
     refuse_unsupported(spec)
 
+
     def progress_write(**changes):
         from nam.capture.project import atomic_write_json
         progress = job_progress(job)

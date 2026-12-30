@@ -312,7 +312,8 @@ def test_bolt_goes_on_with_what_it_can_train(stand_in):
     (job / "resume-0.ckpt").write_bytes(b"state")
     assert bolt_training.trains(job, spec) and bolt_training.trains(job, dict(spec, restore_colab_checkpoint=True))
     net = spec["model"]["net"]
-    for other in (dict(net, name="FiLMA2"), dict(net, config=dict(net["config"], trainable_ir_taps=64))):  # no module in Bolt yet
+    assert bolt_training.trains(job, dict(spec, model=dict(spec["model"], net=dict(net, name="FiLMA2"))))
+    for other in (dict(net, config=dict(net["config"], trainable_ir_taps=64)),):  # unsupported parametric IR
         old = dict(spec, model=dict(spec["model"], net=other))
         assert not bolt_training.trains(job, old)
         (job / "pnam-resume.bin").write_bytes(b"state")
@@ -887,3 +888,69 @@ def test_real_bolt_ir(tmp_path, monkeypatch, device):
         with torch.no_grad():
             output = net(torch.zeros(1, net.receptive_field + 16))
         assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize("conditioning", ["linear", "neural"])
+def test_film_checkpoint_arrays(tmp_path, conditioning):
+    import struct
+    from paranam.bolt_convert import encode, only_old_engine
+    job = make_job(tmp_path)
+    spec = read(job / "spec.json")
+    config = spec["model"]["net"]["config"]
+    config.pop("hypernet")
+    config["conditioning"] = conditioning
+    spec["model"]["net"]["name"] = "FiLMA2"
+    assert not only_old_engine(spec)
+    template = build_template(spec["model"], {}, 48000, seed=3)
+    sub = template["model"]["config"]["submodels"][1]
+    full = np.asarray(template["model"]["weights"][sub["weight_offset"]:], np.float32)
+    count = sub["base_weight_count"] - 1
+    arrays = [full[:count]]
+    pos = count + 1
+    for shape in template["shapes"][0]:
+        n = int(np.prod(shape))
+        arrays.append(full[pos:pos+n].reshape(shape))
+        pos += n
+    state = dict(epoch=0, step=0, best=np.inf, lite_best=np.inf)
+    for i, a in enumerate(arrays):
+        state.update({f"w{i}": a, f"m{i}": np.zeros_like(a), f"v{i}": np.zeros_like(a)})
+    data = encode(state, template, job, job / "missing.pnam")
+    cursor = 48
+    for a in arrays:
+        n, = struct.unpack_from("<Q", data, cursor)
+        cursor += 8
+        assert n == a.size
+        np.testing.assert_array_equal(np.frombuffer(data, "<f4", n, cursor), a.ravel())
+        cursor += 4*n
+    # With a shared conditioner the following fields are the empty best records,
+    # not a second copy of the trainable arrays.
+    assert struct.unpack_from("<dQddQ", data, cursor) == (np.inf, 0, -np.inf, 0, 0)
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires built Bolt")
+@pytest.mark.parametrize("conditioning,device", [("linear", "cpu"), ("neural", "cpu"), ("linear", "gpu"), ("neural", "gpu")])
+def test_real_bolt_film(tmp_path, monkeypatch, conditioning, device):
+    monkeypatch.delenv("PARANAM_BOLT", raising=False)
+    job = make_job(tmp_path)
+    spec = read(job / "spec.json")
+    config = spec["model"]["net"]["config"]
+    config.pop("hypernet")
+    config["conditioning"] = conditioning
+    spec["model"]["net"]["name"] = "FiLMA2"
+    spec["preferences"]["device"] = device
+    spec["preferences"]["epochs"] = 1
+    spec["preferences"]["advanced_training"]["fast_cpu_vulkan"] = False
+    template = build_template(spec["model"], {}, 48000, seed=3)
+    template.update(parametric_recipe_version=1, native_recipe_version=2)
+    save(job / "spec.json", spec)
+    save(job / "fast-cpu-template.json", template)
+    bolt_training.run(job)
+    assert read(job / "spec.json")["learning"]["bolt_modules"]["film"] == {}
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    payload = read(Path(progress["export"]))
+    from nam.models._from_nam import init_from_nam
+    model = init_from_nam(payload)
+    # Loading a joint FiLMA2 validates all the serialized shared prefixes.
+    assert model.sizes == ("lite", "full")
+    assert np.isfinite(payload["weights"]).all()

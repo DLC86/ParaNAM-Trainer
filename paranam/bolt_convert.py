@@ -29,7 +29,7 @@ def pending(job):
 def only_old_engine(spec):
     """Trainings that Bolt has no module for yet: they go on with the engine that started them."""
     net = spec.get("model", {}).get("net", {})
-    return bool(net.get("config", {}).get("trainable_ir_taps") and not spec.get("static_captures")) or str(net.get("name", "")).startswith("FiLM") or "conditioning" in net.get("config", {})
+    return bool(net.get("config", {}).get("trainable_ir_taps") and not spec.get("static_captures"))
 
 
 def member_template(job, member):
@@ -44,9 +44,17 @@ def _floats(values):
     return struct.pack("<Q", values.size) + values.tobytes()
 
 
+def _is_film(template):
+    return bool(template.get("layout")) and all(sub.get("architecture") == "FiLMA2"
+        for sub in template["model"]["config"]["submodels"])
+
+
 def _shapes(template):
     """The shapes of the trained arrays of Lite, then of Full."""
     model = template["model"]
+    if _is_film(template):
+        full = model["config"]["submodels"][1]
+        return [[(full["base_weight_count"] - 1,), *map(tuple, template["shapes"][0])], []]
     if model["architecture"] == "SlimmableContainer":
         from .trainable_ir import split_nam
         result = []
@@ -109,6 +117,7 @@ def encode(state, template, folder, best_model, flavor="packed", method="validat
     """The bytes of pnam-resume.bin from an open checkpoint of the earlier engines."""
     from .checkpoint_selection import select_candidate
     shapes = _shapes(template)
+    shared = _is_film(template)
     names = [name for name in state if name[0] == "w" and name[1:].isdigit()]
     if len(names) != sum(map(len, shapes)):
         raise ValueError("the network of the checkpoint is not that of the job")
@@ -116,6 +125,16 @@ def encode(state, template, folder, best_model, flavor="packed", method="validat
     parts = [struct.pack("<6Q", FORMAT, 0, 0, int(state["epoch"]),
                          int(state["schedule_step"]) if "schedule_step" in state else step, step)]
     moments, selection, index, known = [], [], 0, False
+    shared_found = _candidates(state, folder, best_model, 1) if shared else []
+    shared_choice = select_candidate([entry for entry, _ in shared_found], method, alpha)
+    if shared:
+        for i, shape in enumerate(shapes[0]):
+            arrays = [np.asarray(state[f"{kind}{i}"]) for kind in "wmv"]
+            if any(array.shape != shape or not np.isfinite(array).all() for array in arrays):
+                raise ValueError(f"the values of w{i} are not those of the shared FiLM network")
+            parts.append(_floats(arrays[0]))
+            moments += map(_floats, arrays[1:])
+        shapes = [[], []]
     for side, size in enumerate(("lite", "full")):
         active = flavor in ("packed", size)
         for shape in shapes[side]:
@@ -126,8 +145,21 @@ def encode(state, template, folder, best_model, flavor="packed", method="validat
             if active:
                 moments += map(_floats, arrays[1:])
             index += 1
-        found = _candidates(state, folder, best_model, side) if active else []
-        chosen = select_candidate([entry for entry, _ in found], method, alpha)
+        if shared and active:
+            # FiLM has one joint best epoch. The previous native engine only
+            # stores the Full frontier; the matching Lite metrics live in the model.
+            found = []
+            for entry, model in shared_found:
+                training = model.get("metadata", {}).get("training", {})
+                val = training.get("validation_esr_" + size, entry["val"] if side else None)
+                train = training.get("train_esr_" + size, entry["train"] if side else None)
+                if val is None or not math.isfinite(float(val)):
+                    raise ValueError("the saved FiLM model lacks its per-width ESR")
+                found.append((dict(epoch=entry["epoch"], val=float(val), train=train), model))
+            chosen = next((entry for entry, _ in found if shared_choice and entry["epoch"] == shared_choice["epoch"]), None)
+        else:
+            found = _candidates(state, folder, best_model, side) if active else []
+            chosen = select_candidate([entry for entry, _ in found], method, alpha)
         if chosen is None:  # nothing validated yet, or a width that is not trained
             parts.append(struct.pack("<dQdd", math.inf, 0, -math.inf, 0) + _floats([]))
             selection.append(struct.pack("<ddQ", math.nan, math.inf, 0))
@@ -178,6 +210,14 @@ def convert(job, spec, executable, project):
     if translated is not spec:
         save(job / "spec.json", translated)
         spec = translated
+    # Freeze the module before Bolt checks the job, including after cloud restore.
+    net = spec["model"]["net"]
+    if str(net.get("name", "")).startswith("FiLM") or "conditioning" in net.get("config", {}):
+        modules = spec["learning"].setdefault("bolt_modules", {})
+        if modules.get("film", {}) != {}:
+            raise ValueError("FiLMA2 takes its conditioner topology from the frozen model")
+        modules["film"] = {}
+        save(job / "spec.json", spec)
     if not any(job.glob("resume-*.ckpt*")):
         return spec
     ensure_resume_checkpoint(job, lock_held=True)
