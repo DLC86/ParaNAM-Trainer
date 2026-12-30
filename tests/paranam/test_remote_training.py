@@ -485,14 +485,15 @@ def test_kaggle_existing_private_notebook_recovery_checks_job_dataset(tmp_path, 
     assert remote._owned_kernel_metadata(tmp_path, reference, "user/other-data") is None
 
 
-@pytest.mark.parametrize("missing, engine", [(None, None), ("scipy", None), (None, "pytorch")])
+@pytest.mark.parametrize("missing, engine", [(None, None), ("scipy", None), ("wavio", None), ("torch", None), (None, "pytorch")])
 def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing, engine):
     # Current contract: Kaggle/Colab always run the cpugrad GPU backend
     # through the single paranam.cloud_vulkan entry point, which probes
     # the NVIDIA Vulkan driver and then execs remote_worker, whose
     # probe_compute() hard-fails on a missing/CPU-only library before
-    # any training. There is no torch/CUDA probe, no wavio and no
-    # desktop audio dependency to install; a saved legacy
+    # any training. The model/checkpoint imports still require several
+    # Python packages including wavio and CPU Torch if absent, but no
+    # desktop audio dependency or CUDA installation; a saved legacy
     # cloud_training_engine="pytorch" migrates to the same entry point
     # instead of selecting a PyTorch worker.
     import subprocess
@@ -532,16 +533,36 @@ def test_cloud_bootstrap_without_desktop_audio_or_network(tmp_path, missing, eng
         assert kwargs["cwd"] == str(source)
         assert kwargs["env"]["PYTHONPATH"] == str(source)
     else:
-        with pytest.raises(RuntimeError, match="required training dependencies: scipy.*PyPI"):
+        with pytest.raises(RuntimeError, match="required training dependencies: .*" + missing + ".*PyPI"):
             namespace["run_paranam"](tmp_path / "bundle", tmp_path)
         assert len(calls) == 1
         command, kwargs = calls[0]
         assert command[1:4] == ["-m", "pip", "install"]
-        assert command[-1] == "scipy"
+        assert command[-1] == {"wavio": "wavio>=0.0.5"}.get(missing, missing)
+        if missing == "torch":
+            assert "https://download.pytorch.org/whl/cpu" in command
         assert kwargs["check"] is True
-    assert not {"sounddevice", "torch", "wavio"} & set(checked)
-    assert all(not {"sounddevice", "torch", "wavio"} & set(command)
-               for command, _ in calls)
+    assert "sounddevice" not in checked
+    assert all("sounddevice" not in command for command, _ in calls)
+    assert "wavio" in checked or missing == "torch"
+
+
+def test_cloud_bootstrap_installs_wavio_then_launches_native_worker(tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    namespace = {}
+    exec(compile(remote.BOOTSTRAP, "<cloud-bootstrap>", "exec"), namespace)
+    remote._write(tmp_path / "spec.json", {"preferences": {"device": "colab_auto"}})
+    calls = []
+    namespace["stage_paranam"] = lambda bundle, work: tmp_path
+    namespace["importlib"] = SimpleNamespace(util=SimpleNamespace(
+        find_spec=lambda name: None if name == "wavio" else object()))
+    namespace["subprocess"] = SimpleNamespace(run=lambda command, **kw: calls.append(command),
+                                               CalledProcessError=subprocess.CalledProcessError)
+    namespace["run_paranam"](tmp_path / "bundle", tmp_path)
+    assert len(calls) == 2
+    assert calls[0][-1] == "wavio>=0.0.5"
+    assert calls[1][1:3] == ["-m", "paranam.cloud_vulkan"]
 
 
 def test_cloud_probe_failure_prevents_cloud_training(tmp_path):

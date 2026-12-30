@@ -328,22 +328,40 @@ def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=No
     # cloud_training_engine="pytorch" migrates to it (logged by the worker).
     if _prefs.get("device") not in ("kaggle", "colab", "colab_auto"):
         raise RuntimeError("Remote training only runs on Kaggle/Colab with the cpugrad GPU backend; requeue this job on Kaggle or Colab.")
+    # Native training does not use a Torch GPU runtime, but NAM's package
+    # initializers still import data/model/legacy-checkpoint modules. Probe
+    # their actual import dependencies, not just the native arithmetic layer.
+    # In particular nam.data imports wavio unconditionally.
     dependencies = {
         "filelock": "filelock", "psutil": "psutil",
         "pydantic": "pydantic>=2.0.0",
         "soundfile": "soundfile", "scipy": "scipy", "numpy": "numpy",
+        "wavio": "wavio>=0.0.5", "librosa": "librosa", "tqdm": "tqdm",
+        "matplotlib": "matplotlib", "pytorch_lightning": "pytorch_lightning<=2.6.1",
+        "threadpoolctl": "threadpoolctl", "safetensors": "safetensors>=0.5",
     }
-    missing = [requirement for module, requirement in dependencies.items()
-               if importlib.util.find_spec(module) is None]
-    if missing:
-        print("Missing training dependencies: " + ", ".join(missing), flush=True)
+
+    def install_missing(requirements, extra=()):
+        if not requirements:
+            return
+        print("Missing training dependencies: " + ", ".join(requirements), flush=True)
         try:
-            subprocess.run([sys.executable, "-m", "pip", "install", "--retries", "1", "--timeout", "15", *missing], check=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "--retries", "1", "--timeout", "15",
+                            *extra, *requirements], check=True)
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
-                "Could not install required training dependencies: " + ", ".join(missing)
+                "Could not install required training dependencies: " + ", ".join(requirements)
                 + ". Check the notebook Internet setting and PyPI connectivity, then retry."
             ) from error
+
+    # Keep an interpreter's working Torch installation. If absent, only the
+    # CPU build is needed for imports, legacy checkpoints and model helpers;
+    # all training GPU kernels come from the bundled Vulkan library.
+    if importlib.util.find_spec("torch") is None:
+        install_missing(["torch"], ("--index-url", "https://download.pytorch.org/whl/cpu"))
+    missing = [requirement for module, requirement in dependencies.items()
+               if importlib.util.find_spec(module) is None]
+    install_missing(missing)
     environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
     subprocess.run([sys.executable, "-m", "paranam.cloud_vulkan", str(work.resolve())],
                    cwd=str(source), env=environment, check=True)
