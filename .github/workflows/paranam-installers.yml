@@ -79,6 +79,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify the packaged Linux Bolt cloud runtime
+        if: ${{ hashFiles('packaging/build_bolt.py') != '' }}
+        run: |
+          python -c "from pathlib import Path; p=Path('build/cloud-vulkan/bolt'); assert (p/'bolt').read_bytes()[:4]==b'\x7fELF', 'Missing Linux Bolt executable'; assert (p/'loudness_input.wav').stat().st_size>0; assert (p/'LICENSE.txt').stat().st_size>0; assert (p/'THIRD_PARTY.md').stat().st_size>0; assert any(f.is_file() for f in (p/'licenses').rglob('*')), 'Missing Bolt dependency notices'"
       - name: Free space for GPU component verification
         if: runner.os == 'Linux'
         run: |

@@ -213,6 +213,20 @@ jobs:
           path: paranam/bolt/
           if-no-files-found: error
           retention-days: 7
+      - name: Stage tested Linux Bolt for remote notebook validation
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p build/cloud-vulkan/bolt
+          cp paranam/bolt/bolt paranam/bolt/loudness_input.wav build/cloud-vulkan/bolt/
+          python packaging/stage_cloud_bolt_licenses.py
+      - name: Save staged Linux Bolt cloud runtime
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: bolt-linux-cloud-validation
+          path: build/cloud-vulkan/bolt/
+          if-no-files-found: error
+          retention-days: 7
       - name: Run external module CPU and GPU gradient tests (Vulkan software device)
         if: runner.os == 'Linux'
         env:
