@@ -1553,6 +1553,8 @@ class Workspace:
         data["settings"]["batch_size"] = self.training_batch_size()
         if include_advanced:
             options = self.training_options()
+            if options.get("bolt_modules", {}) == {}:
+                options.pop("bolt_modules", None)  # Existing fingerprints must not change when modules are off.
             if not options["fit_mrstft"] or options.get("mrstft_floor_dbfs") == -300.0:
                 options.pop("mrstft_floor_dbfs", None)
             # Default (on) is the historical loss: keep old fingerprints.

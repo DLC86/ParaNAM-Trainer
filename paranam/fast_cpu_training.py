@@ -1772,6 +1772,8 @@ def _native_autotune_policy(options, deterministic=False):
 
 def run(job, *, require_vulkan=False):
     spec = read(job / "spec.json")
+    if spec.get("learning", {}).get("bolt_modules", {}) != {}:
+        raise ValueError("This job requests Bolt modules; the previous training engine cannot run them. Use a device with Bolt or start a job without modules.")
     project = Path(spec["project"])
     device = spec["preferences"].get("device")
     from .hardware_optimization import training_profile
