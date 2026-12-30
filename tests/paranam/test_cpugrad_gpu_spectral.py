@@ -1222,7 +1222,7 @@ def test_deterministic_native_gpu_step_and_trainable_ir(taps,fft,monkeypatch):
 
 
 @requires_gpu
-@pytest.mark.parametrize("mode", ["conditioner","adam","resident","prefetch"])
+@pytest.mark.parametrize("mode", ["conditioner","adam","resident","resident_short","prefetch"])
 def test_native_optimized_schedule_matches_host_step(mode):
     from paranam.cpugrad_tuning import ParametricProbe
     from paranam.fast_cpu_training import optimize
@@ -1258,22 +1258,29 @@ def test_native_optimized_schedule_matches_host_step(mode):
             assert pair.configure_conditioner(actual)
         elif mode=="adam":
             pair.configure_gpu_adam(actual.params,moments)
-        elif mode=="resident":
+        elif mode in ("resident","resident_short"):
             resident=gm.ResidentParametric(pair,actual,moments)
         session=gm.NativeHostParametric(pair,actual,moments,train,None,settings,energies,
-            [1.],[1.],1.,.0005,set(),resident_optimizer=mode=="resident",
+            [1.],[1.],1.,.0005,set(),resident_optimizer=mode in ("resident","resident_short"),
             device_conditioner=mode=="conditioner",device_adam=mode=="adam",
             async_adam=mode=="adam",host_prefetch=mode=="prefetch")
         windows=[(0,0),(0,frames)]
-        samples=[x[pos:pos+frames+ref.context] for _,pos in windows]
-        targets=np.stack([y[pos+ref.context:pos+ref.context+frames] for _,pos in windows])
-        for step in (1,2):
-            gradients=reference.spectral_step(ref.forward(source.controls),samples,targets,co)
+        batches=[windows,windows[:1],windows] if mode=="resident_short" else [windows,windows]
+        if mode=="resident_short" and not session.variable_batches:
+            pytest.skip("native variable batch ABI unavailable")
+        for step,current in enumerate(batches,1):
+            samples=[x[pos:pos+frames+ref.context] for _,pos in current]
+            targets=np.stack([y[pos+ref.context:pos+ref.context+frames] for _,pos in current])
+            coeff=waveform_coefficients(targets,settings,energies[0],False,1.)
+            coeff[:,3],coeff[:,6]=.0005,1.
+            gradients=reference.spectral_step(ref.forward(source.controls),samples,targets,coeff)
             optimize(ref.params,ref.backward(gradients),ref_moments,step,rates,
                 {"class":"AdamW","weight_decay":.0001},1.,reference_host=True)
-        schedule=session.prepare_schedule([windows,windows])
-        assert session.run_schedule(schedule,1,[[.001,.0003]]*2,.0001,1.,True,seconds=60.)==(2,0)
-        if resident is not None:
+        schedule=session.prepare_schedule(batches)
+        assert session.run_schedule(schedule,1,[[.001,.0003]]*len(batches),.0001,1.,True,seconds=60.)==(len(batches),0)
+        if mode=="resident_short":
+            assert not session.resident_active()
+        elif resident is not None:
             resident.sync()
         if mode=="adam":
             pair.get_gpu_adam_state(moments)
