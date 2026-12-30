@@ -928,3 +928,146 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
             session.close()
         pair.close()
         ref.close()
+
+
+def test_native_cpu_mse_and_waveform_mrstft_match_reference():
+    from paranam import gpugrad_model as gm
+    from paranam.fast_cpu_loss import waveform_gradient, waveform_coefficients, spectral_gradient
+    native = gm.NativeCpuPool.try_create_for_cpu(2)
+    if native is None:
+        pytest.skip("native CPU MSE pool unavailable")
+    kernels, states = [], []
+    rng = np.random.default_rng(321)
+    frames = 2048
+    try:
+        kernels = [gm.CpugradKernel(c, frames, 1.) for c in (3,8)]
+        weights = [rng.normal(0,.01,k.count).astype(np.float32) for k in kernels]
+        samples = [rng.normal(0,.1,frames+gm.RECEPTIVE_FIELD).astype(np.float32) for k in kernels]
+        target = rng.normal(0,.1,(2,frames)).astype(np.float32)
+        mse = native.mse([3,8], [1.,1.], weights, samples, target, "LeakyReLU", .7)
+        for actual, kernel, w, x, y in zip(mse,kernels,weights,samples,target):
+            np.testing.assert_allclose(actual,kernel.mse(w,x,y,.7),rtol=1e-5,atol=1e-7)
+        pred = rng.normal(0,.1,target.shape).astype(np.float32)
+        settings = {"waveform_loss":"dual_file_esr", "dual_pre_emphasis":.85}
+        energies = (.02,.04)
+        coeff = waveform_coefficients(target,settings,energies,False,.8)
+        coeff[:,3] = .0005
+        coeff[:,6] = .5
+        if not native.lib.has("pnam_cpu_pool_loss"):
+            pytest.skip("native CPU loss unavailable")
+        states = [gm.CpugradSpectralState(frames,library=native.lib) for _ in range(2)]
+        for convergence in (False,True):
+            expected = (waveform_gradient(pred,target,settings,energies,False,.8) +
+                        .0005*spectral_gradient(pred,target,native=states,spectral_convergence=convergence))*.5
+            actual = native.loss(pred,target,coeff,states,convergence)
+            np.testing.assert_allclose(actual,expected,rtol=1e-4,atol=2e-7)
+    finally:
+        native.close()
+        for state in states:
+            state.close()
+        for kernel in kernels:
+            kernel.close()
+
+
+@pytest.mark.parametrize("kind", ["Adam", "AdamW"])
+@pytest.mark.parametrize("clip", [None,.03,1000.])
+def test_grouped_native_adam_matches_reference(kind, clip):
+    from paranam import gpugrad_model as gm
+    from paranam.fast_cpu_training import optimize
+    rng = np.random.default_rng(108)
+    params = [rng.normal(0,.1,n).astype(np.float32) for n in (33,79)]
+    actual = [p.copy() for p in params]
+    gradients = [rng.normal(0,.03,p.shape).astype(np.float32) for p in params]
+    expected_state = [(np.zeros_like(p),np.zeros_like(p)) for p in params]
+    actual_state = [(np.zeros_like(p),np.zeros_like(p)) for p in actual]
+    rates = [.001,.0003]
+    for step in (1,2,3):
+        optimize(params,gradients,expected_state,step,rates,{"class":kind,"weight_decay":.005},clip)
+        if not gm.grouped_host_adam(actual,gradients,actual_state,step,rates,.005,clip,kind=="AdamW",True):
+            pytest.skip("native grouped Adam unavailable")
+    for p,q in zip(params,actual):
+        np.testing.assert_allclose(p,q,rtol=1e-6,atol=1e-7)
+    for (m,v),(em,ev) in zip(actual_state,expected_state):
+        np.testing.assert_allclose(m,em,rtol=1e-6,atol=1e-8)
+        np.testing.assert_allclose(v,ev,rtol=1e-6,atol=1e-9)
+
+
+@pytest.mark.parametrize("workload", ["hyper","film"])
+def test_native_host_conditioners_match_numpy(workload):
+    from paranam.cpugrad_tuning import ParametricProbe
+    from paranam.hardware_optimization import relative_error
+    source = ParametricProbe(workload,8)
+    expected = source.model
+    actual = ParametricProbe(workload,8).model
+    for target, param in zip(actual.params,expected.params):
+        target[:] = param
+    if not (actual.enable_host_film() if workload=="film" else actual.enable_host_hyper()):
+        pytest.skip("native host conditioner unavailable")
+    rng = np.random.default_rng(13)
+    ref = expected.forward(source.controls)
+    got = actual.forward(source.controls)
+    for a,b in zip(got,ref):
+        assert relative_error(a,b) < 1e-4
+    acoustic = [rng.normal(0,.01,w.shape).astype(np.float32) for w in ref]
+    for a,b in zip(actual.backward(acoustic),expected.backward(acoustic)):
+        assert relative_error(a,b) < 1e-3
+
+
+@pytest.mark.parametrize("workload",["static","hyper","film"])
+def test_full_native_cpu_step_matches_host(workload):
+    from concurrent.futures import ThreadPoolExecutor
+    from paranam import gpugrad_model as gm, packed_tuning as tuning
+    from paranam.cpugrad_tuning import ParametricProbe
+    from paranam.fast_cpu_training import Model, Audio, parametric_gradients, optimize
+    from paranam.hardware_optimization import relative_error
+    if workload=="static":
+        _,options=tuning.defaults("static")
+        template=tuning.template("static",options)
+        reference,actual=Model(template),Model(template,native_storage=True)
+        controls=np.empty(0,np.float32)
+    else:
+        source=ParametricProbe(workload,8)
+        reference,actual=source.model,ParametricProbe(workload,8).model
+        controls=source.controls
+    for target,param in zip(actual.params,reference.params):
+        target[:]=param
+    frames,batch=1153,2
+    rng=np.random.default_rng(45)
+    x=rng.normal(0,.1,reference.context+3*frames).astype(np.float32)
+    y=rng.normal(0,.1,len(x)).astype(np.float32)
+    train=[(x,y,controls)]
+    settings={"waveform_loss":"mse" if workload=="static" else "dual_file_esr","dual_pre_emphasis":.85}
+    energies=[None if workload=="static" else (.01,.02)]
+    ref_state=[(np.zeros_like(p),np.zeros_like(p)) for p in reference.params]
+    state=[(np.zeros_like(p),np.zeros_like(p)) for p in actual.params]
+    ref_audio,actual_audio=Audio(reference,frames),Audio(actual,frames)
+    ref_audio.deterministic=True
+    actual_audio.mrstft_backend=ref_audio.mrstft_backend="native-audiofft"
+    session=gm.NativeHostCpu.try_create(actual_audio,actual,state,train,settings,energies,[1.],[1.],
+                                        1.,.0005,set(),batch,2,False,True)
+    if session is None:
+        pytest.skip("full native CPU training unavailable")
+    try:
+        windows=[(0,0),(0,frames)]
+        samples=[x[pos:pos+frames+reference.context] for _,pos in windows]
+        targets=np.stack([y[pos+reference.context:pos+reference.context+frames] for _,pos in windows])
+        rates=[r for group in reference.groups for r in [.001]+[.0003]*(len(group)-1)]
+        with ThreadPoolExecutor(2) as pool:
+            w=reference.forward(controls)
+            acoustic=parametric_gradients(pool,ref_audio,w,samples,targets,settings,energies[0],
+                                           False,1.,.0005,1.)
+            optimize(reference.params,reference.backward(acoustic),ref_state,1,rates,
+                     {"class":"AdamW","weight_decay":.0001},1.)
+        driver=gm.NativeTrainingDriver(session.lib)
+        done=[]
+        assert driver.batches(1,batch,1,lambda _:True,lambda _:pytest.fail("unexpected CPU fallback"),
+                lambda d,c,s,t: done.append((d,c,s)),native=session,schedule=session.prepare_schedule([windows]),
+                rates=[[.001,.0003]],decay=.0001,clip=1.,adamw=True)
+        assert done==[(1,1,0)]
+        for a,b in zip(actual.params,reference.params):
+            np.testing.assert_allclose(a,b,rtol=.003,atol=2e-6)
+        for (m,v),(em,ev) in zip(state,ref_state):
+            np.testing.assert_allclose(m,em,rtol=.02,atol=2e-6)
+            np.testing.assert_allclose(v,ev,rtol=.04,atol=1e-8)
+    finally:
+        session.close()
