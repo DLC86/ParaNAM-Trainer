@@ -58,6 +58,7 @@ option is not used by this layer.
 """
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import weakref
 import hashlib
 import os
 from pathlib import Path
@@ -269,6 +270,8 @@ _SYMBOLS = (
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_step",
     "pnam_host_parametric_times", "pnam_host_parametric_destroy",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
+    "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
+    "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
     "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
@@ -385,6 +388,15 @@ class _Library:
         sig("pnam_host_parametric_sampled", [handle, ctypes.c_size_t, ctypes.c_size_t,
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_double, ctypes.c_double,
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
+        sig("pnam_cpu_pool_create", [ctypes.c_size_t], handle)
+        sig("pnam_cpu_pool_destroy", [handle], None)
+        sig("pnam_cpu_pool_run", [handle, sizes, sizes, sizes, sizes, ctypes.c_size_t, ctypes.c_int], ctypes.c_int)
+        sig("pnam_training_storage_create", [ctypes.c_size_t], handle)
+        sig("pnam_training_storage_destroy", [handle], None)
+        sig("pnam_host_parametric_run_schedule", [handle, sizes, u32, f64,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t),
             ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
         sig("pnam_host_parametric_capture", [handle, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
                                             ctypes.c_uint32, flat, ctypes.c_size_t, flat], ctypes.c_int)
@@ -1372,6 +1384,26 @@ class NativeHostParametric:
             self.positions[j] = pos
         return self.step_positions(windows[0][0], self.positions, step,
                                    audio_rate, hyper_rate, decay, clip, adamw)
+
+    def can_run_schedule(self):
+        return self.lib.has("pnam_host_parametric_run_schedule")
+
+    def run_schedule(self, schedule, first_step, rates, decay, clip, adamw, seconds=.10):
+        captures = np.asarray([c for c, _ in schedule], dtype=np.uintp)
+        positions = np.ascontiguousarray([p for _, p in schedule], dtype=np.uint32)
+        rates = np.ascontiguousarray(rates, dtype=np.float64)
+        if positions.shape != (len(schedule), self.pair.batch) or rates.shape != (len(schedule), 2):
+            raise ValueError("Invalid native training schedule shape")
+        completed, skipped = ctypes.c_size_t(), ctypes.c_size_t()
+        for side in self.pair.active_sides:
+            self.pair.engines[side]._last_weights = None
+        status = self.lib.symbols["pnam_host_parametric_run_schedule"](
+            self.handle, captures, positions, rates, len(schedule), first_step,
+            seconds, decay, clip or 0., int(adamw), ctypes.byref(completed), ctypes.byref(skipped))
+        self.lib.check(status, "native scheduled parametric training")
+        if not (0 < completed.value <= len(schedule) and skipped.value <= completed.value):
+            raise RuntimeError("Invalid native scheduled training counts")
+        return completed.value, skipped.value
 
     def step_positions(self, capture, positions, step, audio_rate, hyper_rate, decay, clip, adamw):
         for side in self.pair.active_sides:
@@ -2696,6 +2728,31 @@ class ResidentParametric:
                 offset += count
 
 
+def native_training_storage(count):
+    """Native allocation with NumPy views retaining the allocation owner."""
+    count = int(count)
+    if count <= 0:
+        return np.zeros(count, np.float32)
+    try:
+        lib = _library()
+    except (RuntimeError, OSError):
+        return np.zeros(count, np.float32)
+    if not all(lib.has(name) for name in ("pnam_training_storage_create", "pnam_training_storage_destroy")):
+        return np.zeros(count, np.float32)
+    address = lib.symbols["pnam_training_storage_create"](count)
+    if not address:
+        lib.fail("native training storage allocation")
+    try:
+        raw = (ctypes.c_float * count).from_address(address)
+        # NumPy's memoryview retains raw. The finalizer retains the DSO and
+        # only frees after the last view (including checkpoint views) dies.
+        weakref.finalize(raw, lambda: lib.symbols["pnam_training_storage_destroy"](address))
+    except BaseException:
+        lib.symbols["pnam_training_storage_destroy"](address)
+        raise
+    return np.ctypeslib.as_array(raw)
+
+
 class CpugradKernel:
     """One A2 network on the CPU through the cpugrad ``a2_*`` symbols."""
 
@@ -2760,6 +2817,64 @@ class CpugradKernel:
         if self.lib.symbols["a2_mse"](self.handle, w, x, target, factor, grad):
             self.lib.fail("cpugrad CPU A2 MSE step")
         return grad
+
+
+class NativeCpuPool:
+    """Persistent native dispatch of independent cpugrad window graphs."""
+
+    def __init__(self, library, workers):
+        self.lib, self.workers = library, workers
+        self.handle = library.symbols["pnam_cpu_pool_create"](workers)
+        if not self.handle:
+            library.fail("native CPU worker pool")
+
+    @classmethod
+    def try_create(cls, kernels, workers):
+        if not kernels or not all(isinstance(k, CpugradKernel) for k in kernels):
+            return None
+        lib = kernels[0].lib
+        if not all(k.lib is lib for k in kernels) or not all(
+                lib.has(n) for n in ("pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run")):
+            return None
+        try:
+            return cls(lib, workers)
+        except (RuntimeError, ValueError, MemoryError):
+            return None
+
+    def accepts(self, kernels):
+        return all(isinstance(k, CpugradKernel) and k.lib is self.lib and k.handle for k in kernels)
+
+    def run(self, kernels, inputs, weights=None):
+        backward = weights is None
+        if not self.accepts(kernels) or len(inputs) != len(kernels):
+            raise ValueError("Invalid native CPU tasks")
+        inputs = [np.ascontiguousarray(v, np.float32) for v in inputs]
+        if not backward:
+            weights = [np.ascontiguousarray(v, np.float32) for v in weights]
+        if any(v.shape != (k.frames if backward else k.frames+RECEPTIVE_FIELD,)
+               for k, v in zip(kernels, inputs)):
+            raise ValueError("Invalid native CPU input shape")
+        if not backward and (len(weights) != len(kernels) or
+                any(w.shape != (k.count,) for k, w in zip(kernels, weights))):
+            raise ValueError("Invalid native CPU weight shape")
+        outputs = [np.empty(k.count if backward else k.frames, np.float32) for k in kernels]
+        ptrs = lambda arrays: np.asarray([a.ctypes.data for a in arrays], np.uintp)
+        self.lib.check(self.lib.symbols["pnam_cpu_pool_run"](
+            self.handle, np.asarray([k.handle for k in kernels], np.uintp),
+            np.zeros(len(kernels), np.uintp) if backward else ptrs(weights),
+            ptrs(inputs), ptrs(outputs), len(kernels), int(backward)), "native CPU batch dispatch")
+        return outputs
+
+    def close(self):
+        if getattr(self, "handle", None):
+            self.lib.symbols["pnam_cpu_pool_destroy"](self.handle)
+            self.handle = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class CpugradSpectralCache:

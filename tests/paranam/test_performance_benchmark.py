@@ -179,3 +179,62 @@ def test_native_schedule_preserves_order_and_fallbacks():
     assert schedule[1] is None
     assert schedule[2][0] == 2
     np.testing.assert_array_equal(schedule[2][1], [1, 0])
+
+
+def test_native_storage_survives_all_numpy_views(monkeypatch):
+    import ctypes
+    import gc
+    from types import SimpleNamespace
+    from paranam import gpugrad_model as gm
+    live = {}
+    freed = []
+    def allocate(n):
+        buffer = (ctypes.c_float*n)()
+        address = ctypes.addressof(buffer)
+        live[address] = buffer
+        return address
+    def release(address):
+        freed.append(address)
+        live.pop(address)
+    symbols = {"pnam_training_storage_create": allocate, "pnam_training_storage_destroy": release}
+    monkeypatch.setattr(gm, "_library", lambda: SimpleNamespace(symbols=symbols, has=symbols.__contains__))
+    array = gm.native_training_storage(12)
+    view = array[3:7].reshape(2, 2)
+    view[:] = 3.
+    address = array.ctypes.data
+    del array
+    gc.collect()
+    assert address in live and not freed
+    np.testing.assert_array_equal(view, np.full((2, 2), 3., np.float32))
+    del view
+    gc.collect()
+    assert freed == [address] and not live
+
+
+def test_native_cpu_worker_pool_matches_independent_calls():
+    from paranam import gpugrad_model as gm
+    kernels = []
+    native = None
+    try:
+        try:
+            kernels = [gm.CpugradKernel(c, 128, 1.) for c in (3, 8)]
+        except (RuntimeError, OSError):
+            pytest.skip("native CPU graph unavailable")
+        native = gm.NativeCpuPool.try_create(kernels, 2)
+        if native is None:
+            pytest.skip("native CPU dispatch ABI unavailable")
+        rng = np.random.default_rng(128)
+        weights = [rng.normal(0, .01, k.count).astype(np.float32) for k in kernels]
+        inputs = [rng.normal(0, .1, k.frames+gm.RECEPTIVE_FIELD).astype(np.float32) for k in kernels]
+        errors = [rng.normal(0, .01, k.frames).astype(np.float32) for k in kernels]
+        expected = [k.forward(w, x) for k, w, x in zip(kernels, weights, inputs)]
+        expected_grad = [k.backward(e) for k, e in zip(kernels, errors)]
+        actual = native.run(kernels, inputs, weights)
+        actual_grad = native.run(kernels, errors)
+        for a, b in zip(actual + actual_grad, expected + expected_grad):
+            np.testing.assert_array_equal(a, b)
+    finally:
+        if native is not None:
+            native.close()
+        for kernel in kernels:
+            kernel.close()

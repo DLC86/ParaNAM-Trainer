@@ -120,7 +120,7 @@ def save(path, data):
 
 
 class Model:
-    def __init__(self, template):
+    def __init__(self, template, *, native_storage=False):
         self.payload = copy.deepcopy(template["model"])
         self.children = self.payload["config"]["submodels"]
         self.static = self.payload["architecture"] == "SlimmableContainer"
@@ -167,7 +167,14 @@ class Model:
             # One allocation for the trainable base and conditioner, excluding
             # the serialized head scale. Views remain writable for checkpoint,
             # Python fallback and native Adam, without a gather on each step.
-            storage = base if self.static else np.concatenate((base, flat[count:]))
+            if native_storage:
+                from .gpugrad_model import native_training_storage
+                storage = native_training_storage(base.size + (0 if self.static else flat[count:].size))
+                storage[:base.size] = base
+                if not self.static:
+                    storage[base.size:] = flat[count:]
+            else:
+                storage = base if self.static else np.concatenate((base, flat[count:]))
             base = storage[:base.size]
             self.bases[-1] = base
             group = [base]
@@ -404,6 +411,19 @@ class Audio:
                                                            getattr(pool, "_max_workers", 1)):
                 groups = grouped
         return groups
+
+    def native_window_pool(self, kernels, workers):
+        if getattr(self, "deterministic", False):
+            return None
+        from .gpugrad_model import NativeCpuPool
+        native = getattr(self, "_native_window_workers", None)
+        if native is not None and (native.workers != workers or not native.accepts(kernels)):
+            native.close()
+            native = None
+        if native is None:
+            native = NativeCpuPool.try_create(kernels, workers)
+        self._native_window_workers = native
+        return native
 
     def joined_batch_kernels(self, count):
         """Keep at most two additional double-window acoustic states."""
@@ -1081,13 +1101,22 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             group_kernels = kernels
     tasks = [(group, side) for side in (1,0) if side in audio.active_sides for group in range(len(groups))]
 
-    def predict(task):
-        group, side = task
+    native_pool = None
+    task_kernels = None
+    if groups and audio.gpu is None and hasattr(audio, "native_window_pool"):
+        task_kernels = [group_kernels[group][side] for group, side in tasks]
+        native_pool = audio.native_window_pool(task_kernels, getattr(pool, "_max_workers", 1))
+
+    def input_for(group):
         indices = groups[group]
         x = samples[indices[0]]
         if len(indices)==2:
             x = np.concatenate((x, samples[indices[1]][-len(targets[indices[1]]):]))
-        return group_kernels[group][side].forward(weights[side], x)
+        return x
+
+    def predict(task):
+        group, side = task
+        return group_kernels[group][side].forward(weights[side], input_for(group))
 
     with timer("native forward"):
         predictions = np.empty((count, 2, len(targets[0])), np.float32)
@@ -1096,7 +1125,10 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 if output is not None:
                     predictions[:, side] = output[:count]
         else:
-            for (g, side), output in zip(tasks, pool.map(predict, tasks)):
+            outputs = (native_pool.run(task_kernels, [input_for(g) for g, _ in tasks],
+                                       [weights[side] for _, side in tasks])
+                       if native_pool is not None else pool.map(predict, tasks))
+            for (g, side), output in zip(tasks, outputs):
                 # Preserve waveform, ESR and spectral normalization on the
                 # ORIGINAL windows, not the longer joined acoustic stream.
                 predictions[list(groups[g]), side] = output.reshape(len(groups[g]), -1)
@@ -1115,10 +1147,12 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 gradient += spectral_weight*spectral_scale*spectral
         gradients[:, i] = gradient * reduction
 
+    def error_for(g, side):
+        return np.ascontiguousarray(gradients[list(groups[g]), side]).ravel()
+
     def backward(task):
         g, side = task
-        error = np.ascontiguousarray(gradients[list(groups[g]), side]).ravel()
-        return group_kernels[g][side].backward(error)
+        return group_kernels[g][side].backward(error_for(g, side))
 
     with timer("native backward"):
         if audio.gpu is not None:
@@ -1126,7 +1160,9 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
             return [by_side[i] if i in audio.active_sides else np.zeros_like(weights[i]) for i in range(2)]
         else:
             by_side = [[None]*len(groups), [None]*len(groups)]
-            for (i, side), result in zip(tasks, pool.map(backward, tasks)):
+            outputs = (native_pool.run(task_kernels, [error_for(g, side) for g, side in tasks])
+                       if native_pool is not None else pool.map(backward, tasks))
+            for (i, side), result in zip(tasks, outputs):
                 by_side[side][i] = result
     # Joined backward already sums both original windows; no extra scaling.
     # Deterministic training retains the original independent-window order.
@@ -2141,7 +2177,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         print(f"Training seed: {training_seed} | Deterministic training: {'on' if deterministic else 'off'}"
               + (f" | Batch-order seed: {training_seed + member}" if member else ""), flush=True)
         member_template = read(job / f"member-{member}" / "native-template.json", template)
-        model = Model(member_template)
+        model = Model(member_template, native_storage=True)
         audio = Audio(model, frames)
         audio.deterministic = deterministic
         context = model.context
@@ -2276,7 +2312,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   for i, (x, _, _) in enumerate(train)]
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
-        moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+        from .gpugrad_model import native_training_storage
+        moment_storage = native_training_storage(2*sum(p.size for p in model.params))
+        moments = []
+        moment_offset = 0
+        for parameter in model.params:
+            n = parameter.size
+            moments.append((moment_storage[moment_offset:moment_offset+n].reshape(parameter.shape),
+                            moment_storage[moment_offset+n:moment_offset+2*n].reshape(parameter.shape)))
+            moment_offset += 2*n
         inactive_count = member_template.get("inactive_adam_count", 0)
         active_views = None
         inactive_steps = None
@@ -2866,14 +2910,16 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 print("\r" + epoch_line(epoch+1, epoch_limit(), label, 0, "Training",
                                         timing.iterations_per_second), end="", flush=True)
 
-                def report_batch(done, started):
+                def report_batch(done, started, count=1):
                     nonlocal last_report, epoch_batch_seconds, epoch_batch_count
-                    # Use a high-resolution clock for sub-15 ms batches on Windows.
+                    # Native blocks report aggregate wall time without inflating
+                    # the iteration count or including checkpoint/pause downtime.
                     elapsed = time.perf_counter()-started
-                    timing.record(elapsed)
+                    for _ in range(count):
+                        timing.record(elapsed/count)
                     if elapsed > 0:
                         epoch_batch_seconds += elapsed
-                        epoch_batch_count += 1
+                        epoch_batch_count += count
                     now = time.monotonic()
                     if now-last_report >= .5 or done == total:
                         fraction = done / total
@@ -2892,7 +2938,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 # the per-step loop, including partial-residency fallbacks.
                 native_schedule = native_parametric.prepare_schedule(batches) if native_parametric is not None else None
                 next_batch = prefetch_pool.submit(prepare, batches[0], 0) if prefetch_pool is not None and batches else None
-                for done, windows in enumerate(batches, 1):
+                done = 0
+                while done < total:
+                    done += 1
+                    windows = batches[done-1]
                     # interrupted() reads two request files (~0.1 ms, about 0.5% of a GPU step): at each epoch's
                     # start, then at most four times a second.
                     now = time.monotonic()
@@ -2912,6 +2961,27 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     batch_started = time.perf_counter()
                     native_batch = native_schedule[done-1] if native_schedule is not None else None
                     if native_batch is not None:
+                        if native_parametric.can_run_schedule():
+                            # Stop before a fallback batch and at a bounded
+                            # wall-time boundary, so pause/stop checks and
+                            # epoch checkpoints retain their old semantics.
+                            block = []
+                            for candidate in native_schedule[done-1:min(total, done+15)]:
+                                if candidate is None:
+                                    break
+                                block.append(candidate)
+                            rates = [rates_for_update(model_config.get("lr_scheduler"),
+                                     base_rates, epoch, schedule_step+i) for i in range(len(block))]
+                            with timer("native parametric step"):
+                                completed, rejected = native_parametric.run_schedule(
+                                    block, step+1, rates, optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY),
+                                    clip, optimizer.get("class") == "AdamW")
+                            step += completed-rejected
+                            skipped += rejected
+                            schedule_step += completed
+                            done += completed-1
+                            report_batch(done, batch_started, completed)
+                            continue
                         audio_lr, hyper_lr = rates_for_update(
                             model_config.get("lr_scheduler"), base_rates, epoch, schedule_step)
                         with timer("native parametric step"):

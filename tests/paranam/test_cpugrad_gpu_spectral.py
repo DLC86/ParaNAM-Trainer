@@ -875,7 +875,9 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
             # std::mt19937 and NumPy's legacy MT19937 use the same uint32
             # sequence for the fixed Bolt benchmark seed.
             sample_rng = np.random.RandomState(1)
-        for step in (1, 2):
+        scheduled = session.can_run_schedule()
+        later = []
+        for step in (range(1, 5) if scheduled else (1, 2)):
             if sampled and step == 2:
                 positions = sample_rng.randint(0, 2**32, size=batch, dtype=np.uint32) % 3
                 windows = [(0, int(pos)*frames) for pos in positions]
@@ -891,10 +893,15 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
             optimize(model.params, gradients, moments, step, rates,
                      {"class": kind, "weight_decay": .0001}, 1., active_views=active_views,
                      reference_host=True)
-            if sampled and step == 2:
+            if scheduled and step > 2:
+                later.append((0, np.asarray([pos for _, pos in windows], dtype=np.uint32)))
+            elif sampled and step == 2:
                 assert session.sampled(step, 1, 3, frames, 0., .001, .0003, .0001, 1., kind == "AdamW") == 1
             else:
                 assert session.step(windows, step, .001, .0003, .0001, 1., kind == "AdamW")
+        if scheduled:
+            assert session.run_schedule(later, 3, [[.001, .0003]]*2, .0001, 1.,
+                                        kind == "AdamW", seconds=60.) == (2, 0)
         for got, expected in zip(actual.params, model.params):
             assert relative_error(got, expected) < .002
         for (m, v), (em, ev) in zip(actual_moments, moments):
