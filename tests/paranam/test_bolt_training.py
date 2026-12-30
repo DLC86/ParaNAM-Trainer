@@ -39,7 +39,11 @@ else:
     static = model["architecture"] == "SlimmableContainer"
     (job / "member-0" / ("model.nam" if static else "model_parametric.pnam")).write_text(json.dumps(model))
     (job / "resume-0.json").write_text(json.dumps(dict(completed_epoch=int(sys.argv[-1]))))
-    (job / "pnam-resume.bin").write_bytes(b"opaque checkpoint")
+    # The stand-in does not train optimizer state. Preserve any P9 checkpoint
+    # it was given so the migration tests can inspect its exact binary layout.
+    checkpoint = job / "pnam-resume.bin"
+    if not checkpoint.exists():
+        checkpoint.write_bytes(b"opaque checkpoint")
 (job / "progress.json").write_text(json.dumps(progress))
 sys.exit(1 if plan["status"] == "failed" else 0)
 '''
