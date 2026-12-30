@@ -248,6 +248,8 @@ def job_can_resume(workspace, job):
     saved_taps = spec.get("model", {}).get("net", {}).get("config", {}).get("trainable_ir_taps", 0)
     if saved_taps != options.get("trainable_ir_taps", 0):
         return False
+    if spec.get("learning", {}).get("bolt_modules", {}) != options.get("bolt_modules", {}):
+        return False  # Enabled modules change the training objective, even for legacy hashes.
     if workspace.project.capture_type == "parametric":
         saved_learning = spec.get("learning", {})
         waveform_loss = waveform_loss_settings(options)
@@ -809,6 +811,12 @@ def make_job(workspace, resume=False, job_directory=None):
         if is_static:
             learning["seed"] = 0
         waveform_loss, threshold = waveform_loss_settings(options)
+        from .bolt_module_options import validate_choices, module_problem
+        modules = validate_choices(options.get("bolt_modules", {}))
+        if problem := module_problem(modules, waveform_loss):
+            raise ValueError(problem)
+        if modules:
+            learning["bolt_modules"] = modules
         if waveform_loss == "segment_esr":
             learning.update(waveform_loss=waveform_loss, segment_esr_min_rms_dbfs=threshold)
         if waveform_loss in DUAL_FILE_ESR_MODES and not is_static:
