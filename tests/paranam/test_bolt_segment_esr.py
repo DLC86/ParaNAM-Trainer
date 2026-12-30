@@ -66,3 +66,14 @@ def test_built_segment_esr_trains(tmp_path, monkeypatch, device):
     assert progress["status"] == "completed" and progress["completed_epoch"] == 1
     model = read(Path(progress["export"]))
     assert model["metadata"]["training"]["modules"]["segment_esr"] == {"minimum": -45}
+
+
+def test_conversion_freezes_segment_esr_before_bolt_check(tmp_path):
+    from paranam.bolt_convert import convert
+    job = make_job(tmp_path)
+    spec = read(job / "spec.json")
+    spec["learning"].update(waveform_loss="segment_esr", segment_esr_min_rms_dbfs=-45)
+    save(job / "spec.json", spec)
+    result = convert(job, spec, None, tmp_path)
+    assert result["learning"]["waveform_loss"] == "mse"
+    assert read(job / "spec.json") == result
