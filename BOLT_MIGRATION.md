@@ -108,6 +108,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
   - UI decision (2026-12-29, DLC86): keep Active Learning hidden and Normal forced in the interface for now, even after the Bolt backend is validated. The outstanding UI/behavior corrections and re-enabling are deferred to a separate future task.
   - Taken by: Codex (`bolt-p4-active-learning`)
+  - Implemented: independent frozen member jobs, parent pause/resume, best-member export and existing scoring. CI 52598128554 passed before Fasttanh. Updated base with Fasttanh, local CPU and cloud GPU arguments. Pending real two-round and two-member training; cloud ensembles refused. Keep Active Learning hidden in UI.
 - [x] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
