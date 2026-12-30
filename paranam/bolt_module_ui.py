@@ -127,9 +127,12 @@ class BoltModuleOptions(QWidget):
             return
         status = self._problem or "Optional Bolt loss modules. Enable only the ones you want to use."
         self.status.setText(status)
-        # The P5 probe is an integration test, explicitly not a training UI option.
+        # Model-specific modules are selected by the frozen architecture, not
+        # as optional loss terms. Bolt catalog v1 may lack an architecture field.
+        structural = {"paranam_module_probe", "film", "trainable_ir"}
         available = {name: m for name, m in self._catalog.items()
-                     if name != "paranam_module_probe" and (not self._static or m["static"])}
+                     if name not in structural and not m.get("architecture")
+                     and (not self._static or m["static"])}
         for name in sorted(available.keys() | choices.keys()):
             module = available.get(name)
             saved = choices.get(name, {})

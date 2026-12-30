@@ -62,6 +62,7 @@ def test_static_only_sees_compatible_modules(qapp):
     panel = BoltModuleOptions()
     payload = catalog()
     payload["modules"] += catalog("static_supported", static=True)["modules"]
+    payload["modules"] += catalog("film")["modules"] + catalog("trainable_ir", static=True)["modules"]
     panel.set_catalog(payload)
     panel.load({}, static=True)
     assert set(panel.checkboxes) == {"static_supported"}
