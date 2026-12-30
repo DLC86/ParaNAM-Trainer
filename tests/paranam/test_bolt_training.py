@@ -773,7 +773,7 @@ def test_ir_checkpoint_layout_and_static_part(tmp_path):
         wave, ir = _ir_split_nam(child["model"])
         assert _ir_shapes(template)[side] == [(len(wave["weights"]) - 1 + 7,)]
         model = read(job / "fast-cpu-template.json")["model"]
-        mw, mi = split_nam(model["config"]["submodels"][side]["model"])
+        mw, mi = _ir_split_nam(model["config"]["submodels"][side]["model"])
         mw["weights"][-1] *= .5
         mi["weights"][1] = .125
         weights, _, _ = _ir_weights(model, template, side)
@@ -796,7 +796,7 @@ def test_real_bolt_ir(tmp_path, monkeypatch, device):
     from nam.models._from_nam import init_from_nam
     import torch
     for child in model["config"]["submodels"]:
-        wave, ir = split_nam(child["model"])
+        wave, ir = _ir_split_nam(child["model"])
         assert ir["weights"][0] == 1 and len(ir["weights"]) == 8
         assert np.isfinite(ir["weights"]).all()
         assert any(abs(v) > 0 for v in ir["weights"][1:])
