@@ -273,13 +273,13 @@ _SYMBOLS = (
     "pnam_cpugrad_has_gpu", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
     "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
-    "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_step",
+    "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_capture_host", "pnam_host_parametric_step",
     "pnam_host_parametric_times", "pnam_host_parametric_destroy",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
     "pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
-    "pnam_host_cpu_create", "pnam_host_cpu_destroy", "pnam_host_cpu_bind", "pnam_host_cpu_capture", "pnam_host_cpu_step",
+    "pnam_host_cpu_create", "pnam_host_cpu_destroy", "pnam_host_cpu_bind", "pnam_host_cpu_capture", "pnam_host_cpu_capture_ex", "pnam_host_cpu_step",
     "pnam_cpu_pool_mse", "pnam_cpu_pool_loss",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
     "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
@@ -417,6 +417,8 @@ class _Library:
         sig("pnam_host_cpu_destroy", [handle], None)
         sig("pnam_host_cpu_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t, handle], ctypes.c_int)
         sig("pnam_host_cpu_capture", [handle, ctypes.c_size_t, flat, flat, ctypes.c_size_t, flat, ctypes.c_size_t, flat], ctypes.c_int)
+        sig("pnam_host_cpu_capture_ex", [handle, ctypes.c_size_t, flat, flat, ctypes.c_size_t, flat, ctypes.c_size_t, flat,
+            ctypes.c_int, ctypes.c_double, ctypes.c_double], ctypes.c_int)
         sig("pnam_host_cpu_step", [handle, ctypes.c_size_t, u32, ctypes.c_size_t, ctypes.c_size_t,
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_training_batch_loop", [handle, handle, sizes, u32, f64, ctypes.c_size_t,
@@ -430,6 +432,8 @@ class _Library:
             ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
         sig("pnam_host_parametric_capture", [handle, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
                                             ctypes.c_uint32, flat, ctypes.c_size_t, flat], ctypes.c_int)
+        sig("pnam_host_parametric_capture_host", [handle, ctypes.c_size_t, flat, flat,
+            ctypes.c_uint32, flat, ctypes.c_size_t, flat], ctypes.c_int)
         sig("pnam_host_parametric_step", [handle, ctypes.c_size_t, u32, ctypes.c_size_t, ctypes.c_size_t,
                                          ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int], ctypes.c_int)
         sig("pnam_host_parametric_times", [handle, f64, ctypes.c_int], ctypes.c_int)
@@ -1392,9 +1396,16 @@ class NativeHostParametric:
                           ("create", "bind", "capture", "step", "times", "destroy")),
                     "native host parametric step")
         hyper = [None, None]
+        static_handles = [None,None]
         film = None
         try:
-            if model.film:
+            if model.static:
+                for side in active:
+                    static_handles[side] = lib.symbols["pnam_hyper_create"](
+                        model.bases[side].size,np.empty(0,np.int32),0,0.,np.empty(0,np.float32),None,0)
+                    if not static_handles[side]:
+                        lib.fail("native static training branch")
+            elif model.film:
                 lib.require(("pnam_film_create", "pnam_film_destroy"), "native FiLM")
                 branch = model.branches[0]
                 widths = pair._conditioner_shape(branch)
@@ -1411,7 +1422,8 @@ class NativeHostParametric:
                 for side in active:
                     hyper[side] = NativeHostHyper(model.branches[side], library=lib)
             self.handle = lib.symbols["pnam_host_parametric_create"](
-                engine.handle, *[(h.handle if h else None) for h in hyper],
+                engine.handle, *[(static_handles[i] if model.static else h.handle if h else None)
+                                  for i,h in enumerate(hyper)],
                 film, sum(1 << side for side in active))
             if not self.handle:
                 lib.fail("native host parametric creation")
@@ -1443,22 +1455,36 @@ class NativeHostParametric:
                         lib.check(lib.symbols["pnam_host_parametric_contiguous"](
                             self.handle, group, block, block.size),
                             "native contiguous parametric binding")
+            self.streamed_buffers = []
+            self.resident_count = 0
             dummy = np.broadcast_to(np.float32(0), (pair.batch, pair.frames))
             for i, (x, y, controls) in enumerate(train):
-                if i in synthetic_indices or cache[0][i] < 0 or cache[1][i] < 0:
+                synthetic = i in synthetic_indices
+                resident = (not synthetic and cache is not None and cache[0][i] >= 0 and cache[1][i] >= 0)
+                if not resident and not lib.has("pnam_host_parametric_capture_host"):
                     continue
                 maximum = min(len(x), len(y)) - model.context - pair.frames
-                if maximum < 0:
+                if maximum < 0 or maximum > np.iinfo(np.uint32).max:
                     continue
-                co = waveform_coefficients(dummy, learning, energies[i], False, scales[i])
-                co[:, 3], co[:, 6] = spectral * spectral_scales[i], reduction
-                controls = np.ascontiguousarray(controls, np.float32).reshape(-1)
-                lib.check(lib.symbols["pnam_host_parametric_capture"](self.handle, i,
-                    int(cache[0][i]), int(cache[1][i]), maximum, controls, controls.size,
-                    np.ascontiguousarray(co[0])), "native host parametric capture")
+                co = waveform_coefficients(dummy, learning, energies[i], synthetic, scales[i])
+                co[:, 3], co[:, 6] = (0. if synthetic else spectral * spectral_scales[i]), reduction
+                controls = (np.empty(0,np.float32) if model.static else
+                            np.ascontiguousarray(controls, np.float32).reshape(-1))
+                if resident:
+                    rc = lib.symbols["pnam_host_parametric_capture"](self.handle, i,
+                        int(cache[0][i]), int(cache[1][i]), maximum, controls, controls.size,
+                        np.ascontiguousarray(co[0]))
+                    self.resident_count += 1
+                else:
+                    x = np.ascontiguousarray(x,np.float32)
+                    y = np.ascontiguousarray(y[model.context:],np.float32)
+                    self.streamed_buffers.append((x,y))
+                    rc = lib.symbols["pnam_host_parametric_capture_host"](self.handle,i,x,y,maximum,
+                        controls,controls.size,np.ascontiguousarray(co[0]))
+                lib.check(rc,"native host GPU capture")
                 self.eligible.add(i)
             if not self.eligible:
-                raise CpugradUnavailable("no compatible resident captures")
+                raise CpugradUnavailable("no compatible native GPU captures")
         except Exception:
             self.close()
             raise
@@ -1466,6 +1492,9 @@ class NativeHostParametric:
             for h in hyper:
                 if h is not None:
                     h.close()
+            for h in static_handles:
+                if h:
+                    lib.symbols["pnam_hyper_destroy"](h)
             if film:
                 lib.symbols["pnam_film_destroy"](film)
 
@@ -2899,14 +2928,25 @@ class NativeHostCpu:
                 if maximum<0 or maximum>np.iinfo(np.uint32).max:
                     continue
                 synthetic=i in synthetic_indices
-                coeff=waveform_coefficients(dummy,learning,energies[i],synthetic,scales[i])
+                wave = learning.get("waveform_loss","mse")
+                dynamic = 0 if synthetic else {"segment_esr":1,"dual_file_esr_level":3}.get(wave,0)
+                floor = float(learning.get("segment_esr_min_rms_dbfs",-60.) if dynamic==1 else
+                              learning.get("rms_level_min_rms_dbfs",-60.))
+                options = {**learning,"waveform_loss":"dual_file_esr"} if dynamic==3 else learning
+                coeff=waveform_coefficients(dummy,options,energies[i],synthetic,scales[i])
                 coeff[:,3] = 0. if synthetic else spectral*spectral_scales[i]
                 coeff[:,6] = reduction
                 x,y = np.ascontiguousarray(x,np.float32),np.ascontiguousarray(y[model.context:],np.float32)
                 controls=np.empty(0,np.float32) if mode==0 else np.ascontiguousarray(controls,np.float32).reshape(-1)
                 self.capture_buffers.append((x,y,controls))
-                lib.check(lib.symbols["pnam_host_cpu_capture"](self.handle,i,x,y,maximum,controls,controls.size,
-                    np.ascontiguousarray(coeff[0])),"native CPU capture binding")
+                args=(self.handle,i,x,y,maximum,controls,controls.size,np.ascontiguousarray(coeff[0]))
+                if lib.has("pnam_host_cpu_capture_ex"):
+                    rc=lib.symbols["pnam_host_cpu_capture_ex"](*args,dynamic,floor,float(learning.get("rms_level_weight",0.)))
+                elif dynamic:
+                    continue
+                else:
+                    rc=lib.symbols["pnam_host_cpu_capture"](*args)
+                lib.check(rc,"native CPU capture binding")
                 self.eligible.add(i)
             if not self.eligible:
                 raise CpugradUnavailable("no compatible native CPU captures")

@@ -2883,23 +2883,26 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
         upload_owner, gpu_uploads = configure_uploads()
         native_parametric = None
-        if (modern and use_recipe and not deterministic and not profile and not model.static
+        if (modern and use_recipe and not deterministic and not profile and not model.ir_taps
+                and (not model.static or tuple(audio.active_sides)==(0,1))
                 and getattr(audio.gpu, "backend", None) == "cpugrad" and gpu_resident is None
                 and gpu_conditioner is None and gpu_adam is None and device_net is None and film_net is None
                 and not prefetch_enabled and not gpu_reuse_enabled(audio.gpu) and not inactive_count
-                and resident_data is not None and waveform in ("dual_file_esr", "mse")
-                and spectral_weight and audio.gpu_spectral is not None and audio.gpu.spectral_on_device
+                and waveform in ("dual_file_esr", "mse")
+                and (not spectral_weight or (audio.gpu_spectral is not None and audio.gpu.spectral_on_device))
                 and optimizer.get("class") in ("Adam", "AdamW") and (clip is None or clip > 0)):
             from .gpugrad_model import NativeHostParametric
             native_parametric = NativeHostParametric.try_create(
                 audio.gpu, model, moments, train, resident_data, learning, energies, scales,
                 spectral_scales, reduction, spectral_weight, synthetic_indices)
             if native_parametric is not None:
-                print(f"Native C++ parametric step: {len(native_parametric.eligible)}/{len(train)} resident captures (host conditioner + GPU A2 + host Adam)", flush=True)
+                print(f"Native C++ GPU step: {len(native_parametric.eligible)}/{len(train)} compatible captures "
+                      f"({native_parametric.resident_count} resident; host conditioner + GPU A2 + host Adam)",flush=True)
         if (audio.gpu is None and modern and use_recipe and not deterministic and not profile
                 and not model.ir_taps and tuple(audio.active_sides) == (0,1) and not inactive_count
                 and cpugrad_cpu_selected() and backend in ("native-audiofft","native-pffft")
-                and waveform in ("mse","dual_file_esr") and optimizer.get("class") in ("Adam","AdamW")):
+                and waveform in ("mse","dual_file_esr","dual_file_esr_level","segment_esr")
+                and optimizer.get("class") in ("Adam","AdamW")):
             from .gpugrad_model import NativeHostCpu
             reuse = os.environ.get("PARANAM_FAST_CPU_REUSE_ACTIVATIONS","auto")
             native_parametric = NativeHostCpu.try_create(

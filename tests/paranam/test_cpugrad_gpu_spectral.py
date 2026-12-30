@@ -812,30 +812,38 @@ def test_bolt_reference_offsets_and_capture_reuse(monkeypatch, sides):
 
 
 @requires_gpu
-@pytest.mark.parametrize("workload,sides,kind", [
-    ("hyper", (0, 1), "Adam"), ("hyper", (0,), "AdamW"),
-    ("hyper", (1,), "Adam"), ("film", (0, 1), "AdamW"),
+@pytest.mark.parametrize("workload,sides,kind,streamed", [
+    ("hyper", (0, 1), "Adam",False), ("hyper", (0,), "AdamW",False),
+    ("hyper", (1,), "Adam",False), ("film", (0, 1), "AdamW",False),
+    ("hyper",(0,1),"Adam",True), ("static",(0,1),"AdamW",True),
 ])
-def test_native_host_parametric_step_matches_separate_step(workload, sides, kind):
+def test_native_host_parametric_step_matches_separate_step(workload, sides, kind, streamed):
     from paranam.cpugrad_tuning import ParametricProbe
     from paranam.fast_cpu_training import optimize
     from paranam.fast_cpu_loss import waveform_coefficients
     from paranam.hardware_optimization import relative_error
 
-    source = ParametricProbe(workload, 8)
-    model = source.model
-    actual = ParametricProbe(workload, 8).model
+    if workload=="static":
+        from paranam.fast_cpu_training import Model
+        from paranam import packed_tuning as tuning
+        _,options=tuning.defaults("static")
+        template=tuning.template("static",options)
+        model,actual=Model(template),Model(template)
+        controls=np.empty(0,np.float32)
+    else:
+        source=ParametricProbe(workload,8)
+        model,actual=source.model,ParametricProbe(workload,8).model
+        controls=source.controls.copy()
     frames, batch = 1153, 2
     rng = np.random.default_rng(128)
     n = gm.RECEPTIVE_FIELD + 3*frames
     x = rng.normal(0, .1, n).astype(np.float32)
     y = rng.normal(0, .1, n).astype(np.float32)
-    controls = source.controls.copy()
     train = [(x, y, controls)]
     data = np.concatenate((x, y))
     cache = ([0], [n])
-    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85)
-    energies, scales = [(.01, .02)], [1.]
+    settings = dict(waveform_loss="mse" if workload=="static" else "dual_file_esr", dual_pre_emphasis=.85)
+    energies, scales = [None if workload=="static" else (.01,.02)], [1.]
     spectral = .0005
     windows = [(0, 0), (0, frames)]
     co = waveform_coefficients(np.zeros((batch, frames), np.float32), settings, energies[0], False, 1.)
@@ -866,7 +874,9 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
                     e.step_options(reuse=True)
         if workload == "hyper":
             assert model.enable_host_hyper()
-        session = gm.NativeHostParametric(pair, actual, actual_moments, train, cache,
+        if streamed and not pair.lib.has("pnam_host_parametric_capture_host"):
+            pytest.skip("native streamed training ABI unavailable")
+        session = gm.NativeHostParametric(pair, actual, actual_moments, train, None if streamed else cache,
             settings, energies, scales, scales, 1., spectral, set())
         assert session.can_step(windows)
         assert not session.can_step(windows[:1])
@@ -1013,8 +1023,11 @@ def test_native_host_conditioners_match_numpy(workload):
         assert relative_error(a,b) < 1e-3
 
 
-@pytest.mark.parametrize("workload",["static","hyper","film"])
-def test_full_native_cpu_step_matches_host(workload):
+@pytest.mark.parametrize("workload,waveform,spectral",[
+    ("static","mse",0.),("static","mse",.0005),("hyper","dual_file_esr",.0005),
+    ("film","dual_file_esr",.0005),("hyper","segment_esr",.0005),
+    ("film","dual_file_esr_level",.0005)])
+def test_full_native_cpu_step_matches_host(workload,waveform,spectral):
     from concurrent.futures import ThreadPoolExecutor
     from paranam import gpugrad_model as gm, packed_tuning as tuning
     from paranam.cpugrad_tuning import ParametricProbe
@@ -1036,15 +1049,16 @@ def test_full_native_cpu_step_matches_host(workload):
     x=rng.normal(0,.1,reference.context+3*frames).astype(np.float32)
     y=rng.normal(0,.1,len(x)).astype(np.float32)
     train=[(x,y,controls)]
-    settings={"waveform_loss":"mse" if workload=="static" else "dual_file_esr","dual_pre_emphasis":.85}
-    energies=[None if workload=="static" else (.01,.02)]
+    settings={"waveform_loss":waveform,"dual_pre_emphasis":.85,
+              "segment_esr_min_rms_dbfs":-60.,"rms_level_min_rms_dbfs":-60.,"rms_level_weight":.2}
+    energies=[(.01,.02) if waveform.startswith("dual_file") else None]
     ref_state=[(np.zeros_like(p),np.zeros_like(p)) for p in reference.params]
     state=[(np.zeros_like(p),np.zeros_like(p)) for p in actual.params]
     ref_audio,actual_audio=Audio(reference,frames),Audio(actual,frames)
     ref_audio.deterministic=True
     actual_audio.mrstft_backend=ref_audio.mrstft_backend="native-audiofft"
     session=gm.NativeHostCpu.try_create(actual_audio,actual,state,train,settings,energies,[1.],[1.],
-                                        1.,.0005,set(),batch,2,False,True)
+                                        1.,spectral,set(),batch,2,False,True)
     if session is None:
         pytest.skip("full native CPU training unavailable")
     try:
@@ -1055,7 +1069,7 @@ def test_full_native_cpu_step_matches_host(workload):
         with ThreadPoolExecutor(2) as pool:
             w=reference.forward(controls)
             acoustic=parametric_gradients(pool,ref_audio,w,samples,targets,settings,energies[0],
-                                           False,1.,.0005,1.)
+                                           False,1.,spectral,1.)
             optimize(reference.params,reference.backward(acoustic),ref_state,1,rates,
                      {"class":"AdamW","weight_decay":.0001},1.)
         driver=gm.NativeTrainingDriver(session.lib)
