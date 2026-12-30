@@ -224,6 +224,11 @@ jobs:
           python -m pip install 'PySide6==6.12.1' -e '.[test]'
       - name: Check a ParaNAM job with the built executable (no GPU required)
         run: python -m pytest tests/paranam/test_bolt_training.py::test_built_program_checks_paranam_job -v -o addopts=
+      - name: Train and load static Trainable IR models on CPU and Vulkan
+        if: runner.os == 'Linux'
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: python -m pytest tests/paranam/test_bolt_training.py -k 'test_ir_checkpoint_layout_and_static_part or test_real_bolt_ir' -v -o addopts=
       - name: Train Segment ESR on CPU and Vulkan with the built Bolt
         if: runner.os == 'Linux'
         env:

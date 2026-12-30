@@ -250,6 +250,9 @@ def job_can_resume(workspace, job):
     )
     legacy_safety = not any(key in (saved_options or {}) for key in safety_keys)
     options = workspace.training_options()
+    saved_taps = spec.get("model", {}).get("net", {}).get("config", {}).get("trainable_ir_taps", 0)
+    if saved_taps != options.get("trainable_ir_taps", 0):
+        return False
     if spec.get("learning", {}).get("bolt_modules", {}) != options.get("bolt_modules", {}):
         return False  # Enabled modules change the training objective, even for legacy hashes.
     if workspace.project.capture_type == "parametric":

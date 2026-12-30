@@ -146,7 +146,7 @@ def unsupported(spec):
                                      or options.get("a2_flavor", "packed") != "packed"
                                      or spec.get("members", 1) < 2)
     rules = (
-        (spec["model"].get("net", {}).get("config", {}).get("trainable_ir_taps"), "the trainable IR"),
+        (spec["model"].get("net", {}).get("config", {}).get("trainable_ir_taps") and not spec.get("static_captures"), "trainable IR outside static A2"),
         (active_unsupported, "active learning outside a local Full + Lite ensemble"),
         (options.get("a2_activation", "LeakyReLU") not in ("LeakyReLU", "Fasttanh"), "this A2 activation"),
     )
@@ -293,6 +293,11 @@ def static_part(job, spec, member):
             part["data"][split] = [{"params": {}, **row} for row in part["data"][split] if row["y_path"] in paths]
     # Static recipes always use MSE and the validation ESR, like the other engines: the parametric choices are hidden.
     part["learning"] = dict(part.get("learning", {}), waveform_loss="mse")
+    if part["model"]["net"]["config"].get("trainable_ir_taps"):
+        modules = part["learning"].setdefault("bolt_modules", {})
+        if modules.get("trainable_ir", {}) != {}:
+            raise ValueError("Trainable IR takes its taps from the frozen model")
+        modules["trainable_ir"] = {}
     part["preferences"]["advanced_training"]["checkpoint_method"] = "validation"
     save(folder / "spec.json", part)
     save(folder / "fast-cpu-template.json", template)
