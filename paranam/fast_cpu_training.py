@@ -196,12 +196,25 @@ class Model:
             return False
         from .gpugrad_model import NativeHostHyper
         try:
-            sessions = [NativeHostHyper(branch) for branch in self.branches]
+            sessions = [NativeHostHyper(branch, storage=self.group_storage[i])
+                        for i,branch in enumerate(self.branches)]
         except (RuntimeError, ValueError, MemoryError, OSError):
             return False
         self.host_hyper = sessions
         for branch, session in zip(self.branches, sessions):
             branch.forward, branch.backward = session.forward, session.backward
+        return True
+
+    def enable_host_film(self):
+        if not self.film or os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") == "0":
+            return False
+        from .gpugrad_model import NativeHostFilm
+        try:
+            session = NativeHostFilm(self.branches[0], storage=self.group_storage[0])
+        except (RuntimeError, ValueError, MemoryError, OSError):
+            return False
+        self.host_film = session
+        self.branches[0].forward, self.branches[0].backward = session.forward, session.backward
         return True
 
     def forward(self, p):
@@ -441,7 +454,7 @@ class Audio:
         groups = self.window_groups(samples, targets, pool)
         tasks = [(side, indices) for side in (1, 0) if side in self.active_sides for indices in groups]
 
-        def gradient(task):
+        def prepare(task):
             side, indices = task
             i = indices[0]
             x, target = samples[i], targets[i]
@@ -449,6 +462,10 @@ class Audio:
                 j = indices[1]
                 x = np.concatenate((x, samples[j][-self.frames:]))
                 target = np.concatenate((target, targets[j]))
+            return side, x, target
+
+        def gradient(task):
+            side, x, target = prepare(task)
             size = len(target)
             kernel = self.window_kernel(side, size)
             if hasattr(kernel, "mse"):
@@ -456,8 +473,35 @@ class Audio:
             error = (kernel.forward(weights[side], x)-target)*(2*mse_multiplier/size)
             return kernel.backward(error)
 
+        outputs = None
+        if (not getattr(self, "deterministic", False) and not getattr(self.model, "ir_taps", 0)
+                and not getattr(self, "_native_mse_unavailable", False) and cpugrad_cpu_selected()):
+            from .gpugrad_model import NativeCpuPool
+            workers = getattr(pool, "_max_workers", 1)
+            native = getattr(self, "_native_window_workers", None)
+            if native is None or native.workers != workers or not native.lib.has("pnam_cpu_pool_mse"):
+                if native is not None:
+                    native.close()
+                native = NativeCpuPool.try_create_for_cpu(workers)
+                self._native_window_workers = native
+            if native is not None:
+                # The worker caches a graph per geometry; memory stays bounded
+                # by worker count, rather than one handle per MSE window.
+                operands = [prepare(task) for task in tasks]
+                channels = getattr(self.model, "channels", (3,8))
+                try:
+                    outputs = native.mse([channels[side] for side,_,_ in operands],
+                                         [self.model.scales[side] for side,_,_ in operands],
+                                         [weights[side] for side,_,_ in operands],
+                                         [x for _,x,_ in operands], [y for _,_,y in operands],
+                                         getattr(self.model, "activation", "LeakyReLU"), mse_multiplier)
+                except (RuntimeError, ValueError, MemoryError) as error:
+                    self._native_mse_unavailable = True
+                    native.close()
+                    self._native_window_workers = None
+                    print(f"Native CPU MSE dispatch unavailable ({error}); using compatibility path", flush=True)
         by_side = [[], []]
-        for (side, indices), grad in zip(tasks, pool.map(gradient, tasks)):
+        for (side, indices), grad in zip(tasks, outputs if outputs is not None else pool.map(gradient, tasks)):
             by_side[side].append(grad if len(indices) == 1 else grad*len(indices))
         if all(len(indices) == 1 for indices in groups):
             return [np.mean(by_side[i], axis=0) if by_side[i] else np.zeros_like(weights[i]) for i in range(2)]
@@ -793,7 +837,7 @@ def _native_ready(w, g, m, v):
         all(a.flags.writeable for a in (w, m, v)) and w.shape == g.shape == m.shape == v.shape
 
 
-def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None, reference_host=False):
+def optimize(params, gradients, moments, step, rates, optimizer, clip, *, validate=True, active_views=None, reference_host=False, native_grouped=False):
     if active_views is not None:
         # Basic slices are views, so optimizer writes update the checkpoint
         # vectors directly. Excluded parameters receive neither Adam nor decay.
@@ -809,6 +853,13 @@ def optimize(params, gradients, moments, step, rates, optimizer, clip, *, valida
         from .gpugrad_model import host_eigen_adam
         if host_eigen_adam(params, gradients, moments, step, rates,
                            optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY), clip):
+            return
+    if (native_grouped and params and
+            all(_native_ready(w, g, m, v) for w,g,(m,v) in zip(params,gradients,moments))):
+        from .gpugrad_model import grouped_host_adam
+        if grouped_host_adam(params, gradients, moments, step, rates,
+                             optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY), clip,
+                             optimizer.get("class") == "AdamW", validate):
             return
     if validate and not all(np.isfinite(g).all() for g in gradients):
         raise ValueError("Nonfinite native training gradient")
@@ -1133,8 +1184,22 @@ def parametric_gradients(pool, audio, weights, samples, targets, settings, energ
                 # ORIGINAL windows, not the longer joined acoustic stream.
                 predictions[list(groups[g]), side] = output.reshape(len(groups[g]), -1)
     gradients = np.empty_like(predictions)
+    native_coefficients = None
+    if native_pool is not None and native_pool.lib.has("pnam_cpu_pool_loss"):
+        native_coefficients = waveform_coefficients(targets, settings, energies, synthetic, mse_scale)
+        if spectral_weight and not synthetic:
+            native_coefficients[:,3] = spectral_weight*spectral_scale
+        native_coefficients[:,6] = reduction
     for i in audio.active_sides:
         pred = predictions[:, i].copy()
+        if native_coefficients is not None:
+            states = audio.spectral_states(count) if spectral_weight and not synthetic else None
+            with timer("native loss"):
+                gradient = native_pool.loss(pred, targets, native_coefficients, states,
+                                            getattr(audio, "mrstft_spectral_convergence", True))
+            if gradient is not None:
+                gradients[:,i] = gradient
+                continue
         with timer("loss waveform"):
             gradient = waveform_gradient(pred, targets, settings, energies, synthetic, mse_scale)
         if spectral_weight and not synthetic:
@@ -2464,7 +2529,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             print("WARNING: cpugrad GPU conditioner unavailable; using host conditioner", flush=True)
         reference_host = bool(getattr(audio.gpu, "backend", None) == "cpugrad" and not deterministic and not model.static and not model.film
                               and gpu_resident is None and os.environ.get("PARANAM_CPUGRAD_HOST_EIGEN") != "0")
-        if reference_host and gpu_conditioner is None and model.enable_host_hyper():
+        # CPU and GPU compatibility paths use the same native conditioner;
+        # deterministic jobs retain the original arithmetic/ordering.
+        native_conditioner = (not deterministic and not model.static and
+                              gpu_conditioner is None and gpu_resident is None and
+                              (reference_host or audio.gpu is None or
+                               getattr(audio.gpu,"backend",None) == "cpugrad"))
+        if native_conditioner and model.film and model.enable_host_film():
+            print("cpugrad native FP32 host FiLM enabled", flush=True)
+        elif native_conditioner and not model.film and model.enable_host_hyper():
             print("cpugrad native FP32 host HyperA2 enabled", flush=True)
         if reference_host and gpu_adam is None and optimizer.get("class") == "Adam":
             print("cpugrad native FP32 host Adam preferred", flush=True)
@@ -2791,9 +2864,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         else:
             prefetch_enabled = (not deterministic and cpu_spare > (validation_workers+1 if cpu_async else 0)
                                 and os.environ.get("PARANAM_FAST_CPU_PREFETCH", "1") != "0")
-        if prefetch_enabled:
-            print(f"{'cpugrad GPU' if audio.gpu is not None else 'Fast CPU'}: "
-                  "asynchronous batch preparation (two host buffers)", flush=True)
+        if prefetch_enabled and audio.gpu is not None:
+            print("cpugrad GPU: asynchronous batch preparation (two host buffers)", flush=True)
 
         def configure_uploads():
             owner = device_net if device_net is not None else audio.gpu
@@ -2824,6 +2896,25 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 spectral_scales, reduction, spectral_weight, synthetic_indices)
             if native_parametric is not None:
                 print(f"Native C++ parametric step: {len(native_parametric.eligible)}/{len(train)} resident captures (host conditioner + GPU A2 + host Adam)", flush=True)
+        if (audio.gpu is None and modern and use_recipe and not deterministic and not profile
+                and not model.ir_taps and tuple(audio.active_sides) == (0,1) and not inactive_count
+                and cpugrad_cpu_selected() and backend in ("native-audiofft","native-pffft")
+                and waveform in ("mse","dual_file_esr") and optimizer.get("class") in ("Adam","AdamW")):
+            from .gpugrad_model import NativeHostCpu
+            reuse = os.environ.get("PARANAM_FAST_CPU_REUSE_ACTIVATIONS","auto")
+            native_parametric = NativeHostCpu.try_create(
+                audio,model,moments,train,learning,energies,scales,spectral_scales,reduction,
+                spectral_weight,synthetic_indices,batch,workers,
+                reuse=="1" or (reuse=="auto" and getattr(audio,"_cpu_reuse",True)),
+                bool(model_config.get("check_nonfinite_gradients")))
+            if native_parametric is not None:
+                # The native CPU session reads directly from registered captures.
+                # No host prepare/prefetch thread is needed.
+                prefetch_enabled = False
+                print(f"Native C++ CPU trainer: {len(native_parametric.eligible)}/{len(train)} captures "
+                      "(conditioner + acoustic + loss + Adam)",flush=True)
+        if audio.gpu is None and prefetch_enabled:
+            print("Fast CPU: asynchronous batch preparation (two host buffers)",flush=True)
         if audio.gpu is not None:
             print("cpugrad effective GPU options: " + json.dumps(dict(
                 saved=getattr(audio.gpu,"benchmark_options",{}),
@@ -2874,6 +2965,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     tickets = owner.prefetch_batch(samples, targets, slot)
             return prepared, tickets
 
+        from .gpugrad_model import NativeTrainingDriver
+        training_driver = NativeTrainingDriver(getattr(native_parametric, "lib", None))
         if async_validation:
             label_esr = "Validation ESR" if model.static else "Validation ESR / Train ESR"
             print(f"{'Fast CPU' if cpu_async else 'Vulkan'}: asynchronous CPU {label_esr} ({validation_workers} threads)", flush=True)
@@ -2881,16 +2974,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 (ThreadPoolExecutor(validation_workers) if async_validation else nullcontext()) as validation_pool, \
                 (ThreadPoolExecutor(1) if async_validation else nullcontext()) as coordinator, \
                 (ThreadPoolExecutor(1, thread_name_prefix="vulkan-prefetch") if prefetch_enabled else nullcontext()) as prefetch_pool:
-            while epoch < epoch_limit():
+            def execute_epoch(current_epoch):
+                nonlocal epoch, step, schedule_step, timer, pending_epoch, gpu_resident, gpu_conditioner_enabled
+                if current_epoch != epoch:
+                    raise RuntimeError("Native epoch index disagrees with checkpoint")
                 rng = np.random.default_rng(training_seed + member + epoch*1009)
-                batches = []
-                for windows in chunks:
-                    if modern:
-                        windows = list(windows)
-                    rng.shuffle(windows)
-                    end = len(windows)//batch*batch if use_recipe else len(windows)
-                    batches.extend(windows[j:j+batch] for j in range(0, end, batch))
-                rng.shuffle(batches)
+                batches = training_driver.plan(chunks, rng, batch, use_recipe, modern)
                 total = len(batches)
                 if device_net is not None:
                     device_net.reuse_remaining=max(0,epoch_limit()-epoch)*total
@@ -2910,11 +2999,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 print("\r" + epoch_line(epoch+1, epoch_limit(), label, 0, "Training",
                                         timing.iterations_per_second), end="", flush=True)
 
-                def report_batch(done, started, count=1):
+                def report_batch(done, started, count=1, elapsed=None):
                     nonlocal last_report, epoch_batch_seconds, epoch_batch_count
                     # Native blocks report aggregate wall time without inflating
                     # the iteration count or including checkpoint/pause downtime.
-                    elapsed = time.perf_counter()-started
+                    elapsed = time.perf_counter()-started if elapsed is None else elapsed
                     for _ in range(count):
                         timing.record(elapsed/count)
                     if elapsed > 0:
@@ -2932,69 +3021,43 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                                 timing.iterations_per_second), end="", flush=True)
                         last_report = time.monotonic()
 
-                last_check = 0.
-                # Preserve the exact shuffled dataset order and LR schedule;
-                # move native window packing and eligibility checks outside
-                # the per-step loop, including partial-residency fallbacks.
+
+                # The engine dispatches the complete resident schedule, while
+                # Python only prepares input for batches requiring a fallback.
                 native_schedule = native_parametric.prepare_schedule(batches) if native_parametric is not None else None
+                native_rates = ([rates_for_update(model_config.get("lr_scheduler"), base_rates,
+                                                 epoch, schedule_step+i) for i in range(total)]
+                                if native_schedule is not None else None)
                 next_batch = prefetch_pool.submit(prepare, batches[0], 0) if prefetch_pool is not None and batches else None
-                done = 0
-                while done < total:
-                    done += 1
-                    windows = batches[done-1]
-                    # interrupted() reads two request files (~0.1 ms, about 0.5% of a GPU step): at each epoch's
-                    # start, then at most four times a second.
-                    now = time.monotonic()
-                    if done == 1 or now-last_check >= .25:
-                        last_check = now
-                        action = member_action() if pending_epoch is not None else None
-                        if action in ("stop", "pause", "switch_device"):
-                            finish_pending()
-                            if action == "switch_device":
-                                progress_write(status="paused", eta=None, batch_fraction=0,
-                                               message="Device switch: complete native epoch checkpoint saved")
-                                return
-                        if interrupted():
-                            finish_pending()
-                            interrupted()
-                            return
+
+                def poll_batches(_done):
+                    action = member_action() if pending_epoch is not None else None
+                    if action in ("stop", "pause", "switch_device"):
+                        finish_pending()
+                        if action == "switch_device":
+                            progress_write(status="paused", eta=None, batch_fraction=0,
+                                           message="Device switch: complete native epoch checkpoint saved")
+                            return False
+                    if interrupted():
+                        finish_pending()
+                        interrupted()
+                        return False
+                    return True
+
+                def native_progress(done, count, rejected, elapsed):
+                    nonlocal step, schedule_step, skipped
+                    step += count-rejected
+                    schedule_step += count
+                    skipped += rejected
+                    timer.add("native CPU step" if getattr(native_parametric,"cpu",False) else "native parametric step", elapsed)
+                    report_batch(done, time.perf_counter(), count, elapsed=elapsed)
+
+                def execute_fallback(index_in_epoch):
+                    nonlocal next_batch, step, schedule_step, skipped, gpu_resident, gpu_conditioner_enabled
+                    done = index_in_epoch+1
+                    windows = batches[index_in_epoch]
+                    previous_step = step
                     batch_started = time.perf_counter()
-                    native_batch = native_schedule[done-1] if native_schedule is not None else None
-                    if native_batch is not None:
-                        if native_parametric.can_run_schedule():
-                            # Stop before a fallback batch and at a bounded
-                            # wall-time boundary, so pause/stop checks and
-                            # epoch checkpoints retain their old semantics.
-                            block = []
-                            for candidate in native_schedule[done-1:min(total, done+15)]:
-                                if candidate is None:
-                                    break
-                                block.append(candidate)
-                            rates = [rates_for_update(model_config.get("lr_scheduler"),
-                                     base_rates, epoch, schedule_step+i) for i in range(len(block))]
-                            with timer("native parametric step"):
-                                completed, rejected = native_parametric.run_schedule(
-                                    block, step+1, rates, optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY),
-                                    clip, optimizer.get("class") == "AdamW")
-                            step += completed-rejected
-                            skipped += rejected
-                            schedule_step += completed
-                            done += completed-1
-                            report_batch(done, batch_started, completed)
-                            continue
-                        audio_lr, hyper_lr = rates_for_update(
-                            model_config.get("lr_scheduler"), base_rates, epoch, schedule_step)
-                        with timer("native parametric step"):
-                            updated = native_parametric.step_positions(*native_batch, step + 1, audio_lr, hyper_lr,
-                                optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY), clip,
-                                optimizer.get("class") == "AdamW")
-                        if updated:
-                            step += 1
-                        else:
-                            skipped += 1
-                        schedule_step += 1
-                        report_batch(done, batch_started)
-                        continue
                     # Consume the prepared host slot and immediately launch the
                     # next one. At most one future is in flight, and the GPU sees
                     # batches in exactly the original shuffled order.
@@ -3041,11 +3104,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                     schedule_step += 1
                                 skipped += 1
                                 report_batch(done, batch_started)
-                                continue
+                                return step-previous_step
                             step += 1
                             schedule_step += 1
                             report_batch(done, batch_started)
-                            continue
+                            return step-previous_step
                         gpu_resident.sync()
                         gpu_resident = None
                         print("cpugrad resident parametric batch incompatible; continuing ordinary training", flush=True)
@@ -3070,13 +3133,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 schedule_step += 1
                             skipped += 1
                             report_batch(done, batch_started)
-                            continue
+                            return step-previous_step
                         audio_lr, hyper_lr = rates_for_update(model_config.get("lr_scheduler"), base_rates, epoch, schedule_step if modern else step)
                         step += 1
                         schedule_step += 1
                         device_net.update(squares, step, audio_lr, hyper_lr)
                         report_batch(done, batch_started)
-                        continue
+                        return step-previous_step
                     if device_net is not None:
                         device_net.release()
                     with timer("conditioner forward"):
@@ -3153,7 +3216,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             schedule_step += 1
                         skipped += 1
                         report_batch(done, batch_started)
-                        continue
+                        return step-previous_step
                     audio_lr, hyper_lr = rates_for_update(model_config.get("lr_scheduler"), base_rates, epoch, schedule_step if modern else step)
                     rates = [audio_lr if i == 0 else hyper_lr
                              for group in model.groups for i in range(len(group))]
@@ -3168,8 +3231,17 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 defer=defer_gpu_adam)
                         else:
                             optimize(model.params, gradients, moments, step, rates, optimizer, clip,
-                                     validate=not modern, active_views=optimizer_views, reference_host=reference_host)
+                                     validate=not modern, active_views=optimizer_views, reference_host=reference_host,
+                                     native_grouped=not deterministic)
                     report_batch(done, batch_started)
+                    return step-previous_step
+
+                if not training_driver.batches(total, batch, step+1, poll_batches,
+                        execute_fallback, native_progress, native=native_parametric,
+                        schedule=native_schedule, rates=native_rates,
+                        decay=optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY),
+                        clip=clip, adamw=optimizer.get("class") == "AdamW"):
+                    return False
                 sync_gpu_adam_state()
                 if device_net is not None:
                     device_net.release()
@@ -3231,7 +3303,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     else:
                         metrics = evaluate(model, audio, pool, epoch, limit, timer)
                     if metrics is None:
-                        return
+                        return False
                     elapsed = time.monotonic()-validation_started
                     timing.validation_times.append(elapsed)
                     epoch += 1
@@ -3243,11 +3315,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if interrupted():
                     finish_pending()
                     interrupted()
-                    return
+                    return False
                 if action == "switch_device" and epoch < epoch_limit():
                     progress_write(status="paused", eta=None, batch_fraction=1,
                                    message="Device switch: complete native epoch checkpoint saved")
-                    return
+                    return False
+                return True
+
+            if not training_driver.epochs(epoch, lambda current: current < epoch_limit(), execute_epoch):
+                return
             finish_pending()
             # Measure missing Train ESR only for the selected exported weights,
             # not for every interim validation improvement. Packed selection may

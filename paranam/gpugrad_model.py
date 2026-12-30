@@ -261,17 +261,26 @@ class _GpuHyperTarget(ctypes.Structure):
                 ("rank", ctypes.c_int), ("rest", ctypes.c_int)]
 
 
+
+_TrainingShuffle = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t, ctypes.c_void_p)
+_TrainingEpochCallback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p)
+_TrainingFallback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p)
+_TrainingNativeProgress = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ctypes.c_void_p)
+
 # Every symbol this layer may call, by its exact engine.h name.
 _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
     "pnam_cpugrad_has_gpu", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
-    "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_gpu_step_times",
-    "pnam_film_create", "pnam_film_destroy", "pnam_host_parametric_create",
+    "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
+    "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_step",
     "pnam_host_parametric_times", "pnam_host_parametric_destroy",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
+    "pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
+    "pnam_host_cpu_create", "pnam_host_cpu_destroy", "pnam_host_cpu_bind", "pnam_host_cpu_capture", "pnam_host_cpu_step",
+    "pnam_cpu_pool_mse", "pnam_cpu_pool_loss",
     "pnam_gpu_create", "pnam_gpu_create_ex", "pnam_gpu_destroy",
     "pnam_gpu_device_name", "pnam_gpu_driver_name", "pnam_gpu_data_budget", "pnam_gpu_add_side", "pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_set_packed_cache_limit", "pnam_gpu_packed_recording_count", "pnam_gpu_predict", "pnam_gpu_side_count",
     "pnam_gpu_side_channels", "pnam_gpu_set_weights", "pnam_gpu_forward",
@@ -382,6 +391,8 @@ class _Library:
         sig("pnam_film_create", [ctypes.c_int, ctypes.c_int, ints, ints, ctypes.c_int,
                                  ctypes.c_float, ints, ints, ctypes.c_int, ints, ints, ctypes.c_int], handle)
         sig("pnam_film_destroy", [handle], None)
+        sig("pnam_film_forward", [handle, flat, flat, flat, flat], ctypes.c_int)
+        sig("pnam_film_backward", [handle, flat, flat, flat], ctypes.c_int)
         sig("pnam_host_parametric_create", [handle, handle, handle, handle, ctypes.c_uint], handle)
         sig("pnam_host_parametric_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t], ctypes.c_int)
         sig("pnam_host_parametric_contiguous", [handle, ctypes.c_int, flat, ctypes.c_size_t], ctypes.c_int)
@@ -392,6 +403,25 @@ class _Library:
         sig("pnam_cpu_pool_create", [ctypes.c_size_t], handle)
         sig("pnam_cpu_pool_destroy", [handle], None)
         sig("pnam_cpu_pool_run", [handle, sizes, sizes, sizes, sizes, ctypes.c_size_t, ctypes.c_int], ctypes.c_int)
+        sig("pnam_cpu_pool_mse", [handle, ints, ints, flat, ctypes.c_int,
+            sizes, sizes, sizes, sizes, ctypes.c_size_t, ctypes.c_double], ctypes.c_int)
+        sig("pnam_cpu_pool_loss", [handle, flat, flat, flat, ctypes.c_size_t,
+            ctypes.c_size_t, sizes, ctypes.c_int, flat], ctypes.c_int)
+        sig("pnam_training_batch_plan", [sizes, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int,
+            _TrainingShuffle, handle, sizes, sizes, sizes, ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
+        sig("pnam_training_epoch_loop", [ctypes.c_size_t, _TrainingEpochCallback,
+            _TrainingEpochCallback, handle], ctypes.c_int)
+        sig("pnam_host_cpu_create", [ctypes.c_int, ctypes.c_int, ctypes.c_int, ints, flat,
+            ctypes.c_int, ctypes.c_int, handle, handle, handle, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_int, ctypes.c_int], handle)
+        sig("pnam_host_cpu_destroy", [handle], None)
+        sig("pnam_host_cpu_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t, handle], ctypes.c_int)
+        sig("pnam_host_cpu_capture", [handle, ctypes.c_size_t, flat, flat, ctypes.c_size_t, flat, ctypes.c_size_t, flat], ctypes.c_int)
+        sig("pnam_host_cpu_step", [handle, ctypes.c_size_t, u32, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+        sig("pnam_training_batch_loop", [handle, handle, sizes, u32, f64, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int,
+            _TrainingEpochCallback, _TrainingFallback, _TrainingNativeProgress, handle], ctypes.c_int)
         sig("pnam_training_storage_create", [ctypes.c_size_t], handle)
         sig("pnam_training_storage_destroy", [handle], None)
         sig("pnam_host_parametric_run_schedule", [handle, sizes, u32, f64,
@@ -408,6 +438,9 @@ class _Library:
         sig("pnam_hyper_destroy", [handle], None)
         sig("pnam_hyper_forward", [handle, flat, flat, flat], ctypes.c_int)
         sig("pnam_hyper_backward", [handle, flat, flat], ctypes.c_int)
+        sig("pnam_adam_grouped", [sizes, sizes, sizes, sizes, sizes, f64,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ctypes.c_double,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_adam_eigen", [sizes, sizes, sizes, sizes, sizes, f64, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ctypes.c_double], ctypes.c_int)
         sig("pnam_gpu_step_times", [handle, ctypes.c_int, f64, ctypes.c_int], ctypes.c_int)
         sig("pnam_gpu_select_conditioner", [handle, ctypes.c_int], ctypes.c_int)
@@ -1122,16 +1155,97 @@ class _Engine:
         return result
 
 
+
+def _host_parameter_buffer(arrays, storage):
+    sizes = [a.size for a in arrays]
+    if (storage is not None and storage.dtype == np.float32 and storage.flags.c_contiguous
+            and storage.size == sum(sizes)):
+        offsets = np.cumsum([0,*[a.nbytes for a in arrays[:-1]]])
+        if all(a.dtype == np.float32 and a.flags.c_contiguous and
+               a.ctypes.data == storage.ctypes.data+offset for a,offset in zip(arrays,offsets)):
+            return storage.reshape(-1), True
+    return np.empty(sum(sizes),np.float32), False
+
+
+class NativeHostFilm:
+    """FiLM conditioner implemented in PNAM-Engine, with native-owned model views."""
+    def __init__(self, branch, library=None, storage=None):
+        self.lib = lib = library if library is not None else _library()
+        lib.require(("pnam_film_create", "pnam_film_forward", "pnam_film_backward",
+                     "pnam_film_destroy"), "native host FiLM")
+        self.arrays = [branch.base,*branch.net.params]
+        self.params, self.shared = _host_parameter_buffer(self.arrays, storage)
+        self.grad = np.empty_like(self.params)
+        limits = np.cumsum([0,*[a.size for a in self.arrays]])
+        self.param_views = [self.params[a:b].reshape(v.shape) for a,b,v in zip(limits[:-1],limits[1:],self.arrays)]
+        self.grad_views = [self.grad[a:b].reshape(v.shape) for a,b,v in zip(limits[:-1],limits[1:],self.arrays)]
+        self.small = np.empty(len(branch.lite),np.float32)
+        self.full = np.empty_like(branch.base)
+        widths = np.asarray([branch.net.params[0].shape[1],*[v.size for v in branch.net.params[1::2]]],np.int32)
+        gi = np.ascontiguousarray(np.concatenate([ix for ix,_ in branch.gamma]),np.int32)
+        gs = np.ascontiguousarray(np.concatenate([slot for _,slot in branch.gamma]),np.int32)
+        bi = np.ascontiguousarray(np.concatenate([ix for ix,_ in branch.beta]),np.int32)
+        bs = np.ascontiguousarray(np.concatenate([slot for _,slot in branch.beta]),np.int32)
+        lite = np.ascontiguousarray(branch.lite,np.int32)
+        self.handle = lib.symbols["pnam_film_create"](branch.base.size,lite.size,lite,
+            widths,len(widths),branch.net.slope,gi,gs,gi.size,bi,bs,bi.size)
+        if not self.handle:
+            lib.fail("native host FiLM creation")
+
+    def forward(self, controls):
+        if not self.shared:
+            for dest,src in zip(self.param_views,self.arrays):
+                np.copyto(dest,src)
+        self.lib.check(self.lib.symbols["pnam_film_forward"](
+            self.handle,self.params,np.ascontiguousarray(controls,np.float32),self.small,self.full),
+            "native host FiLM forward")
+        return self.small.copy(),self.full.copy()
+
+    def backward(self, small, full):
+        self.lib.check(self.lib.symbols["pnam_film_backward"](
+            self.handle,np.ascontiguousarray(small,np.float32),np.ascontiguousarray(full,np.float32),self.grad),
+            "native host FiLM backward")
+        return self.grad_views
+
+    def close(self):
+        if getattr(self,"handle",None):
+            self.lib.symbols["pnam_film_destroy"](self.handle)
+            self.handle = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def grouped_host_adam(params, gradients, moments, step, rates, decay, clip, adamw, validate):
+    try:
+        lib = _library()
+    except (RuntimeError,OSError):
+        return False
+    if not lib.has("pnam_adam_grouped"):
+        return False
+    ptrs = lambda arrays: np.asarray([a.ctypes.data for a in arrays],np.uintp)
+    wide = np.result_type(gradients[0],np.float64(.5)) == np.float64
+    status = lib.symbols["pnam_adam_grouped"](
+        ptrs(params),ptrs(gradients),ptrs([m for m,v in moments]),ptrs([v for m,v in moments]),
+        np.asarray([a.size for a in params],np.uintp),np.asarray(rates,np.float64),len(params),step,
+        decay,clip or 0.,int(clip is not None),int(wide),int(adamw),int(validate))
+    lib.check(status,"native grouped Adam")
+    return True
+
+
 class NativeHostHyper:
     """Native FP32 HyperA2 path; source arrays stay checkpoint-compatible."""
-    def __init__(self, branch, library=None):
+    def __init__(self, branch, library=None, storage=None):
         self.lib = lib = library if library is not None else _library()
         symbols = ("pnam_hyper_create", "pnam_hyper_enable_eigen", "pnam_hyper_destroy",
                    "pnam_hyper_forward", "pnam_hyper_backward")
         lib.require(symbols, "native host HyperA2")
         self.arrays = [branch.base, *branch.net.params]
         self.sizes = [a.size for a in self.arrays]
-        self.params = np.empty(sum(self.sizes), np.float32)
+        self.params, self.shared = _host_parameter_buffer(self.arrays, storage)
         self.gradient = np.empty_like(self.params)
         self.weights = np.empty_like(branch.base)
         limits = np.cumsum([0, *self.sizes])
@@ -1157,8 +1271,9 @@ class NativeHostHyper:
             raise
 
     def forward(self, controls):
-        for dest, src in zip(self.param_views, self.arrays):
-            np.copyto(dest, src)
+        if not self.shared:
+            for dest, src in zip(self.param_views, self.arrays):
+                np.copyto(dest, src)
         self.lib.check(self.lib.symbols["pnam_hyper_forward"](
             self.handle, self.params, np.ascontiguousarray(controls, np.float32), self.weights),
             "native host HyperA2 forward")
@@ -1258,7 +1373,7 @@ class GpugradSpectral:
 
 
 class NativeHostParametric:
-    """One native host/GPU step; Python owns scheduling, arrays and checkpoints."""
+    """Native host/GPU session; borrowed parameters remain checkpoint-compatible."""
 
     def __init__(self, pair, model, moments, train, cache, learning, energies,
                  scales, spectral_scales, reduction, spectral, synthetic_indices):
@@ -2728,6 +2843,292 @@ class ResidentParametric:
                 offset += count
 
 
+
+
+class NativeHostCpu:
+    """Full static/HyperA2/FiLM CPU step; captures and checkpoint views stay alive."""
+    cpu = True
+
+    def __init__(self, audio, model, moments, train, learning, energies, scales,
+                 spectral_scales, reduction, spectral, synthetic_indices, batch, workers,
+                 reuse, check_nonfinite):
+        from .fast_cpu_loss import waveform_coefficients
+        from .fast_cpu_model import spectral_cache_budget
+        self.handle = None
+        self.batch = batch
+        self.lib = lib = _library(cpu_library_path())
+        lib.require(tuple("pnam_host_cpu_"+n for n in ("create","bind","capture","step","destroy"))+
+                    ("pnam_training_batch_loop",),"native CPU trainer")
+        mode = 0 if model.static else 2 if model.film else 1
+        hyper, film = [], None
+        if mode == 1:
+            hyper = [NativeHostHyper(branch,library=lib,storage=model.group_storage[i])
+                     for i,branch in enumerate(model.branches)]
+        elif mode == 2:
+            film = NativeHostFilm(model.branches[0],library=lib,storage=model.group_storage[0])
+        try:
+            self.handle = lib.symbols["pnam_host_cpu_create"](
+                audio.frames,batch,workers,np.asarray(model.channels,np.int32),np.asarray(model.scales,np.float32),
+                ACTIVATIONS[model.activation],mode,
+                hyper[0].handle if hyper else None,hyper[1].handle if hyper else None,film.handle if film else None,
+                int(reuse),int(audio.mrstft_backend=="native-pffft"),float(audio.mrstft_floor_dbfs),
+                int(os.environ.get("PARANAM_FAST_CPU_MRSTFT_RESIDUAL")=="1"),
+                int(audio.mrstft_spectral_convergence),int(spectral_cache_budget()),
+                int(check_nonfinite),int(np.result_type(np.empty(1,np.float32),np.float64(.5))==np.float64))
+            if not self.handle:
+                lib.fail("native CPU training session creation")
+            self.model,self.moments,self.train = model,moments,train
+            self.eligible = set()
+            self.capture_buffers = []
+            offset = 0
+            for i, params in enumerate(model.groups):
+                state = moments[offset:offset+len(params)]
+                offset += len(params)
+                m,v = zip(*state)
+                ptrs=lambda arrays: np.asarray([a.ctypes.data for a in arrays],np.uintp)
+                storage=model.group_storage[i]
+                offsets=np.cumsum([0,*[a.nbytes for a in params[:-1]]])
+                if not all(a.ctypes.data==storage.ctypes.data+off for a,off in zip(params,offsets)):
+                    raise ValueError("Native CPU training parameter layout")
+                lib.check(lib.symbols["pnam_host_cpu_bind"](self.handle,i,ptrs(params),ptrs(m),ptrs(v),
+                    np.asarray([a.size for a in params],np.uintp),len(params),storage.ctypes.data),
+                    "native CPU training state binding")
+            dummy=np.broadcast_to(np.float32(0),(batch,audio.frames))
+            for i,(x,y,controls) in enumerate(train):
+                maximum=min(len(x),len(y))-model.context-audio.frames
+                if maximum<0 or maximum>np.iinfo(np.uint32).max:
+                    continue
+                synthetic=i in synthetic_indices
+                coeff=waveform_coefficients(dummy,learning,energies[i],synthetic,scales[i])
+                coeff[:,3] = 0. if synthetic else spectral*spectral_scales[i]
+                coeff[:,6] = reduction
+                x,y = np.ascontiguousarray(x,np.float32),np.ascontiguousarray(y[model.context:],np.float32)
+                controls=np.empty(0,np.float32) if mode==0 else np.ascontiguousarray(controls,np.float32).reshape(-1)
+                self.capture_buffers.append((x,y,controls))
+                lib.check(lib.symbols["pnam_host_cpu_capture"](self.handle,i,x,y,maximum,controls,controls.size,
+                    np.ascontiguousarray(coeff[0])),"native CPU capture binding")
+                self.eligible.add(i)
+            if not self.eligible:
+                raise CpugradUnavailable("no compatible native CPU captures")
+        except Exception:
+            self.close()
+            raise
+        finally:
+            for branch in hyper: branch.close()
+            if film is not None: film.close()
+
+    @classmethod
+    def try_create(cls,*args,**kwargs):
+        if os.environ.get("PARANAM_CPUGRAD_NATIVE_CPU_TRAINER")=="0":
+            return None
+        try:
+            return cls(*args,**kwargs)
+        except (RuntimeError, ValueError, MemoryError, AttributeError, OSError) as error:
+            print(f"Native CPU training session unavailable: {error}",flush=True)
+            return None
+
+    def prepare_schedule(self,batches):
+        return [(windows[0][0],np.fromiter((pos for _,pos in windows),np.uint32,count=self.batch))
+                if len(windows)==self.batch and windows[0][0] in self.eligible and
+                   all(i==windows[0][0] for i,_ in windows) else None for windows in batches]
+
+    def close(self):
+        if getattr(self,"handle",None):
+            self.lib.symbols["pnam_host_cpu_destroy"](self.handle)
+            self.handle=None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class NativeTrainingDriver:
+    """PNAM-Engine owns scheduling and dispatch; the host supplies I/O callbacks.
+
+    NumPy's RNG remains the compatibility source of shuffles, so every seed,
+    old checkpoint and deterministic run keeps its previous window order.
+    Older libraries retain an equivalent compatibility driver.
+    """
+    def __init__(self, library=None):
+        self.lib = library
+        if self.lib is None:
+            try:
+                self.lib = _library(cpu_library_path())
+            except (RuntimeError, OSError):
+                pass
+
+    def has(self, symbol):
+        return self.lib is not None and self.lib.has(symbol)
+
+    def plan(self, chunks, rng, batch, drop_last, copy_chunks):
+        if not self.has("pnam_training_batch_plan"):
+            batches = []
+            for windows in chunks:
+                if copy_chunks:
+                    windows = list(windows)
+                rng.shuffle(windows)
+                end = len(windows)//batch*batch if drop_last else len(windows)
+                batches.extend(windows[j:j+batch] for j in range(0, end, batch))
+            rng.shuffle(batches)
+            return batches
+        lengths = np.asarray([len(w) for w in chunks], np.uintp)
+        count = int(lengths.sum())
+        windows = [window for chunk in chunks for window in chunk]
+        perm, starts, sizes = (np.empty(count, np.uintp) for _ in range(3))
+        total = ctypes.c_size_t()
+        errors = []
+
+        @_TrainingShuffle
+        def shuffle(values, n, _):
+            try:
+                if n:
+                    rng.shuffle(np.ctypeslib.as_array(values, shape=(n,)))
+                return 0
+            except BaseException as error:
+                errors.append(error)
+                return -1
+
+        rc = self.lib.symbols["pnam_training_batch_plan"](
+            lengths, len(chunks), batch, int(drop_last), shuffle, None, perm, starts, sizes, ctypes.byref(total))
+        if errors:
+            raise errors[0]
+        self.lib.check(rc, "native batch plan")
+        order = [windows[int(i)] for i in perm]
+        if not copy_chunks:
+            offset = 0
+            for chunk in chunks:
+                chunk[:] = order[offset:offset+len(chunk)]
+                offset += len(chunk)
+        return [order[int(start):int(start)+int(size)]
+                for start, size in zip(starts[:total.value], sizes[:total.value])]
+
+    def epochs(self, start, should_run, execute):
+        """Return False on orderly interruption, rethrow original host errors."""
+        if not self.has("pnam_training_epoch_loop"):
+            epoch = start
+            while should_run(epoch):
+                if not execute(epoch):
+                    return False
+                epoch += 1
+            return True
+        errors = []
+
+        def protect(function):
+            @_TrainingEpochCallback
+            def wrapped(epoch, _):
+                try:
+                    return int(bool(function(epoch)))
+                except BaseException as error:
+                    errors.append(error)
+                    return -1
+            return wrapped
+
+        check, run = protect(should_run), protect(execute)
+        rc = self.lib.symbols["pnam_training_epoch_loop"](start, check, run, None)
+        if errors:
+            raise errors[0]
+        if rc != 1:
+            self.lib.check(rc, "native epoch loop")
+        return rc == 0
+
+    def batches(self, total, batch, first_step, poll, fallback, progress, *,
+                native=None, schedule=None, rates=None, decay=0., clip=None, adamw=False):
+        """Execute all native runs directly, and delegate only ineligible steps.
+
+        Fallback(index) returns the number of accepted Adam updates (0 or 1).
+        Progress(done, completed, skipped, seconds) publishes native results.
+        """
+        lib = native.lib if native is not None else self.lib
+        if lib is None or not lib.has("pnam_training_batch_loop"):
+            # Binary compatibility: old DLLs still support the same exact plan.
+            done, step, last_poll = 0, first_step, 0.
+            while done < total:
+                now = time.monotonic()
+                if not done or now-last_poll >= .25:
+                    last_poll = now
+                    if not poll(done):
+                        return False
+                if native is not None and schedule[done] is not None:
+                    started = time.perf_counter()
+                    block = [schedule[done]]
+                    if native.can_run_schedule():
+                        for candidate in schedule[done+1:min(total, done+16)]:
+                            if candidate is None:
+                                break
+                            block.append(candidate)
+                        completed, skipped = native.run_schedule(
+                            block, step, rates[done:done+len(block)], decay, clip, adamw)
+                    else:
+                        updated = native.step_positions(*block[0], step, *rates[done], decay, clip, adamw)
+                        completed, skipped = 1, int(not updated)
+                    done += completed
+                    step += completed-skipped
+                    progress(done, completed, skipped, time.perf_counter()-started)
+                else:
+                    step += fallback(done)
+                    done += 1
+            return True
+        captures = np.empty(0, np.uintp)
+        positions = np.empty(0, np.uint32)
+        lr = np.empty(0, np.float64)
+        if native is not None:
+            captures = np.full(total, np.iinfo(np.uintp).max, np.uintp)
+            positions = np.zeros((total, batch), np.uint32)
+            for i, item in enumerate(schedule):
+                if item is not None:
+                    captures[i], positions[i] = item
+            lr = np.ascontiguousarray(rates, np.float64).reshape(total, 2)
+            if not getattr(native,"cpu",False):
+                for side in native.pair.active_sides:
+                    native.pair.engines[side]._last_weights = None
+        errors = []
+
+        @_TrainingEpochCallback
+        def on_poll(done, _):
+            try:
+                return int(bool(poll(done)))
+            except BaseException as error:
+                errors.append(error)
+                return -1
+
+        @_TrainingFallback
+        def on_fallback(index, accepted, _):
+            try:
+                accepted[0] = fallback(index)
+                if native is not None and not getattr(native,"cpu",False):
+                    for side in native.pair.active_sides:
+                        native.pair.engines[side]._last_weights = None
+                return 1
+            except BaseException as error:
+                errors.append(error)
+                return -1
+
+        @_TrainingNativeProgress
+        def on_progress(done, count, skipped, seconds, _):
+            try:
+                if native is not None and not getattr(native,"cpu",False):
+                    for side in native.pair.active_sides:
+                        native.pair.engines[side]._last_weights = None
+                progress(done, count, skipped, seconds)
+                return 1
+            except BaseException as error:
+                errors.append(error)
+                return -1
+
+        rc = lib.symbols["pnam_training_batch_loop"](
+            native.handle if native is not None and not getattr(native,"cpu",False) else None,
+            native.handle if native is not None and getattr(native,"cpu",False) else None,
+            captures, positions, lr, total, batch, first_step, decay, clip or 0., int(clip is not None), int(adamw),
+            on_poll, on_fallback, on_progress, None)
+        if errors:
+            raise errors[0]
+        if rc != 1:
+            lib.check(rc, "native batch loop")
+        return rc == 0
+
+
 def native_training_storage(count):
     """Native allocation with NumPy views retaining the allocation owner."""
     count = int(count)
@@ -2864,6 +3265,59 @@ class NativeCpuPool:
             np.zeros(len(kernels), np.uintp) if backward else ptrs(weights),
             ptrs(inputs), ptrs(outputs), len(kernels), int(backward)), "native CPU batch dispatch")
         return outputs
+
+
+    @classmethod
+    def try_create_for_cpu(cls, workers):
+        try:
+            lib = _library(cpu_library_path())
+            if not all(lib.has(name) for name in ("pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_mse")):
+                return None
+            return cls(lib, workers)
+        except (RuntimeError, ValueError, MemoryError, OSError):
+            return None
+
+    def mse(self, channels, scales, weights, inputs, targets, activation, multiplier):
+        """One native cached graph per worker and audio shape."""
+        channels = np.asarray(channels, np.int32)
+        frames = np.asarray([len(target) for target in targets], np.int32)
+        scales = np.asarray(scales, np.float32)
+        weights, inputs, targets = ([np.ascontiguousarray(v, np.float32) for v in group]
+                                    for group in (weights, inputs, targets))
+        if not (len(channels) == len(frames) == len(scales) == len(weights) == len(inputs) == len(targets)):
+            raise ValueError("Invalid native CPU MSE task list")
+        if any(w.shape != (weight_count(int(c)),) or x.shape != (int(f)+RECEPTIVE_FIELD,) or y.shape != (int(f),)
+               for c,f,w,x,y in zip(channels,frames,weights,inputs,targets)):
+            raise ValueError("Invalid native CPU MSE shapes")
+        outputs = [np.empty_like(w) for w in weights]
+        ptrs = lambda arrays: np.asarray([a.ctypes.data for a in arrays], np.uintp)
+        self.lib.check(self.lib.symbols["pnam_cpu_pool_mse"](
+            self.handle, channels, frames, scales, int(activation == "Fasttanh"),
+            ptrs(weights), ptrs(inputs), ptrs(targets), ptrs(outputs), len(weights), multiplier),
+            "native CPU MSE tasks")
+        return outputs
+
+    def loss(self, predictions, targets, coefficients, spectral_states, spectral_convergence):
+        """Native waveform and batch-wide MRSTFT loss; legacy backends return None."""
+        if not self.lib.has("pnam_cpu_pool_loss"):
+            return None
+        pred, target, coeff = [np.ascontiguousarray(v, np.float32)
+                               for v in (predictions, targets, coefficients)]
+        if pred.ndim != 2 or pred.shape != target.shape or coeff.shape != (len(pred), 8):
+            raise ValueError("Invalid native CPU loss shape")
+        if np.any(coeff[:,3]):
+            if spectral_states is None or len(spectral_states) < len(pred) or not all(
+                    isinstance(state, CpugradSpectralState) and state.lib is self.lib and state.samples == pred.shape[1]
+                    for state in spectral_states[:len(pred)]):
+                return None
+            states = np.asarray([state.handle for state in spectral_states[:len(pred)]], np.uintp)
+        else:
+            states = np.zeros(len(pred), np.uintp)
+        grad = np.empty_like(pred)
+        self.lib.check(self.lib.symbols["pnam_cpu_pool_loss"](
+            self.handle, pred.ravel(), target.ravel(), coeff.ravel(), len(pred), pred.shape[1],
+            states, int(spectral_convergence), grad.ravel()), "native CPU loss")
+        return grad
 
     def close(self):
         if getattr(self, "handle", None):

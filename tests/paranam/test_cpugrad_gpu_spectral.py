@@ -900,8 +900,22 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
             else:
                 assert session.step(windows, step, .001, .0003, .0001, 1., kind == "AdamW")
         if scheduled:
-            assert session.run_schedule(later, 3, [[.001, .0003]]*2, .0001, 1.,
-                                        kind == "AdamW", seconds=60.) == (2, 0)
+            if pair.lib.has("pnam_training_batch_loop"):
+                driver = gm.NativeTrainingDriver(pair.lib)
+                fallback_indices, accepted = [], []
+                def fallback(i):
+                    fallback_indices.append(i)
+                    # A rejected CPU/streaming fallback does not advance Adam.
+                    return 0
+                assert driver.batches(4, batch, 3, lambda _: True, fallback,
+                    lambda done, count, skipped, elapsed: accepted.append((done,count,skipped)),
+                    native=session, schedule=[None,later[0],None,later[1]],
+                    rates=[[.001,.0003]]*4, decay=.0001, clip=1., adamw=kind=="AdamW")
+                assert fallback_indices == [0,2]
+                assert accepted == [(2,1,0),(4,1,0)]
+            else:
+                assert session.run_schedule(later, 3, [[.001, .0003]]*2, .0001, 1.,
+                                            kind == "AdamW", seconds=60.) == (2, 0)
         for got, expected in zip(actual.params, model.params):
             assert relative_error(got, expected) < .002
         for (m, v), (em, ev) in zip(actual_moments, moments):
