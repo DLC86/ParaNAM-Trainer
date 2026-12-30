@@ -132,13 +132,13 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: a new module shows up with its options without changing the page, and a job with it trains.
   - Taken by: Codex (`bolt-p7-module-options`)
   - Implemented and verified: versioned JSON catalog, dynamically generated opt-in widgets, per-project settings frozen in `learning.bolt_modules`, explicit refusal of legacy engine and duplicate RMS level settings. [CI 52599666305](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52599666305) and [CI 52604799335](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52604799335) passed including real CPU Bolt module job. Updated to Fasttanh pin.
-- [ ] **P8. `segment_esr` as a module.** Needs P5. The hook is ready: a module can take the place of the waveform loss.
+- [x] **P8. `segment_esr` as a module.** Needs P5. The hook is ready: a module can take the place of the waveform loss.
   - How: `modules/AGENTS.md` in Bolt, "In place of the waveform loss"; example: `tests/modules/window_mse`. The job must have `waveform_loss` = `mse`
     and ask for the module in `learning.bolt_modules`, so ParaNAM has to translate its own `segment_esr` setting.
   - Done when: its test passes and a real project trains with it.
   - Taken by: Codex (`bolt-p8-segment-esr`)
   - Implemented: external waveform-replacement module, original eligible-window ESR and synthetic-mute MSE, CPU and Vulkan gradients, frozen spec translation and logical resume checks. Previous CI gradient and CPU/Vulkan job tests passed; rerun against the updated pin and real capture validation pending.
-  - Integrated in [#51](https://github.com/DLC86/ParaNAM-Trainer/pull/51) (`2a522d8`); pre-integration CI 52655390866 passed. Final combined CI pending. Training with real captures pending. **Not ticked until the Done when criteria are verified.**
+  - Integrated in [#51](https://github.com/DLC86/ParaNAM-Trainer/pull/51) (`2a522d8`); pre-integration CI 52655390866 and combined CI 52713320045 passed. Verified 2026-12-30 using the staged Windows Bolt from CI artifact 18226258701 (SHA-256 `0c980578b331823512650f5e40ce845fe40b36f350d95d9b081a766953d92bef`) on NVIDIA RTX 3070 Laptop GPU, driver 621.47. Real P6 pedal capture copy: 72 training and 15 non-mute validation captures, HyperA2 Full + Lite FP32, batch 16, NY 8192, Segment ESR minimum -58 dBFS. Trained two epochs then resumed to epoch 3, 2808 total steps; epoch 3 Full ESR 0.089334, Lite 0.136229, 75.5 it/s. Retained all three history entries; exported model records `segment_esr`, checkpoint exists. No original project files were modified.
 - [x] **P9. Go on with old trainings.** Needs the page of B7. Before Bolt starts, read the `resume-*.ckpt` of the job and write `pnam-resume.bin`, in
   Python, once, and keep the original.
   - Where: `trains()` and `run()` in `paranam/bolt_training.py`, `training.py` (`job_can_resume`), `training_queue.py`, `device_transfer.py`.
