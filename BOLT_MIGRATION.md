@@ -93,6 +93,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Note: Bolt needs glibc 2.35 or later and `libvulkan.so.1`; `loudness_input.wav` must stay next to it. Two T4: `--gpus 2`.
   - Done when: a parametric job trains, pauses, resumes and comes back with its model on both Kaggle and Colab.
   - Taken by: Codex (`bolt-p1-cloud`)
+  - Follow-up validation runtime packaging: Codex (`bolt-p1-cloud-validation-runtime`); real provider tests need a Linux Bolt artifact built from the integrated branch.
   - Implemented: stage Bolt cloud runtime; select homogeneous GPU count, archive/restore opaque Bolt checkpoints. CI 52598094304 passed before the Fasttanh update. Merge current modular and retain CPU flags and Fasttanh support; test cloud/local CLI arguments. Pending real Kaggle and Colab training, pause, resume, export.
   - Integrated in [#42](https://github.com/DLC86/ParaNAM-Trainer/pull/42) (`17f1f14`); pre-integration CI 52655200490 passed. Final combined CI pending. Real Kaggle and Colab training, pause, resume and export still pending. **Not ticked until the Done when criteria are verified.**
 - [ ] **P2. Installers.** Needs P0. Ship the program of P0 with its licenses, on Windows and Linux (macOS after B2).
