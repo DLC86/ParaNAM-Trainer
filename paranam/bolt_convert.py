@@ -29,7 +29,7 @@ def pending(job):
 def only_old_engine(spec):
     """Trainings that Bolt has no module for yet: they go on with the engine that started them."""
     net = spec.get("model", {}).get("net", {})
-    return bool(net.get("config", {}).get("trainable_ir_taps")) or str(net.get("name", "")).startswith("FiLM")
+    return bool(net.get("config", {}).get("trainable_ir_taps") and not spec.get("static_captures")) or str(net.get("name", "")).startswith("FiLM") or "conditioning" in net.get("config", {})
 
 
 def member_template(job, member):
@@ -48,7 +48,12 @@ def _shapes(template):
     """The shapes of the trained arrays of Lite, then of Full."""
     model = template["model"]
     if model["architecture"] == "SlimmableContainer":
-        return [[(len(sub["model"]["weights"]) - 1,)] for sub in model["config"]["submodels"]]
+        from .trainable_ir import split_nam
+        result = []
+        for sub in model["config"]["submodels"]:
+            wave, ir = split_nam(sub["model"])
+            result.append([(len(wave["weights"]) - 1 + (len(ir["weights"]) - 1 if ir else 0),)])
+        return result
     return [[(sub["base_weight_count"] - 1,), *map(tuple, shapes)]
             for sub, shapes in zip(model["config"]["submodels"], template["shapes"], strict=True)]
 
@@ -59,13 +64,21 @@ def _weights(model, template, side):
     frozen = template["model"]["config"]["submodels"][side]
     if model["architecture"] == "SlimmableContainer":
         # The last value of an exported static model contains the level of its capture; Bolt wants the one of the template.
-        weights = [*sub["model"]["weights"][:-1], frozen["model"]["weights"][-1]]
+        from .trainable_ir import split_nam
+        wave, ir = split_nam(sub["model"])
+        frozen_wave, frozen_ir = split_nam(frozen["model"])
+        if bool(ir) != bool(frozen_ir) or (ir and (len(ir["weights"]) != len(frozen_ir["weights"]) or ir["weights"][0] != 1.0)):
+            raise ValueError("the saved best model has another trainable IR")
+        if len(wave["weights"]) != len(frozen_wave["weights"]):
+            raise ValueError("the saved best model has another WaveNet")
+        weights = [*wave["weights"][:-1], *(ir["weights"][1:] if ir else []), frozen_wave["weights"][-1]]
+        expected = len(frozen_wave["weights"]) + (len(frozen_ir["weights"]) - 1 if frozen_ir else 0)
         metadata = sub["model"].get("metadata") or {}
     else:
         weights = model["weights"][sub["weight_offset"]:sub["weight_offset"] + sub["weight_count"]]
         metadata = sub.get("metadata") or model["metadata"]
     if model["architecture"] != template["model"]["architecture"] or len(weights) != (
-            len(frozen["model"]["weights"]) if "model" in frozen else frozen["weight_count"]):
+            expected if "model" in frozen else frozen["weight_count"]):
         raise ValueError("the saved best model is of another network")
     loudness, gain = metadata.get("loudness"), metadata.get("gain")
     return weights, -math.inf if loudness is None else loudness, 0. if gain is None else gain

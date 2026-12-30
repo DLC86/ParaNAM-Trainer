@@ -245,6 +245,9 @@ def job_can_resume(workspace, job):
     )
     legacy_safety = not any(key in (saved_options or {}) for key in safety_keys)
     options = workspace.training_options()
+    saved_taps = spec.get("model", {}).get("net", {}).get("config", {}).get("trainable_ir_taps", 0)
+    if saved_taps != options.get("trainable_ir_taps", 0):
+        return False
     if workspace.project.capture_type == "parametric":
         saved_learning = spec.get("learning", {})
         waveform_loss = waveform_loss_settings(options)

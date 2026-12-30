@@ -144,6 +144,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     (`job_can_resume` in `training.py`). Then take this case out of `only_old_engine()` in `bolt_convert.py`: the old trainings need their
     conversion too (docs/checkpoint.md in Bolt).
   - Taken by: Codex (`bolt-p10-trainable-ir`)
+  - Implemented: fixed-unity tap zero causal IR; CPU/GPU direct convolution and gradients; existing Sequential format; old checkpoint shape/weight mapping and tap-count resume guard. Pending gradient CI, real Bolt training/export/playback and physical capture/performance validation.
 - [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Its hook is ready (B3). Done when: as for P10.
   - Resume and old trainings: as for P10.
   - Taken by: Codex (`bolt-p11-film`)

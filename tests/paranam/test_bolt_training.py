@@ -199,11 +199,11 @@ def test_static_batch_pauses_as_a_whole_or_one_capture(stand_in):
     assert read(job / "progress.json")["status"] == "completed"
 
 
-def test_static_settings_bolt_does_not_have_are_refused(tmp_path):
+def test_static_trainable_ir_supported(tmp_path):
     spec = read(make_static_job(tmp_path) / "spec.json")
     assert bolt_training.unsupported(spec) == []
     spec["model"]["net"]["config"]["trainable_ir_taps"] = 16
-    assert bolt_training.unsupported(spec) == ["the trainable IR"]
+    assert bolt_training.unsupported(spec) == []
 
 
 def test_bundled_program_is_used_unless_another_is_chosen(tmp_path, monkeypatch):
@@ -744,3 +744,63 @@ def test_built_program_checks_paranam_job(tmp_path, monkeypatch):
     assert bolt_training.program() == executable
     job = make_job(tmp_path)
     assert bolt_training.check(executable, job, tmp_path) is None
+
+
+from paranam.bolt_convert import _shapes as _ir_shapes, _weights as _ir_weights, only_old_engine as _ir_only_old_engine
+from paranam.trainable_ir import wrap_nam as _ir_wrap_nam, split_nam as _ir_split_nam
+
+def ir_job(root):
+    job = make_static_job(root, names=("Clean",), ny=2048, epochs=1)
+    spec = read(job / "spec.json")
+    spec["model"]["net"]["config"]["trainable_ir_taps"] = 8
+    spec["preferences"]["advanced_training"]["trainable_ir_taps"] = 8
+    save(job / "spec.json", spec)
+    template = read(job / "fast-cpu-template.json")
+    for child in template["model"]["config"]["submodels"]:
+        child["model"] = _ir_wrap_nam(child["model"], np.zeros(7, np.float32))
+    save(job / "fast-cpu-template.json", template)
+    return job
+
+
+def test_ir_checkpoint_layout_and_static_part(tmp_path):
+    job = ir_job(tmp_path)
+    spec = read(job / "spec.json")
+    assert not _ir_only_old_engine(spec)
+    part = bolt_training.static_part(job, spec, 0)
+    assert read(part / "spec.json")["learning"]["bolt_modules"] == {"trainable_ir": {}}
+    template = read(job / "fast-cpu-template.json")
+    for side, child in enumerate(template["model"]["config"]["submodels"]):
+        wave, ir = _ir_split_nam(child["model"])
+        assert _ir_shapes(template)[side] == [(len(wave["weights"]) - 1 + 7,)]
+        model = read(job / "fast-cpu-template.json")["model"]
+        mw, mi = split_nam(model["config"]["submodels"][side]["model"])
+        mw["weights"][-1] *= .5
+        mi["weights"][1] = .125
+        weights, _, _ = _ir_weights(model, template, side)
+        assert weights == [*mw["weights"][:-1], *mi["weights"][1:], wave["weights"][-1]]
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires built Bolt")
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_real_bolt_ir(tmp_path, monkeypatch, device):
+    monkeypatch.delenv("PARANAM_BOLT", raising=False)
+    job = ir_job(tmp_path)
+    spec = read(job / "spec.json")
+    spec["preferences"]["device"] = device
+    spec["preferences"]["advanced_training"]["fast_cpu_vulkan"] = False
+    save(job / "spec.json", spec)
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed"
+    model = read(Path(progress["export"]))
+    from nam.models._from_nam import init_from_nam
+    import torch
+    for child in model["config"]["submodels"]:
+        wave, ir = split_nam(child["model"])
+        assert ir["weights"][0] == 1 and len(ir["weights"]) == 8
+        assert np.isfinite(ir["weights"]).all()
+        assert any(abs(v) > 0 for v in ir["weights"][1:])
+        net = init_from_nam(child["model"]).eval()
+        with torch.no_grad():
+            output = net(torch.zeros(1, net.receptive_field + 16))
+        assert torch.isfinite(output).all()
