@@ -299,15 +299,97 @@ def test_auto_is_the_gpu_unless_the_queue_gave_the_cpu(stand_in, monkeypatch, tm
     assert resolve_automatic_device() == "cpu"
 
 
-def test_a_job_of_the_previous_engine_goes_on_with_it(stand_in):
+def test_bolt_goes_on_with_what_it_can_train(stand_in):
     job = stand_in()
     spec = read(job / "spec.json")
     assert bolt_training.trains(job, spec)
     assert bolt_training.trains(job, dict(spec, preferences=dict(spec["preferences"], device="cpu")))
     assert not bolt_training.trains(job, dict(spec, preferences=dict(spec["preferences"], device="kaggle")))
-    assert not bolt_training.trains(job, dict(spec, restore_colab_checkpoint=True))
     (job / "resume-0.ckpt").write_bytes(b"state")
-    assert not bolt_training.trains(job, spec)
+    assert bolt_training.trains(job, spec) and bolt_training.trains(job, dict(spec, restore_colab_checkpoint=True))
+    net = spec["model"]["net"]
+    for other in (dict(net, name="FiLMA2"), dict(net, config=dict(net["config"], trainable_ir_taps=64))):  # no module in Bolt yet
+        old = dict(spec, model=dict(spec["model"], net=other))
+        assert not bolt_training.trains(job, old)
+        (job / "pnam-resume.bin").write_bytes(b"state")
+        assert bolt_training.trains(job, old)
+        (job / "pnam-resume.bin").unlink()
+
+
+def old_checkpoint(job, member=0, epoch=3, **changes):
+    """What the engine before Bolt leaves of a member: its checkpoint and its best model."""
+    from paranam.bolt_convert import _shapes
+    static = bool(read(job / "spec.json").get("static_captures"))
+    template = read(job / "fast-cpu-template.json")
+    random = np.random.default_rng(member)
+    shapes = [shape for side in _shapes(template) for shape in side]
+    state = {f"{kind}{i}": random.random(shape).astype(np.float32) for i, shape in enumerate(shapes) for kind in "wmv"}
+    history = [dict(epoch=e, full=.1 / e, lite=.2 / e, mean=.15 / e) for e in range(1, epoch + 1)]
+    entry = lambda size, value: dict(epoch=epoch, val=value / epoch, train=None)
+    state.update(epoch=epoch, step=10 * epoch - 1, schedule_step=10 * epoch, best=.1 / epoch, lite_best=.2 / epoch,
+                 history=json.dumps(history), normalization=1.,
+                 frontier=json.dumps(dict(full=[entry("full", .1)], lite=[entry("lite", .2)])), **changes)
+    np.savez(job / "resume.npz", **state)
+    (job / "resume.npz").replace(job / f"resume-{member}.ckpt")
+    save(job / f"resume-{member}.json", dict(completed_epoch=epoch, restart_epoch=epoch + 1, best_esr=.1 / epoch))
+    save(job / "progress.json", dict(status="paused", completed_epoch=epoch, esr_history=history))
+    model = template["model"]
+    model["metadata"]["training"] = dict(epoch=epoch, epoch_full=epoch, epoch_lite=epoch)
+    save(job / f"member-{member}" / ("model.nam" if static else "model_parametric.pnam"), model)
+    return state
+
+
+def test_an_old_training_goes_on_and_its_files_are_kept(stand_in):
+    import struct
+    job = stand_in()
+    state = old_checkpoint(job)
+    original = (job / "resume-0.ckpt").read_bytes()
+    bolt_training.run(job)
+    data = (job / "pnam-resume.bin").read_bytes()
+    assert struct.unpack_from("<6Q", data) == (0x32304D414E50, 0, 0, 3, 30, 29)
+    count, = struct.unpack_from("<Q", data, 48)
+    assert np.array_equal(np.frombuffer(data, "<f4", count, 56), state["w0"])
+    assert np.array_equal(np.frombuffer(data[-4 * state["v9"].size:], "<f4"), state["v9"].ravel())
+    assert not list(job.glob("resume-*.ckpt*")) and (job / "before-bolt" / "resume-0.ckpt").read_bytes() == original
+    assert (job / "before-bolt" / "member-0" / "model_parametric.pnam").is_file()
+    bolt_training.run(job)  # once only
+    assert (job / "pnam-resume.bin").read_bytes() == data
+
+
+def test_a_model_that_comes_from_pytorch_is_exported(tmp_path):
+    """Its head scale went through float32 and its controls have no display index: neither changes the network."""
+    from paranam.export_metadata import finalize_native_export
+    job = make_job(tmp_path)
+    model = read(job / "fast-cpu-template.json")["model"]
+    for sub in model["config"]["submodels"]:
+        sub["config"]["head_scale"] = float(np.float32(.01))
+        sub["config"]["params"][0].pop("index", None)
+    exported = finalize_native_export(json.loads(json.dumps(model)), read(job / "spec.json"))
+    assert np.array_equal(np.float32(exported["weights"]), np.float32(model["weights"]))
+
+
+def test_an_old_static_batch_goes_on_capture_by_capture(stand_in):
+    job = stand_in(make=make_static_job)
+    old_checkpoint(job, 0, epoch=2)  # finished: the job has 2 epochs
+    old_checkpoint(job, 1, epoch=1)
+    save(job / "progress.json", dict(status="paused", completed_members=[0], member=1))
+    bolt_training.run(job)
+    assert all((job / f"bolt-{i}" / "pnam-resume.bin").is_file() for i in range(2))
+    assert not (job / "bolt-0" / "arguments.json").exists() and (job / "bolt-1" / "arguments.json").is_file()
+    assert (job / "bolt-0" / "member-0" / "model.nam").is_file()
+    assert [row["epoch"] for row in read(job / "bolt-0" / "progress.json")["esr_history"]] == [1, 2]
+    assert sorted(path.name for path in (job / "before-bolt").glob("*.ckpt")) == ["resume-0.ckpt", "resume-1.ckpt"]
+
+
+@pytest.mark.parametrize("damage", ["shape", "nan", "refused by bolt"])
+def test_an_old_training_that_cannot_go_on_is_left_as_it_was(stand_in, damage):
+    job = stand_in(problems=["unknown option"] if damage == "refused by bolt" else ())
+    old_checkpoint(job, **{"shape": dict(w0=np.zeros(3, np.float32)), "nan": dict(w4=np.full(16, np.nan, np.float32))}.get(damage, {}))
+    original = (job / "resume-0.ckpt").read_bytes()
+    with pytest.raises(ValueError, match="cannot go on with Bolt.*use Retrain"):
+        bolt_training.run(job)
+    assert (job / "resume-0.ckpt").read_bytes() == original
+    assert not bolt_training.has_state(job) and not (job / "before-bolt").exists()
 
 
 def test_the_worker_starts_bolt_for_the_gpu(stand_in, monkeypatch):
@@ -560,6 +642,99 @@ def test_real_program_trains_fasttanh(workspace, tmp_path, monkeypatch, kind, de
         assert [acoustic_activation(config) for config in branches] == ["Fasttanh"] * 2
 
 
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("method, device", [("validation", "gpu"), ("tolerance", "gpu"), ("combined", "gpu"), ("combined", "cpu")])
+def test_real_program_chooses_the_epochs_like_paranam(workspace, tmp_path, monkeypatch, method, device):
+    from paranam.checkpoint_selection import select_candidate
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = frozen_job(workspace, tmp_path, dict(checkpoint_method=method, checkpoint_alpha=.4, train_esr_every=1), device=device)
+    save(job / "epoch-target.json", dict(epochs=6))
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    history = progress["esr_history"]
+    assert [row["epoch"] for row in history] == list(range(1, 7))
+    assert progress["best_train_esr"] == pytest.approx(min(row["train_full"] for row in history))
+    assert progress["member_results"]["0"]["best_train_esr"] == progress["best_train_esr"]
+    training = read(Path(progress["export"]))["metadata"]["training"]
+    assert training["checkpoint_method"] == method
+    for size in ("full", "lite"):
+        entries = [dict(epoch=row["epoch"], val=row[size], train=row["train_" + size]) for row in history]
+        assert training["epoch_" + size] == select_candidate(entries, method, .4)["epoch"]
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("kind, options", [("parametric", {}), ("parametric", dict(checkpoint_method="tolerance", train_esr_every=1)),
+                                           ("parametric", dict(checkpoint_method="combined", train_esr_every=1)), ("static", {}),
+                                           ("static", dict(a2_flavor="lite")), ("parametric", dict(a2_flavor="full"))],
+                         ids=["parametric", "tolerance", "combined", "static", "static-lite", "parametric-full"])
+def test_real_program_goes_on_with_a_training_of_the_earlier_engine(workspace, tmp_path, monkeypatch, kind, options):
+    from paranam import fast_cpu_training
+    from paranam.checkpoint_selection import select_candidate
+    from paranam.gpugrad_model import cpu_available
+    if not cpu_available():
+        pytest.skip("the earlier engine is not built")
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = frozen_job(workspace, tmp_path, options, kind, "cpu")
+    save(job / "epoch-target.json", dict(epochs=3))
+    fast_cpu_training.run(job)
+    before = read(job / "progress.json")["esr_history"]
+    old = read(next((job / "member-0").glob("model*.*nam")))["metadata"]["training"]
+    set_device(job, "gpu")
+    bolt_training.run(job)  # nothing to train: the best models must be the same
+    progress = read(job / "progress.json")
+    training = read(Path(progress["export"]))["metadata"]["training"]
+    flavor = options.get("a2_flavor", "packed")
+    sizes = ["full", "lite"] if flavor == "packed" else [flavor]
+    assert progress["completed_epoch"] == 3 and progress["esr_history"] == before
+    assert [training["epoch_" + size] for size in sizes] == [old["epoch_" + size] for size in sizes]
+    spec = read(job / "spec.json")
+    still = json.loads(json.dumps(spec))
+    still["preferences"]["advanced_training"].update(learning_rate=1e-12, hypernetwork_learning_rate=1e-12)
+    for epochs, changed in ((4, still), (5, spec)):  # an epoch that changes nothing, then a real one
+        save(job / "spec.json", changed)
+        save(job / "epoch-target.json", dict(epochs=epochs))
+        bolt_training.run(job)
+    progress = read(job / "progress.json")
+    history = progress["esr_history"]
+    assert [row["epoch"] for row in history] == [1, 2, 3, 4, 5] and history[:3] == before
+    training = read(Path(progress["export"]))["metadata"]["training"]
+    for size in sizes:
+        assert history[3][size] == pytest.approx(before[2][size], rel=.02)  # the weights are those of the old checkpoint
+        entries = [dict(epoch=row["epoch"], val=row[size], train=row.get("train_" + size)) for row in history]
+        assert training["epoch_" + size] == select_candidate(entries, options.get("checkpoint_method", "validation"))["epoch"]
+
+
+@pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT"), reason="PARANAM_TEST_BOLT = path of the real Bolt; needs Vulkan")
+@pytest.mark.parametrize("make", [make_job, make_static_job])
+def test_real_program_goes_on_with_a_training_paused_before_its_first_epoch(tmp_path, monkeypatch, make):
+    monkeypatch.setenv("PARANAM_BOLT", os.environ["PARANAM_TEST_BOLT"])
+    job = make(tmp_path)
+    template = read(job / "fast-cpu-template.json")
+    weights = []
+    for side, sub in enumerate(template["model"]["config"]["submodels"]):
+        if make is make_static_job:
+            weights.append(sub["model"]["weights"][:-1])
+            continue
+        at = sub["weight_offset"]
+        weights.append(template["model"]["weights"][at:at + sub["base_weight_count"] - 1])
+        at += sub["base_weight_count"]
+        for shape in template["shapes"][side]:
+            weights.append(np.reshape(template["model"]["weights"][at:at + np.prod(shape)], shape))
+            at += np.prod(shape)
+    state = dict(epoch=0, step=0, schedule_step=0, best=np.inf, lite_best=np.inf, history="[]", frontier='{"full": [], "lite": []}')
+    for i, values in enumerate(weights):
+        values = np.asarray(values, np.float32)
+        state.update({f"w{i}": values, f"m{i}": np.zeros_like(values), f"v{i}": np.zeros_like(values)})
+    np.savez(job / "resume.npz", **state)
+    (job / "resume.npz").replace(job / "resume-0.ckpt")
+    save(job / "resume-0.json", dict(completed_epoch=0, restart_epoch=1))
+    save(job / "progress.json", dict(status="paused"))
+    bolt_training.run(job)
+    progress = read(job / "progress.json")
+    assert progress["status"] == "completed" and progress["completed_epoch"] == 2
+    assert [row["epoch"] for row in progress["esr_history"]] == [1, 2]
+
+
 @pytest.mark.parametrize("count", ["1", "2"])
 def test_bolt_cloud_gpu_count_does_not_override_local_cpu(stand_in, monkeypatch, count):
     job = stand_in()
@@ -635,6 +810,7 @@ def test_active_learning_requires_both_widths_and_local_device(tmp_path):
     assert not bolt_training.unsupported(spec)
     spec["preferences"]["device"] = "kaggle"
     assert "active learning outside a local Full + Lite ensemble" in bolt_training.unsupported(spec)
+
 
 
 @pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires the bundled Bolt build")
