@@ -27,10 +27,11 @@ def epoch_line(epoch, total, label, fraction, phase, iterations_per_second=None)
 
 
 class TrainingLog:
-    def __init__(self, path, member=None, legacy_name=None):
+    def __init__(self, path, member=None, legacy_name=None, fallback_label=None):
         self.path = Path(path)
         self.member = member
         self.legacy_name = legacy_name
+        self.fallback_label = fallback_label
         self.active_member = None
         self.offset = 0
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -53,6 +54,20 @@ class TrainingLog:
             self.active_member = int(marker[1])
             self.epoch_key = self.epoch_index = None
             self.epoch_final = False
+            return
+        # Old remote jobs may still be running a bundled release with the
+        # compact native trainer format. Normalize only complete epoch lines;
+        # keep the raw log unchanged and keep the original measured epoch rate.
+        legacy = re.fullmatch(
+            r"Epoch (\d+)/(\d+): \d+ steps, ([\d.]+) it/s, .*?\| ESR Full=(\S+) Lite=(\S+)(?: \(best\))?",
+            self.current)
+        if legacy and self.fallback_label:
+            ep, total, rate, full, lite = legacy.groups()
+            self.current = (epoch_line(int(ep), int(total), self.fallback_label, 1, "Validation ESR", float(rate))
+                            + f" | Full={full} | Lite={lite}")
+        train = re.fullmatch(r"\s*on the training captures: Full=(\S+) Lite=(\S+)\s*", self.current)
+        if train and self.epoch_final and self.epoch_index is not None:
+            self.lines[self.epoch_index] += f" | Train ESR Full={train[1]} | Lite={train[2]}"
             return
         key = self._epoch_key(self.current)
         if self.member is not None and self.active_member != self.member:
@@ -102,7 +117,7 @@ class TrainingLog:
         if not self.path.exists():
             return ""
         if self.path.stat().st_size < self.offset:
-            self.__init__(self.path, self.member, self.legacy_name)
+            self.__init__(self.path, self.member, self.legacy_name, self.fallback_label)
         with self.path.open("rb") as stream:
             stream.seek(self.offset)
             data = stream.read()

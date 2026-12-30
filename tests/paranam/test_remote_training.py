@@ -1132,3 +1132,14 @@ def test_remote_elapsed_does_not_replace_longer_local_clock(tmp_path):
     remote._write(tmp_path / "progress.json", {"elapsed": 125.})
     remote.report_remote_metrics(tmp_path, {"elapsed": 42.}, "Colab")
     assert remote._read(tmp_path / "progress.json")["elapsed"] == 125.
+
+
+def test_legacy_cloud_epoch_is_presented_in_local_format(tmp_path):
+    from paranam.training_log import TrainingLog, epoch_line
+    log = tmp_path / "worker.log"
+    log.write_text("Epoch 2/10: 936 steps, 117.2 it/s, 8.0 s + validation 1.9 s | ESR Full=0.101114 Lite=0.138966 (best)\n"
+                   "  on the training captures: Full=0.134512 Lite=0.177637\n")
+    label = "ParametricSlimmableContainer"
+    rendered = TrainingLog(log, fallback_label=label).read()
+    assert epoch_line(2, 10, label, 1, "Validation ESR", 117.2) + " | Full=0.101114 | Lite=0.138966 | Train ESR Full=0.134512 | Lite=0.177637" in rendered
+    assert "936 steps" not in rendered
