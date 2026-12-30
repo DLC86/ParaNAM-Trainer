@@ -94,22 +94,26 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: a parametric job trains, pauses, resumes and comes back with its model on both Kaggle and Colab.
   - Taken by: Codex (`bolt-p1-cloud`)
   - Implemented: stage Bolt cloud runtime; select homogeneous GPU count, archive/restore opaque Bolt checkpoints. CI 52598094304 passed before the Fasttanh update. Merge current modular and retain CPU flags and Fasttanh support; test cloud/local CLI arguments. Pending real Kaggle and Colab training, pause, resume, export.
+  - Integrated in [#42](https://github.com/DLC86/ParaNAM-Trainer/pull/42) (`17f1f14`); pre-integration CI 52655200490 passed. Final combined CI pending. Real Kaggle and Colab training, pause, resume and export still pending. **Not ticked until the Done when criteria are verified.**
 - [ ] **P2. Installers.** Needs P0. Ship the program of P0 with its licenses, on Windows and Linux (macOS after B2).
   - Where: `packaging/build.py`, `packaging/ParaNAM.spec`, `packaging/build_inventory.py`, `.github/workflows/paranam-installers.yml`, `THIRD_PARTY_NOTICES.md`.
   - Done when: an installed app trains on the GPU without `PARANAM_BOLT`.
   - Taken by: Codex (`bolt-p2-installers`)
   - Implemented: Windows/Linux staging, license and SBOM packaging, frozen-bundle check and Linux GPU worker smoke test. Linux CI found Clang 14 incompatible with GCC 13 headers, then clang-16 unavailable on Jammy; select installed GCC 11 headers only for Clang playback and add an early C++20 chrono smoke test. Pending installer CI and installed-app GPU validation.
+  - Integrated in [#47](https://github.com/DLC86/ParaNAM-Trainer/pull/47) (`b8811fe`); pre-integration CI 52655193528 and installers 52655193477 passed. Final combined CI pending. Physical installed-app GPU validation still pending. **Not ticked until the Done when criteria are verified.**
 - [ ] **P3. Hardware optimization page.** Measure Bolt (`bolt bench --json`) instead of PNAM-Engine, and use the result for Auto.
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. Auto needs B4.
   - Taken by: Codex (`bolt-p3-benchmark`)
   - Implemented: Bolt CPU and GPU JSON benchmark, all widths and supported precisions, report provenance and no-GPU handling; Auto uses a clearly faster CPU only for matching local HyperA2 geometry/precision/thread count and compatible host/executable/environment, otherwise GPU-first with B4 fallback. Existing legacy tuning stays for legacy jobs. Pending updated CI, real GPU speed measurement and Auto validation.
+  - Integrated in [#43](https://github.com/DLC86/ParaNAM-Trainer/pull/43) (`622f674`); pre-integration CI 52655388205 passed. Final combined CI pending. Physical GPU benchmark and end-to-end Auto validation still pending. **Not ticked until the Done when criteria are verified.**
 - [ ] **P4. Active learning.** Refused for now. Rounds and ensemble members have to be driven from ParaNAM, one Bolt training per member.
   - Where: `paranam/bolt_training.py`, `training.py`, `fast_cpu_training.py` (what happens at the end of a round).
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
   - UI decision (2026-12-29, DLC86): keep Active Learning hidden and Normal forced in the interface for now, even after the Bolt backend is validated. The outstanding UI/behavior corrections and re-enabling are deferred to a separate future task.
   - Taken by: Codex (`bolt-p4-active-learning`)
   - Implemented: independent frozen member jobs, parent pause/resume, best-member export and existing scoring. CI 52598128554 passed before Fasttanh. Updated base with Fasttanh, local CPU and cloud GPU arguments. Pending real two-round and two-member training; cloud ensembles refused. Keep Active Learning hidden in UI.
+  - Integrated in [#44](https://github.com/DLC86/ParaNAM-Trainer/pull/44) (`ac8bfd6`); pre-integration CI 52655185727 passed. Final combined CI pending. Real two-round/two-member training and pause/resume pending; UI remains hidden. **Not ticked until the Done when criteria are verified.**
 - [x] **P5. The folder `bolt_modules/`.** Needs P0. Create it, pass it to the build of P0, and run the `test.cpp` of every module there.
   - Do not put a second `rms_level` in it for now: Bolt has it, and turns it on by itself for the `dual_file_esr_level` loss. Modules that only
     ParaNAM needs belong here, so it will move to this folder later; from then on its job asks for it in `learning.bolt_modules`.
@@ -134,6 +138,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Done when: its test passes and a real project trains with it.
   - Taken by: Codex (`bolt-p8-segment-esr`)
   - Implemented: external waveform-replacement module, original eligible-window ESR and synthetic-mute MSE, CPU and Vulkan gradients, frozen spec translation and logical resume checks. Previous CI gradient and CPU/Vulkan job tests passed; rerun against the updated pin and real capture validation pending.
+  - Integrated in [#51](https://github.com/DLC86/ParaNAM-Trainer/pull/51) (`2a522d8`); pre-integration CI 52655390866 passed. Final combined CI pending. Training with real captures pending. **Not ticked until the Done when criteria are verified.**
 - [x] **P9. Go on with old trainings.** Needs the page of B7. Before Bolt starts, read the `resume-*.ckpt` of the job and write `pnam-resume.bin`, in
   Python, once, and keep the original.
   - Where: `trains()` and `run()` in `paranam/bolt_training.py`, `training.py` (`job_can_resume`), `training_queue.py`, `device_transfer.py`.
@@ -151,9 +156,11 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     conversion too (docs/checkpoint.md in Bolt).
   - Taken by: Codex (`bolt-p10-trainable-ir`)
   - Implemented: fixed-unity tap zero causal IR; CPU/GPU direct convolution and gradients; existing Sequential format; old checkpoint shape/weight mapping and tap-count resume guard. Pending gradient CI, real Bolt training/export/playback and physical capture/performance validation.
+  - Integrated in [#55](https://github.com/DLC86/ParaNAM-Trainer/pull/55) (`af26aff`); pre-integration CI 52655393988 passed. Final combined CI pending. Real capture training and exported-model playback/performance pending. **Not ticked until the Done when criteria are verified.**
 - [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Its hook is ready (B3). Done when: as for P10.
   - Resume and old trainings: as for P10.
   - Taken by: Codex (`bolt-p11-film`)
+  - Integrated in [#56](https://github.com/DLC86/ParaNAM-Trainer/pull/56) (`2fc242a`); pre-integration CI 52655588575 passed. Final combined CI pending. Real capture training, resume and playback pending. Pinned upstream filter workaround is temporary; the final integration also fixes the implicit FiLM module in resume validation. **Not ticked until the Done when criteria are verified.**
 - [ ] **P12. Check P9 with a real 0.10.2.** Proposed: DLC86. Needs P9 and the program of P0. Use projects with real captures, and keep a copy of them:
   the conversion moves files inside the job.
   1. Install the published 0.10.2 and start a parametric training on the GPU. Pause it after 5 epochs or more and write down the last ESR of Full
