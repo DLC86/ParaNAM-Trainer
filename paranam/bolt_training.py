@@ -70,7 +70,10 @@ def trains(job, spec):
     if local_device(spec) not in ("gpu", "cpu"):
         return False
     started = any(Path(job).glob("resume-*.ckpt*")) or spec.get("restore_colab_checkpoint")
-    return has_state(job) or not (started and only_old_engine(spec))
+    # Old ensemble members have independent legacy checkpoint layouts. P9’s
+    # single-job conversion cannot migrate them until that route is validated.
+    legacy_ensemble = spec["preferences"].get("mode") == "active_learning"
+    return has_state(job) or not (started and (only_old_engine(spec) or legacy_ensemble))
 
 
 def local_device(spec):
@@ -135,9 +138,16 @@ def _options():
 def unsupported(spec):
     """Settings that Bolt does not know and would silently ignore. Whatever it knows and refuses, `bolt check` reports."""
     options = spec["preferences"].get("advanced_training", {})
+    active = spec["preferences"].get("mode") == "active_learning"
+    # The existing scorer compares both widths and needs a local editable
+    # capture project. Cloud rounds require a separate transfer protocol.
+    active_unsupported = active and (local_device(spec) not in ("gpu", "cpu")
+                                     or spec.get("static_captures")
+                                     or options.get("a2_flavor", "packed") != "packed"
+                                     or spec.get("members", 1) < 2)
     rules = (
         (spec["model"].get("net", {}).get("config", {}).get("trainable_ir_taps"), "the trainable IR"),
-        (spec["preferences"].get("mode") == "active_learning", "active learning"),
+        (active_unsupported, "active learning outside a local Full + Lite ensemble"),
         (options.get("a2_activation", "LeakyReLU") not in ("LeakyReLU", "Fasttanh"), "this A2 activation"),
     )
     return [name for condition, name in rules if condition]
@@ -188,6 +198,8 @@ def run(job):
 
     (project / "training").mkdir(parents=True, exist_ok=True)
     with FileLock(str(project / "training" / "worker.lock"), timeout=0):
+        if spec["preferences"].get("mode") == "active_learning" and job_progress(job).get("status") == "needs_captures":
+            return  # The queue must freeze the next round after the proposed captures.
         progress_write(status="running", message="Preparing Bolt training", device_name="Bolt", eta=None,
                        device="cpu" if local_device(spec) == "cpu" else "vulkan")
         complete_old_snapshot(job, spec)
@@ -195,6 +207,9 @@ def run(job):
         with answering_exports(job, spec):
             if spec.get("static_captures"):
                 run_static(executable, job, spec, project, progress_write)
+                return
+            if spec["preferences"].get("mode") == "active_learning":
+                run_ensemble(executable, job, spec, project, progress_write)
                 return
             state = train(executable, job, spec, project, job)
         if state == "completed":
@@ -363,6 +378,89 @@ def run_static(executable, job, spec, project, progress_write):
                    message="Bolt training " + state)
 
 
+def ensemble_part(job, spec, member):
+    """Freeze each independently initialized network as one Bolt job."""
+    from .fast_cpu_training import save
+    from .workspace import read_json
+
+    folder = job / f"bolt-{member}"
+    template_path = (job / "fast-cpu-template.json" if member == 0 else
+                     job / f"member-{member}" / "native-template.json")
+    if not template_path.is_file():
+        raise ValueError(f"No frozen training template for ensemble member {member + 1}")
+    part = copy.deepcopy(spec)
+    part["members"] = 1
+    part["preferences"]["mode"] = "normal"
+    part["learning"]["seed"] = int(part["learning"].get("seed") or 0) + int(spec.get("round", 0)) * 101 + member
+    save(folder / "spec.json", part)
+    save(folder / "fast-cpu-template.json", read_json(template_path))
+    return folder
+
+
+def run_ensemble(executable, job, spec, project, progress_write):
+    """Train and resume one independently frozen Bolt job per ensemble member.
+
+    The parent retains queue progress, member results and the round capture
+    proposal. Each child's optimizer state remains in its own folder.
+    """
+    from .training import (TrainingPaused, TrainingStopped, _propose_captures,
+                           job_progress, requested_total_epochs)
+    from .training_log import member_marker
+    from .workspace import Workspace, read_json
+
+    progress_write(members=spec["members"], batch_size=spec["preferences"]["batch_size"])
+    for member in range(spec["members"]):
+        progress = job_progress(job)
+        completed = list(progress.get("completed_members", []))
+        saved = read_json(job / f"resume-{member}.json", {})
+        epoch = int(saved.get("completed_epoch") or 0)
+        epochs = requested_total_epochs(job, spec)
+        if member in completed and epoch >= epochs:
+            continue
+        if member in completed:
+            completed.remove(member)
+        action = read_json(job / "command.json", {}).get("action")
+        if action in ("pause", "stop"):
+            progress_write(status="paused" if action == "pause" else "stopped",
+                           member=member, completed_epoch=epoch, eta=None)
+            return
+        folder = ensemble_part(job, spec, member)
+        child_progress = job_progress(folder)
+        print(member_marker(member), end="", flush=True)
+        progress_write(status="running", member=member, completed_members=completed, epochs=epochs,
+                       epoch=epoch, completed_epoch=epoch, batch_fraction=0, eta=None,
+                       best_esr=child_progress.get("best_esr"), best_train_esr=None,
+                       esr_history=child_progress.get("esr_history", []), esr_history_member=member)
+        with mirrored(job, folder, member, progress_write):
+            # The child has a normal one-member spec on disk. Parent epochs and
+            # any pause command are still controlled by the parent queue.
+            state = train(executable, job, spec, project, folder)
+        if state != "completed":
+            progress_write(status=state, eta=None, batch_fraction=0)
+            return
+        publish(job, spec, progress_write, member, folder)
+
+    progress = job_progress(job)
+    results, exports = progress.get("member_results", {}), progress.get("member_exports", {})
+    candidates = [(results[key]["best_esr"], key) for key in exports
+                  if results.get(key, {}).get("best_esr") is not None]
+    if candidates:
+        best_esr, member = min(candidates)
+        progress = progress_write(export=exports[member], best_esr=best_esr)
+    if spec.get("round", 0) + 1 < spec["preferences"].get("rounds", 1):
+        try:
+            additions = _propose_captures(Workspace(project), job, spec, progress)
+        except (TrainingPaused, TrainingStopped) as error:
+            progress_write(status="paused" if isinstance(error, TrainingPaused) else "stopped",
+                           eta=None, message="Active learning capture proposal interrupted")
+            return
+        if additions:
+            progress_write(status="needs_captures", completed_at=None, eta=0, additions=len(additions),
+                           message=f"{len(additions)} new captures suggested")
+            return
+    progress_write(status="completed", completed_at=time.time(), eta=0, message="Bolt ensemble completed")
+
+
 def finished_model(job, spec, member=0, folder=None, *, intermediate=False):
     """The best model so far, completed like those of the native engines."""
     from .a2_flavors import flavor_for
@@ -370,7 +468,8 @@ def finished_model(job, spec, member=0, folder=None, *, intermediate=False):
     from .workspace import read_json
 
     static = bool(spec.get("static_captures"))
-    folder = folder or (Path(job) / f"bolt-{member}" if static else Path(job))
+    ensemble = spec["preferences"].get("mode") == "active_learning"
+    folder = folder or (Path(job) / f"bolt-{member}" if static or ensemble else Path(job))
     best = folder / "member-0" / ("model.nam" if static else "model_parametric.pnam")
     if not best.is_file():
         raise FileNotFoundError(best)
@@ -402,7 +501,8 @@ def answer_export_request(job, spec):
     if not request or request["id"] == read_json(job / "export-result.json", {}).get("id"):
         return
     member = job_progress(job).get("member", 0)
-    folder = job / f"bolt-{member}" if spec.get("static_captures") else job
+    separate = spec.get("static_captures") or spec["preferences"].get("mode") == "active_learning"
+    folder = job / f"bolt-{member}" if separate else job
     if not any((folder / "member-0").glob("model*.*nam")):
         return  # nothing to export before the first validation: answered as soon as there is
     try:
@@ -444,7 +544,10 @@ def publish(job, spec, progress_write, member=0, folder=None):
     root = Path(spec.get("models_directory") or Path(spec["project"]) / "models" / job.name)
     target = root / (model_basename(model["metadata"].get("name") or "ParaNAM", "ParaNAM") + (".nam" if capture else ".pnam"))
     exports = dict(progress.get("member_exports", {}))
-    if capture and any(path == str(target) for key, path in exports.items() if key != str(member)):
+    ensemble = not capture and spec["preferences"].get("mode") == "active_learning"
+    if ensemble:
+        target = root / f"member-{member}" / target.name
+    elif capture and any(path == str(target) for key, path in exports.items() if key != str(member)):
         target = root / capture["id"] / target.name  # two captures with the same name
     save(target, model)
     exports[str(member)] = str(target)
@@ -454,6 +557,7 @@ def publish(job, spec, progress_write, member=0, folder=None):
                                 esr_history=progress.get("esr_history", []))
     changes = dict(completed_members=sorted({*progress.get("completed_members", []), member}), member_results=results,
                    export=str(target), member_exports=exports, exports=[exports[key] for key in sorted(exports, key=int)])
-    if not capture:
+    if not capture and not ensemble:
         changes.update(status="completed", completed_at=time.time(), eta=0, message="Bolt training completed")
     progress_write(**changes)
+

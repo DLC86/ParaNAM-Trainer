@@ -39,6 +39,11 @@ else:
     static = model["architecture"] == "SlimmableContainer"
     (job / "member-0" / ("model.nam" if static else "model_parametric.pnam")).write_text(json.dumps(model))
     (job / "resume-0.json").write_text(json.dumps(dict(completed_epoch=int(sys.argv[-1]))))
+    # The stand-in does not train optimizer state. Preserve any P9 checkpoint
+    # it was given so the migration tests can inspect its exact binary layout.
+    checkpoint = job / "pnam-resume.bin"
+    if not checkpoint.exists():
+        checkpoint.write_bytes(b"opaque checkpoint")
 (job / "progress.json").write_text(json.dumps(progress))
 sys.exit(1 if plan["status"] == "failed" else 0)
 '''
@@ -150,7 +155,7 @@ def test_settings_bolt_would_ignore_are_refused(stand_in):
     spec["preferences"].update(mode="active_learning")
     spec["preferences"]["advanced_training"].update(a2_activation="SiLU")
     save(job / "spec.json", spec)
-    with pytest.raises(ValueError, match="does not support active learning, .*this A2 activation"):
+    with pytest.raises(ValueError, match=r"does not support active learning outside a local Full \+ Lite ensemble, .*this A2 activation"):
         bolt_training.run(job)
     assert not (job / "arguments.json").exists()
 
@@ -749,6 +754,66 @@ def test_bolt_cloud_gpu_count_does_not_override_local_cpu(stand_in, monkeypatch,
     save(job / "spec.json", spec)
     bolt_training.run(job)
     assert read(job / "arguments.json")[2:4] == ["--device", "cpu"]
+
+
+def test_active_learning_ensemble_uses_member_templates_and_resumes(stand_in, monkeypatch):
+    from paranam import training, workspace
+    from types import SimpleNamespace
+    job = stand_in("paused")
+    spec = read(job / "spec.json")
+    spec.update(members=2, round=0)
+    spec["preferences"].update(mode="active_learning", rounds=2, additions=1)
+    spec["learning"]["seed"] = 100
+    save(job / "spec.json", spec)
+    first = read(job / "fast-cpu-template.json")
+    second = build_template(spec["model"], {}, 48000, seed=101)
+    second.update(parametric_recipe_version=1, native_recipe_version=2)
+    save(job / "member-1" / "native-template.json", second)
+    proposals = []
+    monkeypatch.setattr(workspace, "Workspace", lambda project: SimpleNamespace(directory=project))
+
+    def propose(project, parent, frozen, progress):
+        assert parent == job and frozen["round"] == 0
+        assert progress["completed_members"] == [0, 1]
+        assert all((job / f"bolt-{i}" / "member-0" / "model_parametric.pnam").is_file() for i in range(2))
+        proposals.append(frozen["round"])
+        return [object()]
+
+    monkeypatch.setattr(training, "_propose_captures", propose)
+    assert bolt_training.unsupported(spec) == []
+    bolt_training.run(job)
+    assert read(job / "progress.json")["status"] == "paused"
+    assert (job / "bolt-0" / "pnam-resume.bin").is_file()
+    assert not (job / "bolt-1").exists()
+    save(job / "plan.json", dict(status="completed", problems=[]))
+    bolt_training.run(job)
+    result = read(job / "progress.json")
+    assert result["status"] == "needs_captures" and result["additions"] == 1
+    assert proposals == [0]
+    assert len(set(result["exports"])) == 2
+    assert read(job / "bolt-0" / "fast-cpu-template.json") == first
+    assert read(job / "bolt-1" / "fast-cpu-template.json") == second
+    for i in range(2):
+        part = read(job / f"bolt-{i}" / "spec.json")
+        assert part["members"] == 1 and part["preferences"]["mode"] == "normal"
+        assert part["learning"]["seed"] == 100 + i
+    bolt_training.run(job)
+    assert proposals == [0]  # wait for captures; do not score or train the old round again
+
+
+def test_active_learning_requires_both_widths_and_local_device(tmp_path):
+    job = make_job(tmp_path)
+    spec = read(job / "spec.json")
+    spec["members"] = 2
+    spec["preferences"].update(mode="active_learning")
+    assert not bolt_training.unsupported(spec)
+    spec["preferences"]["advanced_training"]["a2_flavor"] = "lite"
+    assert "active learning outside a local Full + Lite ensemble" in bolt_training.unsupported(spec)
+    spec["preferences"]["advanced_training"]["a2_flavor"] = "packed"
+    spec["preferences"]["device"] = "cpu"
+    assert not bolt_training.unsupported(spec)
+    spec["preferences"]["device"] = "kaggle"
+    assert "active learning outside a local Full + Lite ensemble" in bolt_training.unsupported(spec)
 
 
 

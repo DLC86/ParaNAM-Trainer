@@ -72,12 +72,13 @@ def canonical_device(device, preferences=None):
 
 
 def resolve_automatic_device(preferences=None):
-    """GPU first: if Bolt then finds no card that can train, the queue moves the job to the CPU.
-
-    The saved benchmark measures the previous engine, so it says nothing about Bolt."""
+    """Use a matching Bolt comparison; otherwise keep GPU-first and code-4 fallback."""
     if os.environ.get("PARANAM_FORCE_CPU") == "1":  # the queue gave this worker the CPU slot
         return "cpu"
-    return "gpu" if _automatic_gpu_name() else "cpu"
+    if not _automatic_gpu_name():
+        return "cpu"
+    from .bolt_benchmark import recommended_device
+    return recommended_device(preferences) or "gpu"
 
 
 def _automatic_gpu_name():
