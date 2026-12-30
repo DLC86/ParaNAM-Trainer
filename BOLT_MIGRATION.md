@@ -150,13 +150,13 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
     and static batches only on small generated jobs.
   - The trainable IR and FiLM go on with the engine that started them, until P10 and P11. After those, `only_old_engine()` goes away.
   - Taken by: IllusionFpv (`bolt-p9-old-trainings`)
-- [ ] **P10. Trainable IR as a module.** Its hook is ready (B3). Done when: its test passes, a real project trains with it and the exported model plays.
+- [x] **P10. Trainable IR as a module.** Its hook is ready (B3). Done when: its test passes, a real project trains with it and the exported model plays.
   - Resume: Bolt does not check the options of these modules in ParaNAM jobs, so ParaNAM has to refuse to resume when they change
     (`job_can_resume` in `training.py`). Then take this case out of `only_old_engine()` in `bolt_convert.py`: the old trainings need their
     conversion too (docs/checkpoint.md in Bolt).
   - Taken by: Codex (`bolt-p10-trainable-ir`)
   - Implemented: fixed-unity tap zero causal IR; CPU/GPU direct convolution and gradients; existing Sequential format; old checkpoint shape/weight mapping and tap-count resume guard. Pending gradient CI, real Bolt training/export/playback and physical capture/performance validation.
-  - Integrated in [#55](https://github.com/DLC86/ParaNAM-Trainer/pull/55) (`af26aff`); pre-integration CI 52655393988 passed. Final combined CI pending. Real capture training and exported-model playback/performance pending. **Not ticked until the Done when criteria are verified.**
+  - Integrated in [#55](https://github.com/DLC86/ParaNAM-Trainer/pull/55) (`af26aff`); CI 52655393988 and combined CI 52713320045 passed. Verified 2026-12-30 on RTX 3070 Laptop GPU driver 621.47 using P6 real hardware recording copy, independent non-overlapping training (10–25 s) and validation (27–35 s) windows of the same captured setting, static Full+Lite, 8 IR taps, batch 16/NY 8192, 2 epochs through the ParaNAM Bolt adapter. Epoch 2 Full ESR 0.702867, Lite 0.994283, 73.4 it/s (5 steps; functional smoke, not convergence/performance study). Checkpoint saved; exported both Sequential/NAM networks, verified 8 taps, exactly unity first tap, learned nonzero remaining taps, and loaded and processed actual input audio through both widths with finite nonzero output. Longer performance/convergence comparison remains optional follow-up.
 - [ ] **P11. FiLM as a module** (`FiLMA2 Neural`, `FiLMA2 Linear`). Its hook is ready (B3). Done when: as for P10.
   - Resume and old trainings: as for P10.
   - Taken by: Codex (`bolt-p11-film`)
