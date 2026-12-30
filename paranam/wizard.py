@@ -918,8 +918,9 @@ class WizardWindow(
         self.hardware_optimization_status = label("Hardware defaults", "muted")
         panel.addWidget(self.hardware_optimization_status)
         panel.addWidget(label(
-            "Run tuning to select local optimizations, or Run benchmark to measure training speed "
-            "without changing them. Stop training first. Kaggle and Colab use hardware defaults.", "muted"))
+            "Run tuning configures the PNAM-Engine fallback; it does not change Bolt. "
+            "Run benchmark measures Bolt CPU and GPU throughput. Auto uses matching results; "
+            "otherwise GPU-first. Stop training first.", "muted"))
         row = QHBoxLayout()
         self.hardware_benchmark_buttons = [
             button("Run tuning", self.run_hardware_benchmark),
@@ -1047,7 +1048,7 @@ class WizardWindow(
         performance = load_results()
         dialog.setText(self.hardware_optimization_status.text() + "\n\nMeasured tuning gain vs default (source hardware, before manual edits):\n"
                        + ("\n".join(lines) or "No tuning results") +
-                       "\n\nPerformance benchmark (current choices at time of measurement):\n" +
+                       "\n\nPerformance benchmark (engine and workload as measured):\n" +
                        (format_results(performance, phases=False) if performance else "Not run"))
         dialog.setDetailedText((format_results(performance) + "\n\n" if performance else "") +
                                json.dumps({"tuning": result, "performance": performance}, indent=2))

@@ -205,6 +205,14 @@ jobs:
         run: python packaging/build_bolt.py
       - name: Check external module registration (JSON catalog)
         run: python packaging/test_bolt_modules.py
+      - name: Save staged Bolt for physical GPU validation
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: bolt-p3-windows-validation
+          path: paranam/bolt/
+          if-no-files-found: error
+          retention-days: 7
       - name: Run external module CPU and GPU gradient tests (Vulkan software device)
         if: runner.os == 'Linux'
         env:
@@ -216,6 +224,9 @@ jobs:
           python -m pip install 'PySide6==6.12.1' -e '.[test]'
       - name: Check a ParaNAM job with the built executable (no GPU required)
         run: python -m pytest tests/paranam/test_bolt_training.py::test_built_program_checks_paranam_job -v -o addopts=
+      - name: Measure CPU with the real Bolt benchmark
+        if: runner.os == 'Linux'
+        run: python -m pytest tests/paranam/test_performance_benchmark.py::test_real_bolt_cpu_benchmark -v -o addopts=
       - name: Train a real job with a discovered Bolt module on CPU
         if: runner.os == 'Linux'
         run: python -m pytest tests/paranam/test_bolt_module_options.py::test_built_module_trains_on_cpu -v -o addopts=

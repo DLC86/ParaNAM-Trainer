@@ -102,6 +102,7 @@ The two sides work at the same time. Inside a step, the tasks do not wait for ea
   - Where: `paranam/wizard.py`, `hardware_optimization.py`, `performance_benchmark.py`, `cpugrad_tuning.py`, `packed_tuning.py`.
   - Done when: the page shows Bolt's speeds. Auto needs B4.
   - Taken by: Codex (`bolt-p3-benchmark`)
+  - Implemented: Bolt CPU and GPU JSON benchmark, all widths and supported precisions, report provenance and no-GPU handling; Auto uses a clearly faster CPU only for matching local HyperA2 geometry/precision/thread count and compatible host/executable/environment, otherwise GPU-first with B4 fallback. Existing legacy tuning stays for legacy jobs. Pending updated CI, real GPU speed measurement and Auto validation.
 - [ ] **P4. Active learning.** Refused for now. Rounds and ensemble members have to be driven from ParaNAM, one Bolt training per member.
   - Where: `paranam/bolt_training.py`, `training.py`, `fast_cpu_training.py` (what happens at the end of a round).
   - Done when: a two-round job with two members finishes, also after a pause in the middle.
