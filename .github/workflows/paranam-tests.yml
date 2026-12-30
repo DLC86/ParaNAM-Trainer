@@ -221,3 +221,6 @@ jobs:
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: python -m pytest tests/paranam/test_bolt_segment_esr.py -v -o addopts=
+      - name: Train a real job with a discovered Bolt module on CPU
+        if: runner.os == 'Linux'
+        run: python -m pytest tests/paranam/test_bolt_module_options.py::test_built_module_trains_on_cpu -v -o addopts=
