@@ -785,7 +785,7 @@ def test_film_checkpoint_arrays(tmp_path, conditioning):
 
 
 @pytest.mark.skipif(not os.environ.get("PARANAM_TEST_BOLT_CHECK"), reason="requires built Bolt")
-@pytest.mark.parametrize("conditioning,device", [("linear", "cpu"), ("neural", "cpu"), ("linear", "gpu")])
+@pytest.mark.parametrize("conditioning,device", [("linear", "cpu"), ("neural", "cpu"), ("linear", "gpu"), ("neural", "gpu")])
 def test_real_bolt_film(tmp_path, monkeypatch, conditioning, device):
     monkeypatch.delenv("PARANAM_BOLT", raising=False)
     job = make_job(tmp_path)
