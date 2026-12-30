@@ -2478,8 +2478,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             print("cpugrad GPU Adam not active: native optimizer mode unavailable", flush=True)
 
         def sync_gpu_adam_state():
+            nonlocal gpu_resident
             if gpu_resident is not None:
-                gpu_resident.sync()
+                if native_parametric is not None and native_parametric.resident_optimizer and not native_parametric.resident_active():
+                    native_parametric.resident_optimizer = False
+                    gpu_resident = None
+                    print("Native GPU resident optimizer transferred to native host Adam for incompatible batch geometry/loss", flush=True)
+                else:
+                    gpu_resident.sync()
             if gpu_adam is not None:
                 gpu_adam.finish_gpu_adam(model.params)
                 gpu_adam.get_gpu_adam_state(moments)
@@ -2908,7 +2914,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 and getattr(audio.gpu, "backend", None) == "cpugrad"
                 and device_net is None and film_net is None
                 and not inactive_count
-                and waveform in ("dual_file_esr", "mse")
+                and waveform in ("dual_file_esr", "mse", "dual_file_esr_level", "segment_esr")
                 and (not spectral_weight or backend == "native-audiofft")
                 and optimizer.get("class") in ("Adam", "AdamW") and (clip is None or clip > 0)):
             from .gpugrad_model import NativeHostParametric

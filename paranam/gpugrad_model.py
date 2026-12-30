@@ -274,7 +274,8 @@ _SYMBOLS = (
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
     "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_capture_host", "pnam_host_parametric_step",
-    "pnam_host_parametric_times", "pnam_host_parametric_destroy", "pnam_host_parametric_options", "pnam_host_parametric_create_split", "pnam_host_parametric_prefetch_options", "pnam_host_parametric_activation_options",
+    "pnam_host_parametric_times", "pnam_host_parametric_destroy", "pnam_host_parametric_options", "pnam_host_parametric_create_split", "pnam_host_parametric_prefetch_options", "pnam_host_parametric_activation_options", "pnam_host_parametric_batch_options",
+    "pnam_host_parametric_capture_batch", "pnam_host_parametric_resident_active",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
@@ -399,6 +400,9 @@ class _Library:
             handle, handle, handle, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_int], handle)
         sig("pnam_host_parametric_activation_options", [handle, ctypes.c_int], ctypes.c_int)
+        sig("pnam_host_parametric_batch_options", [handle,ctypes.c_float,ctypes.c_int,ctypes.c_int,ctypes.c_int],ctypes.c_int)
+        sig("pnam_host_parametric_capture_batch", [handle,ctypes.c_size_t,f32,f32,ctypes.c_int,ctypes.c_double,ctypes.c_double],ctypes.c_int)
+        sig("pnam_host_parametric_resident_active", [handle],ctypes.c_int)
         sig("pnam_host_parametric_prefetch_options", [handle, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_host_parametric_options", [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_host_parametric_bind", [handle, ctypes.c_int, sizes, sizes, sizes, sizes, ctypes.c_size_t], ctypes.c_int)
@@ -1405,6 +1409,7 @@ class NativeHostParametric:
         self.handle = None
         self.pair, self.model, self.moments = pair, model, moments
         self.lib = lib = pair.lib
+        self.variable_batches = lib.has("pnam_host_parametric_capture_batch")
         self.eligible = set()
         self.positions = np.empty(pair.batch, np.uint32)
         active = tuple(pair.active_sides)
@@ -1508,6 +1513,9 @@ class NativeHostParametric:
                             self.handle, group, block, block.size),
                             "native contiguous parametric binding")
             self.native_activation_reuse = bool(self.activation_reuse and not pair.devices and lib.has("pnam_host_parametric_activation_options"))
+            if self.variable_batches:
+                lib.check(lib.symbols["pnam_host_parametric_batch_options"](self.handle,float(pair.floor_dbfs),
+                    int(pair.residual_requested),int(pair.spectral_convergence),int(ir_workers)),"native batch options")
             if self.native_activation_reuse:
                 lib.check(lib.symbols["pnam_host_parametric_activation_options"](self.handle,1),"native activation reuse")
             if host_prefetch:
@@ -1530,28 +1538,39 @@ class NativeHostParametric:
                 if not resident and not lib.has("pnam_host_parametric_capture_host"):
                     continue
                 maximum = min(len(x), len(y)) - model.context - pair.frames
-                if maximum < 0 or maximum > np.iinfo(np.uint32).max:
+                if maximum < 0 or maximum >= np.iinfo(np.uint32).max:
                     continue
-                co = waveform_coefficients(dummy, learning, energies[i], synthetic, scales[i])
+                wave = learning.get("waveform_loss","mse")
+                dynamic = 0 if synthetic else {"segment_esr":1,"dual_file_esr_level":3}.get(wave,0)
+                if dynamic and not self.variable_batches:
+                    continue
+                floor = float(learning.get("segment_esr_min_rms_dbfs",-60.) if dynamic==1 else
+                              learning.get("rms_level_min_rms_dbfs",-60.))
+                options = {**learning,"waveform_loss":"dual_file_esr"} if dynamic==3 else learning
+                co = waveform_coefficients(dummy, options, energies[i], synthetic, scales[i])
                 co[:, 3], co[:, 6] = (0. if synthetic else spectral * spectral_scales[i]), reduction
                 controls = (np.empty(0,np.float32) if model.static else
                             np.ascontiguousarray(controls, np.float32).reshape(-1))
-                if resident:
-                    rc = lib.symbols["pnam_host_parametric_capture"](self.handle, i,
-                        int(cache[0][i]), int(cache[1][i]), maximum, controls, controls.size,
-                        np.ascontiguousarray(co[0]))
-                    self.resident_count += 1
-                else:
-                    if cache is not None and (spectral and not synthetic):
+                if self.variable_batches or not resident:
+                    if cache is not None and not synthetic and (resident or spectral):
                         dtype = resident_audio_dtype(pair)
                         x = rounded_audio(x,dtype)
                         y = rounded_audio(y,dtype)
                     x = np.ascontiguousarray(x,np.float32)
                     y = np.ascontiguousarray(y[model.context:],np.float32)
                     self.streamed_buffers.append((x,y))
+                if resident:
+                    rc = lib.symbols["pnam_host_parametric_capture"](self.handle, i,
+                        int(cache[0][i]), int(cache[1][i]), maximum, controls, controls.size,
+                        np.ascontiguousarray(co[0]))
+                    self.resident_count += 1
+                else:
                     rc = lib.symbols["pnam_host_parametric_capture_host"](self.handle,i,x,y,maximum,
                         controls,controls.size,np.ascontiguousarray(co[0]))
                 lib.check(rc,"native host GPU capture")
+                if self.variable_batches:
+                    lib.check(lib.symbols["pnam_host_parametric_capture_batch"](self.handle,i,x,y,
+                        dynamic,floor,float(learning.get("rms_level_weight",0.))),"native variable batch capture")
                 self.eligible.add(i)
                 if not resident and (learning.get("waveform_loss")=="mse" or synthetic) and not co[0,3]:
                     self.streamed_mse.add(i)
@@ -1582,7 +1601,8 @@ class NativeHostParametric:
             return None
 
     def can_step(self, windows):
-        if not (len(windows) == self.pair.batch and windows[0][0] in self.eligible
+        if not (0 < len(windows) <= self.pair.batch and
+                (self.variable_batches or len(windows)==self.pair.batch) and windows[0][0] in self.eligible
                 and all(i == windows[0][0] for i, _ in windows)):
             return False
         # The existing joined-window GPU MSE route has its own geometry;
@@ -1598,16 +1618,21 @@ class NativeHostParametric:
         schedule = [None] * len(batches)
         for i, windows in enumerate(batches):
             if self.can_step(windows):
-                positions = np.fromiter((pos for _, pos in windows),
-                                        dtype=np.uint32, count=self.pair.batch)
+                positions = np.full(self.pair.batch,np.iinfo(np.uint32).max,np.uint32)
+                positions[:len(windows)] = [pos for _,pos in windows]
                 schedule[i] = (windows[0][0], positions)
         return schedule
 
     def step(self, windows, step, audio_rate, hyper_rate, decay, clip, adamw):
         for j, (_, pos) in enumerate(windows):
             self.positions[j] = pos
-        return self.step_positions(windows[0][0], self.positions, step,
+        return self.step_positions(windows[0][0], self.positions[:len(windows)], step,
                                    audio_rate, hyper_rate, decay, clip, adamw)
+
+    def resident_active(self):
+        if self.lib.has("pnam_host_parametric_resident_active"):
+            return bool(self.lib.symbols["pnam_host_parametric_resident_active"](self.handle))
+        return self.resident_optimizer
 
     def can_run_schedule(self):
         return self.lib.has("pnam_host_parametric_run_schedule")
@@ -3019,6 +3044,7 @@ class NativeHostCpu:
         self.handle = None
         self.batch = batch
         self.lib = lib = _library(cpu_library_path())
+        self.variable_batches = lib.has("pnam_host_parametric_batch_options")
         lib.require(tuple("pnam_host_cpu_"+n for n in ("create","bind","capture","step","destroy"))+
                     ("pnam_training_batch_loop",),"native CPU trainer")
         mode = 0 if model.static else 2 if model.film else 1
@@ -3114,9 +3140,16 @@ class NativeHostCpu:
             return None
 
     def prepare_schedule(self,batches):
-        return [(windows[0][0],np.fromiter((pos for _,pos in windows),np.uint32,count=self.batch))
-                if len(windows)==self.batch and windows[0][0] in self.eligible and
-                   all(i==windows[0][0] for i,_ in windows) else None for windows in batches]
+        schedule=[]
+        for windows in batches:
+            if (0<len(windows)<=self.batch and (self.variable_batches or len(windows)==self.batch)
+                    and windows[0][0] in self.eligible and all(i==windows[0][0] for i,_ in windows)):
+                positions=np.full(self.batch,np.iinfo(np.uint32).max,np.uint32)
+                positions[:len(windows)]=[pos for _,pos in windows]
+                schedule.append((windows[0][0],positions))
+            else:
+                schedule.append(None)
+        return schedule
 
     def close(self):
         if getattr(self,"handle",None):

@@ -883,7 +883,7 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
         session = gm.NativeHostParametric(pair, actual, actual_moments, train, None if streamed else cache,
             settings, energies, scales, scales, 1., spectral, set())
         assert session.can_step(windows)
-        assert not session.can_step(windows[:1])
+        assert session.can_step(windows[:1]) == session.variable_batches
         sampled = session.can_sample(1)
         if sampled:
             # std::mt19937 and NumPy's legacy MT19937 use the same uint32
@@ -942,6 +942,67 @@ def test_native_host_parametric_step_matches_separate_step(workload, sides, kind
             session.close()
         pair.close()
         ref.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("waveform", ["mse", "segment_esr", "dual_file_esr_level"])
+def test_native_gpu_variable_batches(waveform):
+    from paranam.fast_cpu_training import Model, optimize
+    from paranam.fast_cpu_loss import waveform_gradient, spectral_gradient
+    from paranam import packed_tuning as tuning
+    _, opts = tuning.defaults("static")
+    template = tuning.template("static", opts)
+    expected, actual = Model(template), Model(template)
+    for a,b in zip(actual.params,expected.params):
+        a[:] = b
+    frames,batch = 1153,2
+    rng = np.random.default_rng(991)
+    x = rng.normal(0,.1,actual.context+3*frames).astype(np.float32)
+    y = rng.normal(0,.1,len(x)).astype(np.float32)
+    # Force different eligibility and level between the two windows.
+    y[actual.context:actual.context+frames] *= .00001
+    controls = np.empty(0,np.float32)
+    settings = dict(waveform_loss=waveform, dual_pre_emphasis=.85,
+                    segment_esr_min_rms_dbfs=-60., rms_level_min_rms_dbfs=-60., rms_level_weight=.2)
+    energies = (.01,.02) if waveform.startswith("dual_file") else None
+    state = [(np.zeros_like(p),np.zeros_like(p)) for p in actual.params]
+    ref_state = [(np.zeros_like(p),np.zeros_like(p)) for p in expected.params]
+    spectral = .0005
+    pair = gm.GpugradPair(frames,batch,actual.scales,use_profile=False,shared_packed=True,spectral=True)
+    ref = gm.GpugradPair(frames,batch,expected.scales,use_profile=False,shared_packed=False)
+    session = None
+    states = []
+    try:
+        if not pair.lib.has("pnam_host_parametric_capture_batch"):
+            pytest.skip("native variable batch ABI unavailable")
+        pair.attach_spectral(-300.,spectral_convergence=True)
+        states = [gm.CpugradSpectralState(frames,library=pair.lib) for _ in range(batch)]
+        session = gm.NativeHostParametric(pair,actual,state,[(x,y,controls)],None,settings,
+                                        [energies],[1.],[1.],1.,spectral,set())
+        for step,positions in enumerate(([0,frames],[frames],[0,frames]),1):
+            windows = [(0,p) for p in positions]
+            samples = [x[p:p+frames+actual.context] for p in positions]
+            target = np.stack([y[p+actual.context:p+actual.context+frames] for p in positions])
+            weights = expected.forward(controls)
+            def loss(side,pred):
+                return (waveform_gradient(pred,target,settings,energies,False,1.) +
+                        spectral*spectral_gradient(pred,target,native=states[:len(positions)]))
+            grad = expected.backward(ref.step(weights,samples,loss,summed=True))
+            optimize(expected.params,grad,ref_state,step,[.001]*len(expected.params),
+                     {"class":"AdamW","weight_decay":.0001},1.,reference_host=True)
+            assert session.can_step(windows)
+            assert session.run_schedule(session.prepare_schedule([windows]),step,[[.001,.0003]],
+                                        .0001,1.,True,seconds=60.) == (1,0)
+        for (m,v),(em,ev) in zip(state,ref_state):
+            np.testing.assert_allclose(m,em,rtol=.03,atol=2e-6)
+            np.testing.assert_allclose(v,ev,rtol=.06,atol=2e-8)
+    finally:
+        if session is not None:
+            session.close()
+        for state_ in states:
+            state_.close()
+        ref.close()
+        pair.close()
 
 
 def test_native_cpu_mse_and_waveform_mrstft_match_reference():
@@ -1031,7 +1092,8 @@ def test_native_host_conditioners_match_numpy(workload):
     ("static","mse",0.),("static","mse",.0005),("hyper","dual_file_esr",.0005),
     ("film","dual_file_esr",.0005),("hyper","segment_esr",.0005),
     ("film","dual_file_esr_level",.0005)])
-def test_full_native_cpu_step_matches_host(workload,waveform,spectral):
+@pytest.mark.parametrize("short", [False, True])
+def test_full_native_cpu_step_matches_host(workload,waveform,spectral,short):
     from concurrent.futures import ThreadPoolExecutor
     from paranam import gpugrad_model as gm, packed_tuning as tuning
     from paranam.cpugrad_tuning import ParametricProbe
@@ -1066,7 +1128,7 @@ def test_full_native_cpu_step_matches_host(workload,waveform,spectral):
     if session is None:
         pytest.skip("full native CPU training unavailable")
     try:
-        windows=[(0,0),(0,frames)]
+        windows=[(0,0)] if short else [(0,0),(0,frames)]
         samples=[x[pos:pos+frames+reference.context] for _,pos in windows]
         targets=np.stack([y[pos+reference.context:pos+reference.context+frames] for _,pos in windows])
         rates=[r for group in reference.groups for r in [.001]+[.0003]*(len(group)-1)]
