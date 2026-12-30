@@ -52,6 +52,9 @@ def _is_film(template):
 def _shapes(template):
     """The shapes of the trained arrays of Lite, then of Full."""
     model = template["model"]
+    if _is_film(template):
+        full = model["config"]["submodels"][1]
+        return [[(full["base_weight_count"] - 1,), *map(tuple, template["shapes"][0])], []]
     if model["architecture"] == "SlimmableContainer":
         return [[(len(sub["model"]["weights"]) - 1,)] for sub in model["config"]["submodels"]]
     return [[(sub["base_weight_count"] - 1,), *map(tuple, shapes)]
@@ -102,10 +105,6 @@ def encode(state, template, folder, best_model, flavor="packed", method="validat
     from .checkpoint_selection import select_candidate
     shapes = _shapes(template)
     shared = _is_film(template)
-    if shared:
-        full = template["model"]["config"]["submodels"][1]
-        # Shared acoustic array followed by the linear/neural dense weights and biases.
-        shapes = [[(full["base_weight_count"] - 1,), *map(tuple, template["shapes"][0])], []]
     names = [name for name in state if name[0] == "w" and name[1:].isdigit()]
     if len(names) != sum(map(len, shapes)):
         raise ValueError("the network of the checkpoint is not that of the job")
@@ -192,6 +191,14 @@ def convert(job, spec, executable, project):
         from .device_transfer import restore_colab_checkpoint
         restore_colab_checkpoint(job, spec)
         spec = read_json(job / "spec.json")
+    # Freeze the module before Bolt checks the job, including after cloud restore.
+    net = spec["model"]["net"]
+    if str(net.get("name", "")).startswith("FiLM") or "conditioning" in net.get("config", {}):
+        modules = spec["learning"].setdefault("bolt_modules", {})
+        if modules.get("film", {}) != {}:
+            raise ValueError("FiLMA2 takes its conditioner topology from the frozen model")
+        modules["film"] = {}
+        save(job / "spec.json", spec)
     if not any(job.glob("resume-*.ckpt*")):
         return spec
     ensure_resume_checkpoint(job, lock_held=True)

@@ -307,7 +307,8 @@ def test_bolt_goes_on_with_what_it_can_train(stand_in):
     (job / "resume-0.ckpt").write_bytes(b"state")
     assert bolt_training.trains(job, spec) and bolt_training.trains(job, dict(spec, restore_colab_checkpoint=True))
     net = spec["model"]["net"]
-    for other in (dict(net, name="FiLMA2"), dict(net, config=dict(net["config"], trainable_ir_taps=64))):  # no module in Bolt yet
+    assert bolt_training.trains(job, dict(spec, model=dict(spec["model"], net=dict(net, name="FiLMA2"))))
+    for other in (dict(net, config=dict(net["config"], trainable_ir_taps=64)),):  # unsupported parametric IR
         old = dict(spec, model=dict(spec["model"], net=other))
         assert not bolt_training.trains(job, old)
         (job / "pnam-resume.bin").write_bytes(b"state")

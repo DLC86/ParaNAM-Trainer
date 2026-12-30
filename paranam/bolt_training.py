@@ -175,15 +175,6 @@ def run(job):
         raise RuntimeError(UNAVAILABLE)
     refuse_unsupported(spec)
 
-    # A FiLMA2 template uses a shared conditioner rather than Bolt’s built-in HyperWaveNet.
-    net = spec["model"]["net"]
-    if str(net.get("name", "")).startswith("FiLM") or "conditioning" in net.get("config", {}):
-        from .fast_cpu_training import save
-        modules = spec["learning"].setdefault("bolt_modules", {})
-        if modules.get("film", {}) != {}:
-            raise ValueError("FiLMA2 takes its conditioner topology from the frozen model")
-        modules["film"] = {}
-        save(job / "spec.json", spec)
 
     def progress_write(**changes):
         from nam.capture.project import atomic_write_json
