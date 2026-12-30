@@ -57,9 +57,18 @@ def source_bundle(root, destination):
                     or (package == "nam" and path.suffix in (".wav", ".txt"))
                 ):
                     archive.write(path, relative.as_posix())
-        from paranam.cloud_vulkan import library_files
+        from paranam.cloud_vulkan import library_files, bolt_directory, BOLT_FILES
         for library in library_files(root):
             archive.write(library, f"paranam/{library.name}")
+        if bolt := bolt_directory(root):
+            for name in BOLT_FILES:
+                archive.write(bolt / name, f"paranam/bolt/{name}")
+            for name in ("LICENSE.txt", "THIRD_PARTY.md"):
+                if (bolt / name).is_file():
+                    archive.write(bolt / name, f"licenses/bolt/{name}")
+            for license in (bolt / "licenses").rglob("*"):
+                if license.is_file():
+                    archive.write(license, "licenses/bolt/" + license.relative_to(bolt / "licenses").as_posix())
         for license in sorted((root / "build" / "cloud-vulkan").glob("LICENSE-*.txt")):
             archive.write(license, f"licenses/{license.name}")
         for name in ("pyproject.toml", "README.md", "LICENSE"):
@@ -186,9 +195,26 @@ def prepare(job, *, flat_source=False):
         from .fast_cpu_options import uses_cloud_vulkan
         native = uses_cloud_vulkan(spec["preferences"])
         if native:
-            from .cloud_vulkan import bundle_has_cpugrad
-            if not bundle_has_cpugrad(source):
-                raise ValueError("This installation does not include the Linux cpugrad GPU training library.")
+            from .cloud_vulkan import bundle_has_cpugrad, bundle_has_bolt
+            from . import bolt_training
+            # Existing legacy checkpoints must never be fed to Bolt.
+            previous = (transfer or restore or any(job.glob("resume-*.ckpt*"))
+                        or any((remote / name).is_file() for name in (KAGGLE_CHECKPOINT, "colab-checkpoint.zip"))
+                        or ((job / "progress.json").is_file()
+                            and _read(job / "progress.json").get("completed_epoch")))
+            engine = spec.get("remote_engine") or ("bolt" if bundle_has_bolt(source) and not previous else "cpugrad")
+            if engine == "bolt":
+                if not bundle_has_bolt(source):
+                    raise ValueError("This training requires the Linux Bolt runtime; install the matching cloud package.")
+                bolt_training.refuse_unsupported(spec)
+                if transfer or any(job.glob("resume-*.ckpt*")):
+                    raise ValueError("A previous engine's checkpoint cannot yet be converted to Bolt.")
+                spec["remote_engine"] = "bolt"
+            elif engine == "cpugrad":
+                if not bundle_has_cpugrad(source):
+                    raise ValueError("This installation does not include the Linux cpugrad GPU training library.")
+            else:
+                raise ValueError(f"Unknown frozen remote training engine: {engine}")
         entries = [spec["data"].get("common", {})]
         for split in ("train", "validation", "train_evaluation"):
             entries.extend(spec["data"].get(split, []))
@@ -250,6 +276,10 @@ def prepare(job, *, flat_source=False):
             elif restore:
                 raise ValueError("No validated checkpoint is available for Kaggle.")
         os.replace(folder / INPUT, destination)
+    if spec.get("remote_engine") == "bolt":
+        local_spec = _read(job / "spec.json")
+        local_spec["remote_engine"] = "bolt"
+        _write(job / "spec.json", local_spec)
     return destination
 
 
@@ -314,7 +344,7 @@ def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=No
                 parts = name.split("/")
                 if any(part in ("", ".", "..") or chr(92) in part or ":" in part for part in parts):
                     raise RuntimeError("Invalid checkpoint path")
-                if not (name in ("progress.json", "transfer-paths.json") or re.fullmatch(r"resume-\\d+\\.(?:ckpt|json)", name) or (len(parts)>1 and (re.fullmatch(r"member-\\d+", parts[0]) or parts[0]=="models"))):
+                if not (name in ("progress.json", "transfer-paths.json", "pnam-resume.bin") or re.fullmatch(r"resume-\\d+\\.(?:ckpt|json)", name) or (len(parts)>1 and (re.fullmatch(r"member-\\d+", parts[0]) or parts[0]=="models")) or re.fullmatch(r"bolt-\\d+/(?:pnam-resume\\.bin|resume-0\\.json|progress\\.json|member-0/.+)", name)):
                     raise RuntimeError("Unexpected checkpoint file")
                 saved.extract(name, work)
     if epoch_target is not None:
@@ -409,6 +439,8 @@ def import_result(job, result):
                 permitted = {"SlimmableContainer"} if packed else {"WaveNet"}
             else:
                 permitted = {"ParametricSlimmableContainer"} if packed else {"HyperA2", "FiLMA2"}
+            if spec.get("remote_engine") == "bolt" and captures is None and not packed:
+                permitted.add("HyperWaveNet")
             if model.get("architecture") not in permitted or not isinstance(model.get("config"), dict):
                 raise ValueError("Unexpected model architecture in remote result")
             metadata = model.setdefault("metadata", {})

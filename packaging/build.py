@@ -99,6 +99,9 @@ def main():
         # build_vulkan_a2.py remains only as the CI entry point that chains
         # this build. No CUDA/ROCm PyTorch runtime is bundled or downloaded.
         build_cpugrad_engine(required=os.environ.get("PARANAM_REQUIRE_VULKAN") == "1")
+        if sys.platform in ("win32", "linux"):
+            from build_bolt import main as build_bolt
+            build_bolt()
         run(
             sys.executable,
             "-m",
@@ -172,9 +175,13 @@ def main():
         clean_environment,
         validate_training,
         validate_static,
+        validate_bolt_bundle,
     )
 
     environment = clean_environment()
+    if sys.platform in ("win32", "linux"):
+        validate_bolt_bundle(executable, bundle, ROOT / "build",
+                             train=os.environ.get("PARANAM_VALIDATE_BOLT_GPU") == "1")
     smoke_test(executable, smoke, environment)
     validate_training(executable, ROOT / "build")
     validate_static(executable, ROOT / "build")
@@ -297,11 +304,11 @@ def main():
         (control / "control").write_text(
             f"Package: paranam-trainer\nVersion: {VERSION}\nArchitecture: amd64\n"
             "Maintainer: DLC86\nSection: sound\nPriority: optional\n"
-            "Depends: libc6 (>= 2.35), libasound2, libpulse0, libgl1, libegl1, libopengl0, "
+            "Depends: libc6 (>= 2.35), libvulkan1, libasound2, libpulse0, libgl1, libegl1, libopengl0, "
             "libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, "
             "libxcb-render-util0, libxcb-xinerama0, libxcb-xkb1, libxcb-shape0, libfontconfig1, libdbus-1-3\n"
             "Description: Guided parametric amp capture and HyperA2 training\n"
-            " Bundles Python, Qt, the native cpugrad engine and the capture/playback dependencies.\n",
+            " Bundles Python, Qt, Bolt, native cpugrad and the capture/playback dependencies.\n",
             encoding="utf-8",
         )
         run(

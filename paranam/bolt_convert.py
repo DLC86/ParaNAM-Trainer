@@ -172,6 +172,12 @@ def convert(job, spec, executable, project):
         from .device_transfer import restore_colab_checkpoint
         restore_colab_checkpoint(job, spec)
         spec = read_json(job / "spec.json")
+    # Translate before the P9 check (also after restoring a cloud checkpoint).
+    from .bolt_segment_esr import for_bolt
+    translated = for_bolt(spec)
+    if translated is not spec:
+        save(job / "spec.json", translated)
+        spec = translated
     if not any(job.glob("resume-*.ckpt*")):
         return spec
     ensure_resume_checkpoint(job, lock_held=True)
