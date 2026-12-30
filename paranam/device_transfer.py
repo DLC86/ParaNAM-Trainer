@@ -58,8 +58,10 @@ def switch_options(entry):
         return []
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
-    # Only Bolt reads its checkpoints, and on the cloud there is still the previous engine: what Bolt started stays
-    # on this computer, where it can go from GPU to CPU and back.
+    # Remote Bolt state stays with its provider for now; local Bolt checkpoints
+    # can be resumed on either GPU or CPU (B4), not transferred to the cloud yet.
+    if spec.get("remote_engine") == "bolt" and (active or trained):
+        return []
     if bolt_training.has_state(job) or (active and bolt_training.trains(job, spec)):
         return [device for device in LOCAL_DEVICES if device != (old if old == "auto" else _canonical_target(old))]
     # GPU/CPU/Kaggle/Colab are always offered, exactly as in the device
@@ -390,6 +392,7 @@ def _rebase_files(root, old, new, *, native=False):
     paths = list(root.glob("resume-*.json")) + list(root.glob("resume-*.ckpt"))
     paths += [p for folder in root.glob("member-*") for p in folder.rglob("*")
               if p.is_file() and p.suffix in (".json", ".ckpt")]
+    paths += [p for folder in root.glob("bolt-*") for p in (folder / "progress.json", folder / "resume-0.json") if p.is_file()]
     paths.append(root / "progress.json")
     for path in paths:
         if not path.is_file():
@@ -449,6 +452,10 @@ def write_local_checkpoint(job, spec, target):
     target = Path(target)
     progress = training.job_progress(job)
     checkpoints = sorted(job.glob("resume-*.ckpt"))
+    bolt = list(job.glob("pnam-resume.bin")) + sorted(job.glob("bolt-*/pnam-resume.bin"))
+    if checkpoints and bolt:
+        raise ValueError("Mixed training-engine checkpoints cannot be transferred.")
+    checkpoints += bolt
     if not checkpoints:
         if progress.get("completed_epoch") or progress.get("completed_members"):
             raise ValueError("No local checkpoint is available for this device switch.")
@@ -465,7 +472,16 @@ def write_local_checkpoint(job, spec, target):
                                                            "source_status": progress.get("status")}))
             archive.writestr("transfer-paths.json", json.dumps(_paths(job, spec)))
             for path in checkpoints + sorted(job.glob("resume-*.json")):
-                archive.write(path, path.name)
+                archive.write(path, path.relative_to(job).as_posix())
+            for checkpoint in bolt:
+                if checkpoint.parent != job:
+                    for name in ("resume-0.json", "progress.json"):
+                        path = checkpoint.parent / name
+                        if path.is_file():
+                            archive.write(path, path.relative_to(job).as_posix())
+                    for path in (checkpoint.parent / "member-0").rglob("*"):
+                        if path.is_file() and not path.is_symlink():
+                            archive.write(path, path.relative_to(job).as_posix())
             for folder in job.glob("member-*"):
                 for path in folder.rglob("*"):
                     if path.is_file() and not path.is_symlink():
@@ -527,3 +543,4 @@ def restore_colab_checkpoint(job, spec):
         atomic_write_json(job / "progress.json", {**progress, "status": "queued"})
         spec.pop("restore_colab_checkpoint", None)
         atomic_write_json(job / "spec.json", spec)
+

@@ -21,6 +21,27 @@ import zipfile
 # CPU and Vulkan A2 libraries are no longer shipped to cloud workers.
 LIBRARIES = ("libparanam_cpugrad.so",)
 CPUGRAD_LIBRARY = LIBRARIES[0]
+BOLT_FILES = ("bolt", "loudness_input.wav")
+
+
+def bolt_directory(root):
+    """Staged Linux Bolt artifact, never a Windows executable."""
+    root = Path(root)
+    folders = [root / "build" / "cloud-vulkan" / "bolt"]
+    if sys.platform == "linux":
+        folders.append(root / "paranam" / "bolt")
+    for folder in folders:
+        if all((folder / name).is_file() and (folder / name).stat().st_size for name in BOLT_FILES):
+            return folder
+    return None
+
+
+def bundle_has_bolt(path):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return all(archive.getinfo(f"paranam/bolt/{name}").file_size > 0 for name in BOLT_FILES)
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return False
 NVIDIA_LIBRARIES = (Path("/usr/local/nvidia/lib64"), Path("/usr/lib64-nvidia"))
 
 
@@ -51,8 +72,9 @@ def bundle_has_cpugrad(path):
 
 def available():
     bundled = Path(__file__).with_name("paranam-source.zip")
-    return bundle_has_libraries(bundled) if bundled.is_file() else bool(
-        library_files(Path(__file__).resolve().parents[1]))
+    root = Path(__file__).resolve().parents[1]
+    return (bundle_has_bolt(bundled) or bundle_has_libraries(bundled)) if bundled.is_file() else bool(
+        bolt_directory(root) or library_files(root))
 
 
 def runtime_environment(job):
@@ -93,7 +115,27 @@ def runtime_environment(job):
     if probe.returncode or not names:
         raise RuntimeError(f"No physical Vulkan GPU detected: {(probe.stderr or probe.stdout)[-1500:]}")
     print("Cloud Vulkan GPU: " + ", ".join(names), flush=True)
-    preferences = json.loads((job / "spec.json").read_text(encoding="utf-8"))["preferences"]
+    spec = json.loads((job / "spec.json").read_text(encoding="utf-8"))
+    preferences = spec["preferences"]
+    if spec.get("remote_engine") == "bolt":
+        program = Path(__file__).with_name("bolt") / "bolt"
+        if not program.is_file() or not (program.parent / "loudness_input.wav").is_file():
+            raise RuntimeError("The training package is missing the Linux Bolt runtime.")
+        # ZIP extraction (especially Kaggle datasets) does not preserve the executable bit.
+        program.chmod(program.stat().st_mode | 0o111)
+        environment["PARANAM_BOLT"] = str(program.resolve())
+        explicit = environment.get("PARANAM_VULKAN_DEVICES") or environment.get("PARANAM_VULKAN_DEVICE")
+        count = min(2, len(names), int(preferences.get("batch_size", 1))) if len(set(names)) == 1 else 1
+        if explicit:
+            if explicit.strip() not in ("0", "0,1"):
+                raise RuntimeError("Bolt cloud training supports device 0 or the homogeneous pair 0,1.")
+            requested = 2 if explicit.strip() == "0,1" else 1
+            if requested > count:
+                raise RuntimeError("The requested Bolt cloud GPU pair is not available.")
+            count = requested
+        environment["PARANAM_BOLT_CLOUD_GPUS"] = str(max(1, count))
+        print(f"Bolt cloud GPU count: {max(1, count)}", flush=True)
+        return environment
     # Auto-select homogeneous notebook GPUs (Kaggle or Colab); an explicit
     # device or device list always wins. Do not mix GPU models automatically.
     if (len(names) > 1 and len(set(names)) == 1
