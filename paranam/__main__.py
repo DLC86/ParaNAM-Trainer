@@ -134,8 +134,8 @@ def main():
                                 return 76
                             raise
                         return 0
-                    print("This training started before Bolt became the training engine: "
-                          "it goes on with the engine that wrote its checkpoint.", flush=True)
+                    print("This training started before Bolt became the training engine, with options that Bolt "
+                          "does not have yet: it goes on with the engine that started it.", flush=True)
                     from .fast_cpu_training import run, VulkanUnavailable
                     try:
                         run(job, require_vulkan=(device == "gpu"))
