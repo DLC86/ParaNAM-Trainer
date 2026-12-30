@@ -205,6 +205,14 @@ jobs:
         run: python packaging/build_bolt.py
       - name: Check external module registration (JSON catalog)
         run: python packaging/test_bolt_modules.py
+      - name: Save staged Bolt for physical GPU validation
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: bolt-p8-windows-validation
+          path: paranam/bolt/
+          if-no-files-found: error
+          retention-days: 7
       - name: Run external module CPU and GPU gradient tests (Vulkan software device)
         if: runner.os == 'Linux'
         env:
