@@ -216,3 +216,8 @@ jobs:
           python -m pip install 'PySide6==6.12.1' -e '.[test]'
       - name: Check a ParaNAM job with the built executable (no GPU required)
         run: python -m pytest tests/paranam/test_bolt_training.py::test_built_program_checks_paranam_job -v -o addopts=
+      - name: Train and load FiLMA2 linear and neural models
+        if: runner.os == 'Linux'
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: python -m pytest tests/paranam/test_bolt_training.py -k 'test_film_checkpoint_arrays or test_real_bolt_film' -v -o addopts=
