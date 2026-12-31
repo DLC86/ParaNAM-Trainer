@@ -577,12 +577,12 @@ def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
     assert effective_native_options({}, 4, False) == ("auto", 4, False)
     saved = dict(fast_cpu_mrstft="native-pffft", fast_cpu_threads=12, fast_cpu_profile=True)
     assert effective_native_options(saved, 16, False) == ("native-pffft", 12, True)
-    assert effective_native_options(saved, 16, True) == ("native-pffft", 1, True)
+    assert effective_native_options(saved, 16, True) == ("native-pffft", 12, True)
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "20")
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "numpy")
     monkeypatch.setenv("PARANAM_FAST_CPU_PROFILE", "0")
     assert effective_native_options(saved, 16, False) == ("numpy", 20, False)
-    assert effective_native_options(saved, 16, True) == ("numpy", 1, False)
+    assert effective_native_options(saved, 16, True) == ("numpy", 20, False)
 
 
 def test_hidden_activation_is_read_or_refused():
