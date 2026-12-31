@@ -647,9 +647,8 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
     # An explicit saved backend takes precedence over the ambient default.
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "native-audiofft")
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT_RESIDUAL", "1" if residual else "0")
-    monkeypatch.setattr(native, "has_native_mrstft", lambda: True)
-    # Legacy Spectral contract: cpugrad states are covered in test_gpugrad_model.
-    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: False)
+    # Mock the active PNAM-Engine spectral ABI, not the retired backend.
+    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: True)
     cache = object()
     budgets = []
     calls = []
@@ -663,8 +662,8 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
         return SimpleNamespace(residual=residual)
 
     monkeypatch.setattr(native, "spectral_cache_budget", lambda: 1024)
-    monkeypatch.setattr(native, "SpectralCache", make_cache)
-    monkeypatch.setattr(native, "Spectral", make_spectral)
+    monkeypatch.setattr("paranam.gpugrad_model.CpugradSpectralCache", make_cache)
+    monkeypatch.setattr("paranam.gpugrad_model.CpugradSpectralState", make_spectral)
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft",
                             mrstft_floor_dbfs=-80.0)
     states = native.Audio.spectral_states(audio, 2)
@@ -678,6 +677,13 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
     assert native.Audio.spectral_states(audio, 2) is None
     assert budgets == [1024]
     assert len(calls) == 2
+
+
+    # An explicitly requested native backend must fail clearly if absent.
+    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: False)
+    audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft")
+    with pytest.raises(RuntimeError, match="PNAM-Engine native MRSTFT is required"):
+        native.Audio.spectral_states(audio, 2)
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")

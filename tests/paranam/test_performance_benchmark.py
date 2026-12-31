@@ -171,6 +171,8 @@ def test_native_schedule_preserves_order_and_fallbacks():
     class Session:
         pair = SimpleNamespace(batch=2)
         eligible = {0, 2}
+        variable_batches = False
+        activation_reuse = False
         can_step = NativeHostParametric.can_step
         prepare_schedule = NativeHostParametric.prepare_schedule
     schedule = Session().prepare_schedule(batches)
@@ -179,6 +181,12 @@ def test_native_schedule_preserves_order_and_fallbacks():
     assert schedule[1] is None
     assert schedule[2][0] == 2
     np.testing.assert_array_equal(schedule[2][1], [1, 0])
+    assert Session().prepare_schedule([[(0, 7)]]) == [None]
+    session = Session()
+    session.variable_batches = True
+    partial = session.prepare_schedule([[(0, 7)]])[0]
+    assert partial[0] == 0
+    np.testing.assert_array_equal(partial[1], [7, np.iinfo(np.uint32).max])
 
 
 def test_native_storage_survives_all_numpy_views(monkeypatch):
