@@ -117,7 +117,8 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
         legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
         a2_flavor="packed", waveform_loss_scale=1.0,
-        a2_activation="LeakyReLU", trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,
+        a2_activation="LeakyReLU", hypernetwork_activation="default",
+        trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,
         # No spectral-convergence key in the legacy save: the
         # historical loss had it on, so it resolves to True
         # (and stays out of the fingerprint at that default).
