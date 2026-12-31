@@ -2107,7 +2107,7 @@ class WizardWindow(
         threads.setRange(0, 256)
         threads.setSpecialValueText("Automatic")
         threads.setFixedWidth(260)
-        threads.setToolTip("Automatic uses up to 8 host workers for Vulkan or 32 physical CPU workers for CPU training, limited by batch size. Deterministic mode reduces window gradients in fixed order independently of worker count.")
+        threads.setToolTip("Automatic uses up to 8 host workers for Vulkan or 32 physical CPU workers for CPU training, limited by batch size. Fixed-seed training uses the same worker selection as random-seed training.")
         self.advanced_fields["fast_cpu_threads"] = threads
         advanced_form.addRow("Training threads", threads)
         profile = QCheckBox("Enable performance profiling")

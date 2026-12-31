@@ -245,22 +245,11 @@ RNG, and writes atomically to the selected destination.
 
 ## Reproducible comparisons
 
-**Deterministic training** (default off) freezes the seed, batch shuffle and
-floating-point reduction order in the native trainer. Static jobs default to seed 0
-and parametric jobs to 938; the seed is offset per ensemble member/round. With
-Deterministic off, a new seed is generated for each training instance.
+**Deterministic training** (default off) lets you set the seed explicitly for a new native job. Static jobs default to seed 0 and parametric jobs to 938; the seed is offset per ensemble member/round. With Deterministic off, a new seed is generated and frozen for each training instance.
 
-The native CPU window workers write independent buffers, then reduce gradients in
-window order. Deterministic training therefore retains the configured worker count.
-With a current PNAM-Engine it also retains the selected Vulkan FP16/FP32 storage,
-shared Full+Lite context and ordinary dependency barriers; these do not change the
-fixed reduction order. Timing-based profiles, adaptive partitioning, resident GPU
-optimizer and alternate packed arithmetic modes remain disabled in deterministic mode.
+Both policies use the same configured native execution path: CPU workers, Vulkan storage precision, shared Full+Lite context, hardware optimization profiles and compatible optimizer choices. Batch order is derived from the frozen seed. Two runs can reproduce their numerical state when the hardware, software, driver and effective optimization settings are identical; seed equality by itself does not guarantee bitwise identity across environments.
 
-Old engine versions can use a more conservative execution policy. The same seed
-need not produce identical results across software versions or precision settings.
-The saved model and optimizer state remain usable, but retrain with the same version
-when exact comparisons with previous runs are required.
+Existing native jobs saved before this policy change retain their original strict execution arithmetic when resumed. Recreate a job to use the new fixed-seed path.
 
 Use this mode to compare settings with the same recordings, split, seed, batch size
 and training budget. Different architectures have different initial weights even

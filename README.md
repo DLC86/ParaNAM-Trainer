@@ -219,13 +219,13 @@ For parametric training, selecting either Dual File-normalized ESR loss sets Wei
 
 Static training follows the official packed NAM A2 recipe: 100 epochs, seed 0 and a common −18 dBFS target normalization derived from each member's training recording, applied to both splits and compensated on export to preserve the original recorded output level.
 
-cuDNN Benchmark is enabled by default for static and parametric training and all three Submodel architecture recipes. Deterministic training forces it off. Existing projects and saved presets retain their explicit settings.
+The legacy cuDNN Benchmark setting does not affect the native cpugrad training backend. Existing projects and saved presets retain their compatible settings.
 
 **Default** in the Training preset selector restores the capture type's default advanced settings and batch size, plus the 200-epoch budget for parametric models. Personal presets save only Advanced training settings and batch size; loading them does not change epochs or the selected device. Unsaved advanced settings are labelled **(not saved)**. Existing saved configurations and frozen jobs retain their settings; incompatible recipe/architecture changes require a new training run.
 
 #### Training devices
 
-There are exactly four training devices, all running the native **cpugrad**
+There are four concrete training devices, all running the native **cpugrad**
 engine (IllusionFpv's `pnam` fork of Mike Oliphant's cpugrad):
 
 - **GPU** — the gpugrad Vulkan backend on a supported local GPU. On macOS,
@@ -236,7 +236,7 @@ engine (IllusionFpv's `pnam` fork of Mike Oliphant's cpugrad):
 - **Colab** — a Google Colab GPU runtime (automatic or manual notebook)
   running the same bundled library.
 
-There is no Automatic device and no PyTorch CUDA/ROCm/Metal training device;
+**Auto** selects a compatible hardware benchmark recommendation when available, otherwise a usable GPU or the CPU. There is no separate PyTorch CUDA/ROCm/Metal training device;
 PyTorch remains only for checkpoint evaluation, export and playback/compare
 model handling. Saved projects and jobs from older versions are migrated:
 Vulkan GPU and PyTorch GPU selections become **GPU**; Fast CPU and PyTorch
@@ -252,7 +252,7 @@ Selecting the CPU device reveals three additional **Advanced training settings**
 | Training threads | Automatic | Uses min(8, batch size, logical CPU count); manual values 1–256 are available. |
 | Enable performance profiling | Off | Writes per-epoch phase timings to the training log and `fast-cpu-profile.jsonl` in the job directory. |
 
-**Deterministic training** uses fixed seeds, batch order and reduction order, while retaining native window workers, requested FP16/FP32 storage and the shared Full+Lite Vulkan graph when available. Timed hardware tuning and resident GPU optimizer paths remain disabled. Results are reproducible only within the same supported software/hardware and arithmetic configuration; older builds may have different trajectories. Settings are saved separately for static and parametric projects and frozen in new training jobs. Developer environment overrides remain available; native checkpoints are distinct from PyTorch checkpoints. See [PNAM-Engine implementation and build documentation](https://github.com/DLC86/PNAM-Engine).
+**Deterministic training** fixes the editable seed for new jobs; when disabled, each new job receives an independent random seed. Both use the same configured native execution path, including the selected workers, GPU precision, shared Full+Lite context and hardware optimization profile. Reproducibility requires the same hardware, software, driver and effective arithmetic settings; a fixed seed alone does not guarantee bitwise identity across different environments. Existing checkpoints retain their original execution policy. The chosen seed is saved and logged. See [PNAM-Engine implementation and build documentation](https://github.com/DLC86/PNAM-Engine).
 
 **Train · add to queue** creates a new independent training instance. It does not
 replace an earlier run. See the [0.9.2 release notes](docs/release-0.9.2.md) for the current recipes and architecture details.
