@@ -40,6 +40,31 @@ class _FastTanh(_GeneralizedActivation):
         return {"type": "Fasttanh"}
 
 
+class _LearnableConditionerActivation(_nn.Module):
+    """Layer-shared coefficients; final readout remains linear."""
+    def __init__(self, name):
+        super().__init__()
+        from nam._hyper_activations import LEARNABLE_ACTIVATIONS, INITIAL_COEFFICIENTS
+        self.kind = LEARNABLE_ACTIVATIONS.index(name)
+        self.coefficients = _nn.Parameter(_torch.tensor(INITIAL_COEFFICIENTS[self.kind]))
+
+    def forward(self, x):
+        p = self.coefficients
+        positive = lambda v: .1 + _torch.nn.functional.softplus(v)
+        if self.kind == 0:
+            return _torch.where(x > 0, x, p[0]*x)
+        if self.kind == 1:
+            return x*_torch.sigmoid(positive(p[0])*x)
+        if self.kind == 2:
+            b = positive(p[0])
+            return _torch.nn.functional.softplus(b*x)/b
+        if self.kind == 3:
+            return p[0]*_torch.tanh(positive(p[1])*x)
+        if self.kind == 4:
+            return (p[0]*x+p[1])/(1+p[2].abs()*x.square())
+        return x + sum(p[j]*_torch.relu(x-(j-2)) for j in range(5))
+
+
 class _Sine(_nn.Module):
     def forward(self, x):
         return _torch.sin(x)
@@ -206,6 +231,9 @@ class _BasicActivationConfig(_BaseModel):
             "Sine": _Sine,
             "GELU": lambda **kw: _nn.GELU(approximate="tanh", **kw),
         }
+        from nam._hyper_activations import LEARNABLE_ACTIVATIONS
+        if name in LEARNABLE_ACTIVATIONS:
+            return _LearnableConditionerActivation(name)
         if name in special:
             return special[name](**kwargs)
         return getattr(_nn, name)(**kwargs)

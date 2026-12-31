@@ -1954,7 +1954,7 @@ class WizardWindow(
         from nam._hyper_activations import HIDDEN_ACTIVATIONS
         hyper_activation.addItem("Architecture default", "default")
         for name in HIDDEN_ACTIVATIONS:
-            hyper_activation.addItem({"Fasttanh": "FastTanh", "SiLU": "SiLU (Swish)", "GELU": "GELU (tanh approximation)"}.get(name, name), name)
+            hyper_activation.addItem({"LearnablePReLU": "PReLU", "ParametricSwish": "Parametric Swish", "ParametricSoftplus": "Parametric Softplus", "AdaptiveTanh": "Adaptive Tanh", "Fasttanh": "FastTanh", "SiLU": "SiLU (Swish)", "GELU": "GELU (tanh approximation)"}.get(name, name), name)
         hyper_activation.setToolTip("Hidden conditioner activation only; the output stays linear. Default preserves LeakyReLU for HyperA2 and ReLU for FiLMA2 Neural.")
         self.advanced_fields["hypernetwork_activation"] = hyper_activation
         advanced_form.addRow("HyperNetwork activations", hyper_activation)

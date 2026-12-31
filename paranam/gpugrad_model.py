@@ -1224,7 +1224,7 @@ class NativeHostFilm:
         self.grad_views = [self.grad[a:b].reshape(v.shape) for a,b,v in zip(limits[:-1],limits[1:],self.arrays)]
         self.small = np.empty(len(branch.lite),np.float32)
         self.full = np.empty_like(branch.base)
-        widths = np.asarray([branch.net.params[0].shape[1],*[v.size for v in branch.net.params[1::2]]],np.int32)
+        widths = branch.net.widths
         gi = np.ascontiguousarray(np.concatenate([ix for ix,_ in branch.gamma]),np.int32)
         gs = np.ascontiguousarray(np.concatenate([slot for _,slot in branch.gamma]),np.int32)
         bi = np.ascontiguousarray(np.concatenate([ix for ix,_ in branch.beta]),np.int32)
@@ -1296,8 +1296,7 @@ class NativeHostHyper:
                             zip(limits[:-1], limits[1:], self.arrays)]
         self.grad_views = [self.gradient[a:b].reshape(v.shape) for a,b,v in
                            zip(limits[:-1], limits[1:], self.arrays)]
-        widths = np.asarray([branch.net.params[0].shape[1],
-                            *[v.size for v in branch.net.params[1::2]]], np.int32)
+        widths = branch.net.widths
         targets = (_GpuHyperTarget * len(branch.targets))(*[
             _GpuHyperTarget(int(t["mode"] != "full"), t["export_offset"], t["numel"],
                             t.get("out_features", 0), t.get("rank", 0), t.get("rest_features", 0))
@@ -2130,16 +2129,7 @@ class GpugradPair:
 
     @staticmethod
     def _conditioner_shape(branch):
-        params = branch.net.params
-        if not params or len(params) % 2:
-            raise CpugradUnavailable("GPU conditioner needs dense weight/bias pairs")
-        widths = [int(params[0].shape[1])]
-        for i in range(0, len(params), 2):
-            weight, bias = params[i], params[i + 1]
-            if weight.ndim != 2 or bias.shape != (weight.shape[0],) or weight.shape[1] != widths[-1]:
-                raise CpugradUnavailable("GPU conditioner parameter shapes are inconsistent")
-            widths.append(int(weight.shape[0]))
-        return np.asarray(widths, np.int32)
+        return branch.net.widths
 
     @staticmethod
     def _conditioner_params(branch):

@@ -145,3 +145,19 @@ model.import_weights(payload["weights"])
 Sources: [original HyperWaveNet](https://github.com/phillipmself/neural-amp-modeler-parametric/blob/a3684411076be69dab53505df14922487697f2cf/nam/models/parametric/_hyperwavenet.py),
 [stock A2 training configuration](https://github.com/phillipmself/neural-amp-modeler-parametric/blob/a3684411076be69dab53505df14922487697f2cf/nam/train/_resources/config_model_packed.json),
 [A2 architecture from TONE3000](https://github.com/tone-3000/embedded).
+
+
+#### Learnable hidden activations (Trainer 0.11.0)
+
+The hidden activation name selects the coefficient layout. For each hidden layer, serialize the row-major weight matrix, the bias, and then the layer-shared trainable coefficient vector below. The final linear readout and its anchor retain their previous layout. Fixed activations add no values. In packed files each branch has its own complete state; neural FiLM's shared hidden tensors are repeated in the exported Lite and Full state.
+
+| Serialized name | Coefficients | Function |
+|---|---:|---|
+| LearnablePReLU | 1 | x if x > 0, otherwise p0*x |
+| ParametricSwish | 1 | x*sigmoid(b*x) |
+| ParametricSoftplus | 1 | softplus(b*x)/b |
+| AdaptiveTanh | 2 | p0*tanh(b*x), b derived from p1 |
+| Rational | 3 | (p0*x+p1)/(1+abs(p2)*x²) |
+| Spline | 5 | x + sum(p[j]*max(0,x-(j-2))), j=0..4 |
+
+For the parameterized Swish and Softplus, b=0.1+softplus(p0); for AdaptiveTanh, b=0.1+softplus(p1). The coefficients are raw, learned values, not the transformed slopes. Spline is a continuous piecewise-linear residual with fixed knots -2,-1,0,1,2. The learned activation is declared in `hypernet.activation` or neural `film.activation`; the old constant-slope PReLU activation config remains distinct. A 1.0.0 reader without these activation names cannot load these models; do not silently substitute another activation.

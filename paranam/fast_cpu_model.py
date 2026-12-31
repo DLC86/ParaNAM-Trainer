@@ -242,7 +242,7 @@ class Spectral:
 def hidden_slope(activation):
     """Legacy slope or negative fixed-activation ID for the native ABI.
 
-    Unknown and trainable activations are refused rather than substituted.
+    Unknown activations are refused rather than substituted.
     """
     if activation is None:
         return 0.
@@ -261,7 +261,43 @@ def hidden_slope(activation):
         return value
     if slope is None and name in ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine"):
         return -1. - ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine").index(name)
+    # Keep the native worker independent of the torch-backed nam package.
+    LEARNABLE_ACTIVATIONS = ("LearnablePReLU", "ParametricSwish", "ParametricSoftplus", "AdaptiveTanh", "Rational", "Spline")
+    if slope is None and name in LEARNABLE_ACTIVATIONS:
+        return -9. - LEARNABLE_ACTIVATIONS.index(name)
     raise ValueError(f"Fast CPU does not support the hypernetwork activation {activation!r}")
+
+
+def learned_count(code):
+    return (1, 1, 1, 2, 3, 5)[int(-code)-9] if code <= -9 else 0
+
+
+def learned_activation(x, code, p):
+    """Value, input derivative, and coefficient derivatives (one row per coefficient)."""
+    sig = lambda t: np.exp(-np.logaddexp(0, -t))
+    if code == -9:
+        return np.where(x>0,x,p[0]*x), np.where(x>0,1,p[0]), np.array([np.where(x>0,0,x)])
+    if code in (-10,-11,-12):
+        raw = p[1] if code == -12 else p[0]
+        b, db = .1+np.logaddexp(0,raw), sig(raw)
+        if code == -10:
+            q = sig(b*x)
+            return x*q, q+b*x*q*(1-q), np.array([x*x*q*(1-q)*db])
+        if code == -11:
+            y = np.logaddexp(0,b*x)/b
+            q = sig(b*x)
+            return y,q,np.array([(x*q-y)*db/b])
+        t = np.tanh(b*x)
+        return p[0]*t,p[0]*b*(1-t*t),np.array([t,p[0]*x*(1-t*t)*db])
+    if code == -13:
+        d=1+abs(p[2])*x*x
+        y=(p[0]*x+p[1])/d
+        return y,(p[0]-y*2*abs(p[2])*x)/d,np.array([x/d,1/d,-y*np.sign(p[2])*x*x/d])
+    if code == -14:
+        v=x[None,:]-np.arange(-2,3,dtype=x.dtype)[:,None]
+        h=np.maximum(v,0)
+        return x+p@h,1+p@(v>0),h
+    raise ValueError(f"Unknown learned activation code {code}")
 
 
 def conditioner_activation(x, code):
@@ -311,26 +347,56 @@ class Conditioner:
             self.params.append(state[start:end].reshape(shape))
             start = end
         self.anchor = state[start:]
+        self.layers = []
+        widths = []
+        cursor = 0
+        while cursor < len(self.params):
+            w, b = self.params[cursor:cursor+2]
+            if w.ndim != 2 or b.shape != (w.shape[0],) or (widths and w.shape[1] != widths[-1]):
+                raise ValueError("Invalid conditioner weight/bias shapes")
+            if not widths:
+                widths.append(w.shape[1])
+            widths.append(w.shape[0])
+            index = cursor
+            cursor += 2
+            coeff = None
+            if cursor < len(self.params) and learned_count(self.slope):
+                coeff = cursor
+                if self.params[cursor].shape != (learned_count(self.slope),):
+                    raise ValueError("Invalid learned activation coefficient shape")
+                cursor += 1
+            self.layers.append((index, coeff))
+        self.widths = np.asarray(widths, np.int32)
 
     def forward(self, controls):
         x = controls
         self.inputs = []
         self.derivatives = []
-        for i in range(0, len(self.params), 2):
+        self.coefficient_derivatives = []
+        for l, (i, coeff) in enumerate(self.layers):
             self.inputs.append(x)
             x = self.params[i] @ x + self.params[i + 1]
-            if i + 2 < len(self.params):
-                x, derivative = conditioner_activation(x, self.slope)
+            if l + 1 < len(self.layers):
+                if coeff is None:
+                    x, derivative = conditioner_activation(x, self.slope)
+                    cd = None
+                else:
+                    x, derivative, cd = learned_activation(x, self.slope, self.params[coeff])
                 self.derivatives.append(derivative)
+                self.coefficient_derivatives.append(cd)
         return x
 
     def backward(self, gradient):
         gradients = [None] * len(self.params)
-        for i in reversed(range(0, len(self.params), 2)):
-            x = self.inputs[i // 2]
-            gradients[i:i + 2] = [np.outer(gradient, x), gradient]
-            if i:
-                gradient = (self.params[i].T @ gradient) * self.derivatives[i // 2 - 1]
+        for l in reversed(range(len(self.layers))):
+            i, coeff = self.layers[l]
+            if l + 1 < len(self.layers):
+                if coeff is not None:
+                    gradients[coeff] = self.coefficient_derivatives[l] @ gradient
+                gradient = gradient * self.derivatives[l]
+            gradients[i:i + 2] = [np.outer(gradient, self.inputs[l]), gradient]
+            if l:
+                gradient = self.params[i].T @ gradient
         return gradients
 
 

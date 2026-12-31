@@ -1,15 +1,19 @@
-"""Fixed hidden activation forward/gradient and serialization contracts."""
+"""Hidden activation forward/gradient and serialization contracts."""
 import numpy as np
 import pytest
 
 from nam._hyper_activations import HIDDEN_ACTIVATIONS
-from paranam.fast_cpu_model import Conditioner, hidden_slope
+from paranam.fast_cpu_model import Conditioner, hidden_slope, learned_count
 
 
 @pytest.mark.parametrize("name", HIDDEN_ACTIVATIONS)
 def test_conditioner_gradient(name):
     rng = np.random.default_rng(16)
     shapes = [(4, 2), (4,), (3, 4), (3,), (2, 3), (2,)]
+    n = learned_count(hidden_slope(name))
+    if n:
+        shapes.insert(2, (n,))
+        shapes.insert(5, (n,))
     state = (rng.normal(size=sum(np.prod(s) for s in shapes) + 2) * .4).astype(np.float32)
     controls = np.array([.4, -.7], np.float32)
     grad = np.array([.2, -.8], np.float32)
@@ -46,3 +50,71 @@ def test_export_activation(name, sizes, film):
     rebuilt = cls.init_from_config(exported)
     rebuilt.import_weights(model._export_weights())
     np.testing.assert_array_equal(rebuilt._export_weights(), model._export_weights())
+
+
+@pytest.mark.parametrize("name", HIDDEN_ACTIVATIONS)
+def test_torch_conditioner_matches_native(name):
+    import torch
+    from nam.models._activations import get_activation
+    from paranam.fast_cpu_model import HyperBranch
+    from paranam.gpugrad_model import NativeHostHyper, cpu_available
+    from paranam.fast_cpu_model import learned_count
+    torch.manual_seed(12)
+    model = torch.nn.Sequential(torch.nn.Linear(2, 4), get_activation(name),
+                                torch.nn.Linear(4, 3), get_activation(name),
+                                torch.nn.Linear(3, 2))
+    with torch.no_grad():
+        model[0].bias.fill_(-.3)
+        model[2].bias.fill_(-.3)
+    params = list(model.parameters())
+    shapes = [tuple(p.shape) for p in params]
+    state = np.concatenate([p.detach().numpy().ravel() for p in params] + [np.zeros(2,np.float32)])
+    net = Conditioner(state, shapes, hidden_slope(name))
+    x = np.array([-.65,.4],np.float32)
+    g = np.array([.5,-.4],np.float32)
+    expected = model(torch.tensor(x))
+    (expected*torch.tensor(g)).sum().backward()
+    np.testing.assert_allclose(net.forward(x), expected.detach().numpy(), atol=2e-6)
+    for actual, p in zip(net.backward(g), params):
+        np.testing.assert_allclose(actual, p.grad.numpy(), atol=2e-6)
+    if cpu_available():
+        branch = HyperBranch(np.zeros(2,np.float32), net,
+                             [dict(mode="full", export_offset=0, numel=2)])
+        native = NativeHostHyper(branch)
+        np.testing.assert_allclose(native.forward(x), expected.detach().numpy(), atol=2e-6)
+        for actual, p in zip(native.backward(g)[1:], params):
+            np.testing.assert_allclose(actual, p.grad.numpy(), atol=2e-6)
+    if learned_count(hidden_slope(name)):
+        optimizer = torch.optim.Adam(model.parameters(),lr=.01)
+        before = model[1].coefficients.detach().clone()
+        optimizer.step()
+        assert not torch.equal(before,model[1].coefficients)
+
+
+@pytest.mark.parametrize("name", HIDDEN_ACTIVATIONS[10:])
+@pytest.mark.parametrize("film", [False, True])
+def test_learned_checkpoint_adam_roundtrip(name, film):
+    import torch
+    from nam.models.parametric import HyperA2, FiLMA2
+    from paranam.native_checkpoint_layout import encode_adam, decode_adam
+    cls = FiLMA2 if film else HyperA2
+    config = dict(params=[dict(name="Drive", min=0, max=1, default=.5)])
+    if film:
+        config.update(conditioning="neural", conditioner_activation=name)
+    else:
+        config.update(hypernet=dict(hidden_sizes=[4, 3], activation=name))
+    model = cls.init_from_config(config)
+    optimizer = torch.optim.Adam(model.parameters(), lr=.001)
+    # Exercise optimizer state for every tensor, including the coefficients,
+    # independent of the zero-initialized conditioner readout.
+    for p in model.parameters():
+        p.grad = torch.full_like(p, .123)
+    optimizer.step()
+    payload = encode_adam(model, optimizer)
+    restored = cls.init_from_config(config)
+    other = torch.optim.Adam(restored.parameters(), lr=.001)
+    decode_adam(restored, other, payload)
+    again = encode_adam(restored, other)
+    assert again.keys() == payload.keys()
+    for key in payload:
+        np.testing.assert_array_equal(payload[key], again[key])

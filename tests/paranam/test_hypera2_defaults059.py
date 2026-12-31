@@ -34,6 +34,7 @@ def requested_settings():
         "fast_cpu_vulkan_async_validation": False,
         "fast_cpu_vulkan_double_buffer": True,
         "hypernetwork_recipe": "HyperA2",
+        "hypernetwork_activation": "default",
         "a2_flavor": "packed",
         "a2_activation": "LeakyReLU",
         "trainable_ir_taps": 0,
