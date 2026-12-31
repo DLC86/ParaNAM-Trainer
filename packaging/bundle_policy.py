@@ -14,7 +14,9 @@ OPTIONAL_QT_MODULES = [
 _QT_STACK = re.compile(
     r"^(?:lib)?qt(?:6)?(?:qml|quick|pdf|virtualkeyboard|webengine)", re.I
 )
-_LEGACY = re.compile(r"^(?:lib)?paranam_fast_cpu(?:_[a-z0-9]+)?\.(?:dll|dylib|so(?:\.\d+)*)$", re.I)
+_LEGACY = re.compile(
+    r"^(?:lib)?paranam_(?:fast_cpu(?:_[a-z0-9]+)?|vulkan_a2)\.(?:dll|dylib|so(?:\.\d+)*)$", re.I
+)
 
 
 def omit_payload(path):
@@ -45,11 +47,14 @@ def report_bundle(root, destination):
     root, destination = Path(root), Path(destination)
     groups, files, unexpected = {}, [], []
     for path in root.rglob("*"):
-        if not path.is_file() or path.is_symlink():
+        # Check obsolete symlink names too, but never count their target twice.
+        if not (path.is_file() or path.is_symlink()):
             continue
         rel = path.relative_to(root)
         if omit_payload(rel):
             unexpected.append(rel.as_posix())
+        if path.is_symlink():
+            continue
         parts = rel.parts
         if "_internal" in parts:
             parts = parts[parts.index("_internal") + 1:]
@@ -73,4 +78,17 @@ def report_bundle(root, destination):
     print(f"Frozen bundle: {report['total_bytes']:,} bytes in {len(files):,} files", flush=True)
     if unexpected:
         raise RuntimeError(f"Redundant payloads found in bundle: {unexpected}")
+    return report
+
+def report_installers(destination, installers):
+    """Append exact sizes of this build's artifacts to the pre-compression report."""
+    destination = Path(destination)
+    report = json.loads(destination.read_text(encoding="utf-8"))
+    artifacts = {}
+    for installer in map(Path, installers):
+        size = installer.stat().st_size
+        artifacts[installer.name] = size
+        print(f"Installer {installer.name}: {size:,} bytes", flush=True)
+    report["installer_bytes"] = artifacts
+    destination.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report

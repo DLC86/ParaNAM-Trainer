@@ -165,10 +165,11 @@ def main():
         if not any(bundle.rglob(name)):
             raise RuntimeError(f"The cpugrad engine ({name}) is missing from the frozen bundle")
     # Report the actual frozen payload, not the sizes of build-host wheels.
-    from bundle_policy import report_bundle
+    from bundle_policy import report_bundle, report_installers
 
-    report_bundle(executable.parents[2] if sys.platform == "darwin" else bundle,
-                  ROOT / "build" / "bundle-size.json")
+    size_report = ROOT / "build" / "bundle-size.json"
+    report_bundle(executable.parents[2] if sys.platform == "darwin" else bundle, size_report)
+    built_installers = []
     # Test the frozen bundle, not the developer's Python environment.
     smoke = ROOT / "build" / "bundle-smoke.json"
     from validate_bundle import (
@@ -203,12 +204,12 @@ def main():
             f"/DAppVersion={VERSION}",
             "packaging/windows.iss",
         )
-        if not (
-            installers / f"ParaNAM-Trainer-{VERSION}-Windows-x64-Setup.exe"
-        ).is_file():
+        setup = installers / f"ParaNAM-Trainer-{VERSION}-Windows-x64-Setup.exe"
+        if not setup.is_file():
             raise RuntimeError(
                 "Windows installer version does not match the application version"
             )
+        built_installers.append(setup)
     elif sys.platform == "darwin":
         stage = ROOT / "build" / ("dmg-" + arch)
         stage.mkdir(exist_ok=True)
@@ -275,6 +276,7 @@ def main():
                 )
             finally:
                 run("hdiutil", "detach", mount)
+        built_installers.append(dmg)
     else:
         package = ROOT / "build" / ("deb-" + args.flavor.lower())
         target = package / "opt" / "paranam-trainer"
@@ -307,6 +309,7 @@ def main():
             " Bundles Python, Qt, the native cpugrad engine and the capture/playback dependencies.\n",
             encoding="utf-8",
         )
+        deb = installers / f"ParaNAM-Trainer-{VERSION}-Linux-amd64.deb"
         run(
             "dpkg-deb",
             "-Zxz",
@@ -314,18 +317,23 @@ def main():
             "--root-owner-group",
             "--build",
             package,
-            installers / f"ParaNAM-Trainer-{VERSION}-Linux-amd64.deb",
+            deb,
         )
+        built_installers.append(deb)
         if args.flavor == "CPU":
             # Portable folder for Linux distributions that do not use Debian packages.
+            portable = installers / f"ParaNAM-Trainer-{VERSION}-Linux-x86_64.tar.gz"
             run(
                 "tar",
                 "-C",
                 ROOT / "dist",
                 "-czf",
-                installers / f"ParaNAM-Trainer-{VERSION}-Linux-x86_64.tar.gz",
+                portable,
                 "ParaNAM Trainer",
             )
+            built_installers.append(portable)
+
+    report_installers(size_report, built_installers)
 
 
 if __name__ == "__main__":
