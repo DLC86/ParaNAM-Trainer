@@ -33,6 +33,8 @@ class FiLMA2(SlimmableA2):
         if conditioning not in ("neural", "linear"):
             raise ValueError(f"Unknown FiLMA2 conditioning: {conditioning!r}")
         self._conditioning = conditioning
+        # Missing activation in legacy training configs/checkpoints means ReLU.
+        # The Trainer's new FiLM Neural preset passes LeakyReLU explicitly.
         self._conditioner_activation = resolve_activation(conditioner_activation, "ReLU") if conditioning == "neural" else "ReLU"
         self.set_size(size if size in self.sizes else self.sizes[-1])
         self._activation = a2_activation(activation)

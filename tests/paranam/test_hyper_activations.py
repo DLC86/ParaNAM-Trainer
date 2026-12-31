@@ -121,7 +121,7 @@ def test_learned_checkpoint_adam_roundtrip(name, film):
 
 
 @pytest.mark.parametrize("recipe,explicit", [("HyperA2", "LeakyReLU"), ("FiLMA2 Neural", "ReLU")])
-def test_default_and_explicit_activation_freeze_identical_models(workspace, monkeypatch, recipe, explicit):
+def test_legacy_default_and_explicit_activation_freeze_identical_models(workspace, monkeypatch, recipe, explicit):
     from paranam import training
     from paranam.workspace import read_json
     from tests.paranam.test_training import ready
@@ -147,3 +147,53 @@ def test_packed_benchmark_default_matches_training_activation():
     assert default == explicit
     assert all(sub["config"]["hypernet"]["activation"] == "LeakyReLU"
                for sub in default["model"]["config"]["submodels"])
+
+
+@pytest.mark.parametrize("flavor", ["packed", "full", "lite"])
+def test_new_film_preset_freezes_leaky_relu(workspace, flavor):
+    from paranam import training
+    from paranam.recipes import training_preset
+    from paranam.workspace import read_json
+    from tests.paranam.test_training import ready
+
+    options = training_preset("FiLMA2 Neural")
+    assert options["hypernetwork_activation"] == "LeakyReLU"
+    options["a2_flavor"] = flavor
+    workspace.preferences["advanced_parametric"] = options
+    ready(workspace)
+    job = training.make_job(workspace)
+    config = read_json(job / "spec.json")["model"]["net"]["config"]
+    assert config["conditioner_activation"] == "LeakyReLU"
+    model = read_json(job / "fast-cpu-template.json")["model"]
+    assert model["config"]["conditioner_activation"] == "LeakyReLU"
+    assert all(sub["config"]["film"]["activation"] == "LeakyReLU"
+               for sub in model["config"]["submodels"])
+
+
+def test_film_benchmark_uses_new_default():
+    from paranam import packed_tuning as tuning
+
+    _, options = tuning.defaults("film")
+    assert options["hypernetwork_activation"] == "LeakyReLU"
+    template = tuning.template("film", options)
+    assert all(sub["config"]["film"]["activation"] == "LeakyReLU"
+               for sub in template["model"]["config"]["submodels"])
+
+
+@pytest.mark.parametrize("sizes", [("lite", "full"), ("lite",), ("full",)])
+def test_legacy_film_configs_still_use_relu(sizes):
+    import torch
+    from nam.models.parametric import FiLMA2
+
+    config = dict(params=[dict(name="Drive", min=0, max=1, default=.5)],
+                  conditioning="neural", sizes=list(sizes), size=sizes[-1])
+    model = FiLMA2.init_from_config(config)
+    assert isinstance(model._conditioner[1], torch.nn.ReLU)
+    exported = model._export_config()
+    assert "conditioner_activation" not in exported
+    assert all("activation" not in sub["config"]["film"]
+               for sub in exported["submodels"])
+    restored = FiLMA2.init_from_config(exported)
+    restored.import_weights(model._export_weights())
+    assert isinstance(restored._conditioner[1], torch.nn.ReLU)
+    np.testing.assert_array_equal(restored._export_weights(), model._export_weights())

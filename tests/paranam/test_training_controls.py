@@ -830,7 +830,7 @@ def test_hypernetwork_activation_selector_defaults_and_legacy_fingerprint(window
     assert workspace.fingerprint() == fingerprint
     activation.setCurrentIndex(activation.findData("Tanh"))
     assert Workspace(workspace.directory).training_options()["hypernetwork_activation"] == "Tanh"
-    for name, expected in (("FiLMA2 Neural","ReLU"),("FiLMA2 Linear","ReLU"),("HyperA2","LeakyReLU")):
+    for name, expected in (("FiLMA2 Neural","LeakyReLU"),("FiLMA2 Linear","ReLU"),("HyperA2","LeakyReLU")):
         recipe.setCurrentIndex(recipe.findData(name))
         window.apply_training_preset()
         assert activation.currentData() == expected
@@ -846,3 +846,31 @@ def test_hypernetwork_activation_selector_defaults_and_legacy_fingerprint(window
     window.save_preferences()
     assert workspace.training_options()["hypernetwork_activation"] == "LeakyReLU"
     assert workspace.fingerprint() == fingerprint
+
+
+def test_film_neural_legacy_activation_and_new_preset(window, workspace):
+    from paranam.recipes import training_preset
+
+    legacy = training_preset("FiLMA2 Neural")
+    legacy.pop("hypernetwork_activation")
+    workspace.preferences["advanced_parametric"] = legacy
+    workspace.save()
+    fingerprint = workspace.fingerprint()
+    window._attach(workspace)
+    activation = window.advanced_fields["hypernetwork_activation"]
+    assert activation.currentData() == "ReLU"
+    window.save_preferences()
+    assert workspace.training_options()["hypernetwork_activation"] == "default"
+    assert workspace.fingerprint() == fingerprint
+
+    window.apply_training_preset()
+    assert activation.currentData() == "LeakyReLU"
+    assert workspace.training_options()["hypernetwork_activation"] == "LeakyReLU"
+    assert workspace.fingerprint() != fingerprint
+
+    activation.setCurrentIndex(activation.findData("ReLU"))
+    assert workspace.training_options()["hypernetwork_activation"] == "ReLU"
+    window.load_advanced_options("parametric")
+    window.save_preferences()
+    assert activation.currentData() == "ReLU"
+    assert workspace.training_options()["hypernetwork_activation"] == "ReLU"

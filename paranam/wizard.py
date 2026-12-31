@@ -2496,8 +2496,8 @@ class WizardWindow(
             if isinstance(field, QComboBox):
                 value = options.get(key, 1) if key.endswith("_decay_factor") else options[key]
                 if key == "hypernetwork_activation" and value == "default":
-                    from .recipes import hypernetwork_default_activation
-                    value = hypernetwork_default_activation(options["hypernetwork_recipe"])
+                    from .recipes import legacy_hypernetwork_activation
+                    value = legacy_hypernetwork_activation(options["hypernetwork_recipe"])
                 field.setCurrentIndex(max(0, field.findData(value)))
             elif isinstance(field, QCheckBox):
                 field.setChecked(options[key])
@@ -4523,9 +4523,11 @@ class WizardWindow(
         # The GUI displays the actual activation. Keep the existing serialized
         # default alias (or an already explicit default) so simply opening or
         # saving a project cannot invalidate its frozen training fingerprint.
-        from .recipes import hypernetwork_default_activation
-        if (advanced["hypernetwork_activation"] == hypernetwork_default_activation(advanced["hypernetwork_recipe"])
-                and old_options["hypernetwork_activation"] != advanced["hypernetwork_activation"]):
+        from .recipes import legacy_hypernetwork_activation
+        if (advanced["hypernetwork_activation"] == legacy_hypernetwork_activation(advanced["hypernetwork_recipe"])
+                and old_options["hypernetwork_activation"] != advanced["hypernetwork_activation"]
+                and (advanced["hypernetwork_recipe"] != "FiLMA2 Neural"
+                     or old_options["hypernetwork_activation"] == "default")):
             advanced["hypernetwork_activation"] = "default"
         advanced["training_seed"] = int(self.advanced_fields["training_seed"].value())
         for key in ("fast_cpu_mrstft", "fast_cpu_autotune"):

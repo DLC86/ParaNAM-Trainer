@@ -325,6 +325,8 @@ def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind, monk
         config["conditioning"] = kind
         preset = f"FiLMA2 {kind.title()}"
     options = training_preset(preset)
+    if kind == "neural":
+        config["conditioner_activation"] = options["hypernetwork_activation"]
     options["ny"] = 2048
     model_config = dict(net=dict(name=kind, config=config), optimizer={"class": "Adam"},
                         loss=dict(mrstft_weight=.0005, training_recipe="a2"))

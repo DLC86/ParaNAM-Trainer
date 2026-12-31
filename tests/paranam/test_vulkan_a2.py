@@ -144,6 +144,8 @@ def _parametric_job(root, ny, batch, epochs, vulkan=False, kind="HyperA2"):
     else:  # "neural" or "linear" FiLM conditioning
         config["conditioning"] = kind
         options = training_preset(f"FiLMA2 {kind.title()}")
+        if kind == "neural":
+            config["conditioner_activation"] = options["hypernetwork_activation"]
     options["ny"] = ny
     options["fast_cpu_vulkan"] = vulkan
     model_config = dict(net=dict(name="HyperA2" if kind == "HyperA2" else "FiLMA2", config=config),

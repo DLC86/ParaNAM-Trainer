@@ -48,6 +48,7 @@ def defaults(workload):
             # while using the same representative training geometry and loss.
             film = training_preset("FiLMA2 Neural")
             options["hypernetwork_recipe"] = film["hypernetwork_recipe"]
+            options["hypernetwork_activation"] = film["hypernetwork_activation"]
             options["hypernetwork_rank"] = film["hypernetwork_rank"]
     fake = SimpleNamespace(preferences={"capture_type": kind, "advanced_" + kind: options},
                            project=SimpleNamespace(train_window=SimpleNamespace(ny=options["ny"])))

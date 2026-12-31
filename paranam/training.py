@@ -640,6 +640,8 @@ def make_job(workspace, resume=False, job_directory=None):
                 config = model["net"]["config"]
                 config.pop("hypernet")
                 config["conditioning"] = conditioning
+                # Preserve the old implicit ReLU config for legacy jobs. New
+                # FiLM Neural presets explicitly freeze LeakyReLU here.
                 if conditioning == "neural" and options.get("hypernetwork_activation", "default") != "default":
                     config["conditioner_activation"] = resolve_activation(options["hypernetwork_activation"], "ReLU")
             else:
