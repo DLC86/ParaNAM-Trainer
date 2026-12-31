@@ -58,7 +58,7 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
     topology = {}
     if not spec.get("static_captures"):
         payload_config = payload.get("config", {})
-        for key in ("hypernet", "conditioning", "head_scale", "activation",
+        for key in ("hypernet", "conditioning", "conditioner_activation", "head_scale", "activation",
                     "submodels", "sizes"):
             if key in payload_config:
                 topology[key] = deepcopy(payload_config[key])
@@ -104,7 +104,7 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
                 # Reconstruct the net that actually produced these
                 # weights; a spec/template topology divergence must not
                 # fail the export after training has completed.
-                for key in ("hypernet", "conditioning", "activation"):
+                for key in ("hypernet", "conditioning", "conditioner_activation", "activation"):
                     config.pop(key, None)
                 config.update(topology)
             config["sample_rate"] = payload["sample_rate"]

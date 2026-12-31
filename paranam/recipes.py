@@ -95,6 +95,7 @@ def training_preset(name):
         hypernetwork_rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         hypernetwork_lr_decay=0.95 if film else 0.994,
         hypernetwork_recipe=name,
+        hypernetwork_activation="default",
         hypernetwork_mode="low_rank",
         hypernetwork_rank=DEFAULT_HYPERNETWORK_RANK if film else 4,
         hypernetwork_hidden_size=16,

@@ -1950,6 +1950,15 @@ class WizardWindow(
             "Selecting a submodel architecture resets its advanced values and batch size. You can customize them afterwards."
         )
         self.advanced_fields["hypernetwork_recipe"] = preset
+        hyper_activation = QComboBox()
+        from nam._hyper_activations import HIDDEN_ACTIVATIONS
+        hyper_activation.addItem("Architecture default", "default")
+        for name in HIDDEN_ACTIVATIONS:
+            hyper_activation.addItem({"Fasttanh": "FastTanh", "SiLU": "SiLU (Swish)", "GELU": "GELU (tanh approximation)"}.get(name, name), name)
+        hyper_activation.setToolTip("Hidden conditioner activation only; the output stays linear. Default preserves LeakyReLU for HyperA2 and ReLU for FiLMA2 Neural.")
+        self.advanced_fields["hypernetwork_activation"] = hyper_activation
+        advanced_form.addRow("HyperNetwork activations", hyper_activation)
+        hyper_activation.currentIndexChanged.connect(self.save_preferences)
         flavor = QComboBox()
         flavor.addItem("Packed — Full + Lite", "packed")
         flavor.addItem("Only Full", "full")
@@ -2737,6 +2746,8 @@ class WizardWindow(
         from .recipes import FILM_PRESETS
 
         film = FILM_PRESETS.get(self.advanced_fields["hypernetwork_recipe"].currentData())
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["hypernetwork_activation"], parametric and film != "linear")
+        self.advanced_fields["hypernetwork_activation"].setEnabled(parametric and (film == "neural" or (film is None and self.advanced_fields["hypernetwork_hidden_layers"].value() > 0)))
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["hypernetwork_mode"], parametric and film is None)
         for key in ("hypernetwork_mode", "condition_dilated_convolutions"):
             self.advanced_fields[key].setEnabled(parametric and film is None)

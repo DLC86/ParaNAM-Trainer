@@ -40,6 +40,11 @@ class _FastTanh(_GeneralizedActivation):
         return {"type": "Fasttanh"}
 
 
+class _Sine(_nn.Module):
+    def forward(self, x):
+        return _torch.sin(x)
+
+
 class _Softsign(_GeneralizedActivation):
     def forward(self, x: _torch.Tensor) -> _torch.Tensor:
         return x / (1.0 + _torch.abs(x))
@@ -198,6 +203,8 @@ class _BasicActivationConfig(_BaseModel):
             "Softsigmoid": _Softsigmoid,
             "Softsign": _Softsign,
             "Fasttanh": _FastTanh,
+            "Sine": _Sine,
+            "GELU": lambda **kw: _nn.GELU(approximate="tanh", **kw),
         }
         if name in special:
             return special[name](**kwargs)

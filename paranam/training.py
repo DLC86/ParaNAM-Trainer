@@ -600,6 +600,7 @@ def make_job(workspace, resume=False, job_directory=None):
                 "At least one validation capture is required to report a meaningful ESR."
             )
         from .recipes import FILM_PRESETS
+        from nam._hyper_activations import resolve_activation
 
         recipe = options["hypernetwork_recipe"]
         conditioning = FILM_PRESETS.get(recipe)
@@ -639,6 +640,8 @@ def make_job(workspace, resume=False, job_directory=None):
                 config = model["net"]["config"]
                 config.pop("hypernet")
                 config["conditioning"] = conditioning
+                if conditioning == "neural" and options.get("hypernetwork_activation", "default") != "default":
+                    config["conditioner_activation"] = resolve_activation(options["hypernetwork_activation"], "ReLU")
             else:
                 if recipe != "HyperA2":
                     raise ValueError(
@@ -665,6 +668,7 @@ def make_job(workspace, resume=False, job_directory=None):
                     raise ValueError("Condition dilated convolutions must be a boolean")
                 model["net"]["config"]["hypernet"].update(
                     hidden_sizes=[hidden_size] * hidden_layers,
+                    activation=resolve_activation(options.get("hypernetwork_activation", "default"), "LeakyReLU"),
                     mode=options["hypernetwork_mode"],
                     rank=rank,
                     selector=(

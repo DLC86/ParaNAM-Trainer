@@ -180,7 +180,7 @@ class Model:
             group = [base]
             if not self.static:
                 shapes = template["shapes"][0 if self.film else i]
-                slope = 0. if self.film else hidden_slope(sub["config"]["hypernet"].get("activation"))
+                slope = hidden_slope(sub["config"]["film"].get("activation", "ReLU") if self.film else sub["config"]["hypernet"].get("activation"))
                 net = Conditioner(storage[base.size:], shapes, slope)
                 branch = (FilmBranch(base, net, template["layout"]) if self.film else
                           HyperBranch(base, net, sub["config"]["hypernet"]["delta_map"]))

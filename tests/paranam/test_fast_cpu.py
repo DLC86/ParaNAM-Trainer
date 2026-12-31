@@ -588,7 +588,8 @@ def test_hidden_activation_is_read_or_refused():
     assert hidden_slope(None) == hidden_slope("ReLU") == 0
     assert hidden_slope("LeakyReLU") == .01
     assert hidden_slope(dict(name="LeakyReLU", negative_slope=.2)) == .2
-    for unsupported in ("Tanh", dict(name="PReLU"), dict(type="LeakyReLU", negative_slope=.2)):
+    assert hidden_slope("Tanh") == -4
+    for unsupported in ("UnknownActivation", dict(name="PReLU"), dict(type="LeakyReLU", negative_slope=.2)):
         with pytest.raises(ValueError):
             hidden_slope(unsupported)
 

@@ -63,12 +63,17 @@ def template(workload, options, controls=4):
               if controls == 3 else [dict(name=f"Control {i+1}", min=0, max=1, default=.5)
                                     for i in range(controls)])
     config = dict(params=params, head_scale=.01)
+    from nam._hyper_activations import resolve_activation
+    activation = options.get("hypernetwork_activation", "default")
     if workload == "film":
         from .recipes import FILM_PRESETS
         config["conditioning"] = FILM_PRESETS[options["hypernetwork_recipe"]]
+        if config["conditioning"] == "neural" and activation != "default":
+            config["conditioner_activation"] = resolve_activation(activation, "ReLU")
     else:
         config["hypernet"] = dict(
             hidden_sizes=[options["hypernetwork_hidden_size"]] * options["hypernetwork_hidden_layers"],
+            **({"activation": resolve_activation(activation, "LeakyReLU")} if activation != "default" else {}),
             mode=options["hypernetwork_mode"], rank=options["hypernetwork_rank"],
             selector={} if options["condition_dilated_convolutions"] else {"exclude_suffixes": ["_conv.weight"]},
         )

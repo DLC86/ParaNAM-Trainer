@@ -1372,6 +1372,7 @@ class Workspace:
             hypernetwork_recipe="HyperA2",
             a2_flavor="packed",
             a2_activation="LeakyReLU",
+            hypernetwork_activation="default",
             trainable_ir_taps=0,
             synthetic_mute_reference_rms=False,
             synthetic_mute_loss_weight=1.0,
@@ -1602,6 +1603,10 @@ class Workspace:
             # FiLM uses its fixed conditioner; static models have no hypernetwork.
             from .recipes import FILM_PRESETS
             unused_trunk = static or options["hypernetwork_recipe"] in FILM_PRESETS
+            if (static or options["hypernetwork_recipe"] == "FiLMA2 Linear"
+                    or options["hypernetwork_activation"] == "default"
+                    or (not unused_trunk and options["hypernetwork_hidden_layers"] == 0)):
+                options.pop("hypernetwork_activation", None)
             if unused_trunk or options["hypernetwork_hidden_size"] == 16 or options["hypernetwork_hidden_layers"] == 0:
                 options.pop("hypernetwork_hidden_size", None)
             if unused_trunk or options["hypernetwork_hidden_layers"] == 1:

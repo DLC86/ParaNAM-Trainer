@@ -472,3 +472,7 @@ Right-click a compatible job and choose **Switch training device**. A running jo
 Device switching supports compatible native/PyTorch checkpoints, including Adam and LR scheduler state, and portable cloud checkpoints. Compatible completed jobs retain their completion status and timestamp. No training state is discarded to force an incompatible switch.
 
 The selected device is explicit: GPU, CPU, Kaggle or Colab. A GPU initialization failure returns the instance to the queue rather than silently occupying the GPU slot with CPU training; switch the job's device to CPU to run it locally on the CPU. Unsupported checkpoint conversions never discard the existing training state.
+
+### HyperNetwork activations (experimental)
+
+Advanced training settings let HyperA2 and FiLMA2 Neural choose the hidden conditioner activation independently of the acoustic A2 activation. Options are architecture default (LeakyReLU for HyperA2, ReLU for FiLMA2 Neural), LeakyReLU, ReLU, SiLU, Softplus, GELU (tanh approximation), Tanh, FastTanh, Mish, ELU and Sine. The final conditioner layer remains linear. FiLMA2 Linear and static models have no hidden conditioner. New activations require updated PNAM-Player/NeuralAudio-PNAM and Compare runtime; existing files retain their original semantics.

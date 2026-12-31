@@ -240,10 +240,9 @@ class Spectral:
 
 
 def hidden_slope(activation):
-    """Negative slope of a hypernetwork's hidden activation, as nam.models._activations builds it.
+    """Legacy slope or negative fixed-activation ID for the native ABI.
 
-    ReLU is 0. Imported capture projects declare LeakyReLU (PyTorch default slope 0.01). Anything else
-    is refused: training it with a different activation would export a model that plays differently.
+    Unknown and trainable activations are refused rather than substituted.
     """
     if activation is None:
         return 0.
@@ -257,11 +256,49 @@ def hidden_slope(activation):
         return 0.
     if name == "LeakyReLU":
         return .01 if slope is None else float(slope)
+    if slope is None and name in ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine"):
+        return -1. - ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine").index(name)
     raise ValueError(f"Fast CPU does not support the hypernetwork activation {activation!r}")
 
 
+def conditioner_activation(x, code):
+    """Value and derivative from preactivation, matching the native conditioner ABI."""
+    if code >= 0:
+        return np.where(x > 0, x, code*x), np.where(x > 0, 1, code).astype(x.dtype)
+    sig = lambda t: np.exp(-np.logaddexp(0, -t))
+    if code == -1:
+        s = sig(x)
+        return x*s, s + x*s*(1-s)
+    if code == -2:
+        return np.logaddexp(0, x), sig(x)
+    if code == -3:
+        t = np.tanh(.7978845608028654*(x+.044715*x*x*x))
+        return .5*x*(1+t), .5*(1+t+x*(1-t*t)*.7978845608028654*(1+3*.044715*x*x))
+    if code == -4:
+        t = np.tanh(x)
+        return t, 1-t*t
+    if code == -5:
+        ax, x2 = np.abs(x), x*x
+        a,b,c,e,f = 2.45550750702956,.893229853513558,.821226666969744,2.44506634652299,.814642734961073
+        p = a+a*ax+(b+c*ax)*x2
+        g = ax+f*x2
+        d = e+(e+x2)*g
+        dn = a+2*a*ax+3*b*x2+4*c*x2*ax
+        xdd = 2*x2*g+(e+x2)*(ax+2*f*x2)
+        return x*p/d, (dn*d-p*xdd)/(d*d)
+    if code == -6:
+        t = np.tanh(np.logaddexp(0,x))
+        return x*t, t+x*(1-t*t)*sig(x)
+    if code == -7:
+        n = np.minimum(x,0)
+        return np.where(x>0,x,np.expm1(n)), np.exp(n)
+    if code == -8:
+        return np.sin(x), np.cos(x)
+    raise ValueError(f"Unknown conditioner activation code {code}")
+
+
 class Conditioner:
-    """Linear MLP with ReLU or LeakyReLU hidden layers, in PNAM's serialized tensor order."""
+    """Linear readout MLP with selectable hidden activation in PNAM tensor order."""
     def __init__(self, state, shapes, slope=0.):
         self.slope = np.float32(slope)
         self.params = []
@@ -275,11 +312,13 @@ class Conditioner:
     def forward(self, controls):
         x = controls
         self.inputs = []
+        self.derivatives = []
         for i in range(0, len(self.params), 2):
             self.inputs.append(x)
             x = self.params[i] @ x + self.params[i + 1]
             if i + 2 < len(self.params):
-                x = np.maximum(x, 0) if self.slope == 0 else np.where(x > 0, x, self.slope*x)
+                x, derivative = conditioner_activation(x, self.slope)
+                self.derivatives.append(derivative)
         return x
 
     def backward(self, gradient):
@@ -287,8 +326,8 @@ class Conditioner:
         for i in reversed(range(0, len(self.params), 2)):
             x = self.inputs[i // 2]
             gradients[i:i + 2] = [np.outer(gradient, x), gradient]
-            # x is the previous layer's output: with a positive slope its sign is that of the pre-activation.
-            gradient = (self.params[i].T @ gradient) * (x > 0 if self.slope == 0 else np.where(x > 0, 1, self.slope))
+            if i:
+                gradient = (self.params[i].T @ gradient) * self.derivatives[i // 2 - 1]
         return gradients
 
 
