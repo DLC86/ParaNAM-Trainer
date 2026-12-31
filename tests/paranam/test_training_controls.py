@@ -816,6 +816,7 @@ def test_gpu_option_default_and_visible_for_gpu(window, workspace, monkeypatch, 
 
 def test_hypernetwork_activation_selector_defaults_and_legacy_fingerprint(window, workspace):
     from nam._hyper_activations import HIDDEN_ACTIVATIONS
+    ready(workspace)
     window._attach(workspace)
     fields = window.advanced_fields
     recipe, activation = fields["hypernetwork_recipe"], fields["hypernetwork_activation"]
@@ -854,9 +855,10 @@ def test_film_neural_legacy_activation_and_new_preset(window, workspace):
     legacy = training_preset("FiLMA2 Neural")
     legacy.pop("hypernetwork_activation")
     workspace.preferences["advanced_parametric"] = legacy
-    workspace.save()
-    fingerprint = workspace.fingerprint()
+    workspace.preferences["batch_size"] = 12
+    ready(workspace)
     window._attach(workspace)
+    fingerprint = workspace.fingerprint()
     activation = window.advanced_fields["hypernetwork_activation"]
     assert activation.currentData() == "ReLU"
     window.save_preferences()
