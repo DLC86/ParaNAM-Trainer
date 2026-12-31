@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from paranam import gpugrad_model as gm
+from nam._hyper_activations import HIDDEN_ACTIVATIONS
 
 requires_gpu = pytest.mark.skipif(os.environ.get("PARANAM_TEST_CPUGRAD_GPU") != "1",
                                   reason="requires the cpugrad Vulkan build")
@@ -171,10 +172,17 @@ def test_gpu_spectral_matches_host(convergence, residual):
 
 
 @requires_gpu
-@pytest.mark.parametrize("film", [False, True])
-@pytest.mark.parametrize('packed', [False, True])
-def test_gpu_conditioner_reuses_recordings(film, packed):
-    from paranam.fast_cpu_model import Conditioner, HyperBranch
+@pytest.mark.parametrize("film,packed,activation", [
+    (film, packed, "LeakyReLU") for film in (False, True) for packed in (False, True)
+] + [
+    (film, packed, name) for name in HIDDEN_ACTIVATIONS if name != "LeakyReLU"
+    for film, packed in ((False, True), (True, False))
+])
+def test_gpu_conditioner_reuses_recordings(film, packed, activation):
+    from paranam.fast_cpu_model import Conditioner, HyperBranch, hidden_slope, learned_count
+
+    slope = hidden_slope(activation)
+    ncoeff = learned_count(slope)
 
     rng = np.random.default_rng(591)
     engine = gm._Engine(gm._library(), 3, 384, 1, .01, "LeakyReLU", None,
@@ -183,27 +191,31 @@ def test_gpu_conditioner_reuses_recordings(film, packed):
     base = rng.normal(0, .1, 12).astype(np.float32)
     try:
         if film:
-            widths = [2, 4, 3]
+            widths = [2, 4, 5, 3]
             ix, slots = np.array([3, 7]), np.array([0, 1])
             bias_ix, bias_slot = np.array([3]), np.array([2])
-            engine.gpu_film_create(base.size, widths, .01, ix, slots, bias_ix, bias_slot)
+            engine.gpu_film_create(base.size, widths, slope, ix, slots, bias_ix, bias_slot)
             if other:
-                other.gpu_film_create(base.size, widths, .01, ix, slots, bias_ix, bias_slot)
+                other.gpu_film_create(base.size, widths, slope, ix, slots, bias_ix, bias_slot)
         else:
-            widths = [2, 4, 13]
+            widths = [2, 4, 5, 13]
             table = [(0, 0, 3, 0, 0, 0), (1, 4, 6, 2, 2, 3)]
             anchor = rng.normal(0, .1, widths[-1]).astype(np.float32)
-            engine.gpu_hyper_create(base.size, widths, .01, anchor, table)
+            engine.gpu_hyper_create(base.size, widths, slope, anchor, table)
             if other:
-                other.gpu_hyper_create(base.size, widths, .01, anchor, table)
-        shapes = [shape for a, b in zip(widths, widths[1:]) for shape in ((b, a), (b,))]
+                other.gpu_hyper_create(base.size, widths, slope, anchor, table)
+        shapes = []
+        for layer, (a, b) in enumerate(zip(widths, widths[1:])):
+            shapes.extend(((b, a), (b,)))
+            if ncoeff and layer < len(widths) - 2:
+                shapes.append((ncoeff,))
         count = sum(int(np.prod(shape)) for shape in shapes)
         for _ in range(3):
             flat = rng.normal(0, .1, count).astype(np.float32)
             controls = rng.normal(0, .3, widths[0]).astype(np.float32)
             acoustic = rng.normal(0, .1, base.size).astype(np.float32)
             if film:
-                net = Conditioner(flat, shapes, .01)
+                net = Conditioner(flat, shapes, slope)
                 coefficients = net.forward(controls)
                 expected = base.copy()
                 expected[ix] *= 1 + coefficients[slots]
@@ -218,7 +230,7 @@ def test_gpu_conditioner_reuses_recordings(film, packed):
                 targets = [dict(mode="full", export_offset=0, numel=3),
                            dict(mode="rank", export_offset=4, numel=6,
                                 out_features=2, rank=2, rest_features=3)]
-                branch = HyperBranch(base, Conditioner(np.concatenate((flat, anchor)), shapes, .01), targets)
+                branch = HyperBranch(base, Conditioner(np.concatenate((flat, anchor)), shapes, slope), targets)
                 expected = branch.forward(controls)
                 expected_base, *expected_net = branch.backward(acoustic)
             actual = engine.gpu_conditioner_forward(base, flat, controls)
