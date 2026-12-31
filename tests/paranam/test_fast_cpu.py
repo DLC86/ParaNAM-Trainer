@@ -1239,7 +1239,9 @@ def test_vulkan_auto_workers_keep_previous_host_budget(monkeypatch):
     assert effective_native_options({}, 16, False, vulkan=True)[1] == 8
     assert effective_native_options({}, 16, False)[1] == 16
     assert effective_native_options({"fast_cpu_threads":12},16,False,vulkan=True)[1] == 12
-    assert effective_native_options({},16,True,vulkan=True)[1] == 1
+    assert effective_native_options({},16,True,vulkan=True)[1] == 8
+    assert effective_native_options({},16,True)[1] == 16
+    assert effective_native_options({"fast_cpu_threads":12},16,True,vulkan=True)[1] == 12
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
@@ -1437,3 +1439,38 @@ def test_batch_timing_restores_cumulative_speed_and_eta():
     assert resumed.remaining(10, 2) == pytest.approx(8.)
     resumed.record(.2)
     assert resumed.iterations_per_second == pytest.approx(5.)
+
+
+def test_deterministic_cpu_workers_preserve_weights_and_adam():
+    from paranam import gpugrad_model as gm, packed_tuning as tuning
+    from paranam.fast_cpu_training import Audio
+    if not gm.cpu_available():
+        pytest.skip("native CPU graph unavailable")
+    _, options = tuning.defaults("hyper")
+    options["hypernetwork_activation"] = "AdaptiveTanh"
+    template = tuning.template("hyper", options)
+    frames, batch = 1153, 3
+    rng = np.random.default_rng(42)
+    x = rng.normal(0, .1, gm.RECEPTIVE_FIELD + batch*frames).astype(np.float32)
+    y = rng.normal(0, .1, len(x)).astype(np.float32)
+    controls = rng.uniform(-.5, .5, 4).astype(np.float32)
+    results = []
+    for workers in (1, 3, 3):
+        model = Model(template, native_storage=True)
+        state = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+        audio = Audio(model, frames)
+        audio.mrstft_backend = "native-audiofft"
+        session = gm.NativeHostCpu(audio, model, state, [(x, y, controls)],
+            {"waveform_loss": "dual_file_esr", "dual_pre_emphasis": .85},
+            [(.01,.02)], [1.], [1.], 1., .0005, set(), batch, workers,
+            False, True, deterministic=True)
+        try:
+            for i, positions in enumerate(((0,frames,2*frames),(frames,0),(2*frames,frames,0)), 1):
+                assert session.step([(0,p) for p in positions], i, .001, .0003, .0001, .1, True)
+            results.append([p.copy() for p in model.params] + [v.copy() for m in state for v in m])
+        finally:
+            session.close()
+    for repeat in results[1:]:
+        for a,b in zip(results[0],repeat):
+            assert np.isfinite(a).all()
+            np.testing.assert_array_equal(a,b)

@@ -667,7 +667,7 @@ def test_cpu_advanced_options_visibility_persistence_and_reset(window, workspace
     assert "fast_cpu_autotune" not in fields
     assert "fast_cpu_mrstft" not in fields
     fields["deterministic_training"].setChecked(True)
-    assert not fields["fast_cpu_threads"].isEnabled()
+    assert fields["fast_cpu_threads"].isEnabled()
     fields["deterministic_training"].setChecked(False)
     assert fields["fast_cpu_threads"].isEnabled()
     reopened = Workspace(workspace.directory)

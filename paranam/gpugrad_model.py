@@ -86,6 +86,7 @@ CAP_CONDITIONER = 8
 CAP_TRAINABLE_IR = 16
 CAP_GPU_DIRECT_MRSTFT = 32
 CAP_GPU_RESIDUAL_MRSTFT = 64
+CAP_GPU_FIXED_ORDER_PARALLEL = 128
 
 
 def _gpu_spectral_fft(library, residual):
@@ -825,9 +826,10 @@ class _Engine:
                        if isinstance(value, bytes) and value else
                        str(value) if value else "Vulkan GPU (cpugrad)")
         self.driver = lib.driver_name(self.handle)
-        # 16-bit storage is on exactly when requested and not forced off
-        # by deterministic mode (engine.cpp SetHalfMemory(half && !det)).
-        self.storage16 = bool(half) and not deterministic
+        # Older DSOs forced FP32 in deterministic mode. Only report FP16
+        # if the native capability confirms the new fixed-order path.
+        self.fixed_order_parallel = bool((lib.capabilities() or 0) & CAP_GPU_FIXED_ORDER_PARALLEL)
+        self.storage16 = bool(half) and (not deterministic or self.fixed_order_parallel)
         self.precision_flags = 4 if self.storage16 else 0
         self._last_weights = None   # (count,) shared or (batch, count)
         self._last_inputs = None
@@ -1491,7 +1493,7 @@ class NativeHostParametric:
         engine = pair.engines[active[0]]
 
         host_loss = bool(spectral and not gpu_spectral)
-        split = bool(host_loss or pair.ir_taps or pair.devices or engine.deterministic or (len(active)==2 and not pair.shared_packed))
+        split = bool(host_loss or pair.ir_taps or pair.devices or (engine.deterministic and not getattr(engine, "fixed_order_parallel", False)) or (len(active)==2 and not pair.shared_packed))
         ir_tail = max(0, int(pair.ir_taps)-1)
         host_ir, fft_ir = host_loss, False
         selected = {side: pair.parts[side] for side in active}
@@ -1879,14 +1881,15 @@ class GpugradPair:
         self.shared_packed = False
         try:
             if (shared_packed and self.active_sides == (0, 1) and self.channels == (3, 8)
-                    and len(devices) == 1 and not self.ir_taps and not deterministic
+                    and len(devices) == 1 and not self.ir_taps
+                    and (not deterministic or bool((self.lib.capabilities() or 0) & CAP_GPU_FIXED_ORDER_PARALLEL))
                     and not self.prefetch_requested
                     and os.environ.get("PARANAM_CPUGRAD_SHARED_CONTEXT") != "0"
                     and all(self.lib.has(n) for n in ("pnam_gpu_add_packed", "pnam_gpu_packed_step", "pnam_gpu_select_conditioner"))):
                 first = None
                 try:
                     first = _Engine(self.lib, 3, frames, batch, self.scales[0], activation, devices[0],
-                                    half=half, floor_dbfs=floor_dbfs, residual=residual,
+                                    half=half, deterministic=deterministic, floor_dbfs=floor_dbfs, residual=residual,
                                     spectral_convergence=spectral_convergence, packed_scales=self.scales)
                     full = first.packed_view()
                     self.parts = [[first], [full]]
@@ -1968,6 +1971,9 @@ class GpugradPair:
                         mode = gpu_arithmetic(*geometry, profile=profile, workload=workload)
                         if mode and engine.arithmetic_modes() & (1 << mode):
                             engine.arithmetic(mode)
+                    if deterministic and engine.fixed_order_parallel and self.lib.has("pnam_gpu_tuning"):
+                        # A constant conventional kernel policy, not timed tuning.
+                        engine.tuning(REFERENCE_GPU_UNIFORM, 0)
                     if self.lib.has("pnam_gpu_step_options"):
                         options = gpu_step_options(*geometry, profile=profile, workload=workload)
                         if options is not None:

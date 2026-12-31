@@ -2108,7 +2108,7 @@ class WizardWindow(
         threads.setRange(0, 256)
         threads.setSpecialValueText("Automatic")
         threads.setFixedWidth(260)
-        threads.setToolTip("Automatic uses up to 8 workers, limited by batch size and logical CPUs. Deterministic training always uses one worker.")
+        threads.setToolTip("Automatic uses up to 8 host workers for Vulkan or 32 physical CPU workers for CPU training, limited by batch size. Deterministic mode reduces window gradients in fixed order independently of worker count.")
         self.advanced_fields["fast_cpu_threads"] = threads
         advanced_form.addRow("Training threads", threads)
         profile = QCheckBox("Enable performance profiling")
@@ -2465,7 +2465,7 @@ class WizardWindow(
         for key in ("fast_cpu_vulkan_16bit", "fast_cpu_vulkan_mrstft_residual",
                     "fast_cpu_vulkan_async_validation"):
             self.advanced_panel.layout().setRowVisible(self.advanced_fields[key], vulkan)
-        self.advanced_fields["fast_cpu_threads"].setEnabled(not self.advanced_fields["deterministic_training"].isChecked())
+        self.advanced_fields["fast_cpu_threads"].setEnabled(True)
         self.refresh_checkpoint_controls()
 
     def _deterministic_changed(self, enabled):
@@ -2476,7 +2476,7 @@ class WizardWindow(
             benchmark.blockSignals(False)
         benchmark.setEnabled(not enabled)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["training_seed"], enabled)
-        self.advanced_fields["fast_cpu_threads"].setEnabled(not enabled)
+        self.advanced_fields["fast_cpu_threads"].setEnabled(True)
         self.save_preferences()
 
     def _update_decay_exponent(self, key):
@@ -2532,7 +2532,7 @@ class WizardWindow(
             field.blockSignals(False)
         self.advanced_panel.layout().setRowVisible(self.advanced_fields["training_seed"],
             options["deterministic_training"])
-        self.advanced_fields["fast_cpu_threads"].setEnabled(not options["deterministic_training"])
+        self.advanced_fields["fast_cpu_threads"].setEnabled(True)
         self.refresh_hypernetwork_controls(kind)
         self.refresh_checkpoint_controls()
         self.refresh_rate_preview(kind)

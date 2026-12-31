@@ -118,3 +118,32 @@ def test_learned_checkpoint_adam_roundtrip(name, film):
     assert again.keys() == payload.keys()
     for key in payload:
         np.testing.assert_array_equal(payload[key], again[key])
+
+
+@pytest.mark.parametrize("recipe,explicit", [("HyperA2", "LeakyReLU"), ("FiLMA2 Neural", "ReLU")])
+def test_default_and_explicit_activation_freeze_identical_models(workspace, monkeypatch, recipe, explicit):
+    from paranam import training
+    from paranam.workspace import read_json
+    from tests.paranam.test_training import ready
+    opts = workspace.training_options()
+    opts.update(hypernetwork_recipe=recipe, deterministic_training=False, hypernetwork_activation="default")
+    workspace.preferences["advanced_parametric"] = opts
+    ready(workspace)
+    # Match the seed without changing the optimization policy (deterministic OFF).
+    monkeypatch.setattr("secrets.randbits", lambda _: 275)
+    first = training.make_job(workspace)
+    opts["hypernetwork_activation"] = explicit
+    second = training.make_job(workspace)
+    assert read_json(first/"fast-cpu-template.json") == read_json(second/"fast-cpu-template.json")
+
+
+def test_packed_benchmark_default_matches_training_activation():
+    from paranam import packed_tuning as tuning
+    _, options = tuning.defaults("hyper")
+    options["hypernetwork_activation"] = "default"
+    default = tuning.template("hyper", options)
+    options["hypernetwork_activation"] = "LeakyReLU"
+    explicit = tuning.template("hyper", options)
+    assert default == explicit
+    assert all(sub["config"]["hypernet"]["activation"] == "LeakyReLU"
+               for sub in default["model"]["config"]["submodels"])

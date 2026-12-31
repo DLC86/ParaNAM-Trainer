@@ -245,19 +245,22 @@ RNG, and writes atomically to the selected destination.
 
 ## Reproducible comparisons
 
-Advanced training settings include **cuDNN benchmark (CUDA)** (default on) and
-**Deterministic training** (default off) for both static and parametric models.
-Disabling benchmark prevents timing-based convolution algorithm selection; it
-alone does not guarantee deterministic arithmetic. Deterministic training forces
-benchmark off, configures cuBLAS before the worker probes CUDA, and requests strict
-PyTorch deterministic algorithms. Unsupported operations fail with an error instead
-of silently falling back to nondeterministic training. It can reduce performance.
+**Deterministic training** (default off) freezes the seed, batch shuffle and
+floating-point reduction order in the native trainer. Static jobs default to seed 0
+and parametric jobs to 938; the seed is offset per ensemble member/round. With
+Deterministic off, a new seed is generated for each training instance.
 
-The existing seed is 938, offset for ensemble members/active-learning rounds.
-Deterministic mode also isolates the batch shuffle from model initialization and
-seeds it by epoch, including checkpoint resume. Existing default jobs retain their
-original shuffling and backend settings. Changing either backend option requires
-a new training instance; existing checkpoints resume with their saved choices.
+The native CPU window workers write independent buffers, then reduce gradients in
+window order. Deterministic training therefore retains the configured worker count.
+With a current PNAM-Engine it also retains the selected Vulkan FP16/FP32 storage,
+shared Full+Lite context and ordinary dependency barriers; these do not change the
+fixed reduction order. Timing-based profiles, adaptive partitioning, resident GPU
+optimizer and alternate packed arithmetic modes remain disabled in deterministic mode.
+
+Old engine versions can use a more conservative execution policy. The same seed
+need not produce identical results across software versions or precision settings.
+The saved model and optimizer state remain usable, but retrain with the same version
+when exact comparisons with previous runs are required.
 
 Use this mode to compare settings with the same recordings, split, seed, batch size
 and training budget. Different architectures have different initial weights even

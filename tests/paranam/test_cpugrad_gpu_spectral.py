@@ -1241,6 +1241,61 @@ def test_deterministic_native_gpu_step_and_trainable_ir(taps,fft,monkeypatch):
 
 
 @requires_gpu
+@pytest.mark.parametrize("workload,sides,half", [
+    ("hyper", (0,1), False), ("hyper", (0,1), True),
+    ("hyper", (0,), True), ("hyper", (1,), True),
+    ("film", (0,1), True),
+])
+def test_deterministic_gpu_respects_precision_and_shared_context(workload, sides, half, monkeypatch):
+    from paranam.fast_cpu_training import Model
+    from paranam import packed_tuning as tuning
+
+    monkeypatch.delenv("PARANAM_CPUGRAD_SHARED_CONTEXT", raising=False)
+    _, options = tuning.defaults(workload)
+    options["hypernetwork_activation"] = "AdaptiveTanh"
+    template = tuning.template(workload, options)
+    frames,batch = 1153,2
+    rng = np.random.default_rng(43)
+    x = rng.normal(0,.1,gm.RECEPTIVE_FIELD+3*frames).astype(np.float32)
+    y = rng.normal(0,.1,len(x)).astype(np.float32)
+    controls = rng.uniform(-.5,.5,4).astype(np.float32)
+    snapshots = []
+    for repeat in range(2):
+        model = Model(template,native_storage=True)
+        state = [(np.zeros_like(p),np.zeros_like(p)) for p in model.params]
+        try:
+            pair = gm.GpugradPair(frames,batch,model.scales,active_sides=sides,
+                half=half,deterministic=True,shared_packed=True,use_profile=False,spectral=True)
+        except RuntimeError as error:
+            if half and "no 16-bit storage buffer access" in str(error):
+                pytest.skip("Vulkan device lacks FP16 storage")
+            raise
+        session = None
+        try:
+            assert pair.lib.capabilities() & gm.CAP_GPU_FIXED_ORDER_PARALLEL
+            assert pair.shared_packed == (len(sides)==2)
+            assert all(item["storage16"] == half for item in pair.precision_report())
+            pair.attach_spectral(-300.,spectral_convergence=True)
+            cache = None
+            if half:
+                pair.attach_data(np.concatenate((x,y)))
+                cache = ([0],[len(x)])
+            session = gm.NativeHostParametric(pair,model,state,[(x,y,controls)],cache,
+                {"waveform_loss":"dual_file_esr", "dual_pre_emphasis":.85},
+                [(.01,.02)],[1.],[1.],1.,.0005,set(),ir_workers=3)
+            for step, positions in enumerate(((0,frames),(frames,),(frames,0),(0,frames)),1):
+                assert session.step([(0,p) for p in positions],step,.001,.0003,.0001,.1,True)
+            snapshots.append([p.copy() for p in model.params] + [v.copy() for m in state for v in m])
+        finally:
+            if session is not None:
+                session.close()
+            pair.close()
+    for a,b in zip(*snapshots):
+        assert np.isfinite(a).all()
+        np.testing.assert_array_equal(a,b)
+
+
+@requires_gpu
 @pytest.mark.parametrize("mode", ["conditioner","adam","resident","resident_short","prefetch"])
 def test_native_optimized_schedule_matches_host_step(mode):
     from paranam.cpugrad_tuning import ParametricProbe

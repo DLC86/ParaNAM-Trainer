@@ -73,7 +73,7 @@ def template(workload, options, controls=4):
     else:
         config["hypernet"] = dict(
             hidden_sizes=[options["hypernetwork_hidden_size"]] * options["hypernetwork_hidden_layers"],
-            **({"activation": resolve_activation(activation, "LeakyReLU")} if activation != "default" else {}),
+            activation=resolve_activation(activation, "LeakyReLU"),
             mode=options["hypernetwork_mode"], rank=options["hypernetwork_rank"],
             selector={} if options["condition_dilated_convolutions"] else {"exclude_suffixes": ["_conv.weight"]},
         )

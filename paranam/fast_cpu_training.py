@@ -1248,8 +1248,10 @@ def effective_native_options(options, batch, deterministic, *, vulkan=False):
     # already executes the acoustic kernels on the GPU; keep its previous
     # host-thread budget to avoid oversubscription and driver contention.
     automatic_workers = min(8, batch, os.cpu_count() or 1) if vulkan else min(32, batch, available_cpu_workers())
-    workers = 1 if deterministic else requested or automatic_workers
-    if not deterministic and os.environ.get("PARANAM_FAST_CPU_THREADS"):
+    # Each native worker writes independent window outputs/gradients. The
+    # C++ reduction is performed in window order, not completion order.
+    workers = requested or automatic_workers
+    if os.environ.get("PARANAM_FAST_CPU_THREADS"):
         workers = max(1, int(os.environ["PARANAM_FAST_CPU_THREADS"]))
     profile = options.get("fast_cpu_profile", False)
     if "PARANAM_FAST_CPU_PROFILE" in os.environ:
@@ -1710,9 +1712,9 @@ def attach_gpugrad(audio, frames, batch, spectral_weight, gpu_mrstft, *, require
         mode = ("16-bit activations/gradients (gpugrad half memory, FP32 head sum)"
                 if storage else "FP32 storage and arithmetic")
         print(f"  {record['width']} on {record['device']}: {mode}", flush=True)
-    if half and getattr(audio, "deterministic", False) and any(r["storage16"] is not True for r in report):
+    if half and getattr(audio.gpu, "half", half) and getattr(audio, "deterministic", False) and any(r["storage16"] is not True for r in report):
         print("WARNING: 16-bit storage was requested but deterministic mode "
-              "forces it off in the cpugrad engine.", flush=True)
+              "forces it off in this older cpugrad engine.", flush=True)
     return True
 
 
@@ -2233,6 +2235,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
               + (f" | Batch-order seed: {training_seed + member}" if member else ""), flush=True)
         member_template = read(job / f"member-{member}" / "native-template.json", template)
         model = Model(member_template, native_storage=True)
+        if not model.static:
+            # Report the frozen model's native activation, not the GUI alias.
+            configs = [sub["config"] for sub in model.children]
+            names = ([configs[-1]["film"].get("activation", "ReLU")] if model.film
+                     else [c["hypernet"].get("activation", "ReLU") for c in configs])
+            activations = [dict(activation=name if len(branch.net.widths) > 2 else "none (linear)",
+                                native_code=float(branch.net.slope), hidden_layers=len(branch.net.widths)-2)
+                           for name, branch in zip(names, model.branches)]
+            print("HyperNetwork effective activations: " + json.dumps(activations), flush=True)
         audio = Audio(model, frames)
         audio.deterministic = deterministic
         context = model.context
@@ -2443,7 +2454,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                           (optimizer.get("class") == "Adam" and
                            (decay == 0 or gpu_capability(audio.gpu,"gpu_adam_coupled",False))))
         if (gpu_resident is None and gpu_adam_requested and audio.gpu is not None
-                and not model.static and optimizer_views is None and not (model.film and deterministic)
+                and not model.static and optimizer_views is None and not deterministic
                 and not audio.gpu.devices
                 and gpu_capability(audio.gpu, "gpu_adam", False)
                 and adam_supported and (audio.gpu.single_submit or audio.gpu.split_submit)):
@@ -2941,6 +2952,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if audio.gpu is not None:
             print("cpugrad effective GPU options: " + json.dumps(dict(
                 saved=getattr(audio.gpu,"benchmark_options",{}),
+                deterministic=bool(deterministic),
+                shared_context=bool(getattr(audio.gpu, "shared_packed", False)),
                 host_workers=workers,
                 resident_parameters=gpu_resident is not None,
                 native_host_parametric=native_parametric is not None,
