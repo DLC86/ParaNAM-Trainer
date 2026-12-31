@@ -255,7 +255,10 @@ def hidden_slope(activation):
     if name == "ReLU" and slope is None:
         return 0.
     if name == "LeakyReLU":
-        return .01 if slope is None else float(slope)
+        value = .01 if slope is None else float(slope)
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid LeakyReLU slope: {value}")
+        return value
     if slope is None and name in ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine"):
         return -1. - ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine").index(name)
     raise ValueError(f"Fast CPU does not support the hypernetwork activation {activation!r}")
