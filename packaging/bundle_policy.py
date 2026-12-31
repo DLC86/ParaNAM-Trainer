@@ -28,8 +28,8 @@ def omit_payload(path):
     # PyInstaller may create top-level symlinks for Qt shared libraries.
     if _QT_STACK.match(name):
         return True
-    if any(parts[i:i+3] == ["torch", "testing", "_internal"] for i in range(len(parts) - 2)):
-        return True
+    # Torch 2.10 imports torch.testing._internal.logging_tensor from
+    # torch.utils.checkpoint at runtime; its name does not make it optional.
     if "pyside6" in parts or any(part.endswith(".framework") for part in parts):
         if any(_QT_STACK.match(part) for part in parts):
             return True

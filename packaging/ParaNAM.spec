@@ -119,7 +119,7 @@ analysis = Analysis([str(root / "packaging" / "launcher.py")], pathex=[str(root)
                     binaries=binaries, datas=data, hiddenimports=hidden,
                     excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "IPython", "notebook",
                               "pytest", "tensorboard", "transformers", "triton",
-                              "nam_trainer", "torch.testing._internal",
+                              "nam_trainer",
                               *policy["OPTIONAL_QT_MODULES"]],
                     runtime_hooks=[str(root / "packaging" / "runtime.py")], noarchive=False)
 # PyInstaller's third-party hooks can add optional Qt plugins and their

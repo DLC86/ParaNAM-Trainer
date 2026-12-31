@@ -28,7 +28,6 @@ class BundlePolicyTest(unittest.TestCase):
             "PySide6/Qt6Quick.dll", "PySide6/Qt6Pdf.dll",
             "PySide6/Qt/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
             "PySide6/Qt/lib/libQt6Qml.so.6", "libQt6Qml.so.6",
-            "torch/testing/_internal/common_utils.py",
             "PySide6/Qt/lib/QtQuick.framework/Versions/A/QtQuick",
         ):
             self.assertTrue(policy.omit_payload(path), path)
@@ -38,6 +37,8 @@ class BundlePolicyTest(unittest.TestCase):
             "PySide6/Qt6Core.dll", "PySide6/Qt6Widgets.dll", "PySide6/Qt6Svg.dll",
             "PySide6/opengl32sw.dll", "PySide6/Qt/plugins/platforms/qwindows.dll",
             "PySide6/Qt/plugins/imageformats/qjpeg.dll", "torch/lib/torch_cpu.dll",
+            "torch/testing/_internal/logging_tensor.py",
+            "torch/testing/_internal/common_utils.py",
         ):
             self.assertFalse(policy.omit_payload(path), path)
 

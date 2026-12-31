@@ -971,12 +971,18 @@ def test_native_gpu_variable_batches(waveform):
     pair = gm.GpugradPair(frames,batch,actual.scales,use_profile=False,shared_packed=True,spectral=True)
     ref = gm.GpugradPair(frames,batch,expected.scales,use_profile=False,shared_packed=False)
     session = None
-    states = []
+    states = [[], []]
     try:
         if not pair.lib.has("pnam_host_parametric_capture_batch"):
             pytest.skip("native variable batch ABI unavailable")
         pair.attach_spectral(-300.,spectral_convergence=True)
-        states = [gm.CpugradSpectralState(frames,library=pair.lib) for _ in range(batch)]
+        # ref.step runs the separate Lite/Full chains concurrently. Each
+        # MRSTFT state stores the forward spectra needed by its backward;
+        # sharing states between the two callbacks races and corrupts the
+        # CPU reference gradient. Keep one independent set per side.
+        for side in ref.active_sides:
+            states[side] = [gm.CpugradSpectralState(frames, library=ref.lib)
+                            for _ in range(batch)]
         session = gm.NativeHostParametric(pair,actual,state,[(x,y,controls)],None,settings,
                                         [energies],[1.],[1.],1.,spectral,set())
         for step,positions in enumerate(([0,frames],[frames],[0,frames]),1):
@@ -986,7 +992,7 @@ def test_native_gpu_variable_batches(waveform):
             weights = expected.forward(controls)
             def loss(side,pred):
                 return (waveform_gradient(pred,target,settings,energies,False,1.) +
-                        spectral*spectral_gradient(pred,target,native=states[:len(positions)]))
+                        spectral*spectral_gradient(pred,target,native=states[side][:len(positions)]))
             grad = expected.backward(ref.step(weights,samples,loss,summed=True))
             optimize(expected.params,grad,ref_state,step,[.001]*len(expected.params),
                      {"class":"AdamW","weight_decay":.0001},1.,reference_host=True)
@@ -999,8 +1005,9 @@ def test_native_gpu_variable_batches(waveform):
     finally:
         if session is not None:
             session.close()
-        for state_ in states:
-            state_.close()
+        for side_states in states:
+            for state_ in side_states:
+                state_.close()
         ref.close()
         pair.close()
 
