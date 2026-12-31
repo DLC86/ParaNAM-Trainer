@@ -964,6 +964,9 @@ def make_job(workspace, resume=False, job_directory=None):
                 "model": model,
                 "learning": learning,
                 "preferences": prefs,
+                # Freeze the native arithmetic policy, so a software update
+                # does not change the trajectory of an older resumed job.
+                **({"native_seed_policy": "seed_only"} if uses_native_training(prefs) else {}),
                 "capture_calibration": workspace.capture_calibration(),
                 "static_captures": (
                     workspace.static_model_captures() if is_static else None

@@ -1443,7 +1443,8 @@ def test_batch_timing_restores_cumulative_speed_and_eta():
     assert resumed.iterations_per_second == pytest.approx(5.)
 
 
-def test_deterministic_cpu_workers_preserve_weights_and_adam():
+@pytest.mark.parametrize("strict_native", [False, True])
+def test_deterministic_cpu_workers_preserve_weights_and_adam(strict_native):
     from paranam import gpugrad_model as gm, packed_tuning as tuning
     from paranam.fast_cpu_training import Audio
     if not gm.cpu_available():
@@ -1457,7 +1458,7 @@ def test_deterministic_cpu_workers_preserve_weights_and_adam():
     y = rng.normal(0, .1, len(x)).astype(np.float32)
     controls = rng.uniform(-.5, .5, 4).astype(np.float32)
     results = []
-    for workers in (1, 3, 3):
+    for workers in ((1, 3, 3) if strict_native else (3, 3, 3)):
         model = Model(template, native_storage=True)
         state = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
         audio = Audio(model, frames)
@@ -1465,7 +1466,7 @@ def test_deterministic_cpu_workers_preserve_weights_and_adam():
         session = gm.NativeHostCpu(audio, model, state, [(x, y, controls)],
             {"waveform_loss": "dual_file_esr", "dual_pre_emphasis": .85},
             [(.01,.02)], [1.], [1.], 1., .0005, set(), batch, workers,
-            False, True, deterministic=True)
+            False, True, deterministic=strict_native)
         try:
             for i, positions in enumerate(((0,frames,2*frames),(frames,0),(2*frames,frames,0)), 1):
                 assert session.step([(0,p) for p in positions], i, .001, .0003, .0001, .1, True)

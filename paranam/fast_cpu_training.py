@@ -1802,12 +1802,23 @@ def _level_loss_scope(spec):
             os.environ[key] = previous
 
 
+def _strict_native_determinism(spec):
+    """Legacy jobs retain their frozen arithmetic; new jobs only fix the seed.
+
+    New native jobs use the same configured compute path whether the seed
+    was generated or manually supplied. Reproducing a run requires the
+    same backend, hardware, driver and optimization settings.
+    """
+    return (spec.get("native_seed_policy") != "seed_only"
+            and bool(spec.get("learning", {}).get("trainer", {}).get("deterministic", False)))
+
+
 @contextmanager
 def _deterministic_vulkan(spec):
-    """Keep the chunk summation order fixed for reproducible native jobs."""
+    """Retain the legacy fixed-order kernel policy for existing checkpoints."""
     key = "PARANAM_VULKAN_DETERMINISTIC"
     previous = os.environ.get(key)
-    if spec.get("learning", {}).get("trainer", {}).get("deterministic", False):
+    if _strict_native_determinism(spec):
         os.environ[key] = "1"
     try:
         yield
@@ -1863,8 +1874,8 @@ def run(job, *, require_vulkan=False):
     from .hardware_optimization import training_profile
     with (_native_cpu_isa_scope(),
           _native_autotune_policy(spec["preferences"].get("advanced_training", {}),
-              spec.get("learning", {}).get("trainer", {}).get("deterministic", False)),
-          training_profile(spec["preferences"], spec.get("learning", {}).get("trainer", {}).get("deterministic", False)),
+              _strict_native_determinism(spec)),
+          training_profile(spec["preferences"], _strict_native_determinism(spec)),
           _requested_mac_driver(device),
           _level_loss_scope(spec),
           _deterministic_vulkan(spec),
@@ -2188,7 +2199,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     method = options.get("checkpoint_method", "validation") if modern and not spec.get("static_captures") else "validation"
     alpha = options.get("checkpoint_alpha", .75)
     train_esr_every = options.get("train_esr_every", 1)
-    deterministic = modern and learning.get("trainer", {}).get("deterministic", False)
+    fixed_seed = bool(modern and learning.get("trainer", {}).get("deterministic", False))
+    deterministic = bool(modern and _strict_native_determinism(spec))
     training_seed = learning.get("seed", 938) if modern else 938
     from .fast_cpu_options import uses_cloud_vulkan
     cloud_vulkan = uses_cloud_vulkan(prefs)
@@ -2231,7 +2243,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                        epoch_iterations_per_second=None,
                        message=f"Loading captures for {label}")
         print(f"Fast CPU: {label} | Batch size {batch} | NY {frames} | {waveform} | MRSTFT {spectral_weight:g}", flush=True)
-        print(f"Training seed: {training_seed} | Deterministic training: {'on' if deterministic else 'off'}"
+        print(f"Training seed: {training_seed} | Deterministic training: {'on' if fixed_seed else 'off'}"
+              + (" | Native policy: legacy strict" if deterministic else
+                 " | Native policy: fixed seed, standard compute path" if fixed_seed else
+                 " | Native policy: standard compute path")
               + (f" | Batch-order seed: {training_seed + member}" if member else ""), flush=True)
         member_template = read(job / f"member-{member}" / "native-template.json", template)
         model = Model(member_template, native_storage=True)
@@ -2782,7 +2797,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 payload["metadata"]["training"] = training
                 if modern:
                     training.update(checkpoint_method=method, checkpoint_alpha=alpha,
-                                    deterministic_training=deterministic, seed=training_seed,
+                                    deterministic_training=fixed_seed, seed=training_seed,
                                     batch_seed=training_seed + member)
                     save(checkpoint_candidates_dir / f"epoch-{epoch:06d}.json", payload)
                 else:
@@ -2952,7 +2967,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if audio.gpu is not None:
             print("cpugrad effective GPU options: " + json.dumps(dict(
                 saved=getattr(audio.gpu,"benchmark_options",{}),
-                deterministic=bool(deterministic),
+                deterministic=fixed_seed, strict_native_determinism=deterministic,
                 shared_context=bool(getattr(audio.gpu, "shared_packed", False)),
                 host_workers=workers,
                 resident_parameters=gpu_resident is not None,

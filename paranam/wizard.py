@@ -2069,7 +2069,7 @@ class WizardWindow(
         benchmark.toggled.connect(self.save_preferences)
         deterministic = QCheckBox("Deterministic training")
         deterministic.setToolTip(
-            "Use deterministic native training and a fixed per-epoch batch order. Results are reproducible within the same supported software/hardware environment; training can be slower."
+            "Use a fixed seed for the initial weights and per-epoch batch order without changing native compute settings. Repeatability requires the same hardware, software, driver and optimization profile; bitwise equality is not guaranteed across configurations."
         )
         self.advanced_fields["deterministic_training"] = deterministic
         advanced_form.addRow(deterministic)

@@ -75,6 +75,37 @@ def test_new_native_runs_freeze_independent_seeds(workspace, monkeypatch, determ
         assert [settings["seed"] for settings in learning] == [402, 871]
 
 
+
+def test_new_native_fixed_seed_uses_same_backend_policy_as_random_seed(workspace, monkeypatch):
+    from paranam.fast_cpu_training import _strict_native_determinism, _deterministic_vulkan
+
+    workspace.preferences["advanced_parametric"].update(
+        deterministic_training=True, training_seed=938)
+    workspace.generate_plan()
+    ready(workspace)
+    fixed_job = training.make_job(workspace)
+    workspace.preferences["advanced_parametric"]["deterministic_training"] = False
+    monkeypatch.setattr("secrets.randbits", lambda _: 938)
+    random_job = training.make_job(workspace)
+    fixed, random = [read_json(job / "spec.json") for job in (fixed_job, random_job)]
+    assert fixed["learning"]["trainer"]["deterministic"] is True
+    assert random["learning"]["trainer"]["deterministic"] is False
+    assert fixed["learning"]["seed"] == random["learning"]["seed"] == 938
+    assert fixed["native_seed_policy"] == random["native_seed_policy"] == "seed_only"
+    assert not _strict_native_determinism(fixed)
+    assert not _strict_native_determinism(random)
+    assert read_json(fixed_job / "fast-cpu-template.json") == read_json(random_job / "fast-cpu-template.json")
+    monkeypatch.delenv("PARANAM_VULKAN_DETERMINISTIC", raising=False)
+    with _deterministic_vulkan(fixed):
+        assert "PARANAM_VULKAN_DETERMINISTIC" not in os.environ
+    # Resuming an older fixed-seed job must keep the original math.
+    fixed.pop("native_seed_policy")
+    assert _strict_native_determinism(fixed)
+    with _deterministic_vulkan(fixed):
+        assert os.environ["PARANAM_VULKAN_DETERMINISTIC"] == "1"
+    assert "PARANAM_VULKAN_DETERMINISTIC" not in os.environ
+
+
 def test_ui_saves_determinism_and_forces_benchmark_off(window, workspace):
     window._attach(workspace)
     fields = window.advanced_fields

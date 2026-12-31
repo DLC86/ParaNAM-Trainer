@@ -1198,7 +1198,8 @@ def test_native_trainable_ir_fft_forward_and_both_adjoints(frames,taps):
 
 @requires_gpu
 @pytest.mark.parametrize("taps,fft", [(0,False),(19,False),(513,True)])
-def test_deterministic_native_gpu_step_and_trainable_ir(taps,fft,monkeypatch):
+@pytest.mark.parametrize("strict_native", [False, True])
+def test_deterministic_native_gpu_step_and_trainable_ir(taps,fft,monkeypatch,strict_native):
     from paranam.fast_cpu_training import Model
     from paranam import packed_tuning as tuning
     from paranam.trainable_ir import wrap_nam
@@ -1220,7 +1221,7 @@ def test_deterministic_native_gpu_step_and_trainable_ir(taps,fft,monkeypatch):
     for repeat in range(2):
         actual=Model(template,native_storage=True)
         moments=[(np.zeros_like(p),np.zeros_like(p)) for p in actual.params]
-        pair=gm.GpugradPair(frames,batch,actual.scales,ir_taps=taps,deterministic=True,
+        pair=gm.GpugradPair(frames,batch,actual.scales,ir_taps=taps,deterministic=strict_native,
                             use_profile=False,spectral=True)
         session=None
         try:
@@ -1246,7 +1247,8 @@ def test_deterministic_native_gpu_step_and_trainable_ir(taps,fft,monkeypatch):
     ("hyper", (0,), True), ("hyper", (1,), True),
     ("film", (0,1), True),
 ])
-def test_deterministic_gpu_respects_precision_and_shared_context(workload, sides, half, monkeypatch):
+@pytest.mark.parametrize("strict_native", [False, True])
+def test_deterministic_gpu_respects_precision_and_shared_context(workload, sides, half, monkeypatch, strict_native):
     from paranam.fast_cpu_training import Model
     from paranam import packed_tuning as tuning
 
@@ -1265,7 +1267,7 @@ def test_deterministic_gpu_respects_precision_and_shared_context(workload, sides
         state = [(np.zeros_like(p),np.zeros_like(p)) for p in model.params]
         try:
             pair = gm.GpugradPair(frames,batch,model.scales,active_sides=sides,
-                half=half,deterministic=True,shared_packed=True,use_profile=False,spectral=True)
+                half=half,deterministic=strict_native,shared_packed=True,use_profile=False,spectral=True)
         except RuntimeError as error:
             if half and "no 16-bit storage buffer access" in str(error):
                 pytest.skip("Vulkan device lacks FP16 storage")
@@ -1368,6 +1370,65 @@ def test_native_optimized_schedule_matches_host_step(mode):
             session.close()
         pair.close()
         reference.close()
+
+
+@requires_gpu
+@pytest.mark.parametrize("mode", ["conditioner", "adam", "resident", "prefetch"])
+def test_standard_native_gpu_optimizations_repeat_bitwise(mode):
+    """Fixed inputs/initial state, but no legacy deterministic kernel policy."""
+    from paranam.fast_cpu_training import Model
+    from paranam import packed_tuning as tuning
+
+    _, options = tuning.defaults("hyper")
+    options["hypernetwork_activation"] = "Softplus"
+    template = tuning.template("hyper", options)
+    frames, batch = 1153, 2
+    rng = np.random.default_rng(938)
+    x = rng.normal(0, .1, gm.RECEPTIVE_FIELD + 3*frames).astype(np.float32)
+    y = rng.normal(0, .1, len(x)).astype(np.float32)
+    controls = rng.uniform(-.5, .5, 4).astype(np.float32)
+    snapshots = []
+    for _ in range(2):
+        model = Model(template, native_storage=True)
+        moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+        pair = gm.GpugradPair(frames, batch, model.scales, spectral=True,
+            deterministic=False, use_profile=False,
+            shared_packed=mode != "prefetch", prefetch=mode == "prefetch")
+        session = resident = None
+        try:
+            for side in pair.active_sides:
+                pair.engines[side].tuning(True, 0)
+            if mode == "conditioner":
+                assert pair.configure_conditioner(model)
+            elif mode == "adam":
+                pair.configure_gpu_adam(model.params, moments)
+            elif mode == "resident":
+                resident = gm.ResidentParametric(pair, model, moments)
+            session = gm.NativeHostParametric(pair, model, moments, [(x, y, controls)],
+                None, {"waveform_loss": "dual_file_esr", "dual_pre_emphasis": .85},
+                [(.01,.02)], [1.], [1.], 1., .0005, set(),
+                resident_optimizer=resident is not None, device_conditioner=mode == "conditioner",
+                device_adam=mode == "adam", async_adam=mode == "adam",
+                host_prefetch=mode == "prefetch")
+            batches = [[(0, 0), (0, frames)], [(0, frames), (0, 2*frames)], [(0, 0), (0, frames)]]
+            schedule = session.prepare_schedule(batches)
+            assert session.run_schedule(schedule, 1, [[.001,.0003]]*len(batches),
+                .0001, 1., True, seconds=60.) == (len(batches), 0)
+            if resident is not None:
+                resident.sync()
+            if mode == "adam":
+                pair.finish_gpu_adam(model.params)
+                pair.get_gpu_adam_state(moments)
+            snapshots.append([p.copy() for p in model.params] +
+                [v.copy() for m in moments for v in m])
+        finally:
+            if session is not None:
+                session.close()
+            pair.close()
+    for a, b in zip(*snapshots):
+        assert np.isfinite(a).all()
+        np.testing.assert_array_equal(a, b)
+
 
 def test_native_cpu_legacy_clock_mask_and_profile():
     from concurrent.futures import ThreadPoolExecutor
