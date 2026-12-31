@@ -1952,10 +1952,9 @@ class WizardWindow(
         self.advanced_fields["hypernetwork_recipe"] = preset
         hyper_activation = QComboBox()
         from nam._hyper_activations import HIDDEN_ACTIVATIONS
-        hyper_activation.addItem("Architecture default", "default")
         for name in HIDDEN_ACTIVATIONS:
             hyper_activation.addItem({"LearnablePReLU": "PReLU", "ParametricSwish": "Parametric Swish", "ParametricSoftplus": "Parametric Softplus", "AdaptiveTanh": "Adaptive Tanh", "Fasttanh": "FastTanh", "SiLU": "SiLU (Swish)", "GELU": "GELU (tanh approximation)"}.get(name, name), name)
-        hyper_activation.setToolTip("Hidden conditioner activation only; the output stays linear. Default preserves LeakyReLU for HyperA2 and ReLU for FiLMA2 Neural.")
+        hyper_activation.setToolTip("Hidden conditioner activation only; the output stays linear. Changing submodel architecture selects its default activation automatically.")
         self.advanced_fields["hypernetwork_activation"] = hyper_activation
         advanced_form.addRow("HyperNetwork activations", hyper_activation)
         hyper_activation.currentIndexChanged.connect(self.save_preferences)
@@ -2496,6 +2495,9 @@ class WizardWindow(
             field.blockSignals(True)
             if isinstance(field, QComboBox):
                 value = options.get(key, 1) if key.endswith("_decay_factor") else options[key]
+                if key == "hypernetwork_activation" and value == "default":
+                    from .recipes import hypernetwork_default_activation
+                    value = hypernetwork_default_activation(options["hypernetwork_recipe"])
                 field.setCurrentIndex(max(0, field.findData(value)))
             elif isinstance(field, QCheckBox):
                 field.setChecked(options[key])
@@ -4517,7 +4519,15 @@ class WizardWindow(
             )
             for key, field in self.advanced_fields.items()
         }
-        prefs["advanced_" + previous_type]["training_seed"] = int(self.advanced_fields["training_seed"].value())
+        advanced = prefs["advanced_" + previous_type]
+        # The GUI displays the actual activation. Keep the existing serialized
+        # default alias (or an already explicit default) so simply opening or
+        # saving a project cannot invalidate its frozen training fingerprint.
+        from .recipes import hypernetwork_default_activation
+        if (advanced["hypernetwork_activation"] == hypernetwork_default_activation(advanced["hypernetwork_recipe"])
+                and old_options["hypernetwork_activation"] != advanced["hypernetwork_activation"]):
+            advanced["hypernetwork_activation"] = "default"
+        advanced["training_seed"] = int(self.advanced_fields["training_seed"].value())
         for key in ("fast_cpu_mrstft", "fast_cpu_autotune"):
             if key in old_options:
                 prefs["advanced_" + previous_type][key] = old_options[key]

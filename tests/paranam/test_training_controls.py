@@ -812,3 +812,37 @@ def test_gpu_option_default_and_visible_for_gpu(window, workspace, monkeypatch, 
     window.reset_advanced_options()
     assert field.isChecked() == default
     assert Workspace(workspace.directory).training_options()[key] == default
+
+
+def test_hypernetwork_activation_selector_defaults_and_legacy_fingerprint(window, workspace):
+    from nam._hyper_activations import HIDDEN_ACTIVATIONS
+    window._attach(workspace)
+    fields = window.advanced_fields
+    recipe, activation = fields["hypernetwork_recipe"], fields["hypernetwork_activation"]
+    assert activation.findData("default") == -1
+    assert tuple(activation.itemData(i) for i in range(activation.count())) == HIDDEN_ACTIVATIONS
+    assert activation.currentData() == "LeakyReLU"
+    window.save_preferences()
+    assert workspace.training_options()["hypernetwork_activation"] == "default"
+    fingerprint = workspace.fingerprint()
+    window.load_advanced_options("parametric")
+    window.save_preferences()
+    assert workspace.fingerprint() == fingerprint
+    activation.setCurrentIndex(activation.findData("Tanh"))
+    assert Workspace(workspace.directory).training_options()["hypernetwork_activation"] == "Tanh"
+    for name, expected in (("FiLMA2 Neural","ReLU"),("FiLMA2 Linear","ReLU"),("HyperA2","LeakyReLU")):
+        recipe.setCurrentIndex(recipe.findData(name))
+        window.apply_training_preset()
+        assert activation.currentData() == expected
+        assert window.advanced_panel.layout().isRowVisible(activation) == (name != "FiLMA2 Linear")
+        if name != "FiLMA2 Linear":
+            activation.setCurrentIndex(activation.findData("Sine"))
+    # Previously explicit defaults were hashed; preserve their stored spelling.
+    workspace.preferences["advanced_parametric"]["hypernetwork_activation"] = "LeakyReLU"
+    workspace.save()
+    fingerprint = workspace.fingerprint()
+    window.load_advanced_options("parametric")
+    assert activation.currentData() == "LeakyReLU"
+    window.save_preferences()
+    assert workspace.training_options()["hypernetwork_activation"] == "LeakyReLU"
+    assert workspace.fingerprint() == fingerprint

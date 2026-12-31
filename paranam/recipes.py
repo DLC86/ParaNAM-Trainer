@@ -78,6 +78,11 @@ def default_parametric_weight_decay(waveform_loss):
     )
 
 
+def hypernetwork_default_activation(recipe):
+    """The historical hidden activation of each architecture (Linear ignores it)."""
+    return "ReLU" if recipe in FILM_PRESETS else "LeakyReLU"
+
+
 def training_preset(name):
     if name not in ("HyperA2", *FILM_PRESETS):
         raise ValueError(f"Unknown training preset: {name}")
