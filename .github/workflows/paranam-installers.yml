@@ -170,6 +170,7 @@ jobs:
           name: Diagnostics-${{ matrix.id }}
           path: |
             build/bundle-smoke.json
+            build/bundle-size.json
             build/native-gui-smoke.json
             build/gpu-install.json
             build/bundle-training-*/training/*/worker.log

@@ -107,7 +107,7 @@ the actual source revisions, not the latest upstream release:
   GPL-3.0-only licensing are retained here for source history.
 
 Build instructions and pinned source retrieval are in
-`packaging/build_fast_cpu.py`, `packaging/build_vulkan_a2.py`,
+`packaging/build_fast_cpu.py` (shared toolchain helpers), `packaging/build_vulkan_a2.py`,
 `packaging/build_cpugrad.py`, 
 and `native/cpugrad/CMakeLists.txt`.
 The corresponding source of each released build is identified by its GitHub

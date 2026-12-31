@@ -28,6 +28,7 @@
   },
   {
     "file": "inputTrunc.wav",
+    "source_only": true,
     "source": "https://github.com/phillipmself/neural-amp-modeler-parametric/releases/download/training-inputs-v1/inputTrunc.wav",
     "sha256": "1e0959e8ffe2f26585994dd87e06e5109d237cee65321ad8450908f0c156491e",
     "sample_rate": 48000,

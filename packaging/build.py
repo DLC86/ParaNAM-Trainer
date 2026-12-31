@@ -84,11 +84,9 @@ def main():
     if sys.platform == "darwin" and platform.machine() == "x86_64":
         os.environ["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
     if not args.skip_freeze:
-        from build_fast_cpu import build as build_cpu_trainer
         from native_engine import build as build_playback
 
         build_playback()
-        build_cpu_trainer()
         from build_cpugrad import build as build_cpugrad_engine
 
         # cpugrad engine (ParaNAM's pnam fork, based on IllusionFpv/cpugrad)
@@ -166,6 +164,11 @@ def main():
             sys.platform, "libparanam_cpugrad.so")
         if not any(bundle.rglob(name)):
             raise RuntimeError(f"The cpugrad engine ({name}) is missing from the frozen bundle")
+    # Report the actual frozen payload, not the sizes of build-host wheels.
+    from bundle_policy import report_bundle
+
+    report_bundle(executable.parents[2] if sys.platform == "darwin" else bundle,
+                  ROOT / "build" / "bundle-size.json")
     # Test the frozen bundle, not the developer's Python environment.
     smoke = ROOT / "build" / "bundle-smoke.json"
     from validate_bundle import (

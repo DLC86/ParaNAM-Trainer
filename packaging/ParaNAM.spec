@@ -7,6 +7,8 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs, copy_metadata
 
 root = Path(SPECPATH).parent
+policy = runpy.run_path(str(root / "packaging" / "bundle_policy.py"))
+omit_payload = policy["omit_payload"]
 VERSION = runpy.run_path(str(root / "paranam" / "__init__.py"))["__version__"]
 data = [(str(root / "LICENSE"), "licenses"),
         (str(root / "LICENSE-MIT"), "licenses"),
@@ -26,14 +28,13 @@ if sys.platform == "win32":
     # Make it available to Qt as well as the native launcher resource.
     data.append((str(root / "packaging" / "icon.ico"), "paranam/assets"))
 for package in ("nam", "paranam", "pytorch_lightning", "lightning_fabric", "librosa", "scipy"):
-    data += collect_data_files(package)
+    data += collect_data_files(package, excludes=["assets/inputTrunc.wav"] if package == "paranam" else [])
 # Lightning checks these paths on disk before importing checkpoint version info.
 for package in ("pytorch_lightning", "lightning_fabric"):
     data += collect_data_files(package, includes=["__about__.py", "__version__.py"], include_py_files=True)
 binaries = []
-binaries += collect_dynamic_libs("paranam")
-for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
-    data.append((str(path), "licenses/fast-cpu"))
+binaries += [(source, target) for source, target in collect_dynamic_libs("paranam")
+             if not omit_payload(source)]
 # cpugrad (ParaNAM pnam fork) licenses harvested by packaging/build_cpugrad.py;
 # the build folder is build/cpugrad or build/cpugrad-clang (Windows clang-cl).
 for folder in ("build/cpugrad", "build/cpugrad-clang"):
@@ -118,8 +119,14 @@ analysis = Analysis([str(root / "packaging" / "launcher.py")], pathex=[str(root)
                     binaries=binaries, datas=data, hiddenimports=hidden,
                     excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "IPython", "notebook",
                               "pytest", "tensorboard", "transformers", "triton",
-                              "nam_trainer"],
+                              "nam_trainer", "torch.testing._internal",
+                              *policy["OPTIONAL_QT_MODULES"]],
                     runtime_hooks=[str(root / "packaging" / "runtime.py")], noarchive=False)
+# PyInstaller's third-party hooks can add optional Qt plugins and their
+# libraries after the initial collection above. Do not ship the unused
+# QML/Quick/PDF/virtual-keyboard stack or stale legacy native binaries.
+analysis.binaries = [entry for entry in analysis.binaries if not omit_payload(entry[0])]
+analysis.datas = [entry for entry in analysis.datas if not omit_payload(entry[0])]
 pyz = PYZ(analysis.pure)
 # The Windows Start-menu entry is a tiny Win32 executable so the shell never
 # needs to wait for PyInstaller/Python/Torch startup. Worker invocations still
