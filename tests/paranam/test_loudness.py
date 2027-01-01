@@ -97,3 +97,56 @@ def test_parametric_branch_loudness_roundtrip_and_scale(short_probe, conditionin
         for entry in payload["config"]["submodels"]:
             with restored.using_size(entry["name"]):
                 assert entry["metadata"]["loudness"] == pytest.approx(restored._metadata_loudness(), abs=1e-4)
+
+
+@pytest.mark.parametrize("flavor", ["lite", "full", "packed"])
+@pytest.mark.parametrize("kind", ["HyperFull", "HyperLowRank", "FiLMLinear", "FiLMNeural"])
+def test_native_parametric_metadata_matches_final_weights(short_probe, flavor, kind):
+    import numpy as np
+    from paranam.fast_cpu_training import Model
+
+    # Display order is reversed; switch default is neural value 1 and
+    # option display order is reversed. Neither changes the MLP input order.
+    params = [
+        dict(name="Drive", min=0, max=10, default=3, index=1),
+        dict(name="Bright", min=0, max=1, default=1, type="switch", index=0,
+             options=[dict(name="On", value=1, index_sw=0),
+                      dict(name="Off", value=0, index_sw=1)]),
+    ]
+    config = dict(params=params, head_scale=.01, activation="Fasttanh")
+    if kind.startswith("Hyper"):
+        config["hypernet"] = dict(hidden_sizes=[8], mode="full" if kind == "HyperFull" else "low_rank",
+                                 rank=2, activation="LearnablePReLU")
+    else:
+        config["conditioning"] = "linear" if kind == "FiLMLinear" else "neural"
+        if kind == "FiLMNeural":
+            config["conditioner_activation"] = "ParametricSwish"
+    spec = dict(model=dict(net=dict(name=kind, config=config)),
+                preferences=dict(advanced_training=dict(a2_flavor=flavor)))
+    template = build_template(spec["model"], {}, 48000, seed=7)
+    model = Model(template)
+    # Exercise nonzero learned conditioning rather than only the initial base.
+    rng = np.random.default_rng(42)
+    for branch in model.branches:
+        for param in branch.net.params[-2:]:
+            param[:] += rng.normal(0, .005, param.shape).astype(np.float32)
+    payload = model.export()
+    original = copy.deepcopy(payload)
+    result = finalize_native_export(payload, spec, template=template)
+    assert payload == original
+    reference = init_from_nam(result).eval()
+    with torch.no_grad():
+        if flavor == "packed":
+            for entry in result["config"]["submodels"]:
+                with reference.using_size(entry["name"]):
+                    assert entry["metadata"]["loudness"] == pytest.approx(reference._metadata_loudness(), abs=1e-4)
+                    assert entry["metadata"]["gain"] == pytest.approx(reference._metadata_gain(), abs=1e-5)
+            assert result["metadata"]["loudness"] == result["config"]["submodels"][-1]["metadata"]["loudness"]
+            assert result["metadata"]["gain"] == result["config"]["submodels"][-1]["metadata"]["gain"]
+            expected = original["weights"]
+        else:
+            assert result["metadata"]["loudness"] == pytest.approx(reference._metadata_loudness(), abs=1e-4)
+            assert result["metadata"]["gain"] == pytest.approx(reference._metadata_gain(), abs=1e-5)
+            child = next(c for c in original["config"]["submodels"] if c["name"] == flavor)
+            expected = original["weights"][child["weight_offset"]:child["weight_offset"] + child["weight_count"]]
+    np.testing.assert_array_equal(np.asarray(result["weights"], np.float32), np.asarray(expected, np.float32))

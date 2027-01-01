@@ -1255,7 +1255,6 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
 
 def export_saved_best(job, target, *, measure_train_esr=True):
     """Export a paused/stopped job without fitting or altering its checkpoints."""
-    import torch
 
     job = Path(job)
     spec = read_json(job / "spec.json")
@@ -1276,7 +1275,10 @@ def export_saved_best(job, target, *, measure_train_esr=True):
             payload = checkpoint_payload(job, spec, member)
         if payload is not None:
             from .export_metadata import finalize_native_export
-            atomic_write_json(Path(target), finalize_native_export(payload, spec, member, intermediate=True))
+            from .native_export_metrics import read_export_template
+            atomic_write_json(Path(target), finalize_native_export(
+                payload, spec, member, intermediate=True,
+                template=read_export_template(job, member), measure_train_esr=measure_train_esr))
             return str(target)
         if not (job / f"resume-{member}.ckpt").is_file():
             raise ValueError("No complete native validation epoch is available yet")

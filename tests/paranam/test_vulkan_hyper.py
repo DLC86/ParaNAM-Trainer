@@ -321,7 +321,8 @@ def test_single_width_device_conditioner(tmp_path, monkeypatch, capsys, flavor, 
     checkpoint_model = read(job / "member-0" / "model_parametric.pnam")
     progress = read(job / "progress.json")
     exported = read(Path(progress["export"]))
-    recovered = finalize_native_export(checkpoint_model, spec)
+    from paranam.native_export_metrics import read_export_template
+    recovered = finalize_native_export(checkpoint_model, spec, template=read_export_template(job, 0))
     assert exported["architecture"] == recovered["architecture"] == "HyperWaveNet"
     child = next(c for c in checkpoint_model["config"]["submodels"] if c["name"] == flavor)
     assert len(exported["weights"]) == len(recovered["weights"]) == child["weight_count"]

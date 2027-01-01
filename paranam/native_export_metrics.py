@@ -34,7 +34,7 @@ def static_a2_metadata(model, stimulus=None):
     """
     from nam._a2_options import acoustic_activation
     from .trainable_ir import split_nam, validate_taps
-    from .gpugrad_model import _library, cpu_library_path, ACTIVATIONS
+    from .gpugrad_model import ACTIVATIONS
 
     wave, ir = split_nam(model)
     if wave["architecture"] != "WaveNet":
@@ -52,11 +52,18 @@ def static_a2_metadata(model, stimulus=None):
                 ir["config"]["receptive_field"] != taps or ir["config"].get("bias")):
             raise ValueError("Invalid trainable IR in native export")
         weights = np.concatenate((weights, np.asarray(ir["weights"][1:], np.float32)))
+    activation = ACTIVATIONS[acoustic_activation(wave["config"])]
+    return conditioned_a2_metadata(weights, width, scale, activation, taps, stimulus)
+
+
+def conditioned_a2_metadata(weights, width, scale, activation, taps=0, stimulus=None):
+    """Measure an already conditioned A2 using the native acoustic graph."""
+    from .gpugrad_model import _library, cpu_library_path
+
     x = np.ascontiguousarray(reference_stimulus() if stimulus is None else stimulus, dtype=np.float32)
     if x.ndim != 1 or len(x) < 7:
         raise ValueError("Expected a mono metadata stimulus")
-    weights = np.ascontiguousarray(weights)
-    activation = ACTIVATIONS[acoustic_activation(wave["config"])]
+    weights = np.ascontiguousarray(weights, dtype=np.float32)
     lib = _library(cpu_library_path())
     (measure,) = lib.require(("pnam_a2_metadata",), "native export metadata")
     loudness, gain = ctypes.c_double(), ctypes.c_double()
@@ -64,3 +71,79 @@ def static_a2_metadata(model, stimulus=None):
                       x, x.size, ctypes.byref(loudness), ctypes.byref(gain)),
               "native A2 export metadata")
     return _format_metrics(loudness.value, gain.value)
+
+
+def read_export_template(job, member):
+    """Read the actual frozen member layout, not a reconstruction from GUI settings."""
+    from pathlib import Path
+    from .fast_cpu_training import read
+
+    job = Path(job)
+    template = read(job / f"member-{member}" / "native-template.json")
+    if template is None:
+        template = read(job / "fast-cpu-template.json")
+    return template
+
+
+def parametric_export_model(payload, template):
+    """Load selected packed native weights using their original conditioner layout."""
+    from .fast_cpu_training import Model
+
+    if template is None:
+        raise ValueError("Native parametric export requires its frozen training template")
+    # The worker always retains both A2 slots, also for single-width jobs.
+    # Check before native inference; never guess shapes from the current UI.
+    if payload.get("architecture") not in ("HyperA2", "ParametricSlimmableContainer"):
+        raise ValueError("Expected the packed native parametric checkpoint")
+    children = payload["config"]["submodels"]
+    if [c["name"] for c in children] != ["lite", "full"]:
+        raise ValueError("Invalid native A2 checkpoint branch order")
+    offset = 0
+    for child in children:
+        count = child["weight_count"]
+        if child["weight_offset"] != offset or count <= child["base_weight_count"]:
+            raise ValueError("Invalid native A2 checkpoint weight layout")
+        offset += count
+    if offset != len(payload["weights"]):
+        raise ValueError("Native A2 checkpoint weights do not match branch layout")
+    model = Model({**template, "model": payload})
+    if model.channels != (3, 8):
+        raise ValueError("Invalid native A2 checkpoint widths")
+    actual = np.asarray(payload["weights"], np.float32)
+    if actual.ndim != 1 or not np.isfinite(actual).all():
+        raise ValueError("Native A2 checkpoint weights must be finite")
+    if model.film:
+        # FiLM stores shared Full weights and a serialized Lite prefix.
+        # Check that the actual file is consistent before measuring a prefix
+        # of Full: the reader must not hear different Lite weights.
+        if model.scales[0] != model.scales[1] or np.any(model.branches[0].net.anchor) or not np.array_equal(
+                actual, np.asarray(model.export()["weights"], np.float32)):
+            raise ValueError("FiLMA2 serialized shared weights are inconsistent")
+    model.require_host_conditioner()
+    return model
+
+
+def parametric_a2_metadata(model, sides, stimulus=None):
+    """Condition at the exported nominal controls, then measure each active width.
+
+    The payload parameter array is the frozen neural input order. Display
+    indices and switch option display order do not change that order.
+    """
+    from .fast_cpu_training import controls
+    from .gpugrad_model import ACTIVATIONS
+
+    params = model.payload["config"]["params"]
+    values = {p["name"]: p["default"] for p in params}
+    if len(values) != len(params):
+        raise ValueError("Duplicate native export control name")
+    encoded = controls({"params": values}, params)
+    for branch in model.branches:
+        if len(encoded) != branch.net.widths[0]:
+            raise ValueError("Native export control dimensions do not match conditioner")
+    if not np.isfinite(encoded).all():
+        raise ValueError("Nonfinite native export controls")
+    conditioned = model.forward(encoded)
+    x = reference_stimulus() if stimulus is None else stimulus
+    activation = ACTIVATIONS[model.activation]
+    return {side: conditioned_a2_metadata(conditioned[side], model.channels[side],
+                model.scales[side], activation, stimulus=x) for side in sides}

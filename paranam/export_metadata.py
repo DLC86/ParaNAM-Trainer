@@ -1,7 +1,7 @@
 """Shared export provenance and final native model metadata.
 
 Native training retains its exact NumPy checkpoint state. The final export
-uses PNAM-Engine for static A2 metadata and keeps NAM's float32 JSON compaction.
+uses PNAM-Engine for static and parametric A2 metadata and keeps NAM's float32 JSON compaction.
 """
 from __future__ import annotations
 
@@ -33,34 +33,20 @@ def training_provenance(spec, device=None):
                 mrstft_weight=spec.get("model", {}).get("loss", {}).get("mrstft_weight") or 0)
 
 
-def finalize_native_export(payload, spec, member=0, *, intermediate=False):
+def finalize_native_export(payload, spec, member=0, *, intermediate=False,
+                           template=None, measure_train_esr=True):
     """Calculate actual metadata after selecting both widths; never change
     native optimizer/checkpoint weights or run PyTorch training.
 
-    Static A2 metadata uses native inference on the final serialized weights.
-    Parametric metadata still reconstructs CPU inference models from the frozen
-    network config (display indices can differ from their neural layout).
+    Static and parametric A2 use native inference on the final serialized weights.
+    Parametric conditioning uses the actual frozen member template and the
+    serialized neural control order, independent of display indices.
     """
     from nam.models.exportable import Exportable, _compact_model_weights
     from .training import annotate_validation_metadata
     from .a2_flavors import flavor_for, select_export
 
     payload = deepcopy(payload)
-    # The trained payload is authoritative for network topology: its
-    # weights were produced by the frozen native template, which can
-    # legitimately differ from the spec's declared config (legacy jobs,
-    # device switches). The spec still supplies the parameter layout,
-    # whose display indices can differ from the payload's.
-    topology = {}
-    if not spec.get("static_captures"):
-        payload_config = payload.get("config", {})
-        for key in ("hypernet", "conditioning", "conditioner_activation", "head_scale", "activation",
-                    "submodels", "sizes"):
-            if key in payload_config:
-                topology[key] = deepcopy(payload_config[key])
-        if isinstance(topology.get("hypernet"), dict):
-            topology["hypernet"].pop("delta_map", None)
-        payload = select_export(payload, flavor_for(spec), finalize=False)
     metadata = payload.setdefault("metadata", {})
     training = metadata.get("training", {})
     static = payload["architecture"] == "SlimmableContainer"
@@ -95,42 +81,33 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
         from nam.capture.input_calibration import clear_unset_output_calibration
         clear_unset_output_calibration(payload)
     else:
-        import torch
-        from nam.models.parametric import HyperA2, FiLMA2
-        with torch.random.fork_rng(devices=[]), torch.no_grad():
-            config = deepcopy(spec["model"]["net"]["config"])
-            if topology:
-                # Reconstruct the net that actually produced these
-                # weights; a spec/template topology divergence must not
-                # fail the export after training has completed.
-                for key in ("hypernet", "conditioning", "conditioner_activation", "activation"):
-                    config.pop(key, None)
-                config.update(topology)
-            config["sample_rate"] = payload["sample_rate"]
-            flavor = flavor_for(spec)
-            if flavor != "packed":
-                # Native checkpoints keep both widths for their ABI, but the
-                # payload above has already been trimmed to the selected one.
-                # Older specs may still describe a two-branch training net.
-                # Reconstruct only the exported width, with a freshly derived
-                # layout rather than any stale packed submodel offsets.
-                config.update(sizes=[flavor], size=flavor)
-                config.pop("submodels", None)
-            cls = FiLMA2 if "conditioning" in config else HyperA2
-            net = cls.init_from_config(config).cpu().eval()
-            net.import_weights(payload["weights"])
-            net.set_size(net.sizes[-1])
-            if intermediate and training.get("validation_esr_full") is not None:
-                from .evaluation import complete_train_esr
-                scores = complete_train_esr(spec, net, {
-                    size: training.get(f"train_esr_{size}") for size in ("full", "lite")
-                })
-                for size, value in scores.items():
-                    training[f"train_esr_{size}"] = value
+        from .native_export_metrics import parametric_a2_metadata, parametric_export_model
+        from .checkpoint_esr import complete_native_train_esr
+
+        flavor = flavor_for(spec)
+        sides = (0, 1) if flavor == "packed" else (0 if flavor == "lite" else 1,)
+        model = parametric_export_model(payload, template)
+        if intermediate and measure_train_esr and training.get("validation_esr_full") is not None:
+            scores = complete_native_train_esr(spec, model, {
+                size: training.get(f"train_esr_{size}") for size in ("full", "lite")
+            })
+            for size, value in scores.items():
+                training[f"train_esr_{size}"] = value
+        measured = parametric_a2_metadata(model, sides)
+        for side, values in measured.items():
+            branch_metadata = payload["config"]["submodels"][side].setdefault("metadata", {})
             for key in ("loudness", "gain"):
-                metadata.pop(key, None)
-            metadata.update(net._get_non_user_metadata())
-            net.populate_size_metadata(payload)
+                branch_metadata.pop(key, None)
+            branch_metadata.update(values)
+        for key in ("loudness", "gain"):
+            metadata.pop(key, None)
+        metadata.update(Exportable._get_non_user_metadata(None))
+        metadata.update(measured[sides[-1]])
+        # As in the previous exporter, select the width before validation
+        # provenance is finalized; never measure an untrained sibling.
+        payload = select_export(payload, flavor, finalize=False)
+        metadata = payload.setdefault("metadata", {})
+        training = metadata.get("training", {})
     if training.get("validation_esr_full") is not None:
         full, lite = training["validation_esr_full"], training["validation_esr_lite"]
         epoch = training.get("epoch_full", training["epoch"])

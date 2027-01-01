@@ -99,3 +99,24 @@ def test_checkpoint_dialog_selectors_stay_next_to_their_captions(window, qapp, t
         assert dialog.chart.axes[1]["name"] == "HI"
     finally:
         dialog.close()
+
+
+def test_complete_native_train_esr_preserves_existing_and_single_width(monkeypatch):
+    from paranam import checkpoint_esr
+    calls = []
+
+    def rows(model, spec, *, splits):
+        calls.append(splits)
+        return [{"lite": .2}, {"lite": .4}, {"lite": float("nan")}]
+
+    monkeypatch.setattr(checkpoint_esr, "evaluate_model_rows", rows)
+    spec = {"preferences": {"advanced_training": {"a2_flavor": "lite"}},
+            "data": {"train_evaluation": [{}]}}
+    complete = checkpoint_esr.complete_native_train_esr
+    import pytest
+    assert complete(spec, object(), {"full": .04, "lite": None}) == pytest.approx({"full": .04, "lite": .3})
+    assert calls == [("train_evaluation",)]
+    calls.clear()
+    assert complete(spec, object(), {"full": .04, "lite": .2}) == {"full": .04, "lite": .2}
+    assert not calls
+    assert complete(spec, object(), {"full": None, "lite": None}) == pytest.approx({"full": .3, "lite": .3})

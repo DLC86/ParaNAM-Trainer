@@ -242,6 +242,8 @@ def test_native_conditioned_training(kind, activation):
 def test_native_static_worker_resumes_and_exports(tmp_path, monkeypatch):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus",
+                        lambda: torch.linspace(-.2, .2, 128).numpy())
     import soundfile as sf
     from nam.train.core import _get_packed_model_config
     from nam.models.wavenet import PackedWaveNet
@@ -308,6 +310,8 @@ def test_native_static_worker_resumes_and_exports(tmp_path, monkeypatch):
 def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind, monkeypatch):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus",
+                        lambda: torch.linspace(-.2, .2, 128).numpy())
     import soundfile as sf
     from paranam.recipes import training_preset
 
@@ -402,6 +406,8 @@ def test_native_selection_matches_pytorch_selector(tmp_path, method):
 def test_modern_static_uses_advanced_optimizer_and_decay(tmp_path, monkeypatch):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus",
+                        lambda: torch.linspace(-.2, .2, 128).numpy())
     import soundfile as sf
     from nam.train.core import _get_packed_model_config
     job = tmp_path / "job"
@@ -527,6 +533,8 @@ def test_native_export_uses_exact_shared_float32_compaction_and_metadata(monkeyp
     from paranam.export_metadata import finalize_native_export
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus",
+                        lambda: torch.linspace(-.2, .2, 128).numpy())
     config = _get_packed_model_config()
     payload = build_template(config, {"name": "Test"}, 48000)["model"]
     for entry in payload["config"]["submodels"]:
@@ -696,6 +704,8 @@ def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
     from paranam.recipes import training_preset
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus",
+                        lambda: torch.linspace(-.2, .2, 128).numpy())
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "2")
     (tmp_path / "training").mkdir()
     rng = np.random.default_rng(128)
@@ -781,6 +791,8 @@ def test_vulkan_precision_report_and_timings_are_native_state(monkeypatch):
 def test_trainable_ir_gradient_and_packed_export(monkeypatch):
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus",
+                        lambda: torch.linspace(-.2, .2, 128).numpy())
     from paranam.trainable_ir import forward, backward
     from nam.train.core import _get_packed_model_config
     from nam.models.wavenet import PackedWaveNet
@@ -897,6 +909,8 @@ def test_static_never_evaluates_train_esr(tmp_path, monkeypatch):
     from nam.train.core import _get_packed_model_config
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: torch.linspace(-.2, .2, 128)))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus",
+                        lambda: torch.linspace(-.2, .2, 128).numpy())
     histories, exports = [], []
     for every in (1, 100):
         root = tmp_path / str(every)

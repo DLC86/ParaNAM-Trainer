@@ -2123,10 +2123,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             if payload is not None:
                 try:
                     from .export_metadata import finalize_native_export
+                    from .native_export_metrics import read_export_template
                     save(Path(request["path"]), finalize_native_export(
-                        payload, read(job / "spec.json", spec), export_member, intermediate=True))
+                        payload, read(job / "spec.json", spec), export_member, intermediate=True,
+                        template=read_export_template(job, export_member)))
                     result = dict(id=request["id"], ok=True, path=request["path"])
-                except (OSError, ValueError) as error:
+                except (OSError, ValueError, RuntimeError) as error:
                     result = dict(id=request["id"], ok=False, error=str(error))
                 save(job / "export-result.json", result)
         action = member_action()
@@ -3252,7 +3254,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         # The best_path remains an uncompacted checkpoint snapshot. Only the
         # published model is finalized, so resume and candidate selection
         # never consume rounded decimal values.
-        save(target, finalize_native_export(model_file, read(job / "spec.json", spec), member))
+        save(target, finalize_native_export(model_file, read(job / "spec.json", spec), member,
+                                            template=member_template))
         if member not in completed:
             completed.append(member)
         results = dict(progress.get("member_results", {}))

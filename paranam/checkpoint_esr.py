@@ -18,19 +18,15 @@ def checkpoint_stamp(job, native=None):
     return None
 
 
-def evaluate_native(job, spec):
+def evaluate_model_rows(model, spec, *, splits=("validation", "train_evaluation")):
     import numpy as np
     from concurrent.futures import ThreadPoolExecutor
-    from .fast_cpu_training import Model, Audio, load_capture, read
+    from .fast_cpu_training import Audio, load_capture
     from .a2_flavors import flavor_for
     from .evaluation import chunk_esr_with_context
     from .chunk_signals import chunks_enabled
 
-    selected = read(job / "member-0" / "model_parametric.pnam")
-    template = read(job / "fast-cpu-template.json")
-    model = Model({**template, "model": selected})
-    model.require_host_conditioner()
-    frames = spec["preferences"]["advanced_training"]["ny"]
+    frames = spec["preferences"].get("advanced_training", {}).get("ny", 8192)
     audio = Audio(model, frames)
     flavor = flavor_for(spec)
     audio.active_sides = (0, 1) if flavor == "packed" else (0 if flavor == "lite" else 1,)
@@ -41,6 +37,8 @@ def evaluate_native(job, spec):
     with ThreadPoolExecutor(max_workers=2) as pool:
         for split, name, exclude in (("validation", "validation", "synthetic_mute_validation_indices"),
                                       ("train_evaluation", "train", "synthetic_mute_train_indices")):
+            if split not in splits:
+                continue
             excluded = set(spec.get("learning", {}).get(exclude, []))
             for i, raw in enumerate(spec["data"].get(split, [])):
                 if i in excluded:
@@ -63,7 +61,38 @@ def evaluate_native(job, spec):
                 for side in audio.active_sides:
                     item[("lite", "full")[side]] = float(error[side] / power)
                 result.append(item)
-    return selected.get("metadata", {}).get("training", {}), result
+    return result
+
+
+def evaluate_native(job, spec):
+    from .fast_cpu_training import read
+    from .native_export_metrics import parametric_export_model, read_export_template
+
+    selected = read(job / "member-0" / "model_parametric.pnam")
+    if selected is None:
+        raise ValueError("No complete native parametric checkpoint is available")
+    model = parametric_export_model(selected, read_export_template(job, 0))
+    return selected.get("metadata", {}).get("training", {}), evaluate_model_rows(model, spec)
+
+
+def complete_native_train_esr(spec, model, scores):
+    """Preserve existing metrics; evaluate missing held-out train ESR natively."""
+    from .a2_flavors import flavor_for
+
+    scores = dict(scores)
+    missing = [size for size in ("full", "lite")
+               if scores.get(size) is None or not math.isfinite(scores[size])]
+    if not missing or not spec.get("data", {}).get("train_evaluation"):
+        return scores
+    rows = evaluate_model_rows(model, spec, splits=("train_evaluation",))
+    flavor = flavor_for(spec)
+    for size in missing:
+        source = size if flavor == "packed" else flavor
+        values = [row[source] for row in rows
+                  if source in row and math.isfinite(row[source])]
+        if values:
+            scores[size] = sum(values) / len(values)
+    return scores
 
 
 def run(job, output):
