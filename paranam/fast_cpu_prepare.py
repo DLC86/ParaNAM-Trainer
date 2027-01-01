@@ -8,7 +8,12 @@ def build_template(model, metadata, sample_rate, seed=938):
         library = available_library()
         if library is not None:
             return static_template(model, metadata, sample_rate, seed, library)
-    elif model["net"]["name"] == "HyperA2" and "conditioning" not in model["net"]["config"]:
+    elif "conditioning" in model["net"]["config"]:
+        from .native_initialization import available_library, film_template
+        library = available_library(film=True)
+        if library is not None:
+            return film_template(model, metadata, sample_rate, seed, library)
+    elif model["net"]["name"] == "HyperA2":
         from .native_initialization import available_library, hyper_template
         library = available_library(hyper=True)
         if library is not None:
@@ -17,8 +22,8 @@ def build_template(model, metadata, sample_rate, seed=938):
 
 
 def _legacy_build_template(model, metadata, sample_rate, seed=938):
-    # Temporary compatibility path for FiLMA2 initialization and
-    # cloud-only installations without the native library.
+    # Temporary compatibility path for cloud-only installations without
+    # the native library and legacy Engine clients.
     import torch
 
     from nam.models.parametric import HyperA2, FiLMA2

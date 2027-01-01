@@ -1,7 +1,7 @@
-"""Adapter for the native canonical static A2 initialization recipe.
+"""Adapter for the native canonical A2 initialization recipes.
 
-The legacy constructor is kept separately for unmigrated FiLMA2 jobs
-and transitional cloud-only installations without a local PNAM-Engine.
+The legacy constructor is kept separately for transitional cloud-only
+installations without a local PNAM-Engine.
 """
 import ctypes
 import json
@@ -47,7 +47,7 @@ def static_template(model, metadata, sample_rate, seed, library):
                 inactive_adam_count=2, initialization_version="packed-a2-native-v1")
 
 
-def available_library(*, hyper=False):
+def available_library(*, hyper=False, film=False):
     from . import gpugrad_model as gpu
     if not gpu.available():
         return None
@@ -55,7 +55,9 @@ def available_library(*, hyper=False):
         lib = gpu._library()
     except gpu.CpugradUnavailable:
         return None
-    names = ("pnam_a2_initialize_hyper_v2", "pnam_a2_hyper_layout_v1") if hyper else ("pnam_a2_initialize_packed_v1",)
+    names = (("pnam_a2_initialize_film_v1", "pnam_a2_hyper_layout_v1") if film else
+             ("pnam_a2_initialize_hyper_v2", "pnam_a2_hyper_layout_v1") if hyper else
+             ("pnam_a2_initialize_packed_v1",))
     if all(lib.has(name) for name in (*names, "pnam_a2_initial_config_v1")):
         return lib
     return None
@@ -195,3 +197,104 @@ def hyper_template(model, metadata, sample_rate, seed, library):
     return dict(model=dict(version="1.0.0", sample_rate=sample_rate, metadata=dict(metadata),
                            architecture="ParametricSlimmableContainer", config=root, weights=weights),
                 shapes=all_shapes, layout=[], initialization_version="hyper-a2-torch-cpu-v2")
+
+
+def film_template(model, metadata, sample_rate, seed, library):
+    """Freeze FiLMA2's shared Full parameters and the exact Lite prefix."""
+    from copy import deepcopy
+    from nam._a2_options import a2_activation
+    from nam._hyper_activations import INITIAL_COEFFICIENTS, LEARNABLE_ACTIVATIONS, resolve_activation
+    from nam.models.parametric._spec import ParamSpec
+
+    config = deepcopy(model["net"]["config"])
+    for key in ("sizes", "size", "sample_rate"):
+        config.pop(key, None)
+    specs = [ParamSpec.from_dict(p) for p in config.pop("params")]
+    if not specs or len({p.name for p in specs}) != len(specs):
+        raise ValueError("FiLMA2 requires unique parameter definitions")
+    input_dim = _positive_int(sum(p.num_inputs for p in specs), "input_dim")
+    params = [p.to_dict() for p in specs]
+    conditioning = config.pop("conditioning", "neural")
+    if conditioning not in ("linear", "neural"):
+        raise ValueError("Invalid FiLMA2 conditioning")
+    neural = conditioning == "neural"
+    hidden = config.pop("conditioner_activation", "ReLU")
+    act = resolve_activation(hidden, "ReLU") if neural else "ReLU"
+    activation = a2_activation(config.pop("activation", "LeakyReLU"))
+    scale = config.pop("head_scale", .01)
+    exported = config.pop("submodels", None)
+    if config:
+        raise ValueError("Unexpected FiLMA2 initialization configuration")
+    seed = operator.index(seed)
+    if not -(1 << 63) <= seed < (1 << 64):
+        raise ValueError("Initialization seed is outside the uint64 range")
+    coeff = np.asarray(INITIAL_COEFFICIENTS[LEARNABLE_ACTIVATIONS.index(act)]
+                       if act in LEARNABLE_ACTIVATIONS else (), np.float32)
+
+    raw = library.symbols["pnam_a2_hyper_layout_v1"](8)
+    if raw is None:
+        library.fail("FiLMA2 parameter layout")
+    tensors = json.loads(raw)
+    layout = [(t["name"], t["shape"]) for t in tensors]
+    fan = 16 if neural else input_dim
+    shapes = ([[16, input_dim], [16]] if neural else [])
+    if coeff.size:
+        shapes.append([coeff.size])
+    width = 23*8*2
+    shapes.extend(([width, fan], [width]))
+    base_count = 12145
+    hidden_count = sum(int(np.prod(shape, dtype=np.int64)) for shape in shapes[:-2])
+    count = base_count + hidden_count + width*(fan+2)
+    values = np.empty(count, np.float32)
+    library.check(library.symbols["pnam_a2_initialize_film_v1"](
+        seed & ((1 << 64)-1), input_dim, int(neural), coeff, coeff.size,
+        values, values.size), "FiLMA2 initialization")
+
+    full = values[:base_count]
+    hidden_values = values[base_count:base_count+hidden_count]
+    readout = values[base_count+hidden_count:]
+    w = readout[:width*fan].reshape(23, 8, 2, fan)
+    b = readout[width*fan:width*(fan+1)].reshape(23, 8, 2)
+    anchor = readout[width*(fan+1):].reshape(23, 8, 2)
+    children, weights = [], []
+    for size, channels, n in (("lite", 3, 1870), ("full", 8, 12145)):
+        base = []
+        for t in tensors:
+            shape, offset = t["shape"], t["export_offset"]
+            length = int(np.prod(shape, dtype=np.int64))
+            view = full[offset:offset+length].reshape(shape)[:channels]
+            if view.ndim == 3:
+                view = view[:, :channels]
+            base.append(view.ravel())
+        base = np.concatenate(base)
+        if base.size != n:
+            raise ValueError("Invalid FiLMA2 prefix layout")
+        wave = library.symbols["pnam_a2_initial_config_v1"](
+            channels, int(activation == "Fasttanh"))
+        if wave is None:
+            library.fail("FiLMA2 configuration")
+        wave = json.loads(wave)
+        wave["head_scale"] = scale
+        film = dict(conditioning=conditioning)
+        if act != "ReLU":
+            film["activation"] = act
+        wave.update(film=film, params=deepcopy(params))
+        flat = np.concatenate((base, np.asarray([scale], np.float32), hidden_values,
+                               w[:, :channels].ravel(), b[:, :channels].ravel(),
+                               anchor[:, :channels].ravel()))
+        children.append(dict(name=size, max_value=.5 if size == "lite" else 1.,
+                             architecture="FiLMA2", config=wave,
+                             weight_offset=len(weights), weight_count=flat.size,
+                             base_weight_count=n+1))
+        weights.extend(flat.tolist())
+    if exported is not None and [{k:v for k,v in c.items() if k != "metadata"} for c in exported] != children:
+        raise ValueError("FiLMA2 submodel layout does not match its configuration")
+    root = dict(size="full", head_scale=scale, conditioning=conditioning,
+                submodels=children, params=params)
+    if act != "ReLU":
+        root["conditioner_activation"] = act
+    if activation != "LeakyReLU":
+        root["activation"] = activation
+    return dict(model=dict(version="1.0.0", sample_rate=sample_rate, metadata=dict(metadata),
+                           architecture="ParametricSlimmableContainer", config=root, weights=weights),
+                shapes=[shapes], layout=layout, initialization_version="film-a2-native-v1")

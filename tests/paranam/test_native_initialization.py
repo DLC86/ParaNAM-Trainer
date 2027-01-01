@@ -138,3 +138,39 @@ def test_native_hyper_anchor_torch_reference(rank, selector):
         worst = max(worst, float(np.max(np.abs(actual-expected))))
     print(f"Torch {torch.__version__} {torch.backends.cpu.get_cpu_capability()} "
           f"rank={rank} selector={selector}: {equal}/{total} nonzero anchors bitwise equal, max abs={worst:.9g}")
+
+
+@pytest.mark.parametrize("activation", [None, *HIDDEN_ACTIVATIONS])
+@pytest.mark.parametrize("acoustic", ["LeakyReLU", "Fasttanh"])
+def test_native_film_template(activation, acoustic):
+    if available_library(film=True) is None:
+        pytest.skip("PNAM-Engine FiLMA2 initializer not installed")
+    config = dict(net=dict(name="HyperA2", config=dict(
+        params=[dict(name="Drive", min=0, max=10, default=5),
+                dict(name="Mode", min=0, max=1, default=1, type="switch", enum_names=["A", "B"])],
+        activation=acoustic, head_scale=.025, sizes=["lite"],
+        conditioning="linear" if activation is None else "neural")))
+    if activation is not None:
+        config["net"]["config"]["conditioner_activation"] = activation
+    native = build_template(config, {"name":"Fixture"}, 48000, 938)
+    legacy = _legacy_build_template(config, {"name":"Fixture"}, 48000, 938)
+    assert native.pop("initialization_version") == "film-a2-native-v1"
+    before, after = Model(legacy), Model(native)
+    assert before.film and after.film
+    assert before.channels == after.channels == (3, 8)
+    assert len(before.params) == len(after.params)
+    # Validate the entire serialized payload, including shared Lite prefixes,
+    # zero anchor and the legacy neural hidden RNG consumption order.
+    np.testing.assert_allclose(native["model"]["weights"], legacy["model"]["weights"], rtol=0, atol=2e-7)
+    for a,b in zip(before.params, after.params):
+        np.testing.assert_allclose(a,b,rtol=0,atol=2e-7)
+    np.testing.assert_array_equal(after.export()["weights"], native["model"]["weights"])
+    assert not np.any(after.branches[0].net.anchor)
+    for controls in (np.array([.5, 1, 0], np.float32), np.array([-.8,0,1], np.float32)):
+        for base, actual in zip(after.bases, after.forward(controls)):
+            np.testing.assert_array_equal(base, actual)
+    repeat = build_template(config, {"name":"Fixture"}, 48000, 938)
+    np.testing.assert_array_equal(repeat["model"]["weights"], native["model"]["weights"])
+    for model in (native["model"], legacy["model"]):
+        model["weights"] = []
+    assert native == legacy

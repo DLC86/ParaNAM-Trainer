@@ -36,7 +36,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "37a5530e288c67c92190b7fd9fdf333f4757994c"
-ENGINE_PIN = "12c42ef4dea95b53335c008221d9ae00fe5c982a"
+ENGINE_PIN = "d34c6ce2b95f65887b747be83fd2ffdda39b2a58"
 ENGINE_SUBMODULE = ROOT / "native" / "cpugrad"
 URL = "https://github.com/DLC86/cpugrad-PNAM.git"
 BRANCH = "pnam"  # the branch PIN was taken from; the pin, not the tip, is fetched
