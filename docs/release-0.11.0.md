@@ -31,6 +31,14 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 - Improved CPU spectral fallback and native gradient aggregation; reduced unused GPU work and timing overhead. Fixed per-capture HyperA2 validation weights, exact Adam state at resident-to-short-batch transitions, and CPU/GPU and split-device numerical parity.
 - Synthetic mute captures now use a configurable loss weight, included in all parametric training presets, normalized against real capture energy. The native waveform paths preserve mute and normalization behavior.
 
+## Optional training strategies inspired by Popstar
+
+- Advanced training settings now include **Capture combinations per batch** (1, 2, 4, 8 or Max), **Learning rate scheduler** (original exponential, duration-based exponential, cosine or constant), and **Weight averaging** (Off, EMA or SWA).
+- Mixed capture batches shuffle across the epoch, retain the original windows and update count, and keep synthetic mute windows separate. The native optimizer accumulates capture-normalized gradients before one Adam update.
+- Duration-based schedules support configurable final LR and **LR warm-up** (3% default); new runs schedule each update against the planned duration, reading the current epoch target at each epoch. EMA tracks optimizer updates with adaptive decay; SWA averages second-half epoch snapshots. Validation and export use the averaged weights, while checkpoints preserve the live optimizer and averaging state.
+- Optional **Adaptive gradient clipping** tracks the gradient norm of each independent width (one shared group for FiLM), preserving the fixed clip as an upper limit. The original training choices remain the defaults.
+- Thanks to Popstar for sharing the comparative training experiment and the ideas behind mixed-capture batches, run-length-aware LR scheduling, EMA and adaptive gradient clipping. These are independently implemented for ParaNAM’s native backend. Mixed A2 models without trainable IR use parallel CPU workers or Vulkan per-window weights and gradients, with a capture-normalized whole-batch MRSTFT objective. Single-device full mixed batches can also compute the normalized spectral loss on GPU; split-device or CPU-loss sessions use a shared host spectral loss. VRAM-constrained GPU sessions can fall back to individual windows; trainable IR models retain the microbatch path. Actual throughput depends on geometry, device and loss configuration.
+
 ## Benchmarking and hardware optimization
 
 - Hardware optimization uses upstream reference defaults until a compatible profile is saved; tuning is explicit rather than performed implicitly during every training run. Profiles retain hardware/driver, workload, precision and geometry compatibility checks and can survive application updates when compatible.
@@ -55,7 +63,7 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 ## Packaging, shared libraries and licensing
 
 - Removed obsolete duplicate native training libraries from installers and unnecessary Qt Quick/QML, WebEngine, PDF and virtual keyboard payloads while retaining required Qt Widgets and Torch runtime modules. Removed the provenance-only duplicate capture WAV from the frozen app; playable capture audio remains included.
-- Updated native engine build pins, Linux C++20 format support, stable Windows VS 2022 toolchain, macOS Vulkan-driver packaging/validation and cloud runtime packaging; combined native playback/training code is built against the same pinned dependencies.
+- Updated native engine build pins, Linux C++20 format support, stable Windows VS 2022 toolchain, macOS Vulkan-driver packaging/validation and cloud runtime packaging; combined native playback/training code is built against the same pinned dependencies. The release build pins and tracked submodules agree: PNAM-Engine `629a398b` and cpugrad-PNAM `37a5530e`.
 - Fixed the native worker pool for Apple libc++ on Intel and Apple Silicon, preserving parallel execution and barrier synchronization without requiring `std::jthread`.
 - Removed the native engine's legacy `std::format` shim; loss specification numbers use portable, locale-independent round-trip formatting on macOS Monterey and other toolchains.
 - Added frozen-bundle and compressed installer size diagnostics, platform-native playback/capture/training smoke tests, dependency inventories and exact-source installer provenance checks.

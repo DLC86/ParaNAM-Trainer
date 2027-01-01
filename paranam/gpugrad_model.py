@@ -276,7 +276,7 @@ _SYMBOLS = (
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
     "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_capture_host", "pnam_host_parametric_step",
-    "pnam_host_parametric_times", "pnam_host_parametric_destroy", "pnam_host_parametric_options", "pnam_host_parametric_create_split", "pnam_host_parametric_prefetch_options", "pnam_host_parametric_activation_options", "pnam_host_parametric_batch_options", "pnam_host_training_options", "pnam_host_training_views", "pnam_host_cpu_times", "pnam_host_gpu_profile_at", "pnam_host_gpu_profile_reset",
+    "pnam_host_parametric_times", "pnam_host_parametric_destroy", "pnam_host_parametric_options", "pnam_host_parametric_create_split", "pnam_host_parametric_prefetch_options", "pnam_host_parametric_activation_options", "pnam_host_parametric_batch_options", "pnam_host_training_options", "pnam_host_training_views", "pnam_host_mixed_step", "pnam_host_training_policy", "pnam_host_mixed_levels", "pnam_host_cpu_times", "pnam_host_gpu_profile_at", "pnam_host_gpu_profile_reset",
     "pnam_host_parametric_capture_batch", "pnam_host_parametric_resident_active",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
@@ -420,6 +420,11 @@ class _Library:
             ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_int], handle)
         sig("pnam_host_parametric_activation_options", [handle, ctypes.c_int], ctypes.c_int)
         sig("pnam_host_training_options", [handle,handle,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_uint,ctypes.c_int,ctypes.c_int],ctypes.c_int)
+        sig("pnam_host_mixed_levels", [handle,handle,flat,ctypes.c_size_t],ctypes.c_int)
+        sig("pnam_host_training_policy", [handle, handle, sizes, sizes, sizes, sizes, ctypes.c_size_t,
+            ctypes.c_size_t, handle, handle, handle], ctypes.c_int)
+        sig("pnam_host_mixed_step", [handle, handle, sizes, u32, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int], ctypes.c_int)
         sig("pnam_host_training_views", [handle,handle,sizes,sizes,sizes,ctypes.c_size_t],ctypes.c_int)
         sig("pnam_host_cpu_times", [handle,f64,ctypes.c_int],ctypes.c_int)
         sig("pnam_host_gpu_profile_at", [handle,ctypes.c_size_t,ctypes.POINTER(ctypes.c_double),ctypes.POINTER(ctypes.c_size_t)],ctypes.c_char_p)
@@ -3376,6 +3381,57 @@ class NativeTrainingDriver:
         if rc != 1:
             self.lib.check(rc, "native epoch loop")
         return rc == 0
+
+    def configure_mixed_levels(self, native, energies):
+        native.lib.require(("pnam_host_mixed_levels",), "native mixed capture loss")
+        handles = (None,native.handle) if getattr(native,"cpu",False) else (native.handle,None)
+        levels = np.asarray([1./np.sqrt(max(e[0],1e-12)) if e is not None else 1. for e in energies],np.float32)
+        native.lib.check(native.lib.symbols["pnam_host_mixed_levels"](*handles,levels,len(levels)), "mixed capture levels")
+
+    def configure_policy(self, native, model, averaging, guard, steps):
+        native.lib.require(("pnam_host_training_policy",), "native training policy")
+        cpu = getattr(native, "cpu", False)
+        handles = (None, native.handle) if cpu else (native.handle, None)
+        params = model.params
+        as_size = lambda x: np.asarray(x, dtype=np.uintp)
+        groups = [i for i, group in enumerate(model.groups) for _ in group]
+        averaging.initialize_step(params)
+        shadow = as_size([w.ctypes.data for w in averaging.weights] if averaging.step_ema else [0]*len(params))
+        native.lib.check(native.lib.symbols["pnam_host_training_policy"](
+            *handles, as_size([w.ctypes.data for w in params]), shadow,
+            as_size([w.size for w in params]), as_size(groups), len(params), steps,
+            averaging.counter.ctypes.data if averaging.step_ema else None,
+            guard.typical.ctypes.data if guard.enabled else None,
+            guard.seen.ctypes.data if guard.enabled else None), "native training policy")
+
+    def mixed_batches(self, batches, first_step, poll, progress, *, native, rates, decay, clip, adamw):
+        native.lib.require(("pnam_host_mixed_step",), "mixed capture training")
+        if any(not windows or any(i not in native.eligible for i, _ in windows) for windows in batches):
+            raise ValueError("Mixed batch contains unsupported captures")
+        cpu = getattr(native, "cpu", False)
+        handles = (None, native.handle) if cpu else (native.handle, None)
+        step, last_poll = first_step, 0.
+        for index, windows in enumerate(batches):
+            now = time.monotonic()
+            if now-last_poll >= .25:
+                last_poll = now
+                if not poll(index):
+                    return False
+            started = time.perf_counter()
+            captures = np.asarray([i for i, _ in windows], dtype=np.uintp)
+            positions = np.asarray([p for _, p in windows], dtype=np.uint32)
+            if not cpu:
+                for side in native.pair.active_sides:
+                    native.pair.engines[side]._last_weights = None
+            rc = native.lib.symbols["pnam_host_mixed_step"](
+                *handles, captures, positions, len(windows), step, *rates[index],
+                decay, clip or 0., int(clip is not None), int(adamw))
+            rejected = int(rc == -2)
+            if not rejected:
+                native.lib.check(rc, "native mixed capture training")
+                step += 1
+            progress(index+1, 1, rejected, time.perf_counter()-started)
+        return True
 
     def native_batches(self, total, batch, first_step, poll, progress, *, native, schedule, rates, **kwargs):
         require_native_training(native.lib, gpu=not getattr(native, "cpu", False))

@@ -1729,6 +1729,44 @@ class WizardWindow(
             field.setFixedWidth(260)
             self.advanced_fields[key] = field
             advanced_form.addRow(caption, field)
+        for key, caption, items, tooltip in (
+            ("capture_combinations_per_batch", "Capture combinations per batch",
+             [("1 (single capture)", 1), ("2", 2), ("4", 4), ("8", 8), ("Max", "max")],
+             "Mix different knob settings in one optimizer update. Higher values may reduce GPU throughput."),
+            ("learning_rate_scheduler", "Learning rate scheduler",
+             [("Exponential decay", "exponential"), ("Adaptive exponential decay", "adaptive_exponential"),
+              ("Cosine annealing", "cosine"), ("Constant", "constant")],
+             "Duration-based schedules reach the final rate on the last planned update."),
+            ("weight_averaging", "Weight averaging",
+             [("Off", "off"), ("EMA", "ema"), ("SWA", "swa")],
+             "EMA averages optimizer updates with an adaptive decay; SWA averages the second half of planned epochs. Validation/export use the average."),
+        ):
+            selector = QComboBox()
+            for title, value in items:
+                selector.addItem(title, value)
+            selector.setToolTip(tooltip)
+            self.advanced_fields[key] = selector
+            advanced_form.addRow(caption, selector)
+            selector.currentIndexChanged.connect(self.save_preferences)
+        final_rate = QDoubleSpinBox()
+        final_rate.setDecimals(3)
+        final_rate.setRange(0.001, 100.)
+        final_rate.setValue(2.)
+        final_rate.setSuffix(" %")
+        self.advanced_fields["final_learning_rate_percent"] = final_rate
+        advanced_form.addRow("Final learning rate", final_rate)
+        warmup = QDoubleSpinBox()
+        warmup.setRange(0., 50.)
+        warmup.setDecimals(2)
+        warmup.setValue(3.)
+        warmup.setSuffix(" %")
+        warmup.setToolTip("Warm-up fraction for duration-based schedules (20–2000 steps, at most half the run). Zero disables warm-up.")
+        self.advanced_fields["learning_rate_warmup_percent"] = warmup
+        advanced_form.addRow("LR warm-up", warmup)
+        guard = QCheckBox("Adaptive gradient clipping")
+        guard.setToolTip("Clip each independent model group relative to its running gradient norm; fixed clipping remains an upper limit.")
+        self.advanced_fields["adaptive_gradient_clipping"] = guard
+        advanced_form.addRow(guard)
         from nam.models.losses import (
             DEFAULT_RMS_LEVEL_WEIGHT,
             DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
@@ -2631,6 +2669,25 @@ class WizardWindow(
         parametric = (
             kind or self.workspace.preferences["capture_type"]
         ) == "parametric"
+        scheduler = self.advanced_fields["learning_rate_scheduler"].currentData()
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["capture_combinations_per_batch"], parametric)
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["final_learning_rate_percent"],
+                                                   scheduler in ("adaptive_exponential", "cosine"))
+        self.advanced_panel.layout().setRowVisible(self.advanced_fields["learning_rate_warmup_percent"],
+                                                   scheduler in ("adaptive_exponential", "cosine"))
+        if scheduler != "exponential":
+            for key in ("rate_preset", "hypernetwork_rate_preset", "lr_decay", "hypernetwork_lr_decay",
+                        "lr_decay_factor", "hypernetwork_lr_decay_factor"):
+                self.advanced_fields[key].setEnabled(False)
+            factor = 1. if scheduler == "constant" else self.advanced_fields["final_learning_rate_percent"].value()/100.
+            audio = self.advanced_fields["learning_rate"].value()
+            hyper = self.advanced_fields["hypernetwork_learning_rate"].value()
+            self.rate_preview.setText(f"Final planned update: audio LR {audio*factor:.3e}"
+                + (f", hypernetwork LR {hyper*factor:.3e}" if parametric else ""))
+            self.rate_preview.setVisible(True)
+            return
+        self.advanced_fields["lr_decay_factor"].setEnabled(True)
+        self.advanced_fields["hypernetwork_lr_decay_factor"].setEnabled(parametric)
         self.advanced_fields["rate_preset"].setEnabled(parametric)
         hyper_preset = self.advanced_fields["hypernetwork_rate_preset"].currentData()
         self.advanced_fields["hypernetwork_rate_preset"].setEnabled(parametric)

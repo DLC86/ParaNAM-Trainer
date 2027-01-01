@@ -2064,7 +2064,7 @@ def checkpoint_payload(job, spec, member):
         raise ValueError("Native checkpoint has no frozen template to export from")
     model = Model(template)
     for i, param in enumerate(model.params):
-        weights = np.asarray(saved[f"w{i}"], np.float32)
+        weights = np.asarray(saved.get(f"average_w{i}", saved[f"w{i}"]), np.float32)
         if weights.shape != param.shape:
             raise ValueError("Native checkpoint weights do not match the template")
         param[:] = weights
@@ -2176,10 +2176,19 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     options = dict(prefs["advanced_training"], fast_cpu_mrstft="native-audiofft")
     frames = options["ny"]
     batch = prefs["batch_size"]
+    from .training_strategies import WeightAverage, GradientGuard, combination_count, mix_batches, validate_strategies
+    validate_strategies(options)
+    combinations = 1 if spec.get("static_captures") else combination_count(options, batch)
+    averaging_mode = options.get("weight_averaging", "off")
+    print(f"Capture combinations per batch: {combinations} | Weight averaging: {averaging_mode} | "
+          f"LR scheduler: {options.get('learning_rate_scheduler', 'exponential')}", flush=True)
     modern = template.get("native_recipe_version", 0) >= 2
     use_recipe = modern or bool(template.get("parametric_recipe_version"))
     learning = spec.get("learning", {}) if use_recipe else {}
     model_config = spec["model"] if use_recipe else {}
+    step_ema = averaging_mode == "ema" and model_config.get("training_strategy_version", 1) >= 2
+    guard_enabled = options.get("adaptive_gradient_clipping", False)
+    native_policy = step_ema or guard_enabled
     loss_config = model_config.get("loss", {})
     # Static PyTorch uses MSE (the parametric waveform selector is hidden).
     if modern and spec.get("static_captures"):
@@ -2412,6 +2421,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             end = start+len(model.groups[side])
             optimizer_views = ([(i,s) for i,s in active_views if start<=i<end]
                                if active_views is not None else [(i,slice(None)) for i in range(start,end)])
+        averaging = WeightAverage(averaging_mode, prefs["epochs"], step_ema)
+        gradient_guard = GradientGuard(guard_enabled)
         epoch = step = schedule_step = 0
         previous_batches, previous_seconds, previous_validation = 0, 0., []
         best = float("inf")
@@ -2446,10 +2457,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     raise ValueError("Checkpoint is missing its inactive Adam layout")
                 for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
                     p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
+                averaging.restore(state, model.params, epoch)
+                gradient_guard.restore(state, epoch)
         gpu_resident = None
         resident_requested = gpu_profile_option(audio.gpu, "parametric_resident",
             gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto"))
-        if (resident_requested and audio.gpu is not None and not model.static and not model.ir_taps
+        if (combinations == 1 and not native_policy and resident_requested and audio.gpu is not None and not model.static and not model.ir_taps
                 and not deterministic and optimizer_views is None
                 and optimizer.get("class") in ("Adam", "AdamW")
                 and gpu_option_enabled("PARANAM_CPUGRAD_GPU_ADAM", "PARANAM_VULKAN_HYPER", "auto") is not False
@@ -2470,7 +2483,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         adam_supported = (optimizer.get("class") == "AdamW" or
                           (optimizer.get("class") == "Adam" and
                            (decay == 0 or gpu_capability(audio.gpu,"gpu_adam_coupled",False))))
-        if (gpu_resident is None and gpu_adam_requested and audio.gpu is not None
+        if (combinations == 1 and not native_policy and gpu_resident is None and gpu_adam_requested and audio.gpu is not None
                 and not model.static and optimizer_views is None and not deterministic
                 and not audio.gpu.devices
                 and gpu_capability(audio.gpu, "gpu_adam", False)
@@ -2622,7 +2635,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         cpu_spare = max(0, available_cpu_workers() - workers) if audio.gpu is None else 0
         cpu_async = (audio.gpu is None and not deterministic and cpu_spare >= 2
                      and os.environ.get("PARANAM_FAST_CPU_ASYNC_VALIDATION", "1") != "0")
-        async_validation = cpu_validation or cpu_async
+        async_validation = (cpu_validation or cpu_async) and averaging_mode == "off"
         validation_workers = (min(4, cpu_spare-1) if cpu_async else
                               max(1, min(workers, int(os.environ.get("PARANAM_VULKAN_VALIDATION_THREADS", "4"))))
                               if async_validation else 1)
@@ -2736,7 +2749,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 timer.add(split, time.perf_counter()-split_started)
             return metrics
 
-        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None, timing_snapshot=None):
+        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None, timing_snapshot=None, raw_params=None):
             nonlocal best, lite_best, frontier, history, completed_epoch
             checkpoint_started = time.perf_counter()
             progress_write(message="Saving checkpoint")
@@ -2745,6 +2758,11 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             record = dict(epoch=epoch, full=full, lite=lite, mean=(lite+full)/2)
             if tf is not None:
                 record.update(train_full=tf, train_lite=tl)
+            # Once SWA begins, select only averaged candidates; earlier raw
+            # snapshots remain in the history but cannot win the final export.
+            if averaging_mode == "swa" and averaging.count == 1 and epoch == averaging.start:
+                best = lite_best = float("inf")
+                frontier = {"full": [], "lite": []}
             replace_full = full < best
             replace_lite = lite < lite_best if separate_lite else replace_full
             if modern:
@@ -2796,6 +2814,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     for stem in ("validation_esr", "train_esr", "epoch"):
                         key = f"{stem}_{old_size}"
                         training[key] = old_training[key]
+                if averaging_mode != "off":
+                    training.update(weight_averaging=averaging_mode, **{
+                        ("averaged_updates" if step_ema else "averaged_epochs"): averaging.count})
                 payload["metadata"]["training"] = training
                 if modern:
                     training.update(checkpoint_method=method, checkpoint_alpha=alpha,
@@ -2815,7 +2836,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 state["schedule_step"] = schedule_step
             if inactive_steps is not None:
                 state["inactive_adam_steps"] = inactive_steps
-            for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
+            state.update(averaging.state())
+            state.update(gradient_guard.state())
+            for i, (p, (m, v)) in enumerate(zip(model.params if raw_params is None else raw_params, moments)):
                 state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
             atomic(checkpoint, lambda stream: np.savez(stream, **state))
             if modern and changed:
@@ -2996,6 +3019,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
         from .gpugrad_model import NativeTrainingDriver
         training_driver = NativeTrainingDriver(native_parametric.lib, required=True)
+        if combinations > 1:
+            training_driver.configure_mixed_levels(native_parametric, energies)
         if async_validation:
             label_esr = "Validation ESR" if model.static else "Validation ESR / Train ESR"
             print(f"{'Fast CPU' if cpu_async else 'Vulkan'}: asynchronous CPU {label_esr} ({validation_workers} threads)", flush=True)
@@ -3008,6 +3033,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     raise RuntimeError("Native epoch index disagrees with checkpoint")
                 rng = np.random.default_rng(training_seed + member + epoch*1009)
                 batches = training_driver.plan(chunks, rng, batch, use_recipe, modern)
+                if combinations > 1:
+                    batches = mix_batches(batches, combinations, batch, rng, synthetic_indices)
                 total = len(batches)
                 if device_net is not None:
                     device_net.reuse_remaining=max(0,epoch_limit()-epoch)*total
@@ -3051,12 +3078,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
 
                 # Validate the entire schedule before making any updates.
-                native_schedule = native_parametric.prepare_schedule(batches)
+                native_schedule = native_parametric.prepare_schedule(batches) if combinations == 1 and not native_policy else []
                 unsupported = next((i for i, item in enumerate(native_schedule) if item is None), None)
                 if unsupported is not None:
                     raise RuntimeError(f"PNAM-Engine cannot execute batch {unsupported+1} (capture {batches[unsupported][0][0]}); no Python training fallback")
+                planned_epochs = epoch_limit()
                 native_rates = [rates_for_update(model_config.get("lr_scheduler"), base_rates,
-                                                epoch, (schedule_step if modern else step)+i) for i in range(total)]
+                                                epoch, (schedule_step if modern else step)+i, total, planned_epochs) for i in range(total)]
 
                 def poll_batches(_done):
                     action = member_action() if pending_epoch is not None else None
@@ -3088,11 +3116,17 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 gpu_ms_count[phase]=gpu_ms_count.get(phase,0)+n
                     report_batch(done, time.perf_counter(), count, elapsed=elapsed)
 
-                if not training_driver.native_batches(total, batch, step+1, poll_batches,
-                        native_progress, native=native_parametric,
-                        schedule=native_schedule, rates=native_rates,
-                        decay=optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY),
-                        clip=clip, adamw=optimizer.get("class") == "AdamW"):
+                optimizer_args = dict(native=native_parametric, rates=native_rates,
+                    decay=optimizer.get("weight_decay", DEFAULT_WEIGHT_DECAY),
+                    clip=clip, adamw=optimizer.get("class") == "AdamW")
+                if native_policy:
+                    training_driver.configure_policy(native_parametric, model, averaging, gradient_guard, total)
+                if combinations > 1 or native_policy:
+                    ok = training_driver.mixed_batches(batches, step+1, poll_batches, native_progress, **optimizer_args)
+                else:
+                    ok = training_driver.native_batches(total, batch, step+1, poll_batches,
+                        native_progress, schedule=native_schedule, **optimizer_args)
+                if not ok:
                     return False
                 sync_gpu_adam_state()
                 if device_net is not None:
@@ -3129,6 +3163,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 # cadence or checkpoint selection. Training already overlapped its CPU evaluation.
                 finish_pending()
                 limit = epoch_limit()
+                averaging.update(epoch+1, model.params)
                 if async_validation and epoch+1 < limit:
                     snapshot = Model(member_template)
                     for destination, source in zip(snapshot.params, model.params):
@@ -3146,19 +3181,25 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     epoch += 1
                 else:
                     validation_started = time.monotonic()
+                    evaluation_model = model
+                    if averaging.weights:
+                        evaluation_model = Model(member_template)
+                        for destination, source in zip(evaluation_model.params, averaging.weights):
+                            destination[:] = source
+                        evaluation_model.require_host_conditioner()
                     if cpu_validation:
-                        validation_audio = Audio(model, frames)
+                        validation_audio = Audio(evaluation_model, frames)
                         validation_audio.active_sides = audio.active_sides
-                        metrics = evaluate(model, validation_audio, validation_pool, epoch, limit, timer, epoch_rate=epoch_rate)
+                        metrics = evaluate(evaluation_model, validation_audio, validation_pool if async_validation else pool, epoch, limit, timer, epoch_rate=epoch_rate)
                     else:
-                        metrics = evaluate(model, audio, pool, epoch, limit, timer, epoch_rate=epoch_rate)
+                        metrics = evaluate(evaluation_model, audio, pool, epoch, limit, timer, epoch_rate=epoch_rate)
                     if metrics is None:
                         return False
                     elapsed = time.monotonic()-validation_started
                     timing.validation_times.append(elapsed)
                     epoch += 1
-                    commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps,
-                                 metrics, timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot)
+                    commit_epoch(epoch, evaluation_model, moments, step, schedule_step, inactive_steps,
+                                 metrics, timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot, raw_params=model.params)
                 action = member_action()
                 if action in ("stop", "pause", "switch_device") or epoch >= epoch_limit():
                     finish_pending()

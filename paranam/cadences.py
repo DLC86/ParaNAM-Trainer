@@ -110,7 +110,8 @@ def legacy_cadence_fingerprint(workspace, spec, batch_size=None):
     if not saved:
         return None
     current = workspace.training_options()
-    original = {**current, **saved}
+    from .training_strategies import DEFAULTS
+    original = {**current, **DEFAULTS, **saved}
     for key in ("lr_decay_factor", "hypernetwork_lr_decay_factor"):
         if key not in saved:
             original.pop(key, None)

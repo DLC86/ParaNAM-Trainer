@@ -88,7 +88,9 @@ def training_preset(name):
         raise ValueError(f"Unknown training preset: {name}")
     # Each recipe is explicit; frozen jobs keep their own effective options.
     film = name in FILM_PRESETS
+    from .training_strategies import DEFAULTS
     return dict(
+        **DEFAULTS,
         a2_flavor="packed",
         a2_activation="LeakyReLU",
         trainable_ir_taps=0,
