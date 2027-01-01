@@ -55,7 +55,7 @@ def available_library(*, hyper=False):
         lib = gpu._library()
     except gpu.CpugradUnavailable:
         return None
-    names = ("pnam_a2_initialize_hyper_v1", "pnam_a2_hyper_layout_v1") if hyper else ("pnam_a2_initialize_packed_v1",)
+    names = ("pnam_a2_initialize_hyper_v2", "pnam_a2_hyper_layout_v1") if hyper else ("pnam_a2_initialize_packed_v1",)
     if all(lib.has(name) for name in (*names, "pnam_a2_initial_config_v1")):
         return lib
     return None
@@ -174,7 +174,7 @@ def hyper_template(model, metadata, sample_rate, seed, library):
         count = base_count + sum(int(np.prod(shape, dtype=np.int64)) for shape in shapes) + output
         values = np.empty(count, np.float32)
         target_arr = np.asarray(triples, np.int32)
-        library.check(library.symbols["pnam_a2_initialize_hyper_v1"](
+        library.check(library.symbols["pnam_a2_initialize_hyper_v2"](
             seed, cursor.value, channels, input_dim, hidden_arr, hidden_arr.size,
             coeff_arr, coeff_arr.size, target_arr, len(delta), values, values.size,
             ctypes.byref(cursor)), "HyperA2 initialization")
@@ -194,4 +194,4 @@ def hyper_template(model, metadata, sample_rate, seed, library):
         root["activation"] = activation
     return dict(model=dict(version="1.0.0", sample_rate=sample_rate, metadata=dict(metadata),
                            architecture="ParametricSlimmableContainer", config=root, weights=weights),
-                shapes=all_shapes, layout=[], initialization_version="hyper-a2-native-v1")
+                shapes=all_shapes, layout=[], initialization_version="hyper-a2-torch-cpu-v2")

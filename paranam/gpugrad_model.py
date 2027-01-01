@@ -272,7 +272,7 @@ _TrainingNativeProgress = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_size_t, ctypes
 _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
     "pnam_cpugrad_has_gpu", "pnam_metadata_loudness", "pnam_metadata_gain",
-    "pnam_a2_metadata", "pnam_a2_initialize_packed_v1", "pnam_a2_initial_config_v1", "pnam_a2_hyper_layout_v1", "pnam_a2_initialize_hyper_v1", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
+    "pnam_a2_metadata", "pnam_a2_initialize_packed_v1", "pnam_a2_initial_config_v1", "pnam_a2_hyper_layout_v1", "pnam_a2_initialize_hyper_v1", "pnam_a2_initialize_hyper_v2", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
     "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_capture_host", "pnam_host_parametric_step",
@@ -369,6 +369,9 @@ class _Library:
         i32 = np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
         sig("pnam_a2_hyper_layout_v1", [ctypes.c_int], ctypes.c_char_p)
         sig("pnam_a2_initialize_hyper_v1", [ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int, i32, ctypes.c_size_t, f32, ctypes.c_size_t,
+            i32, ctypes.c_size_t, f32, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int)
+        sig("pnam_a2_initialize_hyper_v2", [ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_int, ctypes.c_int, i32, ctypes.c_size_t, f32, ctypes.c_size_t,
             i32, ctypes.c_size_t, f32, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int)
         sig("pnam_a2_initial_config_v1", [ctypes.c_int, ctypes.c_int], ctypes.c_char_p)

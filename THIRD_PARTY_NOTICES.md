@@ -69,7 +69,7 @@ desktop interface and audio streaming use Qt and PortAudio as before.
 
 ## Fast CPU and Vulkan native training
 
-The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/f1e975b58c2a22ee2f261db2db6ab1e442dc0251) at `f1e975b58c2a22ee2f261db2db6ab1e442dc0251` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
+The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/6bc1e1aa9d1bd74878c73c849cf2ef29fa3f08db) at `6bc1e1aa9d1bd74878c73c849cf2ef29fa3f08db` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
 the actual source revisions, not the latest upstream release:
 
 - [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer/tree/562e61e1bd4997d5114464164975747a5a2e4d4d),
@@ -357,3 +357,5 @@ The desktop cloud extra includes Google LLC's [google-colab-cli 0.8.0](https://g
 included by the desktop packaging recipe. ParaNAM calls their Python components
 and adapts the Colab browser-consent flow and file transfer orchestration; the
 upstream clients are not modified. The respective service terms and quotas apply.
+
+The native HyperA2 v2 anchor initializer includes an altered portable adaptation of Giovanni Garberoglio's Zlib-licensed AVX math functions (based on Julien Pommier's sse_mathfun.h), from PyTorch v2.10.0. The full source notice is preserved in [PNAM-Engine's torch_cpu_normal.h](https://github.com/DLC86/PNAM-Engine/blob/6bc1e1aa9d1bd74878c73c849cf2ef29fa3f08db/torch_cpu_normal.h); the native implementation does not require the PyTorch runtime.

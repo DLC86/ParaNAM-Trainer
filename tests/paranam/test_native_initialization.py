@@ -56,13 +56,16 @@ def test_native_hyper_template(activation, mode):
         hypernet=dict(mode=mode, rank=2, hidden_sizes=[4, 3], activation=activation))))
     native = build_template(config, {}, 48000, 938)
     legacy = _legacy_build_template(config, {}, 48000, 938)
-    assert native.pop("initialization_version") == "hyper-a2-native-v1"
+    assert native.pop("initialization_version") == "hyper-a2-torch-cpu-v2"
     before, after = Model(legacy), Model(native)
     assert before.channels == after.channels == (3, 8)
     assert len(before.params) == len(after.params)
     for a,b in zip(before.params, after.params):
         np.testing.assert_allclose(a,b,rtol=0,atol=2e-7)
-    for branch in after.branches:
+    for old, branch in zip(before.branches, after.branches):
+        # The default selector excludes dilated kernels: each low-rank
+        # vector takes the exact scalar/double normal path on every CPU.
+        np.testing.assert_array_equal(old.net.anchor, branch.net.anchor)
         assert np.all(branch.net.params[-1] == 0)
         anchor = branch.net.anchor
         if mode == "full":
@@ -99,3 +102,39 @@ def test_native_hyper_selector_no_hidden(selector):
         np.testing.assert_allclose(u,v,rtol=0,atol=2e-7)
     native["model"]["weights"] = legacy["model"]["weights"] = []
     assert native == legacy
+
+
+@pytest.mark.parametrize("rank", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("selector", [None, {"include_suffixes": ["_conv.weight"]},
+                                      {"exclude_suffixes": ["_conv.weight"]}])
+def test_native_hyper_anchor_torch_reference(rank, selector):
+    """Cover strided U, contiguous V, tail blocks, cached normals and rank caps."""
+    import torch
+
+    if available_library(hyper=True) is None:
+        pytest.skip("PNAM-Engine compatible HyperA2 initializer not installed")
+    config = dict(net=dict(name="HyperA2", config=dict(
+        params=[dict(name="Drive", min=0, max=10, default=5)],
+        hypernet=dict(mode="low_rank", rank=rank, selector=selector))))
+    native = build_template(config, {}, 48000, 938)
+    legacy = _legacy_build_template(config, {}, 48000, 938)
+    before, after = Model(legacy), Model(native)
+    second = Model(build_template(config, {}, 48000, 123))
+    equal = total = 0
+    worst = 0.
+    for a,b,c in zip(before.branches, after.branches, second.branches):
+        expected, actual = a.net.anchor, b.net.anchor
+        # The native recipe is independent of the job seed. All layouts
+        # and the random stream must agree with the live Torch reference;
+        # different CPU vector math implementations may differ by float32 ULPs.
+        np.testing.assert_array_equal(actual, c.net.anchor)
+        np.testing.assert_array_equal(expected == 0, actual == 0)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-8)
+        if selector == {"exclude_suffixes": ["_conv.weight"]} or rank == 1:
+            np.testing.assert_array_equal(actual, expected)
+        active = expected != 0
+        equal += int(np.count_nonzero(actual[active].view(np.uint32) == expected[active].view(np.uint32)))
+        total += int(np.count_nonzero(active))
+        worst = max(worst, float(np.max(np.abs(actual-expected))))
+    print(f"Torch {torch.__version__} {torch.backends.cpu.get_cpu_capability()} "
+          f"rank={rank} selector={selector}: {equal}/{total} nonzero anchors bitwise equal, max abs={worst:.9g}")

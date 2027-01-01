@@ -123,6 +123,13 @@ jobs:
         run: git config --global url."https://github.com/eigenteam/eigen-git-mirror.git".insteadOf "https://gitlab.com/libeigen/eigen"
       - name: Build PNAM-Engine CPU and Vulkan backends
         run: python packaging/build_cpugrad.py --gpu ON --required
+      - name: Verify native HyperA2 anchor compatibility against PyTorch CPU AVX2
+        if: github.ref == 'refs/heads/dev/0.12.0'
+        env:
+          ATEN_CPU_CAPABILITY: avx2
+        run: |
+          python -c "from paranam.native_initialization import available_library; assert available_library(hyper=True) is not None"
+          python -m pytest tests/paranam/test_native_initialization.py -k native_hyper_anchor_torch_reference -q -s -o addopts= --basetemp .test-temp-anchor
       - name: Verify cpugrad GPU training against the CPU reference
         timeout-minutes: 30
         env:
