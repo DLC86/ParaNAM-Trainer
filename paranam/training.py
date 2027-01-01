@@ -1260,7 +1260,14 @@ def export_saved_best(job, target, *, measure_train_esr=True):
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-    if uses_native_training(spec["preferences"]):
+    # Selected device is not evidence of checkpoint format. A legacy worker
+    # may have exported a PNAM with a different layout from the queued native
+    # template. Use its actual selected checkpoint, not that stale template.
+    from .checkpoint_format import native_file
+    resume = job / f"resume-{member}.ckpt"
+    native_requested = uses_native_training(spec["preferences"])
+    legacy_resume = native_requested and resume.is_file() and not native_file(resume)
+    if native_requested and not legacy_resume:
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
         payload = read_json(source) if source.exists() else None

@@ -39,3 +39,63 @@ def test_native_static_template(activation, taps, seed):
     for a,b,c in zip(after.params, again.params, different.params):
         np.testing.assert_array_equal(a,b)
         assert not np.array_equal(a,c)
+
+
+from nam._hyper_activations import HIDDEN_ACTIVATIONS
+
+
+@pytest.mark.parametrize("activation", HIDDEN_ACTIVATIONS)
+@pytest.mark.parametrize("mode", ["full", "low_rank"])
+def test_native_hyper_template(activation, mode):
+    if available_library(hyper=True) is None:
+        pytest.skip("PNAM-Engine HyperA2 initializer not installed")
+    config = dict(net=dict(name="HyperA2", config=dict(
+        params=[dict(name="Drive", min=0, max=10, default=5),
+                dict(name="Mode", min=0, max=1, default=1, type="switch", enum_names=["A", "B"])],
+        activation="Fasttanh", sizes=["lite"], head_scale=.025,
+        hypernet=dict(mode=mode, rank=2, hidden_sizes=[4, 3], activation=activation))))
+    native = build_template(config, {}, 48000, 938)
+    legacy = _legacy_build_template(config, {}, 48000, 938)
+    assert native.pop("initialization_version") == "hyper-a2-native-v1"
+    before, after = Model(legacy), Model(native)
+    assert before.channels == after.channels == (3, 8)
+    assert len(before.params) == len(after.params)
+    for a,b in zip(before.params, after.params):
+        np.testing.assert_allclose(a,b,rtol=0,atol=2e-7)
+    for branch in after.branches:
+        assert np.all(branch.net.params[-1] == 0)
+        anchor = branch.net.anchor
+        if mode == "full":
+            assert not np.any(anchor)
+        else:
+            assert np.any(anchor)
+    # Both low-rank anchors have a zero product at initialization.
+    for controls in (np.array([.5, 1, 0], np.float32), np.array([-.8,0,1], np.float32)):
+        for base, actual in zip(after.bases, after.forward(controls)):
+            np.testing.assert_array_equal(base, actual)
+    for model in (native["model"], legacy["model"]):
+        model["weights"] = []
+    assert native == legacy
+    repeat = Model(build_template(config, {}, 48000, 938))
+    for a,b in zip(after.params, repeat.params):
+        np.testing.assert_array_equal(a,b)
+    for a,b in zip(after.branches, repeat.branches):
+        np.testing.assert_array_equal(a.net.anchor,b.net.anchor)
+
+
+@pytest.mark.parametrize("selector", [None, {"include_suffixes": ["_conv.weight"]},
+                                      {"include_names": ["_layer_arrays.0._head_rechannel.bias"]}])
+def test_native_hyper_selector_no_hidden(selector):
+    if available_library(hyper=True) is None:
+        pytest.skip("PNAM-Engine HyperA2 initializer not installed")
+    config = dict(net=dict(name="HyperA2", config=dict(
+        params=[dict(name="Drive", min=0, max=10, default=5)],
+        hypernet=dict(mode="low_rank", rank=4, selector=selector))))
+    native = build_template(config, {}, 48000, 123)
+    legacy = _legacy_build_template(config, {}, 48000, 123)
+    native.pop("initialization_version")
+    a,b=Model(native),Model(legacy)
+    for u,v in zip(a.params,b.params):
+        np.testing.assert_allclose(u,v,rtol=0,atol=2e-7)
+    native["model"]["weights"] = legacy["model"]["weights"] = []
+    assert native == legacy
