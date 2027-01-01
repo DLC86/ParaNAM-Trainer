@@ -1,14 +1,52 @@
 # ParaNAM Trainer — native migration roadmap
 
-Target branch: `dev/0.11.0`. Baseline reviewed: [6368b75](https://github.com/DLC86/ParaNAM-Trainer/commit/6368b75f31186ad8cd3465cb3f0739aaba77b6bc).
+Target branch: `dev/0.12.0` (created from `dev/0.11.0` on 2027-01-01).
+Pinned baseline: [0406d1a](https://github.com/DLC86/ParaNAM-Trainer/commit/0406d1afc9e8142ac63d5f0ff976b4ccb1027054). See the [0.11.0 release notes](docs/release-0.11.0.md) and [changes since the previous roadmap](https://github.com/DLC86/ParaNAM-Trainer/compare/87100a449cf6beaed6716fcb6f1d1983ebc6d9e5...0406d1afc9e8142ac63d5f0ff976b4ccb1027054).
 
 ## Goal and constraints
 
 Deliver a standalone, entirely native ParaNAM Trainer: **C++ + JUCE + CMake**; no Python interpreter, Python packages, PyTorch, Lightning, PySide6, Qt or PyInstaller in the final desktop distribution. Keep the existing desktop operational until the native training worker and application core are validated. Redesign the GUI rather than reproducing the current layout. Do not remove functionality simply to drop a dependency. Do not modify the other development branches or delete shared backend repositories.
 
-Use the current pinned native backend(s) for training; do not introduce a second engine or change the shared Full+Lite execution model during packaging cleanup. Any backend replacement or Bolt integration must preserve the same behavior and be coordinated with its own migration. Keep the current native capture/playback path unless an alternative is demonstrably better. Keep legacy project/model support; a separate, optional one-time converter for historical Python-pickled checkpoints may be necessary. It must not be required for new jobs or shipped inside the native desktop.
+**PNAM-Engine is the native application core, not a component to replace.** Extend it incrementally into the reusable core library and standalone CLI. Keep cpugrad-PNAM (cpugrad CPU and gpugrad Vulkan) as its compute backend. Do not rewrite or duplicate existing kernels, conditioners, optimizer math, native sessions or inference engines. ParaNAM Trainer becomes the JUCE desktop frontend and installer; it must not contain a second implementation of project/job/training logic. PNAM-Engine remains independent of JUCE, Python and the desktop UI. Keep the existing capture/playback path and PNAM-Player/NeuralAudio inference implementations unless a measured improvement warrants a change. Other Trainer branches and users of the existing `paranam_cpugrad` C ABI must continue to work.
 
-The native core and CLI must be independent of JUCE GUI/audio modules and run on headless Linux. Use versioned, documented JSON and checkpoint contracts across process boundaries. Use a separate worker process so cancellation, failure and recovery cannot take down the desktop.
+### Architecture and ownership
+
+| Repository | Responsibility |
+|---|---|
+| ParaNAM-Trainer (`dev/0.12.0`) | JUCE desktop frontend, ViewModels/UI adapters, OS integration and installers; transitional Python frontend until parity |
+| PNAM-Engine | GPL-3.0-only native core: existing training C ABI, high-level training/session orchestration, dataset and model I/O, native export/checkpoint/baking, DSP and capture/playback adapters, hardware profiles, projects/jobs/queue, cloud service adapters, independent headless CLI |
+| cpugrad-PNAM (`pnam`) | MIT compute kernels, CPU/GPU graph execution and reusable math primitives; retain shared optimized CPU/Vulkan implementations |
+| PNAM-Player / NeuralAudio PNAM | Existing NAM/PNAM loader and inference/playback paths; reuse rather than duplicate |
+
+Suggested (not yet implemented) CMake targets within PNAM-Engine: existing `paranam_cpugrad` ABI library, core/training, model I/O, dataset/DSP, project/job services, optional audio/device and cloud adapters, and `pnam` CLI. Separate internal modules/targets, not a separate application-core repository. Keep CLI/headless targets independent of desktop audio device modules and GUI; compile only needed services. Preserve the old library name, symbols, and compatible struct contracts; version any new ABI explicitly. Use existing dependency pins and coordinate changes on migration-specific branches/commits before advancing Trainer gitlinks and build pins together. No modification of unrelated branches or removal of shared repositories.
+
+Model/project/checkpoint formats and command/progress protocols must be versioned and documented. Run local training in a separate worker process with structured progress and safe pause/resume/cancel; use the same CLI on cloud Linux. GUI never blocks training or audio threads. A separate optional converter for historical Python-pickled checkpoints may be needed; it must not be required for new jobs or included in the native desktop.
+
+### Verified 0.11.0 baseline: reuse, do not redo
+
+Exact gitlinks and build pins at the baseline:
+- [PNAM-Engine `5c4bafe`](https://github.com/DLC86/PNAM-Engine/tree/5c4bafe066f30dfca9edde6e78f3cac72a525c4c), `native/cpugrad`.
+- [cpugrad-PNAM `bfc9b22`](https://github.com/DLC86/cpugrad-PNAM/tree/bfc9b22b827db8ad95ee4336bfe92e0369c225c5), `external/cpugrad`.
+- [PNAM-Player `0990ed3`](https://github.com/DLC86/PNAM-Player/tree/0990ed3aa77c2106e9b4ce9d502cfd95d2acffdf), `external/playback-runtime` (including recursively pinned inference dependencies).
+- Source references: [native build pins](packaging/build_cpugrad.py), [engine API](https://github.com/DLC86/PNAM-Engine/blob/5c4bafe066f30dfca9edde6e78f3cac72a525c4c/engine.h), [engine CMake targets](https://github.com/DLC86/PNAM-Engine/blob/5c4bafe066f30dfca9edde6e78f3cac72a525c4c/CMakeLists.txt).
+
+Already implemented in the baseline (not claims that all 0.12.0 migration tasks have passed):
+- Single native training backend for CPU, GPU and cloud, with native-owned parameter/Adam storage, native window selection and epoch dispatch, CPU worker pool, native session steps and block dispatch. Reuse these APIs; port only remaining Python model/data preparation, orchestration, evaluation, checkpoint/export and application logic. See `fast_cpu_training.py`, `gpugrad_model.py` and the engine's Native training sessions documentation.
+- Shared Full+Lite GPU context/joint acoustic step, GPU/CPU conditioner paths, native CPU/GPU losses and optimizer paths, streamed/resident/partial batches, multi-GPU and benchmark-tuned optimization. Keep effective compatibility/fallback rules and profiling; do not reintroduce the retired Fast CPU or Vulkan A2 engine.
+- Static A2, HyperA2, FiLMA2 Linear/Neural, single-width and Full+Lite training, trainable FIR, independent MRSTFT spectral convergence and residual FFT, synthetic mute weighting and current loss/optimizer/scheduler behavior.
+- New HyperNetwork activations: LeakyReLU, ReLU, SiLU, Softplus, GELU, Tanh, Fasttanh, Mish, ELU, Sine; learned LearnablePReLU, ParametricSwish, ParametricSoftplus, AdaptiveTanh, Rational, Spline. Preserve the current coefficient layout after each hidden bias, initialization, gradients, linear output layers, exported metadata, aliases, and legacy defaults (sources: `nam/_hyper_activations.py`, `tests/paranam/test_hyper_activations.py`, engine API). New HyperA2 and FiLMA2 Neural recipes use LeakyReLU by default.
+- Fixed-seed and random-seed new native jobs use the same optimized execution settings; the seed is frozen/logged. Preserve historical checkpoints' native execution policy and all RNG streams/member/batch offsets. Do not promise bitwise equality across hardware, driver, worker count or arithmetic changes.
+- Portable worker pool replaces the Apple-incompatible `std::jthread` dependency; remaining Intel build issue is tracked below.
+- Upstream-default tuning, hardware profile compatibility, manual editing, Reset optimization, explicit warmed benchmark, validation resident audio and native diagnostics; retain all current applicable choices and reference workloads.
+- Current capture alignment, job recovery/transfer, training log behavior and all user-visible 0.11.0 features are the minimum parity target.
+
+## Phase 0 — migration branch and baseline gates
+
+- [x] Create `dev/0.12.0` at the exact reviewed `dev/0.11.0` commit; keep the 0.11.0 release branch unchanged.
+- [ ] Before implementation, enable tests and native installer validation for the new development branch without triggering or retargeting the 0.11.0 release draft; set the 0.12.0 development version at the appropriate packaging milestone.
+- [ ] Use a coordinated PNAM-Engine migration branch when engine work begins; baseline existing ABI and dependent branches before changing APIs. Only create/update cpugrad-PNAM branches if a reusable primitive is actually missing.
+- [ ] Freeze representative 0.11.0 fixtures and performance baselines, including all new activations, legacy models/checkpoints, project schemas, optimization profiles and real audio data. Capture effective settings, seed, versions, throughput, RAM/VRAM, installed and compressed sizes.
+- [ ] Keep changes small, update versioned pins together and verify each phase before removing the old functionality; track platform-specific failures explicitly.
 
 ## Phase 1 — clean up the current distribution
 
@@ -20,8 +58,9 @@ The native core and CLI must be independent of JUCE GUI/audio modules and run on
 - [x] Record exact produced installer sizes separately from the uncompressed payload; do not count old build outputs, symlink targets twice, or compare raw bytes directly to compressed release artifacts.
 - [x] Exclude stale legacy Vulkan A2 shared libraries from frozen desktop payloads; do not remove the Vulkan loader or cpugrad.
 - [x] Initial direct/optional dependency inventory below; defer removals that require porting runtime functionality.
-- [ ] Verify regression tests and the frozen application on the new commit. Record the Actions run links/results before closing phase 1.
-- [ ] Verify all supported installer targets (Windows, Linux, macOS Intel/ARM); verify runtime smoke tests, training and upgrade cleanup. Compare final compressed artifacts against the previous equivalent targets.
+- [x] Baseline regression, checkpoint migration, Vulkan and Windows frozen installer workflows passed at the reviewed 0.11.0 commit (see status below).
+- [ ] Close the baseline macOS Intel build failure (ambiguous `format` in `cpugrad/LossSpec.h`), then verify the full installer matrix at the same revision. Linux and macOS ARM passed; the draft's Windows job was still running. Recheck all supported targets and smoke/upgrade behavior on 0.12.0.
+- [ ] Compare verified final compressed artifacts against previous equivalent targets.
 - [ ] Review the generated size report/SBOM for further demonstrably unused payloads. Do not strip required dependencies or historical source assets merely because they are large.
 
 ### Current dependency inventory and migration boundaries
@@ -44,16 +83,16 @@ Source evidence at the pinned baseline (paths are relative to the repository):
 
 The old `packaging/build_fast_cpu.py` is still imported by `packaging/build_cpugrad.py` for toolchain and dependency fetch helpers; keep it until native build tooling replaces it. `packaging/build_vulkan_a2.py` forwards CI builds to cpugrad. `paranam/legacy_gpu_cleanup.py` safely removes former managed GPU runtime directories on upgrade, so retain it until an equivalent native upgrade migration exists. Old historical workflows and source compatibility tests are not installer payload and must not be deleted indiscriminately.
 
-## Phase 2 — eliminate Torch and Lightning
+## Phase 2 — eliminate Torch and Lightning (PNAM-Engine + transitional Trainer)
 
 - [ ] Inventory every active and compatibility-only import, including subprocess/remote workers and tests.
-- [ ] Port static/parametric model construction, initialization, seeds and data windows to native APIs.
+- [ ] Port remaining static/parametric model construction, initialization, seed/metadata and dataset preparation into PNAM-Engine; reuse existing native sessions, scheduling/window APIs and parameter state. Do not port loops that are already native.
 - [ ] Port checkpoint read/write, weight ordering, optimizer/scheduler and RNG state; define migration rules for legacy checkpoints.
-- [ ] Port checkpoint ESR, native inference, calibration metadata and export for NAM/PNAM, and static baking.
-- [ ] Verify all supported architectures, Full-only/Lite-only/Full+Lite, hypernetwork, FiLMA2 Linear/Neural, FastTanh, controls, switches, linear volume and trainable IR.
+- [ ] Port remaining checkpoint ESR, calibration metadata, NAM/PNAM export and static baking into PNAM-Engine; reuse the current native inference libraries rather than implementing a new loader.
+- [ ] Verify all supported architectures, Full-only/Lite-only/Full+Lite, HyperA2, FiLMA2 Linear/Neural, all 16 fixed/learned conditioner activations and their exact serialized coefficients, acoustic activations, knobs/switches, Linear Volume, trainable IR, legacy defaults and model-loader parity.
 - [ ] Remove Torch and Lightning dependencies and frozen imports from desktop and native worker; run tests in an environment without either installed. Maintain compatibility via a separate legacy converter only if necessary.
 
-## Phase 3 — migrate remaining compute and audio dependencies
+## Phase 3 — migrate remaining compute and audio dependencies (PNAM-Engine)
 
 - [ ] Inventory and reuse native DSP: audio decoding/encoding, resampling, alignment, calibration, signal generation/verification, IR, gain, FFT, ESR/MRSTFT and metrics.
 - [ ] Port sampling of knob/switch combinations and dataset preparation; preserve sampling semantics and timing.
@@ -61,32 +100,32 @@ The old `packaging/build_fast_cpu.py` is still imported by `packaging/build_cpug
 - [ ] Keep audio functionality (ASIO, CoreAudio, WASAPI and supported Linux APIs, routing, multichannel, reamp/playback) and offline assets. Assess JUCE audio modules separately against existing implementation before replacing anything.
 - [ ] Demonstrate numeric parity on real captures and synthetic fixtures.
 
-## Phase 4 — native headless worker
+## Phase 4 — PNAM-Engine high-level CLI and native headless worker
 
-- [ ] Add independent native C++ trainer CLI and library, built via CMake; no Python or JUCE GUI dependency.
+- [ ] Extend PNAM-Engine with high-level C++ APIs and standalone CLI/worker CMake target (e.g. train, resume, export, validate, bake, benchmark, devices; exact interface to be specified). Preserve existing C ABI and avoid duplicating its native epoch/batch dispatch. No Python or JUCE dependency.
 - [ ] Version command/job/progress/error/checkpoint protocols; keep previous project formats readable.
-- [ ] Match CPU/GPU selection, shared Full+Lite joint step, optimizers/schedulers, early stopping, validation, trainable IR, seed, pause/resume/cancel and export.
-- [ ] Port hardware detection, benchmark and profile settings; use same upstream defaults, warm-up, one variable per test and comparable workloads.
+- [ ] Wrap and preserve existing CPU/GPU selection, shared Full+Lite joint step, optimizer/loss/session APIs; implement remaining high-level scheduling, early stopping, validation, trainable IR, seed, pause/resume/cancel and export without duplicating native steps. Preserve the fixed/random seed execution policy and legacy resume semantics.
+- [ ] Port remaining hardware detection, benchmark and profile orchestration; retain already native rounds, upstream defaults, warm-up, one variable per test, profile compatibility and comparable workloads.
 - [ ] Bridge temporary Python GUI to native worker via subprocess IPC with logs and recoverable state, never reintroducing Python into the worker.
 - [ ] Test standalone worker on clean headless Linux and desktop platforms; match current backend performance with repeatable warmed baselines.
 
-## Phase 5 — cloud training
+## Phase 5 — cloud training (PNAM-Engine optional services + Trainer integration)
 
 - [ ] Package pinned native Linux worker; retain dataset/checkpoint transfer, authentication, logs, remote monitoring, pause/resume/cancel and export.
 - [ ] Port Kaggle and Colab adapters, secure credentials and browser-based authentication. Validate provider-supported APIs; avoid depending on undocumented endpoints without review.
 - [ ] Perform real training, pause, recovery/resume and export on both providers; verify multi-GPU and disconnect behavior where supported.
 - [ ] A notebook-platform bootstrap may need a small provider-side Python script; distinguish it from the worker or a bundled desktop runtime. Document any remaining platform requirements.
 
-## Phase 6 — native application core, projects and jobs
+## Phase 6 — complete PNAM-Engine application core: projects and jobs
 
-- [ ] Implement a C++ application core independent of GUI: projects, plan/dataset schema, preferences, training queue, job lifecycle, retrain, recovery, history, file cleanup, updates, cloud services and hardware profiles.
+- [ ] Add high-level modules within PNAM-Engine, independent of GUI: projects, plan/dataset schema, preferences, training queue, job lifecycle, retrain, recovery, history, file cleanup, updates, cloud services and hardware profiles. GUI/OS-specific presentation remains in Trainer; no additional application-core repository.
 - [ ] Preserve relative/absolute paths, data, existing project/job versions, atomic writes and locks. Never overwrite original project files during conversion; test backups and recovery.
-- [ ] Implement observable view models and stable async commands/events for the GUI.
+- [ ] Implement stable asynchronous commands/events in PNAM-Engine and thin observable ViewModels/adapters in the Trainer frontend.
 - [ ] Verify all transitions, concurrency, error reporting, cancelled jobs and interrupted writes before replacing the UI.
 
-## Phase 7 — redesign with JUCE
+## Phase 7 — redesign with JUCE (ParaNAM-Trainer)
 
-- [ ] Select and pin the JUCE release compatible with the supported platforms/toolchains; review licensing against all distributed components and the repository's license before bundling. Use only needed JUCE modules.
+- [ ] Select and pin a JUCE release supporting the target platforms/toolchains (including Intel macOS deployment floor). Use the open-source AGPLv3 option and only required modules; confirm exact release and all third-party terms before distribution. GPLv3 section 13 permits combination with AGPLv3; retain existing GPLv3/MIT component licenses and notices, provide corresponding source/build scripts for each binary, satisfy applicable AGPL remote-interaction requirements, and keep PNAM-Engine/CLI independent of JUCE. Obtain legal review if needed; do not automatically relicense the other repositories.
 - [ ] Design modern, compact technical UI and navigation; prototypes with training dashboard, large dataset editor, project/queue management, capture/device routing and model comparison.
 - [ ] Establish a design system: colors, typography, spacing, controls, focus/keyboard, accessibility, light/dark themes and reusable `LookAndFeel` components.
 - [ ] Build layouts with JUCE FlexBox/Grid, viewport scrolling, split/resizable panels, intrinsic text measurement, explicit minimum sizes and responsive breakpoints. Avoid fixed pixel positions for normal controls. Use the supported HiDPI scale without truncation; no hidden critical actions, overflow or clipped labels.
@@ -95,10 +134,10 @@ The old `packaging/build_fast_cpu.py` is still imported by `packaging/build_cpug
 - [ ] Test layouts at 1280×720 through 4K, 100/125/150/175/200% scaling, long labels, large tables, minimum window size, mixed-DPI monitor changes and repeated resize. Use automated component bounds, clipping, screenshot regression tests plus real OS checks.
 - [ ] Validate keyboard accessibility, asynchronous behavior, feature parity and performance. Active learning remains hidden unless explicitly approved for release.
 
-## Phase 8 — remove desktop Python and rebuild distribution
+## Phase 8 — remove desktop Python and rebuild distribution (ParaNAM-Trainer)
 
 - [ ] Remove Python, Torch, Lightning, PySide6/Qt, PyInstaller and unused Python dependencies/entry points from the native desktop and build packaging; keep legacy conversion tooling separate.
-- [ ] CMake-based Windows, macOS Intel/ARM and Linux builds, current platform signing/notarization and update policy. Ship only necessary native/JUCE libs, assets and licenses.
+- [ ] CMake-based Windows, macOS Intel/ARM and Linux builds, current platform signing/notarization and update policy. Ship only necessary PNAM-Engine, cpugrad-PNAM, existing inference/audio and JUCE artifacts, assets and licenses; update THIRD_PARTY_NOTICES.md and provide exact corresponding source.
 - [ ] Native SBOM and raw/final packaged size reports; no interpreter or Python archives. Preserve offline capture/playback/training.
 - [ ] Verify install, upgrade, uninstall and operation on clean machines with no Python on PATH; no use of externally installed Python/PyTorch for native features.
 
@@ -106,10 +145,17 @@ The old `packaging/build_fast_cpu.py` is still imported by `packaging/build_cpug
 
 - [ ] Full CI matrix and clean installer smoke tests; no weakening of existing test gates.
 - [ ] Golden fixtures and tolerances for training outputs, ESR, gradients, exported weight order, calibration, inference and static baking. Use bitwise parity where deterministic backend behavior promises it; otherwise record justified numerical tolerances.
-- [ ] Verify compatibility with PNAM-Player/PNAM-Engine and NeuralAudio PNAM, historical models/projects and current Full/Lite/FiLM/hyper controls.
+- [ ] Verify compatibility with PNAM-Player and NeuralAudio PNAM, historical models/projects and current Full/Lite/FiLM/hyper controls, all learned/fixed activations and PNAM-Engine ABI clients on other branches.
 - [ ] Repeat comparable benchmarks on CPU and Vulkan GPUs; record throughput, RAM, VRAM, startup, executable and actual compressed installer sizes. No claimed numerical speed/size improvement without measurement.
 - [ ] Release documentation and supported platforms; mark each checklist item only with test/build or manual evidence.
 
-## Status tracking
+## Status tracking (2027-01-01)
 
-Baseline CI: [tests 52940638201](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52940638201) (regression, Vulkan and checkpoint jobs passed when checked); [installers 52940638375](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/52940638375) (Windows build was still running when checked). These are not validation of subsequent commits.
+| Baseline check | Result at `0406d1a` |
+|---|---|
+| [ParaNAM tests](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128890) | Passed: regression, checkpoint migration, Vulkan engine |
+| [Native installers](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128911) | Passed: Windows and cloud-runtime build |
+| [0.11.0 draft release](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128883) | Linux and macOS Apple Silicon passed; Windows draft job in progress; macOS Intel failed |
+| [Intel failure](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128883/job/164405204439) | `cpugrad/LossSpec.h:132,138`: ambiguous `format` overload during native compilation. Distinct from the worker-pool fix in the baseline. |
+
+The 0.11.0 release workflow is not part of the 0.12.0 migration. Recheck these statuses at implementation time; do not mark the full installer matrix or package-size review complete without evidence. The checks above validate the baseline, not future changes. This roadmap update changes documentation only; the native migration is still to be implemented.
