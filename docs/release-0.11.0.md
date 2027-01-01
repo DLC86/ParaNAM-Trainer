@@ -31,6 +31,8 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 - Improved CPU spectral fallback and native gradient aggregation; reduced unused GPU work and timing overhead. Fixed per-capture HyperA2 validation weights, exact Adam state at resident-to-short-batch transitions, and CPU/GPU and split-device numerical parity.
 - Synthetic mute captures offer a configurable loss weight and a choice between the 0.10.2-compatible MSE (default for new jobs) and reference-normalized ESR. Existing frozen jobs retain their selected objective.
 
+- Retrain restores effective frozen loss, optimizer, clipping, architecture, mute and seed settings instead of trusting duplicate historical preference fields; unchanged LR clocks survive reopening and queueing. New specs are checked for consistency, and the worker logs discrepancies and the effective recipe.
+
 ## Optional training strategies inspired by Popstar
 
 - Advanced training settings now include **Capture combinations per batch** (1, 2, 4, 8 or Max), **Learning rate scheduler** (original exponential, duration-based exponential, cosine or constant), and **Weight averaging** (Off, EMA or SWA).
@@ -73,5 +75,3 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 Thanks to Mike Oliphant (nam-cpu-trainer/cpugrad), Nicola / IllusionFpv (Bolt and cpugrad-PNAM) and the other contributors and upstream projects.
 
 [Full comparison with v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/compare/v0.10.2...dev/0.11.0)
-
-- Retrain restores effective frozen loss, optimizer, clipping, architecture, mute and seed settings instead of trusting duplicate historical preference fields; unchanged LR clocks survive reopening and queueing. New specs are checked for consistency, and the worker logs discrepancies and the effective recipe.
