@@ -17,7 +17,7 @@ on:
         default: ''
   push:
     tags: ['paranam-v*']
-    branches: [dev/0.10.3-cpugrad, dev/0.11.0]
+    branches: [dev/0.10.3-cpugrad, dev/0.11.0, dev/0.12.0]
 permissions:
   contents: read
 jobs:
@@ -29,9 +29,15 @@ jobs:
       - uses: actions/checkout@v4
       - id: select
         env:
-          # Development pushes validate the Windows installer without publishing a release.
+          # Existing development branches keep Windows-only validation; 0.12.0
+          # validates the full native matrix while migrating, without publishing a release.
           TARGET: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/dev/0.10.3-cpugrad' || github.ref == 'refs/heads/dev/0.11.0') && 'windows' || inputs.target || 'all' }}
+          RELEASE_ID: ${{ inputs.release_id || '' }}
         run: |
+          if [ "$GITHUB_REF" = refs/heads/dev/0.12.0 ] && [ -n "$RELEASE_ID" ]; then
+            echo '0.12.0 migration builds must use artifacts, not a release draft' >&2
+            exit 1
+          fi
           python3 - <<'PY'
           import json, os
           targets = json.load(open('packaging/targets.json'))
