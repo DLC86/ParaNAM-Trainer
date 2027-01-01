@@ -1381,6 +1381,7 @@ class Workspace:
             hypernetwork_activation="default",
             trainable_ir_taps=0,
             synthetic_mute_reference_rms=False,
+            synthetic_mute_loss_normalized=False,
             synthetic_mute_loss_weight=1.0,
         )
         # Static validation is a single ESR split on an epoch snapshot;
@@ -1605,6 +1606,10 @@ class Workspace:
             static = self.project.capture_type == "static"
             if static or options.get("synthetic_mute_loss_weight", 1.0) == 1.0 or not any(e.synthetic_mute for e in self.project.entries):
                 options.pop("synthetic_mute_loss_weight", None)
+            if (static or not options.get("synthetic_mute_loss_normalized")
+                    or options.get("waveform_loss") == "mse"
+                    or not any(e.synthetic_mute for e in self.project.entries)):
+                options.pop("synthetic_mute_loss_normalized", None)
             # Default depth/width preserve fingerprints of existing jobs.
             # FiLM uses its fixed conditioner; static models have no hypernetwork.
             from .recipes import FILM_PRESETS

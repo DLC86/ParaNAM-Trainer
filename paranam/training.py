@@ -16,7 +16,7 @@ import uuid
 from copy import copy
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY, synthetic_mute_loss_weight, waveform_loss_scale
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, synthetic_mute_loss_normalized, synthetic_mute_loss_weight, waveform_loss_scale
 from nam.capture.project import atomic_write_json, replace_file
 from nam.models.losses import (
     DUAL_FILE_ESR_MODES,
@@ -292,6 +292,10 @@ def job_can_resume(workspace, job):
             entry.synthetic_mute for entry in workspace.project.entries
         )
         if has_synthetic_mutes and synthetic_mute_loss_weight(saved_learning) != synthetic_mute_loss_weight(options):
+            return False
+        if (has_synthetic_mutes and waveform_loss[0] != "mse"
+                and synthetic_mute_loss_normalized(saved_learning)
+                != synthetic_mute_loss_normalized(options)):
             return False
         if (has_synthetic_mutes and not spec.get("model", {}).get("loss", {}).get(
                 "synthetic_mute"
@@ -853,6 +857,7 @@ def make_job(workspace, resume=False, job_directory=None):
         learning["snr_weighted_loss_normalization"] = snr_weighted
         if synthetic:
             learning["synthetic_mute_loss_weight"] = synthetic_mute_loss_weight(options)
+            learning["synthetic_mute_loss_normalized"] = synthetic_mute_loss_normalized(options)
             paths = {
                 e.y_path: e for e in workspace.project.entries if e.synthetic_mute
             }
@@ -1274,13 +1279,16 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
 
 def export_saved_best(job, target, *, measure_train_esr=True):
     """Export a paused/stopped job without fitting or altering its checkpoints."""
-    import torch
-
     job = Path(job)
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-    if uses_native_training(spec["preferences"]):
+    checkpoint = job / f"resume-{member}.ckpt"
+    native_checkpoint = _is_native_checkpoint(checkpoint)
+    # Device preferences can be stale after switching/reopening a job.
+    # The durable checkpoint format, rather than a UI/backend label,
+    # decides which loader can safely read it.
+    if native_checkpoint or uses_native_training(spec["preferences"]):
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
         payload = read_json(source) if source.exists() else None
@@ -1297,8 +1305,9 @@ def export_saved_best(job, target, *, measure_train_esr=True):
             from .export_metadata import finalize_native_export
             atomic_write_json(Path(target), finalize_native_export(payload, spec, member, intermediate=True))
             return str(target)
-        if not (job / f"resume-{member}.ckpt").is_file():
+        if native_checkpoint or not checkpoint.is_file():
             raise ValueError("No complete native validation epoch is available yet")
+    import torch
     if spec.get("static_captures"):
         entries = read_json(
             job / f"member-{member}" / "size-checkpoints" / "packed_best.json", {}

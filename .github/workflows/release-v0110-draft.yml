@@ -356,98 +356,156 @@ jobs:
           )
           for package in "${packages[@]}"; do test -s "$package"; done
           endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
-          gh api "$endpoint" > before.json
-          jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.11.0" and (.tag_name == "v0.11.0" or (.tag_name | startswith("untagged-")))' before.json
-          # A draft may intentionally be refreshed from an explicitly allowed branch.
-          # Recheck the live release before each mutation; never reopen a public release.
+          # gh can return an empty response after a successful REST mutation.
+          # Read and validate GET responses independently, with bounded retries.
+          get_json() {
+            local path="$1" file="$2" kind="$3"
+            for attempt in 1 2 3 4 5; do
+              if gh api "$path" > "$file.tmp" &&
+                 jq -e -s --arg kind "$kind" 'length == 1 and (.[0] | type == $kind)' "$file.tmp" >/dev/null &&
+                 test -s "$file.tmp"; then
+                mv "$file.tmp" "$file"
+                return 0
+              fi
+              echo "::warning::GET $path returned invalid JSON (attempt $attempt)"
+              sleep "$((attempt * 2))"
+            done
+            echo "::error::Could not read $path"
+            return 1
+          }
           assert_draft() {
-            gh api "$endpoint" | jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.11.0" and (.tag_name == "v0.11.0" or (.tag_name | startswith("untagged-")))' >/dev/null
+            get_json "$endpoint" draft-state.json object || return 1
+            jq -e --argjson id "$RELEASE_ID" '.id == $id and .draft == true and .name == "ParaNAM Trainer 0.11.0" and (.tag_name == "v0.11.0" or (.tag_name | startswith("untagged-")))' draft-state.json >/dev/null
+          }
+          list_assets() {
+            get_json "$endpoint/assets?per_page=100" assets.json array || return 1
+            # Refuse to operate on an incomplete list.
+            jq -e 'length < 100' assets.json >/dev/null
           }
           declare -A staged original
           asset_api="repos/$GH_REPO/releases/assets"
+          rename_asset() {
+            local id="$1" name="$2"
+            for attempt in 1 2 3 4 5; do
+              assert_draft || return 1
+              # Ignore the response body: verify the actual state instead.
+              gh api --method PATCH "$asset_api/$id" -f name="$name" >/dev/null || true
+              if list_assets && jq -e --argjson id "$id" --arg name "$name" 'any(.[]; .id == $id and .name == $name)' assets.json >/dev/null; then
+                return 0
+              fi
+              sleep "$((attempt * 2))"
+            done
+            echo "::error::Could not rename asset $id to $name"
+            return 1
+          }
+          delete_asset() {
+            local id="$1"
+            for attempt in 1 2 3 4 5; do
+              assert_draft || return 1
+              gh api --method DELETE "$asset_api/$id" >/dev/null || true
+              if list_assets && jq -e --argjson id "$id" 'all(.[]; .id != $id)' assets.json >/dev/null; then
+                return 0
+              fi
+              sleep "$((attempt * 2))"
+            done
+            echo "::error::Could not remove asset $id"
+            return 1
+          }
+          assert_draft
+          echo "Staging and checking artifact digests"
           for package in "${packages[@]}"; do
             name="${package##*/}"
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
-            gh api "$endpoint/assets?per_page=100" > assets.json
-            if jq -e --arg name "$name" --arg digest "$digest" 'any(.[]; .name == $name and .digest == $digest and .state == "uploaded")' assets.json; then
+            list_assets
+            if jq -e --arg name "$name" --arg digest "$digest" 'any(.[]; .name == $name and .digest == $digest and .state == "uploaded")' assets.json >/dev/null; then
               continue
             fi
             original[$name]=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' assets.json)
             staging_name="$name.staged-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1],safe=""))' "$staging_name")
-            assert_draft
-            curl --fail-with-body --silent --show-error \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary "@$package" \
-              "https://uploads.github.com/$endpoint/assets?name=$encoded" > uploaded.json
-            jq -e --arg name "$staging_name" --arg digest "$digest" '.name == $name and .digest == $digest and .state == "uploaded"' uploaded.json
-            staged[$name]=$(jq -er .id uploaded.json)
+            # Reuse a verified staged upload from an interrupted run (including
+            # earlier attempts), otherwise upload a new unique staging asset.
+            staged[$name]=$(jq -r --arg name "$name.staged-" --arg digest "$digest" '[.[] | select((.name | startswith($name)) and .digest == $digest and .state == "uploaded")][0].id // empty' assets.json)
+            if [[ -z "${staged[$name]}" ]]; then
+              for attempt in 1 2 3; do
+                assert_draft
+                list_assets
+                partial=$(jq -r --arg name "$staging_name" '.[] | select(.name == $name) | .id' assets.json)
+                if [[ -n "$partial" ]]; then delete_asset "$partial"; fi
+                curl --fail-with-body --silent --show-error \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Content-Type: application/octet-stream" \
+                  --data-binary "@$package" \
+                  "https://uploads.github.com/$endpoint/assets?name=$encoded" > uploaded.json || true
+                list_assets
+                staged[$name]=$(jq -r --arg name "$staging_name" --arg digest "$digest" '[.[] | select(.name == $name and .digest == $digest and .state == "uploaded")][0].id // empty' assets.json)
+                [[ -n "${staged[$name]}" ]] && break
+                sleep "$((attempt * 5))"
+              done
+              [[ -n "${staged[$name]}" ]] || { echo "::error::Upload not verified: $name"; exit 1; }
+            fi
           done
-          # Recheck the live ref immediately before swapping staged assets.
-          # If the branch advanced incompatibly, discard only this run's staged
-          # files. The original verified downloads remain untouched.
-          if ! git fetch --no-tags origin "$GITHUB_REF" ||
-             ! branch_head=$(git rev-parse FETCH_HEAD) ||
-             ! publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head") ||
-             ! git show "$publish_head:docs/release-0.11.0.md" > release-notes.md; then
-            for id in "${staged[@]}"; do
-              assert_draft
-              gh api --method DELETE "$asset_api/$id" --silent ||
-                echo "::warning::Could not remove this run's staged asset $id"
-            done
-            exit 1
-          fi
-          # Abort if the draft was published while installers were being staged.
+          echo "Checking source and draft before asset swap"
+          git fetch --no-tags origin "$GITHUB_REF"
+          branch_head=$(git rev-parse FETCH_HEAD)
+          publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
+          git show "$publish_head:docs/release-0.11.0.md" > release-notes.md
           assert_draft
-          # A new installer invalidates the signed manifest. Do not carry an
-          # obsolete signature over to rebuilt assets. The local signer must
-          # sign the final draft again. Inventory-only changes do not affect it.
           for package in "${packages[@]}"; do
             name="${package##*/}"
             case "$name" in
               *.exe|*.dmg|*.deb|*.tar.gz)
                 if [[ -n "${staged[$name]:-}" ]]; then
-                  manifest_id=$(gh api "$endpoint/assets?per_page=100" --jq '.[] | select(.name == "release-manifest.json") | .id')
-                  if [[ -n "$manifest_id" ]]; then
-                    assert_draft
-                    gh api --method DELETE "$asset_api/$manifest_id" --silent
-                  fi
+                  list_assets
+                  manifest_id=$(jq -r '.[] | select(.name == "release-manifest.json") | .id' assets.json)
+                  if [[ -n "$manifest_id" ]]; then delete_asset "$manifest_id"; fi
                   break
                 fi
                 ;;
             esac
           done
-          # Keep the existing downloads available until all replacements are uploaded and verified.
+          echo "Swapping verified replacements"
           for package in "${packages[@]}"; do
             name="${package##*/}"
             [[ -n "${staged[$name]:-}" ]] || continue
             existing="${original[$name]}"
-            if [ -n "$existing" ]; then
-              assert_draft
-              gh api --method PATCH "$asset_api/$existing" -f name="$name.previous-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --silent
+            if [[ -n "$existing" ]]; then
+              rename_asset "$existing" "$name.previous-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$existing"
             fi
-            assert_draft
-            if ! gh api --method PATCH "$asset_api/${staged[$name]}" -f name="$name" --silent; then
-              if [ -n "$existing" ]; then
-                assert_draft
-                gh api --method PATCH "$asset_api/$existing" -f name="$name" --silent
-              fi
+            if ! rename_asset "${staged[$name]}" "$name"; then
+              if [[ -n "$existing" ]]; then rename_asset "$existing" "$name"; fi
               exit 1
             fi
           done
-          for existing in "${original[@]}"; do
-            if [ -n "$existing" ]; then
-              assert_draft
-              gh api --method DELETE "$asset_api/$existing" --silent
-            fi
-          done
-          assert_draft
-          jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
-            '{tag_name:"v0.11.0",target_commitish:$sha,body:$notes}' \
-            | gh api --method PATCH "$endpoint" --input - > verified.json
-          jq -e --arg sha "$publish_head" '.draft == true and .target_commitish == $sha and .name == "ParaNAM Trainer 0.11.0" and (.assets | map(select(.name != "release-manifest.json")) | length == 9)' verified.json
+          # Before deleting older copies, verify every canonical replacement.
+          list_assets
           for package in "${packages[@]}"; do
             digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
-            jq -e --arg name "${package##*/}" --arg digest "$digest" '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' verified.json
+            jq -e --arg name "${package##*/}" --arg digest "$digest" 'any(.[]; .name == $name and .digest == $digest and .state == "uploaded")' assets.json >/dev/null
+          done
+          echo "Removing interrupted-run staging and previous copies"
+          for package in "${packages[@]}"; do
+            name="${package##*/}"
+            list_assets
+            ids=$(jq -r --arg name "$name" '.[] | select((.name | startswith($name + ".staged-")) or (.name | startswith($name + ".previous-"))) | .id' assets.json)
+            for id in $ids; do delete_asset "$id"; done
+          done
+          echo "Updating release notes and target"
+          jq -n --arg sha "$publish_head" --rawfile notes release-notes.md \
+            '{tag_name:"v0.11.0",target_commitish:$sha,body:$notes}' > release-update.json
+          for attempt in 1 2 3 4 5; do
+            assert_draft
+            gh api --method PATCH "$endpoint" --input release-update.json >/dev/null || true
+            get_json "$endpoint" verified.json object
+            if jq -e --arg sha "$publish_head" --rawfile notes release-notes.md '.draft == true and .target_commitish == $sha and .body == $notes and .name == "ParaNAM Trainer 0.11.0"' verified.json >/dev/null; then
+              break
+            fi
+            sleep "$((attempt * 2))"
+          done
+          jq -e --arg sha "$publish_head" --rawfile notes release-notes.md '.draft == true and .target_commitish == $sha and .body == $notes and .name == "ParaNAM Trainer 0.11.0"' verified.json
+          list_assets
+          jq -e 'map(select(.name != "release-manifest.json")) | length == 9' assets.json
+          for package in "${packages[@]}"; do
+            digest="sha256:$(sha256sum "$package" | cut -d ' ' -f 1)"
+            jq -e --arg name "${package##*/}" --arg digest "$digest" 'any(.[]; .name == $name and .digest == $digest and .state == "uploaded")' assets.json
           done

@@ -71,7 +71,8 @@ def requested_settings():
         "rms_level_min_rms_dbfs": -58.0,
         "segment_esr_min_rms_dbfs": -58.0,
         "synthetic_mute_reference_rms": False,
-        # New native mute normalization is enabled at its neutral weight.
+        # The compatible MSE objective is the default.
+        "synthetic_mute_loss_normalized": False,
         "synthetic_mute_loss_weight": 1.0,
     }
 

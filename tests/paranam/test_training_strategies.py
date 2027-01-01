@@ -136,9 +136,21 @@ class TrainingStrategyTests(unittest.TestCase):
         actual,variance = run([0,0,1],[0,frames,0],True)
         policy_actual,_ = run([0,0,1],[0,frames,0],True,True)
         np.testing.assert_allclose(policy_actual,actual,rtol=2e-5,atol=1e-10)
-        whole,_ = run([0,0,1],[0,frames,0],True,True,True)
-        np.testing.assert_allclose(whole,actual,rtol=2e-5,atol=1e-10)
+        # Legacy callers may still set mixedLevels. It must not silently
+        # switch to a different spectral objective or per-window graph.
+        legacy_levels,_ = run([0,0,1],[0,frames,0],True,True,True)
+        np.testing.assert_array_equal(legacy_levels,policy_actual)
         expected = (2*a+b)/3
         self.assertGreater(float(np.linalg.norm(expected)),0.)
         np.testing.assert_allclose(actual,expected,rtol=2e-5,atol=1e-10)
         np.testing.assert_allclose(variance,.1*expected**2,rtol=3e-5,atol=1e-15)
+
+
+def test_nonfinite_metrics_reject_epoch_before_checkpoint():
+    from paranam.fast_cpu_training import require_finite_epoch_metrics
+    import pytest
+    require_finite_epoch_metrics({"validation": [.01, .02]})
+    for invalid in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(RuntimeError, match="last completed checkpoint"):
+            require_finite_epoch_metrics({"validation": [.01, .02],
+                                          "train_evaluation": [.01, invalid]})

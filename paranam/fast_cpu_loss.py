@@ -5,7 +5,8 @@ import math
 import numpy as np
 from scipy.fft import irfft, rfft
 
-from nam._training_defaults import synthetic_mute_loss_weight, waveform_loss_scale
+from nam._training_defaults import (synthetic_mute_loss_normalized,
+                                   synthetic_mute_loss_weight, waveform_loss_scale)
 
 
 def mean_power(x):
@@ -38,15 +39,26 @@ def mse_batch_scale(settings, energies, synthetic, scale):
     if not synthetic:
         return scale
     weight = synthetic_mute_loss_weight(settings)
-    if settings.get("waveform_loss", "mse") == "segment_esr":
+    mode = settings.get("waveform_loss", "mse")
+    if mode == "mse":
+        return weight * scale
+    if mode == "segment_esr" and synthetic_mute_loss_normalized(settings):
         return weight / energies[0]
-    return weight * scale
+    return weight
+
+
+def uses_mse_batch(settings, synthetic):
+    """An ESR mute uses MSE in the legacy-compatible objective."""
+    mode = settings.get("waveform_loss", "mse")
+    return mode == "mse" or (synthetic and (
+        mode == "segment_esr" or not synthetic_mute_loss_normalized(settings)))
+
 
 
 def waveform_gradient(pred, target, settings, energies=None, synthetic=False, scale=1.):
     error = pred - target
     mode = settings.get("waveform_loss", "mse")
-    if mode == "mse" or (synthetic and mode == "segment_esr"):
+    if uses_mse_batch(settings, synthetic):
         return error * (2*mse_batch_scale(settings, energies, synthetic, scale)/error.size)
     if mode == "segment_esr":
         power = np.sum(target**2, axis=-1, keepdims=True)
@@ -79,7 +91,7 @@ def waveform_coefficients(target, settings, energies=None, synthetic=False, scal
     out = np.zeros((batch, 8), np.float32)
     out[:, 6] = 1.
     mode = settings.get("waveform_loss", "mse")
-    if mode == "mse" or (synthetic and mode == "segment_esr"):
+    if uses_mse_batch(settings, synthetic):
         out[:, 0] = 2*mse_batch_scale(settings, energies, synthetic, scale)/target.size
         return out
     if mode == "segment_esr":
