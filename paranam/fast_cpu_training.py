@@ -2235,6 +2235,19 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     if engine == "vulkan" and spectral_weight and frames > 1024 and gpu_mrstft:
         print(f"Vulkan MRSTFT residual FFT: {'requested' if os.environ.get('PARANAM_VULKAN_MRSTFT_RESIDUAL') == '1' else 'off'}",
               flush=True)
+    if modern:
+        from .training_settings import effective_frozen_options, frozen_settings_differences
+        kind = "static" if spec.get("static_captures") else "parametric"
+        actual = effective_frozen_options(spec, kind)
+        discrepancies = frozen_settings_differences(spec, kind)
+        if discrepancies:
+            print("WARNING: frozen training settings differ from effective model/learning fields: "
+                  + json.dumps(discrepancies, sort_keys=True), flush=True)
+        print("Effective training recipe: " + json.dumps({
+            "advanced": actual, "optimizer": optimizer, "scheduler": model_config.get("lr_scheduler"),
+            "batch_size": batch, "ny": frames, "seed": training_seed,
+            "synthetic_mute_indices": sorted(synthetic_indices),
+        }, sort_keys=True), flush=True)
     completed = list(progress.get("completed_members", []))
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
                    train_batches=None, batch_fraction=0)

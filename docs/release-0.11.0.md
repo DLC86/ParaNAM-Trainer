@@ -73,3 +73,5 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 Thanks to Mike Oliphant (nam-cpu-trainer/cpugrad), Nicola / IllusionFpv (Bolt and cpugrad-PNAM) and the other contributors and upstream projects.
 
 [Full comparison with v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/compare/v0.10.2...dev/0.11.0)
+
+- Retrain restores effective frozen loss, optimizer, clipping, architecture, mute and seed settings instead of trusting duplicate historical preference fields; unchanged LR clocks survive reopening and queueing. New specs are checked for consistency, and the worker logs discrepancies and the effective recipe.

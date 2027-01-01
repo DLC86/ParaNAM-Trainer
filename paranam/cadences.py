@@ -90,9 +90,10 @@ def preserve_unchanged_cadences(workspace, old_options, entered, precision=9):
             result.pop(factor, None)
         if preset == "hypernetwork_rate_preset" and old_options[preset] == "follow":
             if (
-                result["rate_preset"] != old_options["rate_preset"]
-                or result["lr_decay"] != old_options["lr_decay"]
-                or result.get("lr_decay_factor", 1) != old_options.get("lr_decay_factor", 1)
+                entered["rate_preset"] != view["rate_preset"]
+                or not math.isclose(entered["lr_decay"], view["lr_decay"],
+                                    rel_tol=0, abs_tol=0.51 * 10**-precision)
+                or entered.get("lr_decay_factor", 1) != view.get("lr_decay_factor", 1)
                 or entered.get(factor, 1) != view.get(factor, 1)
             ):
                 continue

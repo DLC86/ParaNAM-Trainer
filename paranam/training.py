@@ -585,6 +585,9 @@ def make_job(workspace, resume=False, job_directory=None):
             "batch_size": workspace.training_batch_size(),
             "advanced_training": options,
         }
+        # A new spec calculates its own scheduler. Never carry the previous
+        # job's derived schedule into a manual or duration-based new recipe.
+        prefs.pop("rate_schedule", None)
         synthetic = workspace.project.capture_type == "parametric"
         data = build_data_config(workspace.project, include_synthetic=synthetic)
         # NAM's pre-silence check protects the bundled signals' fixed capture
@@ -976,27 +979,29 @@ def make_job(workspace, resume=False, job_directory=None):
         members = prefs["ensemble_members"] if prefs["mode"] == "active_learning" else 1
         if is_static:
             members = len(workspace.static_groups())
-        atomic_write_json(
-            job / "spec.json",
-            {
-                "project": str(workspace.directory),
-                "fingerprint": workspace.fingerprint(),
-                "round": round_index,
-                "members": members,
-                "data": data,
-                "evaluation_protocol": PROTOCOL,
-                "model": model,
-                "learning": learning,
-                "preferences": prefs,
-                # Freeze the native arithmetic policy, so a software update
-                # does not change the trajectory of an older resumed job.
-                **({"native_seed_policy": "seed_only"} if uses_native_training(prefs) else {}),
-                "capture_calibration": workspace.capture_calibration(),
-                "static_captures": (
-                    workspace.static_model_captures() if is_static else None
-                ),
-            },
-        )
+        frozen_spec = {
+            "project": str(workspace.directory),
+            "fingerprint": workspace.fingerprint(),
+            "round": round_index,
+            "members": members,
+            "data": data,
+            "evaluation_protocol": PROTOCOL,
+            "model": model,
+            "learning": learning,
+            "preferences": prefs,
+            # Freeze the native arithmetic policy, so a software update
+            # does not change the trajectory of an older resumed job.
+            **({"native_seed_policy": "seed_only"} if uses_native_training(prefs) else {}),
+            "capture_calibration": workspace.capture_calibration(),
+            "static_captures": (
+                workspace.static_model_captures() if is_static else None
+            ),
+        }
+        from .training_settings import frozen_settings_differences
+        differences = frozen_settings_differences(frozen_spec, workspace.project.capture_type)
+        if differences:
+            raise ValueError("Inconsistent frozen training settings: " + json.dumps(differences, sort_keys=True))
+        atomic_write_json(job / "spec.json", frozen_spec)
         atomic_write_json(
             job / "progress.json",
             {

@@ -1522,3 +1522,58 @@ def test_hidden_partial_capture_click(window, workspace, monkeypatch, qapp, forw
         assert not button.isEnabled()
     finally:
         window.queue_controller.preparing = None
+
+
+def test_retrain_uses_effective_frozen_recipe_and_preserves_edited_options(window, workspace, tmp_path):
+    small_ready(workspace)
+    workspace.preferences["batch_size"] = 4
+    workspace.preferences["advanced_parametric"].update(
+        waveform_loss="dual_file_esr", dual_pre_emphasis=.85,
+        synthetic_mute_loss_weight=.008, synthetic_mute_loss_normalized=True,
+        rate_preset="a2_updates", hypernetwork_rate_preset="follow",
+        learning_rate=.001, hypernetwork_learning_rate=.0003,
+        gradient_clipping=True, gradient_clip_val=.75,
+        deterministic_training=True, training_seed=938,
+        capture_combinations_per_batch=4, hypernetwork_activation="Softplus",
+    )
+    queue = TrainingQueue(tmp_path / "queue-settings")
+    entry = queue.add(workspace)
+    source_path = Path(entry["job"]) / "spec.json"
+    old = read_json(source_path)
+    # Simulate the inconsistent preference copy in an old spec. The worker
+    # actually consumes the loss, clipping and weight decay fields below.
+    old["preferences"]["advanced_training"].update(
+        waveform_loss="mse", gradient_clip_val=1., synthetic_mute_loss_weight=1.,
+        synthetic_mute_loss_normalized=False, weight_decay=.00004,
+    )
+    old["learning"].pop("synthetic_mute_loss_normalized", None)
+    old["model"]["optimizer"]["weight_decay"] = .0000123
+    atomic_write_json(source_path, old)
+    original_bytes = source_path.read_bytes()
+    queue.update(entry["id"], state="completed")
+    editable = queue.retrain(entry["id"])
+    window._attach(editable)
+    fields = window.advanced_fields
+    assert fields["waveform_loss"].currentData() == "dual_file_esr"
+    assert fields["synthetic_mute_loss_normalized"].currentData() is True
+    assert fields["synthetic_mute_loss_weight"].value() == pytest.approx(.008)
+    assert fields["gradient_clip_val"].value() == pytest.approx(.75)
+    assert fields["hypernetwork_activation"].currentData() == "Softplus"
+    assert fields["capture_combinations_per_batch"].currentData() == 4
+    assert fields["weight_decay"].value() == pytest.approx(.0000123)
+    # A user change after opening the historical job must win, not be
+    # overwritten by the historical preferences when the new job is queued.
+    fields["synthetic_mute_loss_weight"].setValue(.02)
+    fields["synthetic_mute_loss_normalized"].setCurrentIndex(0)
+    fields["gradient_clip_val"].setValue(.5)
+    new = queue.add(editable)
+    spec = read_json(Path(new["job"]) / "spec.json")
+    assert spec["learning"]["waveform_loss"] == "dual_file_esr"
+    assert spec["learning"]["synthetic_mute_loss_weight"] == .02
+    assert spec["learning"]["synthetic_mute_loss_normalized"] is False
+    assert spec["learning"]["trainer"]["gradient_clip_val"] == .5
+    assert spec["model"]["optimizer"]["weight_decay"] == pytest.approx(.0000123)
+    assert spec["model"]["lr_scheduler"] == old["model"]["lr_scheduler"]
+    assert spec["learning"]["seed"] == 938
+    assert spec["preferences"]["advanced_training"]["capture_combinations_per_batch"] == 4
+    assert source_path.read_bytes() == original_bytes

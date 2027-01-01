@@ -468,8 +468,13 @@ class TrainingQueue:
         frozen = snapshot_workspace(workspace, self.snapshot_root(workspace))
         from .cadences import editable_cadences
 
+        # A Retrain already represents a frozen job's exact effective
+        # recipe. Display-only conversions must not change its LR clock
+        # a second time (or change a legacy update schedule to an epoch one).
+        options = workspace.training_options()
         frozen.preferences["advanced_" + frozen.project.capture_type] = (
-            editable_cadences(frozen, frozen.training_options())
+            options if workspace.preferences.get("_retrain_source_job")
+            else editable_cadences(frozen, options)
         )
         frozen.save()
         job = training.make_job(frozen, job_directory=frozen.directory.parent)
@@ -603,11 +608,12 @@ class TrainingQueue:
             if (key in capture_keys or key.startswith("chunk_")
                     or key in ("rate_schedule", "_queue_source_project")):
                 saved.pop(key)
-        effective = saved.pop("advanced_training", None)
-        if isinstance(effective, dict):
-            saved["advanced_" + saved.get("capture_type", entry["kind"])] = (
-                copy.deepcopy(effective)
-            )
+        saved.pop("advanced_training", None)
+        from .training_settings import effective_frozen_options
+        kind = entry["kind"]
+        saved["advanced_" + kind] = effective_frozen_options(spec, kind)
+        if "batch_size" in spec.get("preferences", {}):
+            saved["static_batch_size" if kind == "static" else "batch_size"] = spec["preferences"]["batch_size"]
         workspace.preferences.update(saved)
         # The source project's plan may have been changed after this job was
         # queued; never import that plan or its current recording paths.
@@ -620,13 +626,6 @@ class TrainingQueue:
             rule.model_dump(mode="json") for rule in workspace.project.plan_rules
         ]
         workspace.project.user_metadata = copy.deepcopy(snapshot.project.user_metadata)
-        if isinstance(effective, dict):
-            from .cadences import editable_cadences, stored_schedules
-            workspace.preferences[
-                "advanced_" + saved.get("capture_type", entry["kind"])
-            ] = editable_cadences(
-                snapshot, workspace.training_options(), stored_schedules(spec)
-            )
         workspace.save()
         # Retrain is editable: reopen after recording _retrain_source_job so
         # legacy per-knob Avoid thresholds migrate into Rules. Its source job
