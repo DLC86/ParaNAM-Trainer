@@ -190,6 +190,13 @@ characters.
 
 **Advanced training settings** is collapsed by default. It includes batch size, optimizer, audio and hypernetwork learning rates, independent decay schedules, NY, MRSTFT, weight decay, waveform objective and architecture-specific controls. Parametric decay cadence can be per epoch, per 62 optimizer updates (A2 cadence), per 1,000 optimizer updates (Faverooo), or **Dataset-adaptive (√)**. The adaptive interval is √(62 × complete optimizer updates per epoch), computed from the training dataset, batch size and NY and frozen in the job specification. The audio and hypernetwork schedules remain independently editable.
 
+Three optional training strategies can be enabled independently:
+
+- **Capture combinations per batch** (parametric only): 1 (default), 2, 4, 8 or Max (up to batch size). Complete batches are redistributed across distinct captures without changing the number of windows or Adam updates. The native engine computes capture-normalized microbatch losses (including MRSTFT within each capture group), accumulates their gradients weighted by window count, then clips and updates once. Mixed batches use host Adam and can be slower, particularly on Vulkan; they are not a single per-window-weights GPU dispatch.
+- **Learning rate scheduler**: the existing exponential decay/cadence is the default. Adaptive exponential and cosine annealing use the initial rate and a final percentage (2% by default) for both audio and hypernetwork groups, reaching the final rate at the start of the final planned epoch (a one-epoch run uses the initial rate). Constant disables decay. The original epoch budget is frozen for resume; extensions beyond it keep the final rate.
+- **Weight averaging**: Off (default), EMA (decay 0.9 per completed epoch), or SWA (equal average over the second half of the original planned epochs). Validation and export use the averaged snapshot once available; SWA selects its best model among averaged epochs. Resume keeps the unaveraged training parameters, Adam moments and averaging state separately. The optional averaging modes use synchronous validation. Exported model formats are unchanged.
+
+
 Parametric **Submodel architecture** choices are:
 
 | Architecture | Description |

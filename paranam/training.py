@@ -245,6 +245,14 @@ def job_can_resume(workspace, job):
     )
     legacy_safety = not any(key in (saved_options or {}) for key in safety_keys)
     options = workspace.training_options()
+    from .training_strategies import DEFAULTS
+    for key, default in DEFAULTS.items():
+        if key == "capture_combinations_per_batch" and workspace.project.capture_type == "static":
+            continue
+        if key == "final_learning_rate_percent" and options.get("learning_rate_scheduler") not in ("adaptive_exponential", "cosine"):
+            continue
+        if options.get(key, default) != (saved_options or {}).get(key, default):
+            return False
     if workspace.project.capture_type == "parametric":
         saved_learning = spec.get("learning", {})
         waveform_loss = waveform_loss_settings(options)
@@ -557,6 +565,8 @@ def make_job(workspace, resume=False, job_directory=None):
             "fixed_1000",
         ):
             raise ValueError("Choose a listed hypernetwork learning-rate preset")
+        from .training_strategies import validate_strategies
+        validate_strategies(options)
         audio_decay = effective_lr_decay(options)
         effective_lr_decay(options, hypernetwork=True)
         if not math.isfinite(options["learning_rate"]) or options["learning_rate"] <= 0:
@@ -736,7 +746,7 @@ def make_job(workspace, resume=False, job_directory=None):
         from .evaluation import PROTOCOL, reserve_validation_audio
 
         reserve_validation_audio(data)
-        if not is_static and (
+        if options.get("learning_rate_scheduler", "exponential") == "exponential" and not is_static and (
             options.get("hypernetwork_rate_preset", "follow") != "follow"
             or options.get("rate_preset") == "fixed_1000"
         ):
@@ -764,7 +774,7 @@ def make_job(workspace, resume=False, job_directory=None):
                 },
             }
             prefs["rate_schedule"] = schedules
-        elif not is_static and options.get("rate_preset", "manual") in (
+        elif options.get("learning_rate_scheduler", "exponential") == "exponential" and not is_static and options.get("rate_preset", "manual") in (
             "a2_updates",
             "a2_controls",
             "a2_slow",
@@ -805,6 +815,12 @@ def make_job(workspace, resume=False, job_directory=None):
                 "frequency": 1,
             }
             prefs["rate_schedule"] = schedule
+        scheduler = options.get("learning_rate_scheduler", "exponential")
+        if scheduler != "exponential":
+            model["lr_scheduler"] = {"class": "DurationLR", "kwargs": {
+                "kind": scheduler, "epochs": prefs["epochs"],
+                "final": options.get("final_learning_rate_percent", 2.) / 100.}}
+            prefs.pop("rate_schedule", None)
         data["allow_variable_validation_lengths"] = True
         learning = build_hyper_a2_learning_config(workspace.project)
         if is_static:

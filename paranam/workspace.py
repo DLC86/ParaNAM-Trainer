@@ -1345,6 +1345,10 @@ class Workspace:
             checkpoint_method="validation",
             checkpoint_alpha=0.75,
             train_esr_every=1,
+            capture_combinations_per_batch=1,
+            learning_rate_scheduler="exponential",
+            final_learning_rate_percent=2.0,
+            weight_averaging="off",
             learning_rate=0.004,
             lr_decay=0.994,
             ny=self.project.train_window.ny or 8192,
@@ -1642,6 +1646,15 @@ class Workspace:
                 options.pop("snr_weighted_loss_normalization")
             if static or segment_esr or dual or rms_enabled:
                 options.pop("rms_loss_normalization")
+            from .training_strategies import DEFAULTS
+            advanced = data["settings"]["advanced_training"]
+            for key, default in DEFAULTS.items():
+                if advanced.get(key) == default:
+                    advanced.pop(key, None)
+            if static:
+                advanced.pop("capture_combinations_per_batch", None)
+            if advanced.get("learning_rate_scheduler") not in ("adaptive_exponential", "cosine"):
+                advanced.pop("final_learning_rate_percent", None)
             method = data["settings"]["advanced_training"].get("checkpoint_method")
             # Preserve legacy fingerprints when only the new default options
             # have been added to the settings dialog.

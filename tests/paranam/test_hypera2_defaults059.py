@@ -7,6 +7,7 @@ from pathlib import Path
 from nam.capture.params import KnobSpec, SwitchSpec
 from paranam import training
 from paranam.recipes import training_preset
+from paranam.training_strategies import DEFAULTS
 from paranam.workspace import Workspace, read_json
 from tests.paranam.test_training import ready
 
@@ -18,6 +19,7 @@ def requested_settings():
         )
     )
     return {
+        **DEFAULTS,
         **saved,
         "cudnn_benchmark": True,
         # The configurable seed defaults to the historical parametric seed.
@@ -115,7 +117,7 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace.preferences["advanced_parametric"]["train_esr_every"] = 1
     workspace.save()
     assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
-        legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
+        legacy, **DEFAULTS, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
         a2_flavor="packed", waveform_loss_scale=1.0,
         a2_activation="LeakyReLU", hypernetwork_activation="default",
         trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,

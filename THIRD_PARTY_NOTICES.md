@@ -69,7 +69,7 @@ desktop interface and audio streaming use Qt and PortAudio as before.
 
 ## Fast CPU and Vulkan native training
 
-The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.11.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/1324e81ecc7d55256c5c8499ba3f8e2b70914957) at `1324e81ecc7d55256c5c8499ba3f8e2b70914957` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
+The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.11.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/8910d8bbadaf5856dc849357488303c8eef23244) at `8910d8bbadaf5856dc849357488303c8eef23244` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
 the actual source revisions, not the latest upstream release:
 
 - [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer/tree/562e61e1bd4997d5114464164975747a5a2e4d4d),
@@ -89,9 +89,9 @@ the actual source revisions, not the latest upstream release:
   (BSD-style notices, Julien Pommier and upstream contributors): the native
   double-precision and SIMD single-precision MRSTFT backends. Original notices
   are retained from the source files and dependency directories.
-- [cpugrad (ParaNAM `pnam` branch)](https://github.com/DLC86/cpugrad-PNAM/tree/cb2a06fc8dcb7ee63357d7c85c3c2d91303007d7),
+- [cpugrad (ParaNAM `pnam` branch)](https://github.com/DLC86/cpugrad-PNAM/tree/82705f73a517dda72014bdb54633f4f78a6f9bf1),
   based on IllusionFpv's fork of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
-  Mike Oliphant), pinned at `cb2a06fc8dcb7ee63357d7c85c3c2d91303007d7` on
+  Mike Oliphant), pinned at `82705f73a517dda72014bdb54633f4f78a6f9bf1` on
   branch `pnam`. Its CPU kernels and gpugrad GPU backend -- including
   IllusionFpv's spectral-convergence MR-STFT loss and 16-bit support --
   are compiled into ParaNAM's `paranam_cpugrad` library

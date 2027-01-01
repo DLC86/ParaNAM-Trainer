@@ -268,6 +268,11 @@ def rates_for_update(config, base_rates, epoch, completed_updates):
     if not config:
         return base_rates
     kind, kwargs = config["class"], config["kwargs"]
+    if kind == "DurationLR":
+        from .training_strategies import schedule_factor
+        fraction = epoch / max(1, kwargs["epochs"]-1)
+        factor = schedule_factor(kwargs["kind"], kwargs["final"], fraction)
+        return [base * factor for base in base_rates]
     if kind == "IndependentGroupLR":
         schedules = (kwargs["audio"], kwargs["hypernetwork"])
     else:

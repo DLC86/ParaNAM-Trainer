@@ -674,3 +674,25 @@ def test_spectral_convergence_gradient_on_off():
     # Default argument is exactly the historical (on) gradient.
     assert np.array_equal(on, spectral_gradient(pred, target,
                                                 spectral_convergence=True))
+
+
+@pytest.mark.parametrize("scheduler", ["adaptive_exponential", "cosine", "constant"])
+def test_opt_in_strategies_freeze_job_and_keep_resume(workspace, scheduler):
+    from paranam.fast_cpu_loss import rates_for_update
+    workspace.preferences["epochs"] = 20
+    workspace.preferences["advanced_parametric"].update(
+        capture_combinations_per_batch=4, learning_rate_scheduler=scheduler,
+        final_learning_rate_percent=2., weight_averaging="ema")
+    workspace.generate_plan()
+    ready(workspace)
+    spec = read_json(training.make_job(workspace) / "spec.json")
+    options = spec["preferences"]["advanced_training"]
+    assert options["capture_combinations_per_batch"] == 4
+    assert options["weight_averaging"] == "ema"
+    config = spec["model"]["lr_scheduler"]
+    assert config["class"] == "DurationLR"
+    assert config["kwargs"]["epochs"] == 20
+    rates = [.004,.001]
+    assert rates_for_update(config,rates,0,0) == rates
+    factor = 1. if scheduler == "constant" else .02
+    assert rates_for_update(config,rates,19,100) == pytest.approx([v*factor for v in rates])
