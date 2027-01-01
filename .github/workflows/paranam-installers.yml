@@ -146,6 +146,33 @@ jobs:
         run: |
           python packaging/install_vulkan_sdk.py "$RUNNER_TEMP/vulkan-sdk"
           echo "PARANAM_REQUIRE_VULKAN=1" >> "$GITHUB_ENV"
+      - name: Install the macOS Vulkan SDK and architecture-appropriate drivers
+        if: runner.os == 'macOS'
+        env:
+          VULKAN_SDK_VERSION: '1.4.370.0'
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/sdk.zip" "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/mac/vulkan-sdk.zip"
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP/sdk"
+          installer=$(ls -d "$RUNNER_TEMP"/sdk/*.app/Contents/MacOS/* | head -1)
+          # The core component ships KosmicKrisp; MoltenVK has to be asked for. Ask the installer for the IDs.
+          if [[ "$(uname -m)" == arm64 ]]; then
+            pattern='[Mm]olten|[Kk]osmic'
+          else
+            pattern='[Mm]olten'
+          fi
+          "$installer" search "$pattern" | tee "$RUNNER_TEMP/components.txt" || true
+          components=$(sed -n 's/.* name="\([^"]*\)".*/\1/p' "$RUNNER_TEMP/components.txt" | sort -u)
+          "$installer" --root "$HOME/VulkanSDK" --accept-licenses --default-answer --confirm-command install $components
+          echo "VULKAN_SDK=$HOME/VulkanSDK/macOS" >> "$GITHUB_ENV"
+          echo "$HOME/VulkanSDK/macOS/bin" >> "$GITHUB_PATH"
+          echo "PARANAM_REQUIRE_VULKAN=1" >> "$GITHUB_ENV"
+          icd="$HOME/VulkanSDK/macOS/share/vulkan/icd.d"
+          ls "$HOME/VulkanSDK/macOS/lib" "$icd"
+          if ! ls "$icd" | grep -qi moltenvk || { [[ "$(uname -m)" == arm64 ]] && ! ls "$icd" | grep -qi kosmickrisp; }; then
+            echo "A Vulkan driver is missing; the installer offers these components:"
+            "$installer" search '.' || true
+            exit 1
+          fi
       - name: Freeze application and package installer
         run: python packaging/build.py --flavor ${{ matrix.flavor }}
       - name: Verify optional NVIDIA engine inside the frozen CPU app

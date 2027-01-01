@@ -36,7 +36,7 @@ Already implemented in the baseline (not claims that all 0.12.0 migration tasks 
 - Static A2, HyperA2, FiLMA2 Linear/Neural, single-width and Full+Lite training, trainable FIR, independent MRSTFT spectral convergence and residual FFT, synthetic mute weighting and current loss/optimizer/scheduler behavior.
 - New HyperNetwork activations: LeakyReLU, ReLU, SiLU, Softplus, GELU, Tanh, Fasttanh, Mish, ELU, Sine; learned LearnablePReLU, ParametricSwish, ParametricSoftplus, AdaptiveTanh, Rational, Spline. Preserve the current coefficient layout after each hidden bias, initialization, gradients, linear output layers, exported metadata, aliases, and legacy defaults (sources: `nam/_hyper_activations.py`, `tests/paranam/test_hyper_activations.py`, engine API). New HyperA2 and FiLMA2 Neural recipes use LeakyReLU by default.
 - Fixed-seed and random-seed new native jobs use the same optimized execution settings; the seed is frozen/logged. Preserve historical checkpoints' native execution policy and all RNG streams/member/batch offsets. Do not promise bitwise equality across hardware, driver, worker count or arithmetic changes.
-- Portable worker pool replaces the Apple-incompatible `std::jthread` dependency. The integrated 0.11.0 commit also pins portable loss-spec formatting and removes the ambiguous std::format compatibility overload; the latest Intel build is pending verification.
+- Portable worker pool replaces the Apple-incompatible `std::jthread` dependency. The integrated 0.11.0 commit also pins portable loss-spec formatting and removes the ambiguous std::format compatibility overload; the latest 0.11.0 draft passed on Intel and the other three platforms.
 - Upstream-default tuning, hardware profile compatibility, manual editing, Reset optimization, explicit warmed benchmark, validation resident audio and native diagnostics; retain all current applicable choices and reference workloads.
 - Current capture alignment, job recovery/transfer, training log behavior and all user-visible 0.11.0 features are the minimum parity target.
 
@@ -44,9 +44,9 @@ Already implemented in the baseline (not claims that all 0.12.0 migration tasks 
 
 - [x] Create `dev/0.12.0` at the exact reviewed `dev/0.11.0` commit; keep the 0.11.0 release branch unchanged.
 - [x] Merge the latest 0.11.0 commit (`8be6e19`) with the existing migration roadmap, preserving both histories.
-- [x] Enable tests and full four-target native installer validation on pushes to `dev/0.12.0`; prevent direct release-draft uploads from this branch. Set the application's development version to 0.12.0. CI validation is pending.
-- [x] Create [PNAM-Engine `dev/0.12.0`](https://github.com/DLC86/PNAM-Engine/tree/dev/0.12.0) from the exact merged engine pin; begin an opt-in headless CLI with `info`, `--version`, and `probe-cpu` (actual Lite/Full A2 forward/backward). [Engine commit](https://github.com/DLC86/PNAM-Engine/commit/f970b80f46f2621283a33c48d95ed19358446d2b). The legacy ABI build remains unchanged by default; link/CTest validation is pending and Trainer pins remain on the merged 0.11.0 baseline pending full validation.
-- [ ] Verify and adopt the new engine pin once its native CPU/GPU build and tests pass.
+- [x] Enable tests and full four-target native installer validation on pushes to `dev/0.12.0`; prevent direct release-draft uploads from this branch. Set the application's development version to 0.12.0. The first test run passed; both macOS installers exposed a missing SDK setup step, corrected in this branch.
+- [x] Create [PNAM-Engine `dev/0.12.0`](https://github.com/DLC86/PNAM-Engine/tree/dev/0.12.0) from the exact merged engine pin; begin an opt-in headless CLI with `info`, `--version`, and `probe-cpu` (actual Lite/Full A2 forward/backward). [Engine commit](https://github.com/DLC86/PNAM-Engine/commit/f970b80f46f2621283a33c48d95ed19358446d2b). The legacy ABI build remains unchanged by default; CPU and Vulkan build/CTest validation passed.
+- [x] Verify CPU/GPU engine CI and adopt the new engine pin: `f970b80f46f2621283a33c48d95ed19358446d2b` (matching gitlink, build pin and license notice). Trainer integration CI remains pending.
 - [ ] Baseline existing ABI and dependent branches before changing APIs. Only create/update cpugrad-PNAM branches if a reusable primitive is actually missing.
 - [ ] Freeze representative 0.11.0 fixtures and performance baselines, including all new activations, legacy models/checkpoints, project schemas, optimization profiles and real audio data. Capture effective settings, seed, versions, throughput, RAM/VRAM, installed and compressed sizes.
 - [ ] Keep changes small, update versioned pins together and verify each phase before removing the old functionality; track platform-specific failures explicitly.
@@ -62,8 +62,11 @@ Already implemented in the baseline (not claims that all 0.12.0 migration tasks 
 - [x] Exclude stale legacy Vulkan A2 shared libraries from frozen desktop payloads; do not remove the Vulkan loader or cpugrad.
 - [x] Initial direct/optional dependency inventory below; defer removals that require porting runtime functionality.
 - [x] Prior baseline regression, checkpoint migration, Vulkan and Windows frozen installer workflows passed at `0406d1a` (see status below).
-- [ ] Revalidate the newly merged `8be6e19` baseline and all 0.12.0 targets before closing phase 1.
-- [ ] Confirm that the integrated portable formatting fix closes the baseline macOS Intel failure (previously ambiguous `format` in `cpugrad/LossSpec.h`). Verify the full installer matrix and smoke/upgrade behavior on 0.12.0.
+- [x] Revalidate the newly merged `8be6e19` baseline: all four 0.11.0 draft installers passed.
+- [x] Correct the omitted macOS Vulkan SDK setup in the 0.12.0 installer workflow using the proven 0.11.0 draft step; retain required-driver validation on ARM/Intel.
+- [ ] Verify all four 0.12.0 installers after this correction before closing phase 1.
+- [x] Confirm that the integrated portable formatting fix closes the baseline macOS Intel failure (previously ambiguous `format` in `cpugrad/LossSpec.h`).
+- [ ] Verify 0.12.0 smoke/upgrade behavior.
 - [ ] Compare verified final compressed artifacts against previous equivalent targets.
 - [ ] Review the generated size report/SBOM for further demonstrably unused payloads. Do not strip required dependencies or historical source assets merely because they are large.
 
@@ -90,6 +93,8 @@ The old `packaging/build_fast_cpu.py` is still imported by `packaging/build_cpug
 ## Phase 2 — eliminate Torch and Lightning (PNAM-Engine + transitional Trainer)
 
 - [x] Add a dependency-free static import audit (`scripts/audit_python_dependencies.py`) with scope/line reporting, tests, and CI artifact `python-migration-dependencies`. Unit tests passed locally; full checkout report is generated by CI.
+- [x] Generate and initially review the full static inventory (786 tracked import sites; runtime: 106 Torch, 19 Lightning, 2 safetensors; tests: 77 Torch, 4 Lightning; build: 1 Torch). These are import sites, not proof of actual execution.
+- [x] Remove unreachable Torch checkpoint ESR dispatch for all supported and legacy device values; enforce native HyperA2/FiLM conditioners for on-demand ESR. Preserve legacy checkpoint migration. Native functional CI pending.
 - [ ] Review the complete report, classify active runtime vs legacy/test/build-only imports, and manually trace indirect/dynamic calls, subprocess and remote-worker entry points; static import inventory alone cannot prove runtime reachability.
 - [ ] Port remaining static/parametric model construction, initialization, seed/metadata and dataset preparation into PNAM-Engine; reuse existing native sessions, scheduling/window APIs and parameter state. Do not port loops that are already native.
 - [ ] Port checkpoint read/write, weight ordering, optimizer/scheduler and RNG state; define migration rules for legacy checkpoints.
@@ -107,7 +112,7 @@ The old `packaging/build_fast_cpu.py` is still imported by `packaging/build_cpug
 
 ## Phase 4 — PNAM-Engine high-level CLI and native headless worker
 
-- [x] Introduce the opt-in PNAM-Engine CLI target and initial capability/CPU probe commands as phase 0 groundwork; compile-only check passed, native linked tests pending.
+- [x] Introduce the opt-in PNAM-Engine CLI target and initial capability/CPU probe commands as phase 0 groundwork; CPU and Vulkan linked tests passed.
 - [ ] Extend PNAM-Engine with high-level C++ APIs and CLI/worker commands (e.g. train, resume, export, validate, bake, benchmark, devices; exact interface to be specified). Preserve existing C ABI and avoid duplicating its native epoch/batch dispatch. No Python or JUCE dependency.
 - [ ] Version command/job/progress/error/checkpoint protocols; keep previous project formats readable.
 - [ ] Wrap and preserve existing CPU/GPU selection, shared Full+Lite joint step, optimizer/loss/session APIs; implement remaining high-level scheduling, early stopping, validation, trainable IR, seed, pause/resume/cancel and export without duplicating native steps. Preserve the fixed/random seed execution policy and legacy resume semantics.
@@ -161,11 +166,14 @@ The old `packaging/build_fast_cpu.py` is still imported by `packaging/build_cpug
 |---|---|
 | [Previous regression baseline](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128890) at `0406d1a` | Passed: regression, checkpoint migration, Vulkan engine |
 | [Previous native installers](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128911) | Passed: Windows and cloud-runtime build |
-| [Previous 0.11.0 draft](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128883) | Linux and macOS Apple Silicon passed; Intel failed due to ambiguous formatting; fixed by later commit (verification pending) |
+| [Previous 0.11.0 draft](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53091128883) | Linux and macOS Apple Silicon passed; Intel failed due to ambiguous formatting; fixed and verified by later draft |
 | [New baseline tests](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53094394385) at `8be6e19` | Checkpoint migration passed; other jobs running |
 | [New baseline installers](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53094394414) | Running |
-| [New 0.11.0 draft](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53094394371) | All four native build jobs running |
-| [PNAM-Engine native CLI CI](https://github.com/DLC86/PNAM-Engine/actions/runs/53095390975) | Running CPU/GPU matrix; local CLI source compiled with C++17 and warnings-as-errors, not yet linked to the real engine |
-| Static Python import audit unit tests | 2/2 passed locally; full inventory and review pending |
+| [New 0.11.0 draft](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53094394371) | All four native build jobs passed |
+| [PNAM-Engine native CLI CI](https://github.com/DLC86/PNAM-Engine/actions/runs/53095390975) | Passed CPU/GPU build and CTest matrix |
+| Static Python import audit unit tests | 2/2 passed locally; full inventory generated by CI; active-path review pending |
 
-Do not mark the full installer matrix or package-size review complete without evidence. The 0.11.0 release workflow stays on its own branch. The current 0.12.0 work establishes CI, the development version, the first headless native commands and the dependency-audit groundwork; no Python or Torch runtime has been removed yet.
+| [First 0.12.0 tests](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53095554534) | Passed all three jobs |
+| [First 0.12.0 installers](https://github.com/DLC86/ParaNAM-Trainer/actions/runs/53095554519) | Windows/Linux passed; macOS ARM/Intel failed in PyInstaller because VULKAN_SDK was missing. Workflow corrected using the successful 0.11.0 draft; rerun pending. |
+
+Do not mark the full installer matrix or package-size review complete without evidence. The 0.11.0 release workflow stays on its own branch. The current 0.12.0 work establishes CI, the development version, the first headless native commands and the dependency-audit groundwork; the redundant Torch ESR path has been removed, but the Python and Torch runtime packages are still required by other paths.

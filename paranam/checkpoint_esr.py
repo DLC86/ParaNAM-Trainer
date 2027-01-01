@@ -1,8 +1,6 @@
 """Read-only, on-demand ESR analysis of the selected checkpoint."""
-import json
 import math
 from pathlib import Path
-import tempfile
 
 
 def checkpoint_stamp(job, native=None):
@@ -31,6 +29,7 @@ def evaluate_native(job, spec):
     selected = read(job / "member-0" / "model_parametric.pnam")
     template = read(job / "fast-cpu-template.json")
     model = Model({**template, "model": selected})
+    model.require_host_conditioner()
     frames = spec["preferences"]["advanced_training"]["ny"]
     audio = Audio(model, frames)
     flavor = flavor_for(spec)
@@ -67,48 +66,6 @@ def evaluate_native(job, spec):
     return selected.get("metadata", {}).get("training", {}), result
 
 
-def evaluate_torch(job, spec):
-    import torch
-    from copy import deepcopy
-    from nam.models.parametric import HyperA2, FiLMA2
-    from .a2_flavors import flavor_for
-    from .training import export_saved_best
-    from .evaluation import TrainEvaluator, absolute_evaluation_data
-    from .chunk_signals import chunks_enabled
-
-    torch.set_num_threads(2)
-    with tempfile.TemporaryDirectory(prefix="paranam-esr-snapshot-") as directory:
-        path = Path(directory) / "best.pnam"
-        export_saved_best(job, path, measure_train_esr=False)
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    config = deepcopy(spec["model"]["net"]["config"])
-    config["sample_rate"] = payload["sample_rate"]
-    flavor = flavor_for(spec)
-    if flavor != "packed":
-        config.update(sizes=[flavor], size=flavor)
-        config.pop("submodels", None)
-    cls = FiLMA2 if "conditioning" in config else HyperA2
-    net = cls.init_from_config(config).cpu().eval()
-    net.import_weights(payload["weights"])
-    net.set_size(net.sizes[-1])
-    rows = []
-    for split, name, excluded in (("validation", "validation", "synthetic_mute_validation_indices"),
-                                   ("train_evaluation", "train", "synthetic_mute_train_indices")):
-        data = absolute_evaluation_data(spec)
-        indices = spec.get("learning", {}).get(excluded, [])
-        if not data.get(split) or len(indices) == len(data[split]):
-            continue
-        evaluator = TrainEvaluator(data, spec["model"], net, synthetic_indices=indices,
-                                   chunked=chunks_enabled(spec["preferences"]), split=split)
-        try:
-            details = []
-            evaluator.compute(net, torch.device("cpu"), details=details)
-            rows.extend(dict(split=name, **row) for row in details)
-        finally:
-            evaluator.close()
-    return payload.get("metadata", {}).get("training", {}), rows
-
-
 def run(job, output):
     from .workspace import read_json, atomic_write_json
     from .fast_cpu_options import uses_native_training
@@ -117,10 +74,9 @@ def run(job, output):
         spec = read_json(job / "spec.json")
         if spec.get("static_captures"):
             raise ValueError("Select a parametric training job.")
-        if uses_native_training(spec["preferences"]):
-            metrics, rows = evaluate_native(job, spec)
-        else:
-            metrics, rows = evaluate_torch(job, spec)
+        if not uses_native_training(spec["preferences"]):
+            raise ValueError("Checkpoint ESR requires a native training device.")
+        metrics, rows = evaluate_native(job, spec)
         for row in rows:
             for size in ("full", "lite"):
                 if size in row and not math.isfinite(row[size]):
