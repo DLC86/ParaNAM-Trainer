@@ -1349,6 +1349,8 @@ class Workspace:
             learning_rate_scheduler="exponential",
             final_learning_rate_percent=2.0,
             weight_averaging="off",
+            learning_rate_warmup_percent=3.0,
+            adaptive_gradient_clipping=False,
             learning_rate=0.004,
             lr_decay=0.994,
             ny=self.project.train_window.ny or 8192,
@@ -1655,6 +1657,7 @@ class Workspace:
                 advanced.pop("capture_combinations_per_batch", None)
             if advanced.get("learning_rate_scheduler") not in ("adaptive_exponential", "cosine"):
                 advanced.pop("final_learning_rate_percent", None)
+                advanced.pop("learning_rate_warmup_percent", None)
             method = data["settings"]["advanced_training"].get("checkpoint_method")
             # Preserve legacy fingerprints when only the new default options
             # have been added to the settings dialog.

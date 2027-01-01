@@ -249,7 +249,7 @@ def job_can_resume(workspace, job):
     for key, default in DEFAULTS.items():
         if key == "capture_combinations_per_batch" and workspace.project.capture_type == "static":
             continue
-        if key == "final_learning_rate_percent" and options.get("learning_rate_scheduler") not in ("adaptive_exponential", "cosine"):
+        if key in ("final_learning_rate_percent", "learning_rate_warmup_percent") and options.get("learning_rate_scheduler") not in ("adaptive_exponential", "cosine"):
             continue
         if options.get(key, default) != (saved_options or {}).get(key, default):
             return False
@@ -815,11 +815,14 @@ def make_job(workspace, resume=False, job_directory=None):
                 "frequency": 1,
             }
             prefs["rate_schedule"] = schedule
+        if options.get("weight_averaging") == "ema":
+            model["training_strategy_version"] = 2
         scheduler = options.get("learning_rate_scheduler", "exponential")
         if scheduler != "exponential":
             model["lr_scheduler"] = {"class": "DurationLR", "kwargs": {
                 "kind": scheduler, "epochs": prefs["epochs"],
-                "final": options.get("final_learning_rate_percent", 2.) / 100.}}
+                "final": options.get("final_learning_rate_percent", 2.) / 100.,
+                "warmup": options.get("learning_rate_warmup_percent", 3.)}}
             prefs.pop("rate_schedule", None)
         data["allow_variable_validation_lengths"] = True
         learning = build_hyper_a2_learning_config(workspace.project)

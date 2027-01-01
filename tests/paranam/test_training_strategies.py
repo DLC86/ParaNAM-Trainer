@@ -3,10 +3,19 @@ import unittest
 
 import numpy as np
 
-from paranam.training_strategies import mix_batches, schedule_factor, WeightAverage
+from paranam.training_strategies import mix_batches, schedule_factor, step_schedule_factor, WeightAverage, DEFAULTS, combination_count, validate_strategies
 
 
 class TrainingStrategyTests(unittest.TestCase):
+    def test_defaults_are_neutral(self):
+        validate_strategies(DEFAULTS)
+        self.assertEqual(combination_count(DEFAULTS, 16), 1)
+        self.assertEqual(DEFAULTS["learning_rate_scheduler"], "exponential")
+        self.assertEqual(DEFAULTS["weight_averaging"], "off")
+        self.assertFalse(DEFAULTS["adaptive_gradient_clipping"])
+        batches = [[(0,0),(0,1)]]
+        self.assertIs(mix_batches(batches, combination_count(DEFAULTS,2), 2),batches)
+
     def test_mix_preserves_windows_and_steps(self):
         for batch in (3, 8, 16):
             batches = [[(i, j*batch+k) for k in range(batch)]
@@ -22,6 +31,22 @@ class TrainingStrategyTests(unittest.TestCase):
                 if combinations > 1:
                     self.assertGreater(len({i for i, _ in mixed[0]}), 1)
             self.assertIs(mix_batches(batches, 1, batch), batches)
+
+    def test_mix_shuffles_and_isolates_mute(self):
+        batches = [[(i,j*8+k) for k in range(8)] for i in range(9) for j in range(12)]
+        mixed = mix_batches(batches, 4, 8, np.random.default_rng(42), {8})
+        self.assertEqual(mixed, mix_batches(batches, 4, 8, np.random.default_rng(42), {8}))
+        self.assertEqual(Counter(w for b in mixed for w in b), Counter(w for b in batches for w in b))
+        self.assertTrue(all({i for i,_ in b} == {8} or all(i != 8 for i,_ in b) for b in mixed))
+        self.assertNotEqual(mixed, mix_batches(batches, 4, 8, np.random.default_rng(43), {8}))
+
+    def test_step_schedule_endpoints(self):
+        for kind in ("adaptive_exponential", "cosine"):
+            for total in (2, 20, 1000):
+                self.assertAlmostEqual(step_schedule_factor(kind,.02,total-1,total,3),.02)
+                self.assertEqual(step_schedule_factor(kind,.02,0,total,0),1.)
+            self.assertLess(step_schedule_factor(kind,.02,0,1000,3),1.)
+            self.assertEqual(step_schedule_factor(kind,.02,29,1000,3),1.)
 
     def test_scheduler_endpoints(self):
         for kind in ("adaptive_exponential", "cosine"):
@@ -61,7 +86,7 @@ class TrainingStrategyTests(unittest.TestCase):
         targets = [rng.normal(0, .1, batch*frames).astype(np.float32) for _ in range(2)]
         coefficients = np.array([2./(batch*frames), 0, 0, 0, 0, 0, 1, 0], np.float32)
 
-        def run(captures, positions, mixed):
+        def run(captures, positions, mixed, policy=False, whole=False):
             params = [x.copy() for x in initial]
             moments = [np.zeros_like(x) for x in params]
             variances = [np.zeros_like(x) for x in params]
@@ -78,6 +103,18 @@ class TrainingStrategyTests(unittest.TestCase):
                 for i, (x,y) in enumerate(zip(inputs,targets)):
                     lib.check(f["pnam_host_cpu_capture"](h,i,x,y,2*frames,
                         np.empty(0,np.float32),0,coefficients),"capture")
+                shadow = [x.copy() for x in params]
+                counter = np.zeros(1, np.uintp)
+                typical = np.zeros(2,np.float64)
+                seen = np.zeros(2,np.uintp)
+                if policy:
+                    lib.check(f["pnam_host_training_policy"](None,h,
+                        np.asarray([w.ctypes.data for w in params],np.uintp),
+                        np.asarray([w.ctypes.data for w in shadow],np.uintp),
+                        np.asarray([w.size for w in params],np.uintp),np.asarray([0,1],np.uintp),
+                        2,100,counter.ctypes.data,typical.ctypes.data,seen.ctypes.data),"policy")
+                if whole:
+                    lib.check(f["pnam_host_mixed_levels"](None,h,np.ones(2,np.float32),2),"mixed levels")
                 pos = np.asarray(positions,np.uint32)
                 if mixed:
                     rc = f["pnam_host_mixed_step"](None,h,np.asarray(captures,np.uintp),pos,
@@ -85,12 +122,22 @@ class TrainingStrategyTests(unittest.TestCase):
                 else:
                     rc = f["pnam_host_cpu_step"](h,captures[0],pos,len(pos),1,.001,.001,0.,0.,0,0)
                 lib.check(rc,"step")
+                if policy:
+                    self.assertEqual(counter[0],1)
+                    self.assertEqual(seen[0],1)
+                    self.assertEqual(seen[1],0)
+                    np.testing.assert_allclose(shadow[0],initial[0]+(9./11.)*(params[0]-initial[0]),atol=1e-8)
+                    np.testing.assert_array_equal(shadow[1],initial[1])
                 return moments[0], variances[0]
             finally:
                 f["pnam_host_cpu_destroy"](h)
         a,_ = run([0,0],[0,frames],False)
         b,_ = run([1],[0],False)
         actual,variance = run([0,0,1],[0,frames,0],True)
+        policy_actual,_ = run([0,0,1],[0,frames,0],True,True)
+        np.testing.assert_allclose(policy_actual,actual,rtol=2e-5,atol=1e-10)
+        whole,_ = run([0,0,1],[0,frames,0],True,True,True)
+        np.testing.assert_allclose(whole,actual,rtol=2e-5,atol=1e-10)
         expected = (2*a+b)/3
         self.assertGreater(float(np.linalg.norm(expected)),0.)
         np.testing.assert_allclose(actual,expected,rtol=2e-5,atol=1e-10)
