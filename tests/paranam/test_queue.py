@@ -11,14 +11,14 @@ from paranam.workspace import Workspace, read_json
 from paranam import training
 
 
-def small_ready(workspace, kind="parametric"):
+def small_ready(workspace, kind="parametric", *, samples=7000):
     workspace.preferences.update(
         capture_type=kind, epochs=2, batch_size=1, static_batch_size=1, device="cpu"
     )
     workspace.preferences["advanced_parametric"] = dict(ny=32, fit_mrstft=False)
     workspace.preferences["advanced_static"] = dict(ny=32, fit_mrstft=False)
     workspace.generate_plan()
-    x = (0.05 * np.sin(np.arange(7000) * 0.03)).astype(np.float32)
+    x = (0.05 * np.sin(np.arange(samples) * 0.03)).astype(np.float32)
     for path in (workspace.project.train_input,):
         np_to_wav(x, workspace.directory / path, rate=48000)
     for entry in workspace.project.entries:
@@ -1525,7 +1525,10 @@ def test_hidden_partial_capture_click(window, workspace, monkeypatch, qapp, forw
 
 
 def test_retrain_uses_effective_frozen_recipe_and_preserves_edited_options(window, workspace, tmp_path):
-    small_ready(workspace)
+    # The A2 update cadence counts complete batches after reserving the
+    # official 10-second prefix and final 9-second evaluation segment.
+    # A short UI-only capture cannot exercise this recipe.
+    small_ready(workspace, samples=21 * 48000)
     workspace.preferences["batch_size"] = 4
     workspace.preferences["advanced_parametric"].update(
         waveform_loss="dual_file_esr", dual_pre_emphasis=.85,

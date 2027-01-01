@@ -31,7 +31,7 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 - Improved CPU spectral fallback and native gradient aggregation; reduced unused GPU work and timing overhead. Fixed per-capture HyperA2 validation weights, exact Adam state at resident-to-short-batch transitions, and CPU/GPU and split-device numerical parity.
 - Synthetic mute captures offer a configurable loss weight and a choice between the 0.10.2-compatible MSE (default for new jobs) and reference-normalized ESR. Existing frozen jobs retain their selected objective.
 
-- Retrain restores effective frozen loss, optimizer, clipping, architecture, mute and seed settings instead of trusting duplicate historical preference fields; unchanged LR clocks survive reopening and queueing. New specs are checked for consistency, and the worker logs discrepancies and the effective recipe.
+- Retrain restores effective frozen loss, optimizer, clipping, architecture, mute and seed settings instead of trusting duplicate historical preference fields; unchanged LR clocks survive reopening and queueing. New specs are checked for consistency, and the worker logs discrepancies and the effective recipe. Regression coverage includes reopening and editing a multi-capture job with the A2 update-based learning-rate schedule.
 
 ## Optional training strategies inspired by Popstar
 
