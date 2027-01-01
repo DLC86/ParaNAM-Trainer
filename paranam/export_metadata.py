@@ -1,7 +1,7 @@
 """Shared export provenance and final native model metadata.
 
 Native training retains its exact NumPy checkpoint state. The final export
-uses the same NAM metadata and float32 JSON compaction routines as PyTorch.
+uses PNAM-Engine for static A2 metadata and keeps NAM's float32 JSON compaction.
 """
 from __future__ import annotations
 
@@ -37,15 +37,11 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
     """Calculate actual metadata after selecting both widths; never change
     native optimizer/checkpoint weights or run PyTorch training.
 
-    Reconstruct CPU inference models from the final exported weights, using the
-    frozen network config for parametric models (display indices can differ
-    from their original neural layout). Use NAM's standard loudness input,
-    nominal controls, date and compression heuristic.
+    Static A2 metadata uses native inference on the final serialized weights.
+    Parametric metadata still reconstructs CPU inference models from the frozen
+    network config (display indices can differ from their neural layout).
     """
-    import torch
-    from nam.models._from_nam import init_from_nam
     from nam.models.exportable import Exportable, _compact_model_weights
-    from nam.models.parametric import HyperA2, FiLMA2
     from .training import annotate_validation_metadata
     from .a2_flavors import flavor_for, select_export
 
@@ -68,37 +64,40 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
     metadata = payload.setdefault("metadata", {})
     training = metadata.get("training", {})
     static = payload["architecture"] == "SlimmableContainer"
-    with torch.random.fork_rng(devices=[]), torch.no_grad():
-        if static:
-            children = payload["config"]["submodels"]
-            user = {k: v for k, v in metadata.items()
-                    if k not in ("date", "loudness", "gain", "training", "paranam_training")}
-            captures = spec.get("static_captures") or []
-            if member < len(captures):
-                capture = captures[member]
-                user.update(capture.get("metadata", {}), name=capture["name"])
-            metadata.update(user)
-            flavor = flavor_for(spec)
-            # Native single-width jobs keep both slots for checkpoint ABI;
-            # never measure or inherit metadata from an untrained sibling.
-            measured = children if flavor == "packed" else [children[0 if flavor == "lite" else -1]]
-            for child in measured:
-                model = child["model"]
-                net = init_from_nam(model).cpu().eval()
-                md = model.setdefault("metadata", {})
-                md.update(user)
-                for key in ("loudness", "gain"):
-                    md.pop(key, None)
-                md.update(net._get_non_user_metadata())
-            metadata.update(Exportable._get_non_user_metadata(None))
-            highest = max(measured, key=lambda child: child["max_value"])["model"]["metadata"]
+    if static:
+        from .native_export_metrics import static_a2_metadata
+        children = payload["config"]["submodels"]
+        user = {k: v for k, v in metadata.items()
+                if k not in ("date", "loudness", "gain", "training", "paranam_training")}
+        captures = spec.get("static_captures") or []
+        if member < len(captures):
+            capture = captures[member]
+            user.update(capture.get("metadata", {}), name=capture["name"])
+        metadata.update(user)
+        flavor = flavor_for(spec)
+        # Native single-width jobs keep both slots for checkpoint ABI;
+        # never measure or inherit metadata from an untrained sibling.
+        measured = children if flavor == "packed" else [children[0 if flavor == "lite" else -1]]
+        for child in measured:
+            model = child["model"]
+            md = model.setdefault("metadata", {})
+            md.update(user)
             for key in ("loudness", "gain"):
-                metadata.pop(key, None)
-                if key in highest:
-                    metadata[key] = highest[key]
-            from nam.capture.input_calibration import clear_unset_output_calibration
-            clear_unset_output_calibration(payload)
-        else:
+                md.pop(key, None)
+            md.update(Exportable._get_non_user_metadata(None))
+            md.update(static_a2_metadata(model))
+        metadata.update(Exportable._get_non_user_metadata(None))
+        highest = max(measured, key=lambda child: child["max_value"])["model"]["metadata"]
+        for key in ("loudness", "gain"):
+            metadata.pop(key, None)
+            if key in highest:
+                metadata[key] = highest[key]
+        from nam.capture.input_calibration import clear_unset_output_calibration
+        clear_unset_output_calibration(payload)
+    else:
+        import torch
+        from nam.models.parametric import HyperA2, FiLMA2
+        with torch.random.fork_rng(devices=[]), torch.no_grad():
             config = deepcopy(spec["model"]["net"]["config"])
             if topology:
                 # Reconstruct the net that actually produced these

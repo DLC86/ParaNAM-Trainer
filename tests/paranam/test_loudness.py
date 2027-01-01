@@ -20,6 +20,7 @@ def short_probe(monkeypatch):
     x = torch.linspace(-.2, .2, 7 * 128)
     monkeypatch.setattr("nam.models.base._Base._metadata_loudness_x",
                         classmethod(lambda cls: x))
+    monkeypatch.setattr("paranam.native_export_metrics.reference_stimulus", lambda: x.numpy())
 
 
 def test_select_export_keeps_selected_static_loudness():
@@ -39,12 +40,20 @@ def test_select_export_keeps_selected_static_loudness():
 
 
 @pytest.mark.parametrize("flavor", ["lite", "full", "packed"])
-def test_native_static_metadata_matches_final_weights(short_probe, flavor):
+@pytest.mark.parametrize("activation,ir_taps", [("LeakyReLU", 0), ("Fasttanh", 0), ("LeakyReLU", 3)])
+def test_native_static_metadata_matches_final_weights(short_probe, flavor, activation, ir_taps):
     config = _get_packed_model_config()
+    from nam._a2_options import set_acoustic_activation
+    for child in config["net"]["config"]["submodels"]:
+        set_acoustic_activation(child["config"], activation)
+    config["net"]["config"]["trainable_ir_taps"] = ir_taps
     payload = build_template(config, {}, 48000, seed=3)["model"]
     # Deliberately separate branch levels; a wrong root-to-child merge must fail.
     for index, entry in enumerate(payload["config"]["submodels"]):
-        model = entry["model"]
+        from paranam.trainable_ir import split_nam
+        model, ir = split_nam(entry["model"])
+        if ir is not None:
+            ir["weights"][1:] = [.1, -.02]
         scale = .01 if index == 0 else .2
         model["config"]["head_scale"] = model["weights"][-1] = scale
     spec = dict(static_captures=[dict(name="test")], model=config,

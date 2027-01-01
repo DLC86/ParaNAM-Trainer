@@ -271,7 +271,8 @@ _TrainingNativeProgress = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_size_t, ctypes
 # Every symbol this layer may call, by its exact engine.h name.
 _SYMBOLS = (
     "pnam_cpugrad_version", "pnam_last_error", "pnam_capabilities",
-    "pnam_cpugrad_has_gpu", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
+    "pnam_cpugrad_has_gpu", "pnam_metadata_loudness", "pnam_metadata_gain",
+    "pnam_a2_metadata", "pnam_hyper_create", "pnam_hyper_destroy", "pnam_hyper_enable_eigen",
     "pnam_hyper_forward", "pnam_hyper_backward", "pnam_adam_eigen", "pnam_adam_grouped", "pnam_gpu_step_times",
     "pnam_film_create", "pnam_film_destroy", "pnam_film_forward", "pnam_film_backward", "pnam_host_parametric_create",
     "pnam_host_parametric_bind", "pnam_host_parametric_capture", "pnam_host_parametric_capture_host", "pnam_host_parametric_step",
@@ -357,6 +358,11 @@ class _Library:
         sig("pnam_last_error", [], ctypes.c_char_p)
         sig("pnam_capabilities", [], ctypes.c_uint32)
         sig("pnam_cpugrad_has_gpu", [], ctypes.c_int)
+        dp = ctypes.POINTER(ctypes.c_double)
+        sig("pnam_metadata_loudness", [f32, ctypes.c_size_t, ctypes.c_size_t, dp], ctypes.c_int)
+        sig("pnam_metadata_gain", [f64, dp], ctypes.c_int)
+        sig("pnam_a2_metadata", [f32, ctypes.c_size_t, ctypes.c_int, ctypes.c_float,
+            ctypes.c_int, ctypes.c_int, f32, ctypes.c_size_t, dp, dp], ctypes.c_int)
         sig("pnam_gpu_create", [ctypes.c_int] * 4, handle)
         sig("pnam_gpu_create_ex", [ctypes.POINTER(_GpuOptions)], handle)
         sig("pnam_gpu_destroy", [handle], None)
