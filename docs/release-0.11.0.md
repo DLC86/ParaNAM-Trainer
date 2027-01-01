@@ -63,7 +63,7 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 ## Packaging, shared libraries and licensing
 
 - Removed obsolete duplicate native training libraries from installers and unnecessary Qt Quick/QML, WebEngine, PDF and virtual keyboard payloads while retaining required Qt Widgets and Torch runtime modules. Removed the provenance-only duplicate capture WAV from the frozen app; playable capture audio remains included.
-- Updated native engine build pins, Linux C++20 format support, stable Windows VS 2022 toolchain, macOS Vulkan-driver packaging/validation and cloud runtime packaging; combined native playback/training code is built against the same pinned dependencies.
+- Updated native engine build pins, Linux C++20 format support, stable Windows VS 2022 toolchain, macOS Vulkan-driver packaging/validation and cloud runtime packaging; combined native playback/training code is built against the same pinned dependencies. The release build pins and tracked submodules agree: PNAM-Engine `629a398b` and cpugrad-PNAM `37a5530e`.
 - Fixed the native worker pool for Apple libc++ on Intel and Apple Silicon, preserving parallel execution and barrier synchronization without requiring `std::jthread`.
 - Removed the native engine's legacy `std::format` shim; loss specification numbers use portable, locale-independent round-trip formatting on macOS Monterey and other toolchains.
 - Added frozen-bundle and compressed installer size diagnostics, platform-native playback/capture/training smoke tests, dependency inventories and exact-source installer provenance checks.
