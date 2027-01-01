@@ -1,9 +1,21 @@
 """Freeze the app's model schema and initial weights when a native job is queued."""
-import torch
 from copy import deepcopy
 
 
 def build_template(model, metadata, sample_rate, seed=938):
+    if model["net"]["name"] == "PackedWaveNet":
+        from .native_initialization import available_library, static_template
+        library = available_library()
+        if library is not None:
+            return static_template(model, metadata, sample_rate, seed, library)
+    return _legacy_build_template(model, metadata, sample_rate, seed)
+
+
+def _legacy_build_template(model, metadata, sample_rate, seed=938):
+    # Temporary compatibility path for parameterized initialization and
+    # cloud-only installations without the native library.
+    import torch
+
     from nam.models.parametric import HyperA2, FiLMA2
     from nam.models.wavenet import PackedWaveNet
 
