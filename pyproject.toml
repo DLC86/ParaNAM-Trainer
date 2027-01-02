@@ -9,7 +9,7 @@ description = "Self-contained ParaNAM capture and HyperA2 training wizard"
 authors = [
     {name = "Steven Atkinson", email = "steven@atkinson.mn"},
     {name = "Phillip Self"},
-    {name = "DLC86"},
+    {name = "Carmelo Di Lio (DLC86)"},
 ]
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -71,6 +71,7 @@ nam-hello-world = "nam.cli:nam_hello_world"
 
 [tool.setuptools]
 include-package-data = true
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "CREDITS.md", "nam/_dependencies/auraloss/LICENSE"]
 packages = [
     "paranam",
     "nam",

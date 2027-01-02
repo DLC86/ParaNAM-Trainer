@@ -2,7 +2,7 @@ name: ParaNAM 0.11.0 draft release
 on:
   workflow_dispatch:
   push:
-    branches: [dev/0.11.0]
+    branches: [main]
     paths: ['.github/workflows/release-v0110-draft.yml', 'docs/release-0.11.0.md']
 permissions:
   contents: read
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare-draft:
-    if: github.ref == 'refs/heads/dev/0.11.0'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/dev/0.11.0 ]]
+          [[ "$GITHUB_REF" = refs/heads/main ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
@@ -257,9 +257,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   # Validate the same artifact aggregation and the local signer's provenance
-  # policy on development branches, without touching any GitHub release in this job.
-  verify-dev-artifacts:
-    if: ${{ !cancelled() && (github.ref == 'refs/heads/dev/0.11.0') && needs.targets.result == 'success' && needs.build.result == 'success' }}
+  # policy for the release source, without touching any GitHub release in this job.
+  verify-release-artifacts:
+    if: ${{ !cancelled() && (github.ref == 'refs/heads/main') && needs.targets.result == 'success' && needs.build.result == 'success' }}
     needs: [targets, build]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -279,7 +279,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/dev/0.11.0 ]]
+          [[ "$GITHUB_REF" = refs/heads/main ]]
           packages=(
             installers/ParaNAM-Trainer-0.11.0-Windows-x64-Setup.exe
             installers/ParaNAM-Trainer-0.11.0-Linux-amd64.deb
@@ -299,8 +299,8 @@ jobs:
               --deny-self-hosted-runners
           done
   draft-release:
-    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.build.result == 'success' && needs.prepare-draft.result == 'success' && github.ref == 'refs/heads/dev/0.11.0' && needs.verify-dev-artifacts.result == 'success' }}
-    needs: [targets, build, prepare-draft, verify-dev-artifacts]
+    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.build.result == 'success' && needs.prepare-draft.result == 'success' && github.ref == 'refs/heads/main' && needs.verify-release-artifacts.result == 'success' }}
+    needs: [targets, build, prepare-draft, verify-release-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
@@ -323,7 +323,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/dev/0.11.0 ]]
+          [[ "$GITHUB_REF" = refs/heads/main ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")

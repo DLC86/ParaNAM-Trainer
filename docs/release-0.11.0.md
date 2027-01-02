@@ -65,13 +65,13 @@ Changes since the public [v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/rele
 ## Packaging, shared libraries and licensing
 
 - Removed obsolete duplicate native training libraries from installers and unnecessary Qt Quick/QML, WebEngine, PDF and virtual keyboard payloads while retaining required Qt Widgets and Torch runtime modules. Removed the provenance-only duplicate capture WAV from the frozen app; playable capture audio remains included.
-- Updated native engine build pins, Linux C++20 format support, stable Windows VS 2022 toolchain, macOS Vulkan-driver packaging/validation and cloud runtime packaging; combined native playback/training code is built against the same pinned dependencies. The release build pins and tracked submodules agree: PNAM-Engine `629a398b` and cpugrad-PNAM `37a5530e`.
+- Updated native engine build pins, Linux C++20 format support, stable Windows VS 2022 toolchain, macOS Vulkan-driver packaging/validation and cloud runtime packaging; combined native playback/training code is built against the same pinned dependencies. The release build pins and tracked submodules agree: PNAM-Engine `8d37f5b8` and cpugrad-PNAM `ae502e612`.
 - Fixed the native worker pool for Apple libc++ on Intel and Apple Silicon, preserving parallel execution and barrier synchronization without requiring `std::jthread`.
 - Removed the native engine's legacy `std::format` shim; loss specification numbers use portable, locale-independent round-trip formatting on macOS Monterey and other toolchains.
 - Added frozen-bundle and compressed installer size diagnostics, platform-native playback/capture/training smoke tests, dependency inventories and exact-source installer provenance checks.
-- Updated the combined application license to GPL-3.0 while retaining original MIT notices and third-party credits. Shared, independently licensed training primitives were consolidated into cpugrad-PNAM under MIT, with PNAM-Engine consuming those primitives.
+- Updated the combined application license to GPL-3.0-only, with Carmelo Di Lio (DLC86) credited for original ParaNAM Trainer contributions. The obsolete root MIT license file was removed; its full original upstream notice and other third-party attributions are preserved in THIRD_PARTY_NOTICES.md. Shared, independently licensed training primitives were consolidated into cpugrad-PNAM under MIT, with PNAM-Engine consuming those primitives.
 - Continued the native migration groundwork: documented the C++/JUCE roadmap and trimmed the existing distribution. The planned native GUI/CLI and removal of the remaining Python/Torch dependencies are not completed in this release.
 
 Thanks to Mike Oliphant (nam-cpu-trainer/cpugrad), Nicola / IllusionFpv (Bolt and cpugrad-PNAM) and the other contributors and upstream projects.
 
-[Full comparison with v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/compare/v0.10.2...dev/0.11.0)
+[Full comparison with v0.10.2](https://github.com/DLC86/ParaNAM-Trainer/compare/v0.10.2...main)

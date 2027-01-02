@@ -2,12 +2,14 @@
 
 > **0.12.0 native migration branch:** see [the migration roadmap](NATIVE_MIGRATION.md) for the current PNAM-Engine/CLI and desktop migration status. The 0.11.0 release features remain supported.
 
+**[PNAM File Specification](PNAM_FILE_SPECIFICATION.md)** — Technical reference for the `.pnam` model format, architectures, weights, controls, and Linear Volume.
+
 Capture your gear, train a model, and compare it with the real rig in one desktop app.
 ParaNAM supports parametric models with knobs and switches, and batches of static models.
 
-**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [Latest published release: 0.9.2](https://github.com/DLC86/ParaNAM-Trainer/releases/tag/v0.9.2) · [0.9.2 release notes](docs/release-0.9.2.md)
+**[Download ParaNAM Trainer](https://github.com/DLC86/ParaNAM-Trainer/releases/latest)** · [0.11.0 release notes](docs/release-0.11.0.md)
 
-This README describes the **0.9.3 development version**. The download link points to the latest published release; 0.9.3 is being prepared as a draft.
+This README describes **0.11.0**. The download link points to the latest published release; 0.11.0 is being prepared as a draft.
 
 **Highlights in 0.9.3**
 
@@ -437,9 +439,9 @@ training kernels from [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-
 
 ParaNAM is based on DLC86's `Knobs+Switch` trainer branch. The original
 documentation is retained in [README_UPSTREAM.md](README_UPSTREAM.md).
+Copyright (C) 2026-2027 Carmelo Di Lio (DLC86) for the original ParaNAM Trainer contributions.
 The combined application is distributed under [GPL-3.0-only](LICENSE),
-including the native Fast CPU and cpugrad engines. Original MIT-covered upstream
-code retains its [MIT license](LICENSE-MIT). See
+including PNAM-Engine. Original MIT-covered upstream code and the MIT cpugrad-PNAM backend retain their original terms. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [CREDITS.md](CREDITS.md) for
 component-specific licenses, source revisions and credits. The interface uses the TTS logo and title font
 from NAM On Steroids; the logo links to [The Tone Scientist](https://shop.thetonescientist.com).

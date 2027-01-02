@@ -1,2 +1,5 @@
 include nam/models/_resources/loudness_input.wav
 include nam/train/_resources/config_model_packed.json
+
+include THIRD_PARTY_NOTICES.md CREDITS.md
+include nam/_dependencies/auraloss/LICENSE
