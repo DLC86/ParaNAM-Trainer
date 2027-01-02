@@ -456,6 +456,18 @@ class HyperBranch:
         if np.unique(exports).size != exports.size:
             raise ValueError("Hypernetwork targets share base weights")
 
+    @classmethod
+    def from_maps(cls, base, conditioner, mapping):
+        """Use the C++-validated target layout; no Python target expansion."""
+        branch = cls.__new__(cls)
+        branch.base, branch.net = base, conditioner
+        branch.targets = mapping["targets"]
+        view = lambda values: np.asarray(values, np.intp)
+        branch._full = (view(mapping["full_export"]), view(mapping["full_delta"]))
+        branch._groups = [(tuple(g["shape"]), view(g["u"]), view(g["v"]), view(g["export"]))
+                          for g in mapping["groups"]]
+        return branch
+
     def forward(self, controls):
         weights = self.base.copy()
         delta = self.net.forward(controls)
@@ -502,6 +514,16 @@ class FilmBranch:
                     self.beta.append((ix.ravel(), slots+1))
             offset += length
         self.lite = np.concatenate(self.lite)
+
+    @classmethod
+    def from_maps(cls, base, conditioner, mapping):
+        """Use the native Full/Lite prefix and coefficient slot mappings."""
+        branch = cls.__new__(cls)
+        branch.base, branch.net = base, conditioner
+        branch.lite = np.asarray(mapping["lite"], np.intp)
+        branch.gamma = [(np.asarray(i, np.intp), np.asarray(s, np.intp)) for i, s in mapping["gamma"]]
+        branch.beta = [(np.asarray(i, np.intp), np.asarray(s, np.intp)) for i, s in mapping["beta"]]
+        return branch
 
     def forward(self, controls):
         self.coeff = self.net.forward(controls)

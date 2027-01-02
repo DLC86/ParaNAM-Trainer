@@ -17,7 +17,7 @@ class _Owner:
 
 class NativeModelLayout:
     def __init__(self, library, template):
-        names = ("create", "clone", "destroy", "info", "storage")
+        names = ("create", "clone", "destroy", "info", "storage", "export")
         f = dict(zip(names, library.require(
             tuple("pnam_training_model_layout_" + n + "_v1" for n in names),
             "native model layout")))
@@ -32,15 +32,18 @@ class NativeModelLayout:
         if not handle:
             library.fail("native model layout clone")
         obj = self.__class__.__new__(self.__class__)
-        obj._bind(library, f, handle)
+        obj._bind(library, f, handle, self._layout)
         return obj
 
-    def _bind(self, library, f, handle):
+    def _bind(self, library, f, handle, layout=None):
         self._f = f
         self._owner = _Owner(library, handle, f["destroy"])
-        data = C.c_char_p()
-        library.check(f["info"](handle, C.byref(data)), "native model layout info")
-        layout = json.loads(data.value)
+        if layout is None:
+            data = C.c_char_p()
+            library.check(f["info"](handle, C.byref(data)), "native model layout info")
+            layout = json.loads(data.value)
+        self._layout = layout
+        self.maps = [s.get("maps") for s in layout["sides"]]
         self.static, self.film = layout["static"], layout["film"]
         self.ir_taps, self.activation = layout["ir_taps"], layout["activation"]
         self.channels = tuple(s["channels"] for s in layout["sides"])
@@ -60,3 +63,8 @@ class NativeModelLayout:
                                 for t in desc["params"]])
             self.trainable.append(storage[:desc["trainable_count"]])
             self.anchors.append(storage[desc["trainable_count"]:])
+
+    def export(self):
+        data = C.c_char_p()
+        self._owner.lib.check(self._f["export"](self._owner.handle, C.byref(data)), "native model export")
+        return json.loads(data.value)

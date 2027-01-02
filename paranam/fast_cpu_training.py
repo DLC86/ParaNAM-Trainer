@@ -220,8 +220,8 @@ class Model:
                 config = sub["config"]["film" if self.film else "hypernet"]
                 slope = hidden_slope(config.get("activation", "ReLU"))
                 net = Conditioner.from_views(native.params[i], native.anchors[i], slope)
-                branch = (FilmBranch(self.bases[i], net, template["layout"]) if self.film else
-                          HyperBranch(self.bases[i], net, config["delta_map"]))
+                branch = (FilmBranch.from_maps(self.bases[i], net, native.maps[i]) if self.film else
+                          HyperBranch.from_maps(self.bases[i], net, native.maps[i]))
                 self.branches.append(branch)
                 group.extend(net.params)
             self.groups.append(group)
@@ -280,6 +280,8 @@ class Model:
                 for g in branch.backward(grad)]
 
     def export(self):
+        if hasattr(self, "_native_layout"):
+            return self._native_layout.export()
         payload = copy.deepcopy(self.payload)
         if self.static:
             from .trainable_ir import split_nam

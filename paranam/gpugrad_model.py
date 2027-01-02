@@ -308,7 +308,7 @@ _SYMBOLS = (
     "pnam_training_control_create_v1", "pnam_training_control_destroy_v1", "pnam_training_control_decide_v1",
     "pnam_training_control_epoch_target_v1", "pnam_training_control_export_request_v1", "pnam_training_control_export_result_v1",
     "pnam_training_model_layout_create_v1", "pnam_training_model_layout_clone_v1", "pnam_training_model_layout_destroy_v1",
-    "pnam_training_model_layout_info_v1", "pnam_training_model_layout_storage_v1",
+    "pnam_training_model_layout_info_v1", "pnam_training_model_layout_storage_v1", "pnam_training_model_layout_export_v1",
     "pnam_training_buffers_create_v1", "pnam_training_buffers_destroy_v1", "pnam_training_buffers_slot_v1",
     "pnam_training_buffers_info_v1", "pnam_training_buffers_restore_v1",
     "pnam_training_buffers_initialize_step_v1", "pnam_training_buffers_update_v1",
@@ -576,6 +576,7 @@ class _Library:
         sig("pnam_training_model_layout_clone_v1", [handle], handle)
         sig("pnam_training_model_layout_destroy_v1", [handle], None)
         sig("pnam_training_model_layout_info_v1", [handle, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int)
+        sig("pnam_training_model_layout_export_v1", [handle, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int)
         sig("pnam_training_model_layout_storage_v1", [handle, ctypes.c_size_t, ctypes.POINTER(handle), sizep], ctypes.c_int)
         sig("pnam_training_buffers_create_v1", [ctypes.POINTER(handle), sizep, ctypes.c_size_t,
             ctypes.c_int, ctypes.c_uint64, ctypes.c_int], handle)
