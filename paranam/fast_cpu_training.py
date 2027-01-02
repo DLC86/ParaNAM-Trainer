@@ -2226,7 +2226,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     options = dict(prefs["advanced_training"], fast_cpu_mrstft="native-audiofft")
     frames = options["ny"]
     batch = prefs["batch_size"]
-    from .training_strategies import GradientGuard, combination_count, mix_batches, validate_strategies
+    from .training_strategies import combination_count, mix_batches, validate_strategies
     validate_strategies(options)
     combinations = 1 if spec.get("static_captures") else combination_count(options, batch)
     averaging_mode = options.get("weight_averaging", "off")
@@ -2472,21 +2472,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         averaging = NativeTrainingBuffers(state_lib, model.params, averaging_mode, prefs["epochs"], step_ema)
         moments = averaging.moments
         inactive_count = member_template.get("inactive_adam_count", 0)
-        active_views = None
-        inactive_steps = None
-        if inactive_count:
-            active_views = active_adam_views(model.params, member_template["inactive_adam_spans"])
-            inactive_steps = np.full(inactive_count, -1, dtype=np.int64)
-        # Independent HyperA2 widths must stay frozen when not selected, also
-        # during CPU fallback batches (including AdamW decay and old moments).
-        optimizer_views = active_views
-        if not model.film and len(audio.active_sides) == 1:
-            side = audio.active_sides[0]
-            start = sum(len(group) for group in model.groups[:side])
-            end = start+len(model.groups[side])
-            optimizer_views = ([(i,s) for i,s in active_views if start<=i<end]
-                               if active_views is not None else [(i,slice(None)) for i in range(start,end)])
-        gradient_guard = GradientGuard(guard_enabled)
+        # Independent widths are frozen including AdamW decay and old moments;
+        # FiLMA2 retains its shared group when only one width is trained.
+        gradient_guard = averaging.configure_policy(model.groups, audio.active_sides, model.film,
+            inactive_count, member_template.get("inactive_adam_spans", ()), guard_enabled)
+        optimizer_views = gradient_guard.optimizer_views
+        inactive_steps = gradient_guard.inactive_steps
         epoch = step = schedule_step = 0
         previous_batches, previous_seconds, previous_validation = 0, 0., []
         best = float("inf")
@@ -2507,9 +2498,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     frontier = json.loads(str(state["frontier"]))
                 if "history" in state:
                     history = json.loads(str(state["history"]))
-                saved_inactive = restore_inactive_clocks(state, step, inactive_count)
-                if inactive_steps is not None:
-                    inactive_steps = saved_inactive
+                restore_inactive_clocks(state, step, inactive_count, destination=inactive_steps)
                 if averaging.mode != "off":
                     if epoch and not clocks.flags & AVERAGE:
                         raise ValueError("Missing weight averaging checkpoint state")
@@ -2810,7 +2799,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 timer.add(split, time.perf_counter()-split_started)
             return metrics
 
-        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None, timing_snapshot=None, raw_params=None):
+        def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None, timing_snapshot=None, raw_params=None, guard_snapshot=None):
             nonlocal best, lite_best, frontier, history, completed_epoch
             require_finite_epoch_metrics(metrics)
             # Validate the raw Adam state and the actual evaluation/export weights
@@ -2898,7 +2887,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 metadata["frontier"] = json.dumps(frontier)
             if inactive_steps is not None:
                 metadata["inactive_adam_steps"] = inactive_steps
-            metadata.update(gradient_guard.state())
+            metadata.update(gradient_guard.state() if guard_snapshot is None else guard_snapshot)
             write_training_checkpoint(checkpoint, metadata,
                 model.params if raw_params is None else raw_params, moments,
                 epoch=epoch, step=step, best=best, lite_best=lite_best,
@@ -2948,14 +2937,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         def finish_pending():
             nonlocal pending_epoch
             if pending_epoch is not None:
-                future, args = pending_epoch
+                future, args, guard_snapshot = pending_epoch
                 started = time.monotonic()
                 if not future.done():
                     progress_write(message="Waiting for CPU ESR")
                 metrics = future.result()
                 waited = time.monotonic()-started
                 timing.record_validation(waited)
-                commit_epoch(*args[:6], metrics, *args[6:])
+                commit_epoch(*args[:6], metrics, *args[6:], guard_snapshot=guard_snapshot)
                 pending_epoch = None
 
         def control_point(stage):
@@ -3245,7 +3234,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot)
                     future = coordinator.submit(evaluate, snapshot, snapshot_audio, validation_pool,
                                                 epoch, limit, timer, True)
-                    pending_epoch = (future, args)
+                    pending_epoch = (future, args, gradient_guard.state(snapshot=True))
                     timer = PhaseTimer(enabled=profile)
                     epoch = session.finish()
                 else:

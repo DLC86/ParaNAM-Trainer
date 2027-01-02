@@ -102,3 +102,68 @@ def test_native_buffer_resume(library, tmp_path):
     resumed.update(3, live)
     for a, b in zip(original.weights, resumed.weights):
         np.testing.assert_array_equal(a, b)
+
+
+def test_native_optimizer_policy_views(library):
+    params = [np.zeros(8, np.float32), np.zeros(6, np.float32)]
+    groups = [[params[0]], [params[1]]]
+    spans = [[(0, 1), (3, 5), (5, 6)], [(1, 2), (5, 6)]]
+    def ranges(policy):
+        return [(i, s.indices(params[i].size)[:2]) for i, s in policy.optimizer_views]
+    expected = [(0, (1, 3)), (0, (6, 8)), (1, (0, 1)), (1, (2, 5))]
+    for sides in ((0, 1), (0,), (1,)):
+        native = NativeTrainingBuffers(library, params, "off", 10)
+        policy = native.configure_policy(groups, sides, False, 2, spans, True)
+        assert ranges(policy) == [row for row in expected if row[0] in sides]
+        np.testing.assert_array_equal(policy.inactive_steps, [-1, -1])
+        np.testing.assert_array_equal(policy.typical, [0., 0.])
+        np.testing.assert_array_equal(policy.seen, [0, 0])
+    # Whole multidimensional tensors and a shared FiLM group must not be sliced.
+    w = np.zeros((2, 3), np.float32)
+    native = NativeTrainingBuffers(library, [w, params[1]], "off", 10)
+    policy = native.configure_policy([[w], [params[1]]], (0,), False, 0, (), False)
+    assert policy.optimizer_views == [(0, slice(None))]
+    assert policy.inactive_steps is None and not policy.enabled and policy.state() == {}
+    native = NativeTrainingBuffers(library, [w], "off", 10)
+    policy = native.configure_policy([[w]], (1,), True, 0, (), False)
+    assert policy.optimizer_views is None
+
+
+def test_native_optimizer_policy_checkpoint_snapshot(library, tmp_path):
+    from paranam.native_checkpoint_io import (
+        NativeCheckpoint, write_training_checkpoint, restore_inactive_clocks, restore_gradient_guard)
+    params = [np.zeros(8, np.float32), np.zeros(6, np.float32)]
+    groups = [[params[0]], [params[1]]]
+    spans = [[(0, 1)], [(1, 2)]]
+    native = NativeTrainingBuffers(library, params, "off", 10)
+    policy = native.configure_policy(groups, (0, 1), False, 2, spans, True)
+    policy.inactive_steps[:] = [-1, 3]
+    policy.typical[:] = [.125, 1.5]
+    policy.seen[:] = [4, 5]
+    metadata = dict(policy.state(snapshot=True), inactive_adam_steps=policy.inactive_steps.copy())
+    # Simulate the training of the next epoch while validating the previous one.
+    policy.typical[:] = [2., 3.]
+    policy.seen[:] += 8
+    policy.inactive_steps[:] = [7, 8]
+    path = tmp_path / "policy.ckpt"
+    write_training_checkpoint(path, metadata, params, native.moments, epoch=1, step=5,
+                              schedule_step=5, best=.1, lite_best=.2, library=library)
+    resumed = NativeTrainingBuffers(library, params, "off", 10)
+    restored = resumed.configure_policy(groups, (0, 1), False, 2, spans, True)
+    address = restored.inactive_steps.ctypes.data
+    with NativeCheckpoint(path, library=library) as saved:
+        assert restore_inactive_clocks(saved, 5, 2, destination=restored.inactive_steps) is restored.inactive_steps
+        restore_gradient_guard(saved, restored)
+    assert restored.inactive_steps.ctypes.data == address
+    np.testing.assert_array_equal(restored.inactive_steps, [-1, 3])
+    np.testing.assert_array_equal(restored.typical, [.125, 1.5])
+    np.testing.assert_array_equal(restored.seen, [4, 5])
+    owner = weakref.ref(resumed._owner)
+    retained = restored.seen
+    del restored, resumed
+    gc.collect()
+    assert owner() is not None
+    retained[0] = 9
+    del retained
+    gc.collect()
+    assert owner() is None

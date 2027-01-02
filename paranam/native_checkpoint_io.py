@@ -211,8 +211,10 @@ def restore_training_tensors(state, params, moments, averages=()):
         state._handle, blocks, len(blocks)), "native training checkpoint tensors")
 
 
-def restore_inactive_clocks(state, step, count):
-    arr = np.empty(count, dtype=np.int64)
+def restore_inactive_clocks(state, step, count, *, destination=None):
+    arr = np.empty(count, dtype=np.int64) if destination is None else destination
+    if arr.shape != (count,) or arr.dtype != np.int64 or not arr.flags.c_contiguous or not arr.flags.writeable:
+        raise ValueError("Invalid inactive Adam clock destination")
     state._lib.check(state._lib.symbols["pnam_training_checkpoint_inactive_v1"](
         state._handle, step, arr.ctypes.data, count), "native inactive Adam clocks")
     return arr

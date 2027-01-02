@@ -87,3 +87,52 @@ class NativeTrainingBuffers:
     def update(self, epoch, params):
         self._check_params(params)
         self._call("update", uint64(epoch, "averaging epoch"))
+
+
+    def configure_policy(self, groups, active_sides, film, inactive_count, spans, guard_enabled):
+        """Marshal frozen tensor groups/spans; native code constructs the optimizer views."""
+        names = ("policy_configure", "policy_state")
+        self._f.update(zip(names, self.lib.require(
+            tuple("pnam_training_buffers_" + n + "_v1" for n in names), "native optimizer policy")))
+        params = self._owner.params
+        labels = [i for i, group in enumerate(groups) for _ in group]
+        if len(labels) != len(params):
+            raise ValueError("Invalid optimizer group layout")
+        restrict = not film and len(active_sides) == 1
+        mask = sum(1 << int(side) for side in active_sides) if restrict else 3
+        counts, pairs = [], []
+        count = uint64(inactive_count, "inactive Adam clock count")
+        if count:
+            if len(spans) != len(params) or any(p.ndim != 1 for p in params):
+                raise ValueError("Invalid inactive Adam layout")
+            for intervals in spans:
+                counts.append(len(intervals))
+                for start, end in intervals:
+                    pairs.extend((uint64(start, "inactive Adam start"), uint64(end, "inactive Adam end")))
+        sizes = lambda values: (C.c_size_t * len(values))(*values)
+        self._call("policy_configure", sizes(labels), len(labels), mask, int(restrict),
+                   count, sizes(counts), sizes(pairs), len(pairs)//2, int(bool(guard_enabled)))
+        return NativeOptimizerPolicy(self)
+
+
+class NativeOptimizerPolicy:
+    def __init__(self, arena):
+        inactive, typical, seen, views = (C.c_void_p() for _ in range(4))
+        count, nviews, masked = C.c_size_t(), C.c_size_t(), C.c_int()
+        arena._call("policy_state", C.byref(inactive), C.byref(count), C.byref(typical),
+                    C.byref(seen), C.byref(views), C.byref(nviews), C.byref(masked))
+        self.inactive_steps = arena._view(inactive.value, C.c_int64, count.value) if count.value else None
+        self.enabled = bool(typical.value)
+        self.typical = arena._view(typical.value, C.c_double, 2) if self.enabled else None
+        self.seen = arena._view(seen.value, C.c_size_t, 2) if self.enabled else None
+        self.optimizer_views = None
+        if masked.value:
+            rows = arena._view(views.value, C.c_size_t, 3*nviews.value).reshape(-1, 3)
+            self.optimizer_views = [(int(i), slice(None) if offset == 0 and length == arena._owner.params[int(i)].size
+                                     else slice(int(offset), int(offset)+int(length))) for i, offset, length in rows]
+
+    def state(self, *, snapshot=False):
+        if not self.enabled:
+            return {}
+        return dict(guard_typical=self.typical.copy() if snapshot else self.typical,
+                    guard_seen=self.seen.copy() if snapshot else self.seen)
