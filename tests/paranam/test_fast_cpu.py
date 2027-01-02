@@ -312,6 +312,11 @@ def test_native_static_worker_resumes_and_exports(tmp_path, monkeypatch):
         assert info["restart_epoch"] == 2
         assert info["adam_step"] == int(checkpoint["step"])
         assert info["global_step"] == int(checkpoint["schedule_step"] if "schedule_step" in checkpoint else checkpoint["step"])
+        legacy_saved = {key:checkpoint[key] for key in checkpoint.files}
+    # Re-encode the committed epoch using the previous release's NumPy
+    # writer, then resume the real native worker from that historical ZIP.
+    with (job / "resume-0.ckpt").open("wb") as stream:
+        np.savez(stream, **legacy_saved)
     save(job / "command.json", {})
     run(job)
     progress = read(job / "progress.json")

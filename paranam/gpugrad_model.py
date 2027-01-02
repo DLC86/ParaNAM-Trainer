@@ -280,6 +280,8 @@ _SYMBOLS = (
     "pnam_host_parametric_capture_batch", "pnam_host_parametric_resident_active",
     "pnam_host_parametric_contiguous", "pnam_host_parametric_sampled",
     "pnam_host_parametric_run_schedule", "pnam_training_storage_create", "pnam_training_storage_destroy",
+    "pnam_checkpoint_write_v1", "pnam_checkpoint_open_v1", "pnam_checkpoint_close_v1",
+    "pnam_checkpoint_count_v1", "pnam_checkpoint_info_v1", "pnam_checkpoint_read_v1",
     "pnam_training_rates_v1", "pnam_training_validate_weights_v1", "pnam_training_validate_adam_v1", "pnam_training_average_v1",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
     "pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
@@ -472,6 +474,14 @@ class _Library:
         sig("pnam_training_batch_loop", [handle, handle, sizes, u32, f64, ctypes.c_size_t,
             ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int,
             _TrainingEpochCallback, _TrainingFallback, _TrainingNativeProgress, handle], ctypes.c_int)
+        from .native_checkpoint_io import CheckpointEntry
+        entryp = ctypes.POINTER(CheckpointEntry)
+        sig("pnam_checkpoint_write_v1", [ctypes.c_char_p, entryp, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_checkpoint_open_v1", [ctypes.c_char_p], handle)
+        sig("pnam_checkpoint_close_v1", [handle], None)
+        sig("pnam_checkpoint_count_v1", [handle], ctypes.c_size_t)
+        sig("pnam_checkpoint_info_v1", [handle, ctypes.c_size_t, entryp], ctypes.c_int)
+        sig("pnam_checkpoint_read_v1", [handle, ctypes.c_size_t, handle, ctypes.c_size_t], ctypes.c_int)
         sig("pnam_training_rates_v1", [ctypes.c_int, ctypes.c_double, ctypes.c_double,
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_double, f64, ctypes.c_size_t], ctypes.c_int)

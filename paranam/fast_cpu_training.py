@@ -27,6 +27,7 @@ from .batch_timing import BatchTiming
 from .training_log import epoch_line
 from .progress_reporter import ProgressReporter
 from . import native_autotune as autotune
+from .native_checkpoint_io import NativeCheckpoint, write_checkpoint, require_checkpoint_library
 
 
 def require_finite_epoch_metrics(metrics):
@@ -2061,13 +2062,18 @@ def checkpoint_payload(job, spec, member):
     checkpoint = job / f"resume-{member}.ckpt"
     if not checkpoint.is_file():
         return None
+    # Distinguish genuine legacy Torch archives from native ones before
+    # decoding; a corrupted recognized native archive must not fall through
+    # to the legacy loader.
+    from .checkpoint_format import native_file
+    import zipfile
     try:
-        with np.load(checkpoint, allow_pickle=False) as state:
-            if "w0" not in state.files:
-                return None
-            saved = {key: state[key] for key in state.files}
-    except (OSError, ValueError):
-        return None  # not an .npz: legacy PyTorch checkpoint
+        if not native_file(checkpoint):
+            return None
+    except zipfile.BadZipFile:
+        return None  # pre-ZIP legacy checkpoints
+    with NativeCheckpoint(checkpoint) as state:
+        saved = {key: state[key] for key in state.files}
     template = read(job / f"member-{member}" / "native-template.json",
                     read(job / "fast-cpu-template.json"))
     if template is None:
@@ -2109,7 +2115,8 @@ def checkpoint_payload(job, spec, member):
 
 def _run(job, spec, project, reporter, *, require_vulkan=False):
     from .gpugrad_model import require_native_training
-    require_native_training()
+    # Fail before any training if an obsolete engine cannot persist state.
+    checkpoint_lib = require_checkpoint_library(require_native_training())
     template = read(job / "fast-cpu-template.json")
     progress = reporter.data
     progress_write = reporter.write
@@ -2162,7 +2169,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     for i, p in enumerate(model.params):
                         state.update({f"w{i}": p, f"m{i}": np.zeros_like(p),
                                       f"v{i}": np.zeros_like(p)})
-                    atomic(checkpoint, lambda stream: np.savez(stream, **state))
+                    write_checkpoint(checkpoint, state, library=checkpoint_lib)
                     save(job / f"resume-{member}.json",
                          dict(completed_epoch=0, restart_epoch=1, global_step=0,
                               adam_step=0, best_esr=None))
@@ -2377,7 +2384,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 raise ValueError("The static training capture is silent")
             normalization = 10**(-18/20) / rms
             if checkpoint.exists():
-                with np.load(checkpoint, allow_pickle=False) as saved_state:
+                with NativeCheckpoint(checkpoint, library=checkpoint_lib) as saved_state:
                     if "normalization" in saved_state:
                         saved_scale = float(saved_state["normalization"])
                         if not np.isclose(normalization, saved_scale, rtol=2e-6, atol=0.):
@@ -2460,7 +2467,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         frontier = {"full": [], "lite": []}
         history = list(progress.get("esr_history", [])) if progress.get("esr_history_member") == member else []
         if checkpoint.exists():
-            with np.load(checkpoint, allow_pickle=False) as state:
+            with NativeCheckpoint(checkpoint, library=checkpoint_lib) as state:
                 epoch, step, best = uint64(state["epoch"], "epoch"), uint64(state["step"], "Adam clock"), float(state["best"])
                 previous_batches = int(state.get("timing_batches", 0))
                 previous_seconds = float(state.get("timing_seconds", 0.))
@@ -2878,7 +2885,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             state.update(gradient_guard.state())
             for i, (p, (m, v)) in enumerate(zip(model.params if raw_params is None else raw_params, moments)):
                 state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
-            atomic(checkpoint, lambda stream: np.savez(stream, **state))
+            write_checkpoint(checkpoint, state, library=checkpoint_lib)
             if modern and changed:
                 save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film))
                 retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
@@ -3299,10 +3306,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 meta[f"train_esr_{side}"] = value
                                 save(path, candidate)
                 if checkpoint.exists():
-                    with np.load(checkpoint, allow_pickle=False) as saved_state:
+                    with NativeCheckpoint(checkpoint, library=checkpoint_lib) as saved_state:
                         state = {key: saved_state[key] for key in saved_state.files}
                     state["history"] = json.dumps(history)
-                    atomic(checkpoint, lambda stream: np.savez(stream, **state))
+                    write_checkpoint(checkpoint, state, library=checkpoint_lib)
                 best_train = min((row["train_full"] for row in history if row.get("train_full") is not None),
                                  default=None)
                 resume_path = job / f"resume-{member}.json"
