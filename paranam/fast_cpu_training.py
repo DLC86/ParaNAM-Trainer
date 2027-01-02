@@ -2226,7 +2226,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     options = dict(prefs["advanced_training"], fast_cpu_mrstft="native-audiofft")
     frames = options["ny"]
     batch = prefs["batch_size"]
-    from .training_strategies import combination_count, mix_batches, validate_strategies
+    from .training_strategies import combination_count, validate_strategies
     validate_strategies(options)
     combinations = 1 if spec.get("static_captures") else combination_count(options, batch)
     averaging_mode = options.get("weight_averaging", "off")
@@ -3103,10 +3103,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 nonlocal epoch, step, schedule_step, timer, pending_epoch, gpu_resident, gpu_conditioner_enabled
                 if current_epoch != epoch:
                     raise RuntimeError("Native epoch index disagrees with checkpoint")
-                rng = np.random.default_rng(training_seed + member + epoch*1009)
-                batches = training_driver.plan(chunks, rng, batch, use_recipe, modern)
-                if combinations > 1:
-                    batches = mix_batches(batches, combinations, batch, rng, synthetic_indices)
+                batches = training_driver.plan_seeded(chunks, training_seed + member + epoch*1009,
+                    batch, use_recipe, modern, combinations, synthetic_indices)
                 total = len(batches)
                 session.begin(epoch, total)
                 if device_net is not None:

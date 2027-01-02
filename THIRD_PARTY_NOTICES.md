@@ -106,7 +106,7 @@ desktop interface and audio streaming use Qt and PortAudio as before.
 
 ## Fast CPU and Vulkan native training
 
-The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/b5f33a8be7436def47fe6d4e1f328ec1fb17780c) at `b5f33a8be7436def47fe6d4e1f328ec1fb17780c` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
+The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/836a49e2b4d8bd5c8c721e72dc96d259ae0318f4) at `836a49e2b4d8bd5c8c721e72dc96d259ae0318f4` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
 the actual source revisions, not the latest upstream release:
 
 - [Bolt Trainer](https://github.com/IllusionFpv/bolt-trainer), Nicola /
@@ -158,7 +158,7 @@ release/build commit and the pinned dependency revisions. Source, patches,
 build scripts and dependency retrieval information are available from
 [the ParaNAM Trainer repository](https://github.com/DLC86/ParaNAM-Trainer).
 See the bundled SBOM and original notices for the exact release dependency set.
-Additional source-level provenance is recorded in [PNAM-Engine NOTICE](https://github.com/DLC86/PNAM-Engine/blob/b5f33a8be7436def47fe6d4e1f328ec1fb17780c/NOTICE.md)
+Additional source-level provenance is recorded in [PNAM-Engine NOTICE](https://github.com/DLC86/PNAM-Engine/blob/836a49e2b4d8bd5c8c721e72dc96d259ae0318f4/NOTICE.md)
 and [cpugrad-PNAM provenance](https://github.com/DLC86/cpugrad-PNAM/blob/ae502e6121d5dae6b184d8b00280482553b6537d/PNAM-provenance.md).
 Native JSON support uses [nlohmann/json](https://github.com/nlohmann/json)
 (MIT, Niels Lohmann and contributors), with its original notice retained in
@@ -439,5 +439,104 @@ included by the desktop packaging recipe. ParaNAM calls their Python components
 and adapts the Colab browser-consent flow and file transfer orchestration; the
 upstream clients are not modified. The respective service terms and quotas apply.
 
-The native HyperA2 v2 anchor initializer includes an altered portable adaptation of Giovanni Garberoglio's Zlib-licensed AVX math functions (based on Julien Pommier's sse_mathfun.h), from PyTorch v2.10.0. The full source notice is preserved in [PNAM-Engine's torch_cpu_normal.h](https://github.com/DLC86/PNAM-Engine/blob/b5f33a8be7436def47fe6d4e1f328ec1fb17780c/torch_cpu_normal.h); the native implementation does not require the PyTorch runtime.
+The native HyperA2 v2 anchor initializer includes an altered portable adaptation of Giovanni Garberoglio's Zlib-licensed AVX math functions (based on Julien Pommier's sse_mathfun.h), from PyTorch v2.10.0. The full source notice is preserved in [PNAM-Engine's torch_cpu_normal.h](https://github.com/DLC86/PNAM-Engine/blob/836a49e2b4d8bd5c8c721e72dc96d259ae0318f4/torch_cpu_normal.h); the native implementation does not require the PyTorch runtime.
 
+
+
+## Native NumPy-compatible training RNG
+
+PNAM-Engine's independently implemented portable SeedSequence / PCG64-compatible
+training planner uses the NumPy default_rng entropy mixing, PCG XSL RR 128/64
+algorithm (Melissa O'Neill), buffered 32-bit outputs and bounded shuffle
+semantics for historical checkpoint compatibility. NumPy is not required by
+this native module. References: NumPy random/bit_generator.pyx,
+random/src/pcg64, random/_generator.pyx (NumPy v2.4.6); PCG random
+(https://www.pcg-random.org/). Relevant upstream notices are retained below.
+
+### NumPy BSD-3-Clause
+
+Copyright (c) 2005-2025, NumPy Developers.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+       notice, this list of conditions and the following disclaimer.
+
+    * Redistributions in binary form must reproduce the above
+       copyright notice, this list of conditions and the following
+       disclaimer in the documentation and/or other materials provided
+       with the distribution.
+
+    * Neither the name of the NumPy Developers nor the names of any
+       contributors may be used to endorse or promote products derived
+       from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+### NumPy random BSD-3-Clause
+
+**Copyright (c) 2019 Kevin Sheppard. All rights reserved.**
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+**THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGE.**
+
+### PCG64 MIT
+
+# PCG64
+
+## The MIT License
+
+PCG Random Number Generation for C.
+
+Copyright 2014 Melissa O'Neill <oneill@pcg-random.org>
+
+Permission is hereby granted, free of charge, to any person obtaining 
+a copy of this software and associated documentation files (the "Software"), 
+to deal in the Software without restriction, including without limitation 
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in 
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR 
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS 
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR 
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER 
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN 
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -315,7 +315,7 @@ _SYMBOLS = (
     "pnam_training_buffers_policy_configure_v1", "pnam_training_buffers_policy_state_v1",
     "pnam_training_rates_v1", "pnam_training_validate_weights_v1", "pnam_training_validate_adam_v1", "pnam_training_average_v1",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
-    "pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
+    "pnam_training_batch_plan", "pnam_training_batch_plan_seeded_v1", "pnam_training_epoch_loop", "pnam_training_batch_loop",
     "pnam_fir_fft_create", "pnam_fir_fft_destroy", "pnam_fir_fft_forward", "pnam_fir_fft_backward",
     "pnam_host_cpu_options", "pnam_host_cpu_create", "pnam_host_cpu_destroy", "pnam_host_cpu_bind", "pnam_host_cpu_capture", "pnam_host_cpu_capture_ex", "pnam_host_cpu_step",
     "pnam_cpu_pool_mse", "pnam_cpu_pool_loss",
@@ -485,6 +485,9 @@ class _Library:
             ctypes.c_size_t, sizes, ctypes.c_int, flat], ctypes.c_int)
         sig("pnam_training_batch_plan", [sizes, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int,
             _TrainingShuffle, handle, sizes, sizes, sizes, ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
+        sig("pnam_training_batch_plan_seeded_v1", [sizes, ctypes.c_size_t, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_size_t, sizes, sizes, sizes, ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
         sig("pnam_training_epoch_loop", [ctypes.c_size_t, _TrainingEpochCallback,
             _TrainingEpochCallback, handle], ctypes.c_int)
         sig("pnam_host_cpu_create", [ctypes.c_int, ctypes.c_int, ctypes.c_int, ints, flat,
@@ -856,7 +859,7 @@ def require_native_training(lib=None, *, gpu=False):
     lib = _library(cpu_library_path()) if lib is None else lib
     if not (int(lib.capabilities() or 0) & CAP_CPU_GRAPH):
         raise CpugradUnavailable("PNAM-Engine with cpugrad CPU graph is required")
-    lib.require(("pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
+    lib.require(("pnam_training_batch_plan", "pnam_training_batch_plan_seeded_v1", "pnam_training_epoch_loop", "pnam_training_batch_loop",
                  "pnam_host_training_options", "pnam_host_training_views",
                  "pnam_host_cpu_create", "pnam_host_cpu_capture_ex", "pnam_host_cpu_options",
                  "pnam_host_parametric_batch_options"), "current native training ABI")
@@ -3417,9 +3420,8 @@ class NativeHostCpu:
 class NativeTrainingDriver:
     """PNAM-Engine owns scheduling and dispatch; the host supplies I/O callbacks.
 
-    NumPy's RNG remains the compatibility source of shuffles, so every seed,
-    old checkpoint and deterministic run keeps its previous window order.
-    The reference driver is available to isolated parity tests only.
+    The seeded planner uses a native NumPy-compatible PCG64 stream. The
+    callback planner is retained for isolated parity tests and ABI clients.
     Production must pass required=True.
     """
     def __init__(self, library=None, *, required=False):
@@ -3476,6 +3478,38 @@ class NativeTrainingDriver:
                 offset += len(chunk)
         return [order[int(start):int(start)+int(size)]
                 for start, size in zip(starts[:total.value], sizes[:total.value])]
+
+    def plan_seeded(self, chunks, seed, batch, drop_last, copy_chunks, combinations=1,
+                    synthetic_indices=()):
+        """Marshal capture windows; C++ owns shuffle and mixed-batch policy."""
+        import operator
+        seed = operator.index(seed)
+        if seed < 0:
+            raise ValueError("Training seed must be nonnegative")
+        entropy = np.asarray([(seed >> i) & 0xffffffff
+                              for i in range(0, max(1, seed.bit_length()), 32)], np.uint32)
+        lengths = np.asarray([len(w) for w in chunks], np.uintp)
+        count = sum(map(len, chunks))
+        windows = [window for chunk in chunks for window in chunk]
+        synthetic = np.asarray([i in synthetic_indices for i in range(len(chunks))], np.uint8)
+        perm, indices, sizes = (np.empty(count, np.uintp) for _ in range(3))
+        total = ctypes.c_size_t()
+        fn, = self.lib.require(("pnam_training_batch_plan_seeded_v1",), "native seeded batch plan")
+        self.lib.check(fn(lengths, len(chunks), synthetic.ctypes.data, batch, int(drop_last),
+                          combinations, entropy.ctypes.data, len(entropy), count,
+                          perm, indices, sizes, ctypes.byref(total)), "native seeded batch plan")
+        if not copy_chunks:
+            offset = 0
+            for chunk in chunks:
+                chunk[:] = [windows[int(i)] for i in perm[offset:offset+len(chunk)]]
+                offset += len(chunk)
+        order = [windows[int(i)] for i in indices[:int(sizes[:total.value].sum())]]
+        result, offset = [], 0
+        for size in sizes[:total.value]:
+            end = offset + int(size)
+            result.append(order[offset:end])
+            offset = end
+        return result
 
     def epochs(self, start, should_run, execute):
         """Return False on orderly interruption, rethrow original host errors."""
