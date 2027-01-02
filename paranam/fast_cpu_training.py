@@ -24,7 +24,7 @@ from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, mse_batch_scale, uses_mse_batch, synthetic_mute_loss_weight, spectral_gradient, waveform_coefficients, waveform_gradient
 from .model_names import model_basename
 from .training_log import epoch_line
-from .progress_reporter import ProgressReporter
+from .native_progress_reporter import NativeProgressReporter
 from . import native_autotune as autotune
 from .native_checkpoint_io import (NativeCheckpoint, require_checkpoint_library, write_training_checkpoint,
     replace_checkpoint_field, read_training_clocks, restore_training_tensors, restore_inactive_clocks,
@@ -1947,18 +1947,18 @@ def run(job, *, require_vulkan=False):
         from .recovery import RecoveryRequired, require_resolved
         from .workspace import read_json
 
-        def progress_reader(path):
-            return read_json(path, {}, worker_lock_held=True)
-
-        reporter = ProgressReporter(
-            job, progress_reader, save, lambda message: print(message, flush=True)
-        )
-        if reporter.data.get("recovery_required"):
+        initial_progress = read_json(job / "progress.json", {}, worker_lock_held=True) or {}
+        if initial_progress.get("recovery_required"):
             raise RecoveryRequired(
-                reporter.data.get("message")
+                initial_progress.get("message")
                 or "Resolve the damaged training progress before resuming."
             )
         require_resolved(job / "progress.json")
+        from .gpugrad_model import require_native_training
+        reporter = NativeProgressReporter(
+            require_native_training(), job, lambda _: initial_progress,
+            lambda message: print(message, flush=True)
+        )
         with reporter:
             reporter.write(status="running", message="Preparing Fast CPU training",
                            device_name="CPU (cpugrad)")
@@ -3366,7 +3366,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         from .training import TrainingPaused, TrainingStopped, _propose_captures
         from .workspace import Workspace
         try:
-            additions = _propose_captures(Workspace(project), job, spec, progress)
+            additions = _propose_captures(Workspace(project), job, spec, progress, report_progress=progress_write)
         except (TrainingPaused, TrainingStopped) as error:
             progress_write(status="paused" if isinstance(error, TrainingPaused) else "stopped",
                            eta=None, message="Active learning capture proposal interrupted")

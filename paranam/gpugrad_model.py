@@ -302,6 +302,9 @@ _SYMBOLS = (
     "pnam_training_telemetry_due_v1",
     "pnam_training_file_write_v1", "pnam_training_file_candidate_v1", "pnam_training_file_publish_v1",
     "pnam_training_file_prune_v1", "pnam_training_file_late_v1",
+    "pnam_training_progress_create_v1", "pnam_training_progress_destroy_v1", "pnam_training_progress_start_v1",
+    "pnam_training_progress_update_v1", "pnam_training_progress_get_v1", "pnam_training_progress_warning_v1",
+    "pnam_training_progress_stop_v1",
     "pnam_training_control_create_v1", "pnam_training_control_destroy_v1", "pnam_training_control_decide_v1",
     "pnam_training_control_epoch_target_v1", "pnam_training_control_export_request_v1", "pnam_training_control_export_result_v1",
     "pnam_training_rates_v1", "pnam_training_validate_weights_v1", "pnam_training_validate_adam_v1", "pnam_training_average_v1",
@@ -543,6 +546,13 @@ class _Library:
         sig("pnam_training_file_publish_v1", [ctypes.c_char_p, ctypes.c_char_p, u64, u64], ctypes.c_int)
         sig("pnam_training_file_prune_v1", [ctypes.c_char_p, ctypes.POINTER(u64), ctypes.c_size_t], ctypes.c_int)
         sig("pnam_training_file_late_v1", [ctypes.c_char_p, u64, ctypes.c_int, ctypes.c_double], ctypes.c_int)
+        sig("pnam_training_progress_create_v1", [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_double], handle)
+        sig("pnam_training_progress_destroy_v1", [handle], None)
+        sig("pnam_training_progress_start_v1", [handle], ctypes.c_int)
+        sig("pnam_training_progress_update_v1", [handle, ctypes.c_char_p], ctypes.c_int)
+        sig("pnam_training_progress_get_v1", [handle, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int)
+        sig("pnam_training_progress_warning_v1", [handle, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int)
+        sig("pnam_training_progress_stop_v1", [handle, ctypes.c_int], ctypes.c_int)
         from .native_training_control import ControlDecision
         sig("pnam_training_control_create_v1", [ctypes.c_char_p, ctypes.c_int], handle)
         sig("pnam_training_control_destroy_v1", [handle], None)

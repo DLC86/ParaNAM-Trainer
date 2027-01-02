@@ -1989,7 +1989,7 @@ def _native_member_net(job, spec, member):
     return net
 
 
-def _propose_captures(workspace, job, spec, shared):
+def _propose_captures(workspace, job, spec, shared, *, report_progress=None):
     """Uncertainty sampling from independently trained HyperA2 members.
 
     Scores real audio predictions in BOTH Full and Lite. Categorical controls are
@@ -2069,12 +2069,16 @@ def _propose_captures(workspace, job, spec, shared):
                     torch.stack(predictions).var(dim=0, unbiased=False).mean().item()
                 )
             scores.append(uncertainty)
-        shared.update(
+        changes = dict(
             status="scoring",
             message="Choosing informative knob/switch settings",
             scoring_fraction=(index + 1) / len(candidates),
         )
-        atomic_write_json(job / "progress.json", shared)
+        if report_progress is None:
+            shared.update(changes)
+            atomic_write_json(job / "progress.json", shared)
+        else:
+            report_progress(**changes)
     selected = [
         candidates[int(i)]
         for i in np.argsort(scores)[::-1][: spec["preferences"]["additions"]]
