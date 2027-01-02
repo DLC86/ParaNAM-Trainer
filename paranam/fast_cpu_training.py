@@ -2021,17 +2021,26 @@ def update_selected_train_esr(history, training):
     return changed
 
 
-def _select_native(frontier, candidate, method, alpha):
+def _select_native(frontier, candidate, method, alpha, *, library=None):
+    if library is not None:
+        from .native_training_state import native_selection
+        return native_selection(library, [*frontier, candidate], method, alpha, append=True)
+    # Reference-only helper for legacy callers without a native runtime.
     from .checkpoint_selection import add_candidate, select_candidate
     if method == "validation":
         return [select_candidate([*frontier, candidate], method, alpha)]
     return add_candidate(frontier, candidate, method, alpha)
 
 
-def _selected_payload(directory, frontier, method, alpha, shared):
-    from .checkpoint_selection import select_candidate
-    full = select_candidate(frontier["full"], method, alpha)
-    lite = full if shared else select_candidate(frontier["lite"], method, alpha)
+def _selected_payload(directory, frontier, method, alpha, shared, *, library=None):
+    if library is None:
+        from .checkpoint_selection import select_candidate
+        full = select_candidate(frontier["full"], method, alpha)
+        lite = full if shared else select_candidate(frontier["lite"], method, alpha)
+    else:
+        from .native_training_state import native_selection
+        full = native_selection(library, frontier["full"], method, alpha)[0]
+        lite = full if shared else native_selection(library, frontier["lite"], method, alpha)[0]
     def load(item):
         return read(directory / f"epoch-{item['epoch']:06d}.json")
     payload = load(full)
@@ -2429,7 +2438,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         from .gpugrad_model import native_training_storage, _library
-        from .native_training_state import rate_plan, validate_adam, validate_weights
+        from .native_training_state import TrainingSession, rate_plan, validate_adam, validate_weights
         state_lib = _library()
         state_lib.require(("pnam_training_rates_v1", "pnam_training_validate_weights_v1",
                            "pnam_training_validate_adam_v1", "pnam_training_average_v1"),
@@ -2495,6 +2504,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 restore_training_tensors(state, model.params, moments, averaging.weights)
                 if gradient_guard.enabled and epoch:
                     restore_gradient_guard(state, gradient_guard)
+        session = TrainingSession(state_lib, epoch, step, schedule_step, modern)
         gpu_resident = None
         resident_requested = gpu_profile_option(audio.gpu, "parametric_resident",
             gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto"))
@@ -2567,7 +2577,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         best_path = job / f"member-{member}" / ("model.nam" if capture else "model_parametric.pnam")
         checkpoint_candidates_dir = best_path.parent / "native-selection"
         if modern and frontier["full"]:
-            save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film))
+            save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film, library=state_lib))
         # A fresh shuffle from canonical windows each epoch makes native resume
         # independent of how many epochs ran in this process.
         from contextlib import nullcontext
@@ -2813,7 +2823,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 for size, val, train_esr in (("full", full, tf), ("lite", lite, tl)):
                     if size == "lite" and model.film:
                         continue
-                    frontier[size] = _select_native(frontier[size], dict(epoch=epoch, val=val, train=train_esr), method, alpha)
+                    frontier[size] = _select_native(frontier[size], dict(epoch=epoch, val=val, train=train_esr), method, alpha, library=state_lib)
                 changed = frontier != previous_frontier
                 best, lite_best = min(best, full), min(lite_best, lite)
             else:
@@ -2885,7 +2895,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 average_count=averaging.count if averaging_mode != "off" else None,
                 averages=averaging.weights, library=checkpoint_lib)
             if modern and changed:
-                save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film))
+                save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film, library=state_lib))
                 retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
                 for path in checkpoint_candidates_dir.glob("epoch-*.json"):
                     if path.name not in retained:
@@ -2926,6 +2936,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   + f" | Full={full:.6g} | Lite={lite:.6g}"
                   + (f" | Train ESR Full={tf:.6g} | Lite={tl:.6g}" if tf is not None else "")
                   + (f" | Skipped batches={skipped}" if skipped else ""), flush=True)
+            session.commit(epoch, step, schedule_step)
             completed_epoch = epoch
 
         def finish_pending():
@@ -3079,6 +3090,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if combinations > 1:
                     batches = mix_batches(batches, combinations, batch, rng, synthetic_indices)
                 total = len(batches)
+                session.begin(epoch, total)
                 if device_net is not None:
                     device_net.reuse_remaining=max(0,epoch_limit()-epoch)*total
                 skipped = 0
@@ -3145,8 +3157,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
                 def native_progress(done, count, rejected, elapsed):
                     nonlocal step, schedule_step, skipped
-                    step += count-rejected
-                    schedule_step += count if modern else count-rejected
+                    step, schedule_step = session.progress(done, count, rejected)
                     skipped += rejected
                     if profile:
                         phases = native_parametric.phase_totals()
@@ -3221,7 +3232,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                                 epoch, limit, timer, True)
                     pending_epoch = (future, args)
                     timer = PhaseTimer(enabled=profile)
-                    epoch += 1
+                    epoch = session.finish()
                 else:
                     validation_started = time.monotonic()
                     evaluation_model = model
@@ -3240,7 +3251,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         return False
                     elapsed = time.monotonic()-validation_started
                     timing.validation_times.append(elapsed)
-                    epoch += 1
+                    epoch = session.finish()
                     commit_epoch(epoch, evaluation_model, moments, step, schedule_step, inactive_steps,
                                  metrics, timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot, raw_params=model.params)
                 action = member_action()

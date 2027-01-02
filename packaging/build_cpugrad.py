@@ -36,7 +36,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "ae502e6121d5dae6b184d8b00280482553b6537d"
-ENGINE_PIN = "5d878d72ed235a3603963ce6db71ceea2ed57030"
+ENGINE_PIN = "94cf993a0d24a866dc3299779f6a54ca6a4b0b33"
 ENGINE_SUBMODULE = ROOT / "native" / "cpugrad"
 URL = "https://github.com/DLC86/cpugrad-PNAM.git"
 BRANCH = "pnam"  # the branch PIN was taken from; the pin, not the tip, is fetched
@@ -372,3 +372,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

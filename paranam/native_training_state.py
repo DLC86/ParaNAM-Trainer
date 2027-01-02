@@ -93,3 +93,66 @@ def update_average(library, avg, p, rate):
         raise ValueError("Native average shape mismatch")
     fn, = library.require(("pnam_training_average_v1",), "native weight averaging")
     library.check(fn(avg, p, p.size, rate), "native weight averaging")
+
+
+# Temporary ctypes transport only: live clocks and selection policy reside in C++.
+import ctypes
+import weakref
+
+
+class SessionClocks(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in
+                ("epoch", "step", "schedule_step", "committed_epoch")]
+
+
+class Candidate(ctypes.Structure):
+    _fields_ = [("epoch", ctypes.c_uint64), ("validation", ctypes.c_double),
+                ("train", ctypes.c_double)]
+
+
+class TrainingSession:
+    def __init__(self, library, epoch, step, schedule_step, modern):
+        self.lib = library
+        names = tuple("pnam_training_session_" + name + "_v1" for name in
+                      ("create", "destroy", "begin", "progress", "finish", "commit"))
+        create, destroy, self._begin, self._progress, self._finish, self._commit = library.require(
+            names, "native training session")
+        self.handle = create(uint64(epoch, "epoch"), uint64(step, "Adam clock"),
+                             uint64(schedule_step, "schedule clock"), int(modern))
+        if not self.handle:
+            library.fail("native training session allocation")
+        # Keep the originating DSO alive until the native handle is destroyed.
+        try:
+            self._cleanup = weakref.finalize(self, destroy, self.handle)
+        except BaseException:
+            destroy(self.handle)
+            raise
+        self.clocks = SessionClocks(epoch, step, schedule_step, epoch)
+
+    def begin(self, epoch, batches):
+        self.lib.check(self._begin(self.handle, epoch, batches), "native training epoch start")
+
+    def progress(self, done, count, rejected):
+        self.lib.check(self._progress(self.handle, done, count, rejected, ctypes.byref(self.clocks)),
+                       "native training batch progress")
+        return self.clocks.step, self.clocks.schedule_step
+
+    def finish(self):
+        self.lib.check(self._finish(self.handle, ctypes.byref(self.clocks)), "native training epoch finish")
+        return self.clocks.epoch
+
+    def commit(self, epoch, step, schedule_step):
+        self.lib.check(self._commit(self.handle, epoch, step, schedule_step), "native training checkpoint commit")
+
+
+def native_selection(library, entries, method, alpha, *, append=False):
+    if not entries:
+        return []
+    fn, = library.require(("pnam_training_selection_v1",), "native checkpoint selection")
+    candidates = (Candidate * len(entries))(*(Candidate(uint64(item["epoch"], "candidate epoch"),
+        item["val"], float("nan") if item.get("train") is None else item["train"]) for item in entries))
+    indices = (ctypes.c_size_t * len(entries))()
+    count = ctypes.c_size_t()
+    library.check(fn(candidates, len(entries), {"validation": 0, "tolerance": 1, "combined": 2}[method],
+                     alpha, int(append), indices, ctypes.byref(count)), "native checkpoint selection")
+    return [entries[indices[i]] for i in range(count.value)]
