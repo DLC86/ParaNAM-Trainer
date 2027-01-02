@@ -64,7 +64,7 @@ def source_bundle(root, destination):
             archive.write(license, f"licenses/{license.name}")
         for name in ("pyproject.toml", "README.md", "LICENSE"):
             archive.write(root / name, name)
-        for name in ("LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "CREDITS.md"):
+        for name in ("THIRD_PARTY_NOTICES.md", "CREDITS.md", "nam/_dependencies/auraloss/LICENSE"):
             if (root / name).is_file():
                 archive.write(root / name, name)
 

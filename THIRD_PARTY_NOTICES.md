@@ -8,21 +8,54 @@
 [parametric inference fork](https://github.com/phillipmself/NeuralAmpModelerCoreParametric)
 on which this application and its playback integration build. **Steven Atkinson**
 and the NAM contributors created the underlying Neural Amp Modeler, NAM Core and
-AudioDSPTools. DLC86 maintains this derivative application.
+AudioDSPTools. **Carmelo Di Lio (DLC86)** maintains this derivative application
+and holds copyright in his original ParaNAM Trainer contributions.
 
 The combined ParaNAM Trainer distribution includes GPL-3.0-only native training
 components and is distributed under [GPL version 3](LICENSE). The original
-MIT license is preserved verbatim in [LICENSE-MIT](LICENSE-MIT); the MIT-covered
-upstream code remains available under its original terms. Phillip
+MIT notice is reproduced verbatim below; MIT-covered upstream code retains its
+original terms. The root LICENSE is the license of the combined application. Phillip
 Self's original plugin MIT license is preserved in
 `external/playback-runtime/LICENSE` and shipped under `licenses/playback-plugin`.
 See [CREDITS.md](CREDITS.md) for component-specific contributions and sources.
+
+## Upstream Neural Amp Modeler MIT notice
+
+The following is the complete original notice formerly distributed as
+`LICENSE-MIT`. It applies to the upstream MIT-covered portions of
+[Neural Amp Modeler](https://github.com/sdatkinson/neural-amp-modeler)
+and the derivative parametric trainer; it is not a second license for the
+combined ParaNAM Trainer application.
+
+```text
+MIT License
+
+Copyright (c) 2019-2025 Steven Atkinson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Training and runtime foundations
 
 ParaNAM Trainer includes the MIT-licensed Neural Amp Modeler code by Steven
 Atkinson and the parametric capture/model code by Phillip Self and contributors.
-The original MIT notice remains in LICENSE-MIT. The source baseline is DLC86's
+The original MIT notice is reproduced below. The source baseline is DLC86's
 neural-amp-modeler-parametric branch Knobs+Switch, commit cb442001e78655b1cd3470031b66a8d7bf212424.
 
 The installer includes Python (PSF license), PySide6/Qt (LGPLv3/GPLv3 or commercial
@@ -35,6 +68,10 @@ filelock (Unlicense), psutil (BSD-3-Clause), tqdm (MPL-2.0/MIT) and wavio (MIT),
 with their upstream distribution metadata and transitive dependencies. The
 release SBOM provides the resolved package versions; individual license files
 remain authoritative.
+SoundFile/libsndfile, Lightning Fabric, TorchMetrics and TensorBoard contributors
+also provide audio loading, training support and diagnostics. PyInstaller,
+Inno Setup and CMake are build/packaging tools; the original vendor licenses and
+resolved runtime metadata are retained for redistributed components.
 The one-folder distribution leaves Qt shared libraries replaceable.
 
 Capture assets are the unmodified TONE3000 sweep T3K-sweep-v3.wav and the
@@ -53,7 +90,7 @@ is in paranam/assets/Inter-OFL.txt.
 The Michroma title typeface is bundled under the SIL Open Font
 License 1.1; its full license is in paranam/assets/Michroma-OFL.txt.
 
-The TTS logo is included from NAM On Steroids and belongs to The Tone Scientist.
+The TTS logo is included from [NAM On Steroids / NAM Oversampler](https://github.com/DLC86/NAM-Oversampler) and belongs to The Tone Scientist.
 
 TTS input v11.wav is bundled at the repository owner's request. Its exact original
 bytes and SHA-256 are recorded in paranam/assets/manifest.json.
@@ -72,6 +109,12 @@ desktop interface and audio streaming use Qt and PortAudio as before.
 The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.11.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/8d37f5b8c622bc8a5ce0a65d2f1d39af9373b028) at `8d37f5b8c622bc8a5ce0a65d2f1d39af9373b028` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
 the actual source revisions, not the latest upstream release:
 
+- [Bolt Trainer](https://github.com/IllusionFpv/bolt-trainer), Nicola /
+  IllusionFpv and contributors (GPL-3.0-only): native parametric training
+  paths, Vulkan integration and optimization reference configurations adapted
+  into PNAM-Engine. The original GPL-derived code remains subject to GPL.
+  IllusionFpv's separately licensed compute contributions retain the MIT
+  notices and permissions documented by cpugrad-PNAM.
 - [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer/tree/562e61e1bd4997d5114464164975747a5a2e4d4d),
   copyright Mike Oliphant and contributors, GPL-3.0-only. Historical source of the retired separate Fast CPU trainer; its relevant
   GPL integration and attribution are retained in PNAM-Engine.
@@ -90,7 +133,7 @@ the actual source revisions, not the latest upstream release:
   double-precision and SIMD single-precision MRSTFT backends. Original notices
   are retained from the source files and dependency directories.
 - [cpugrad (ParaNAM `pnam` branch)](https://github.com/DLC86/cpugrad-PNAM/tree/ae502e6121d5dae6b184d8b00280482553b6537d),
-  based on IllusionFpv's fork of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
+  based on [IllusionFpv's fork](https://github.com/IllusionFpv/cpugrad) of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
   Mike Oliphant), pinned at `ae502e6121d5dae6b184d8b00280482553b6537d` on
   branch `pnam`. Its CPU kernels and gpugrad GPU backend -- including
   IllusionFpv's spectral-convergence MR-STFT loss and 16-bit support --
@@ -115,6 +158,44 @@ release/build commit and the pinned dependency revisions. Source, patches,
 build scripts and dependency retrieval information are available from
 [the ParaNAM Trainer repository](https://github.com/DLC86/ParaNAM-Trainer).
 See the bundled SBOM and original notices for the exact release dependency set.
+Additional source-level provenance is recorded in [PNAM-Engine NOTICE](https://github.com/DLC86/PNAM-Engine/blob/8d37f5b8c622bc8a5ce0a65d2f1d39af9373b028/NOTICE.md)
+and [cpugrad-PNAM provenance](https://github.com/DLC86/cpugrad-PNAM/blob/ae502e6121d5dae6b184d8b00280482553b6537d/PNAM-provenance.md).
+Native JSON support uses [nlohmann/json](https://github.com/nlohmann/json)
+(MIT, Niels Lohmann and contributors), with its original notice retained in
+the pinned dependencies.
+
+## Training methods and research references
+
+- [Faverooo / ParametricNAM-Capture](https://github.com/Faverooo/ParametricNAM-Capture):
+  source of the Dual File-normalized ESR objective and inspiration for the
+  FiLMA2 presets and update-based cadence. ParaNAM adapts the method to its
+  Full/Lite models and native training engine; the bundled stimulus and its MIT
+  notice are documented separately below.
+- **Popstar (Claude Paranam Popstar 1.1)** shared the
+  [comparative HyperA2 training experiment](https://www.thegearpage.net/board/index.php?threads/claude-fable-solved-nam-parametric-again.2861017/).
+  The mixed-capture mini-batches, run-length-aware LR scheduling, EMA and
+  adaptive gradient clipping were inspired by that work and independently
+  implemented for ParaNAM's native backend. This is acknowledgment of the
+  ideas, not a claim that Popstar's source code was incorporated.
+- [PANAMA (Parametric Active-learning for Neural Amp Modeling Assistance)](https://arxiv.org/abs/2509.26564)
+  and its authors: Latin-hypercube starter-set planning, query-by-committee,
+  output-variance acquisition, continuous-control optimization and grouping.
+  The parametric trainer reimplements these methods for its NAM models and
+  capture workflow; see [active-learning documentation](docs/active_learning_usage.md)
+  and the source attributions in `nam/capture/planner.py`,
+  `nam/models/parametric/_active_learning_params.py` and
+  `nam/train/active_learning.py`.
+- [WaveNet](https://arxiv.org/abs/1609.03499) and the
+  [channel-slicing method](https://arxiv.org/abs/2511.07470): research
+  foundations of the inherited WaveNet and slimmable model implementations.
+- [TONE3000 loudness research](https://github.com/tone-3000/loudness-research):
+  background and evaluation of the inherited K-weighted loudness
+  measurement. The TONE3000 web-player IR normalization and audio asset
+  provenance are listed separately below.
+- Mike Oliphant's nam-cpu-trainer and
+  [cpugrad timestamp and synchronization work](https://github.com/mikeoliphant/cpugrad/commit/8b9168773440d3d37d3754c498920d35824d044f)
+  also inspired offline audio alignment and native hardware profiling and
+  transfer synchronization. ParaNAM uses its own capture/profile formats.
 
 ## Vulkan runtime on desktop and cloud
 

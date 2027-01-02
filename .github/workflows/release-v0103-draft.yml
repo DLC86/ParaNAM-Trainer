@@ -2,7 +2,7 @@ name: ParaNAM 0.10.3 draft release
 on:
   workflow_dispatch:
   push:
-    branches: [main, dev/0.10.3]
+    branches: [dev/0.10.3]
     paths-ignore: ['docs/**']
 permissions:
   contents: read
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare-draft:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/0.10.3'
+    if: github.ref == 'refs/heads/dev/0.10.3'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.3 ]]
+          [[ "$GITHUB_REF" = refs/heads/dev/0.10.3 ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")
@@ -299,7 +299,7 @@ jobs:
               --deny-self-hosted-runners
           done
   draft-release:
-    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.build.result == 'success' && needs.prepare-draft.result == 'success' && (github.ref == 'refs/heads/main' || ((github.ref == 'refs/heads/dev/0.10.3') && needs.verify-dev-artifacts.result == 'success')) }}
+    if: ${{ !cancelled() && needs.targets.result == 'success' && needs.build.result == 'success' && needs.prepare-draft.result == 'success' && github.ref == 'refs/heads/dev/0.10.3' && needs.verify-dev-artifacts.result == 'success' }}
     needs: [targets, build, prepare-draft, verify-dev-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -323,7 +323,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/dev/0.10.3 ]]
+          [[ "$GITHUB_REF" = refs/heads/dev/0.10.3 ]]
           git fetch --no-tags origin "$GITHUB_REF"
           branch_head=$(git rev-parse FETCH_HEAD)
           publish_head=$(python3 packaging/release_source_guard.py "$GITHUB_SHA" "$branch_head")

@@ -11,7 +11,6 @@ policy = runpy.run_path(str(root / "packaging" / "bundle_policy.py"))
 omit_payload = policy["omit_payload"]
 VERSION = runpy.run_path(str(root / "paranam" / "__init__.py"))["__version__"]
 data = [(str(root / "LICENSE"), "licenses"),
-        (str(root / "LICENSE-MIT"), "licenses"),
         (str(root / "CREDITS.md"), "licenses"),
         (str(root / "nam/_dependencies/auraloss/LICENSE"), "licenses/auraloss"),
         (str(root / "THIRD_PARTY_NOTICES.md"), "licenses")]
