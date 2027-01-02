@@ -347,6 +347,19 @@ class Conditioner:
             self.params.append(state[start:end].reshape(shape))
             start = end
         self.anchor = state[start:]
+        self._bind_layers()
+
+    @classmethod
+    def from_views(cls, params, anchor, slope=0.):
+        """Use the native layout's zero-copy tensors, without Python offsets."""
+        net = cls.__new__(cls)
+        net.slope = np.float32(slope)
+        net.params = list(params)
+        net.anchor = anchor
+        net._bind_layers()
+        return net
+
+    def _bind_layers(self):
         self.layers = []
         widths = []
         cursor = 0

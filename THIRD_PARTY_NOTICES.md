@@ -106,7 +106,7 @@ desktop interface and audio streaming use Qt and PortAudio as before.
 
 ## Fast CPU and Vulkan native training
 
-The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/80486bbc4f65b5725b446f99d10b9b23aa1e9285) at `80486bbc4f65b5725b446f99d10b9b23aa1e9285` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
+The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/4288419b8a2b9937201038834162eebe61c9f0c4) at `4288419b8a2b9937201038834162eebe61c9f0c4` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
 the actual source revisions, not the latest upstream release:
 
 - [Bolt Trainer](https://github.com/IllusionFpv/bolt-trainer), Nicola /
@@ -158,7 +158,7 @@ release/build commit and the pinned dependency revisions. Source, patches,
 build scripts and dependency retrieval information are available from
 [the ParaNAM Trainer repository](https://github.com/DLC86/ParaNAM-Trainer).
 See the bundled SBOM and original notices for the exact release dependency set.
-Additional source-level provenance is recorded in [PNAM-Engine NOTICE](https://github.com/DLC86/PNAM-Engine/blob/80486bbc4f65b5725b446f99d10b9b23aa1e9285/NOTICE.md)
+Additional source-level provenance is recorded in [PNAM-Engine NOTICE](https://github.com/DLC86/PNAM-Engine/blob/4288419b8a2b9937201038834162eebe61c9f0c4/NOTICE.md)
 and [cpugrad-PNAM provenance](https://github.com/DLC86/cpugrad-PNAM/blob/ae502e6121d5dae6b184d8b00280482553b6537d/PNAM-provenance.md).
 Native JSON support uses [nlohmann/json](https://github.com/nlohmann/json)
 (MIT, Niels Lohmann and contributors), with its original notice retained in
@@ -439,5 +439,5 @@ included by the desktop packaging recipe. ParaNAM calls their Python components
 and adapts the Colab browser-consent flow and file transfer orchestration; the
 upstream clients are not modified. The respective service terms and quotas apply.
 
-The native HyperA2 v2 anchor initializer includes an altered portable adaptation of Giovanni Garberoglio's Zlib-licensed AVX math functions (based on Julien Pommier's sse_mathfun.h), from PyTorch v2.10.0. The full source notice is preserved in [PNAM-Engine's torch_cpu_normal.h](https://github.com/DLC86/PNAM-Engine/blob/80486bbc4f65b5725b446f99d10b9b23aa1e9285/torch_cpu_normal.h); the native implementation does not require the PyTorch runtime.
+The native HyperA2 v2 anchor initializer includes an altered portable adaptation of Giovanni Garberoglio's Zlib-licensed AVX math functions (based on Julien Pommier's sse_mathfun.h), from PyTorch v2.10.0. The full source notice is preserved in [PNAM-Engine's torch_cpu_normal.h](https://github.com/DLC86/PNAM-Engine/blob/4288419b8a2b9937201038834162eebe61c9f0c4/torch_cpu_normal.h); the native implementation does not require the PyTorch runtime.
 

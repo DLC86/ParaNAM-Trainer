@@ -132,10 +132,14 @@ def save(path, data):
 
 
 class Model:
-    def __init__(self, template, *, native_storage=False):
+    def __init__(self, template, *, native_storage=False, native_layout=None):
         self.payload = copy.deepcopy(template["model"])
         self.children = self.payload["config"]["submodels"]
         self.static = self.payload["architecture"] == "SlimmableContainer"
+        if native_storage or native_layout is not None:
+            self._init_native(template, native_layout)
+            return
+        # Standalone reference/legacy helper; production uses the native layout.
         from nam._a2_options import acoustic_activation
         from .trainable_ir import split_nam, validate_taps
         children = [split_nam(sub["model"]) if self.static else (sub, None) for sub in self.children]
@@ -179,14 +183,7 @@ class Model:
             # One allocation for the trainable base and conditioner, excluding
             # the serialized head scale. Views remain writable for checkpoint,
             # Python fallback and native Adam, without a gather on each step.
-            if native_storage:
-                from .gpugrad_model import native_training_storage
-                storage = native_training_storage(base.size + (0 if self.static else flat[count:].size))
-                storage[:base.size] = base
-                if not self.static:
-                    storage[base.size:] = flat[count:]
-            else:
-                storage = base if self.static else np.concatenate((base, flat[count:]))
+            storage = base if self.static else np.concatenate((base, flat[count:]))
             base = storage[:base.size]
             self.bases[-1] = base
             group = [base]
@@ -201,6 +198,34 @@ class Model:
             self.groups.append(group)
             self.group_storage.append(storage[:sum(v.size for v in group)])
         self.channels = tuple(self.channels)
+        self.params = [v for group in self.groups for v in group]
+
+    def _init_native(self, template, native=None):
+        from .gpugrad_model import _library
+        from .native_model_layout import NativeModelLayout
+        if native is None:
+            native = NativeModelLayout(_library(), template)
+        self._native_layout = native
+        self.static, self.film = native.static, native.film
+        self.ir_taps, self.activation = native.ir_taps, native.activation
+        self.context = 6346 + max(0, self.ir_taps-1)
+        self.workload = "static" if self.static else "film" if self.film else "hyper"
+        self.channels, self.scales, self.bases = native.channels, native.scales, native.bases
+        self.groups, self.group_storage, self.branches = [], [], []
+        for i, sub in enumerate(self.children):
+            if self.film and i == 0:
+                continue
+            group = [self.bases[i]]
+            if not self.static:
+                config = sub["config"]["film" if self.film else "hypernet"]
+                slope = hidden_slope(config.get("activation", "ReLU"))
+                net = Conditioner.from_views(native.params[i], native.anchors[i], slope)
+                branch = (FilmBranch(self.bases[i], net, template["layout"]) if self.film else
+                          HyperBranch(self.bases[i], net, config["delta_map"]))
+                self.branches.append(branch)
+                group.extend(net.params)
+            self.groups.append(group)
+            self.group_storage.append(native.trainable[i])
         self.params = [v for group in self.groups for v in group]
 
     def enable_host_hyper(self):
@@ -2088,7 +2113,7 @@ def checkpoint_payload(job, spec, member):
                     read(job / "fast-cpu-template.json"))
     if template is None:
         raise ValueError("Native checkpoint has no frozen template to export from")
-    model = Model(template)
+    model = Model(template, native_storage=True)
     for i, param in enumerate(model.params):
         weights = np.asarray(saved.get(f"average_w{i}", saved[f"w{i}"]), np.float32)
         if weights.shape != param.shape:
@@ -3209,9 +3234,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 limit = epoch_limit()
                 averaging.update(epoch+1, model.params)
                 if async_validation and epoch+1 < limit:
-                    snapshot = Model(member_template)
-                    for destination, source in zip(snapshot.params, model.params):
-                        destination[:] = source
+                    snapshot = Model(member_template, native_layout=model._native_layout.clone())
                     snapshot.require_host_conditioner()
                     snapshot_audio = Audio(snapshot, frames)
                     snapshot_audio.active_sides = audio.active_sides
@@ -3227,7 +3250,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     validation_started = time.monotonic()
                     evaluation_model = model
                     if averaging.weights:
-                        evaluation_model = Model(member_template)
+                        evaluation_model = Model(member_template, native_layout=model._native_layout.clone())
                         for destination, source in zip(evaluation_model.params, averaging.weights):
                             destination[:] = source
                         evaluation_model.require_host_conditioner()
@@ -3260,7 +3283,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 training.update(train_esr_full=None, train_esr_lite=None)
                 save(best_path, selected)
             elif any(training.get(f"train_esr_{side}") is None for side in ("full", "lite")):
-                selected_model = Model({**member_template, "model": selected})
+                selected_model = Model({**member_template, "model": selected}, native_storage=True)
                 selected_model.require_host_conditioner()
                 selected_audio = Audio(selected_model, frames)
                 selected_audio.active_sides = audio.active_sides
