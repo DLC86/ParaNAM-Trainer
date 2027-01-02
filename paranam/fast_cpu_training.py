@@ -23,7 +23,6 @@ from .fast_cpu_options import (CLOUD_TRAINING_DEVICES, MAC_VULKAN_DEVICES,
 from .fast_cpu_profile import PhaseTimer
 from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, mse_batch_scale, uses_mse_batch, synthetic_mute_loss_weight, spectral_gradient, waveform_coefficients, waveform_gradient
 from .model_names import model_basename
-from .batch_timing import BatchTiming
 from .training_log import epoch_line
 from .progress_reporter import ProgressReporter
 from . import native_autotune as autotune
@@ -2438,7 +2437,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         from .gpugrad_model import native_training_storage, _library
-        from .native_training_state import TrainingSession, rate_plan, validate_adam, validate_weights
+        from .native_training_state import TrainingSession, TrainingTelemetry, rate_plan, validate_adam, validate_weights
         state_lib = _library()
         state_lib.require(("pnam_training_rates_v1", "pnam_training_validate_weights_v1",
                            "pnam_training_validate_adam_v1", "pnam_training_average_v1"),
@@ -2583,8 +2582,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         from contextlib import nullcontext
         if deterministic:
             from threadpoolctl import threadpool_limits
-        timing = BatchTiming(previous_batches, previous_seconds)
-        timing.validation_times.extend(v for v in previous_validation if np.isfinite(v) and v >= 0)
+        timing = TrainingTelemetry(state_lib, previous_batches, previous_seconds, previous_validation, history)
         progress_write(iterations_per_second=timing.iterations_per_second)
         timer = PhaseTimer(enabled=profile)
         # A2 and its training audio use cpugrad. GPU conditioner and Adam
@@ -2703,7 +2701,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             for split in (("validation",) if model.static else
                           ("train_evaluation",) if train_only else ("validation", "train_evaluation")):
                 if split == "train_evaluation" and not train_only:
-                    if not train_esr_due(train_esr_every, epoch+1, limit, method):
+                    if not timing.due(train_esr_every, epoch+1, limit, method):
                         continue
                 split_started = time.perf_counter()
                 phase = "Validation ESR" if split == "validation" else "Train ESR"
@@ -2808,9 +2806,6 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             progress_write(message="Saving checkpoint")
             lite, full = metrics["validation"]
             tl, tf = metrics.get("train_evaluation", (None, None))
-            record = dict(epoch=epoch, full=full, lite=lite, mean=(lite+full)/2)
-            if tf is not None:
-                record.update(train_full=tf, train_lite=tl)
             # Once SWA begins, select only averaged candidates; earlier raw
             # snapshots remain in the history but cannot win the final export.
             if averaging_mode == "swa" and averaging.count == 1 and epoch == averaging.start:
@@ -2878,7 +2873,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     save(checkpoint_candidates_dir / f"epoch-{epoch:06d}.json", payload)
                 else:
                     save(best_path, payload)
-            history = [r for r in history if r["epoch"] < epoch] + [record]
+            timing.append(epoch, full, lite, tf, tl)
+            history, best_train = timing.history_snapshot()
             metadata = dict(history=json.dumps(history), normalization=normalization)
             if timing_snapshot is not None:
                 metadata["timing_batches"], metadata["timing_seconds"] = timing_snapshot
@@ -2907,8 +2903,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)))
             if spec.get("static_captures") is not None:
                 resume_info.update(esr_history=list(history),
-                                   best_train_esr=min((r["train_full"] for r in history if not model.static and "train_full" in r),
-                                                      default=None))
+                                   best_train_esr=None if model.static else best_train)
             save(job / f"resume-{member}.json", resume_info)
             timer.add("checkpoint", time.perf_counter()-checkpoint_started)
             timer.report(epoch, total, job / "fast-cpu-profile.jsonl")
@@ -2918,8 +2913,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                            training_phase="Validation ESR", validation_esr_full=full, validation_esr_lite=lite,
                            best_esr=best,
                            train_esr_full=tf, train_esr_lite=tl,
-                           best_train_esr=min((r["train_full"] for r in history if not model.static and "train_full" in r),
-                                              default=None),
+                           best_train_esr=None if model.static else best_train,
                            esr_history=history, esr_history_member=member, resume_available=True,
                            eta=timing.remaining(max(0, epoch_limit()-epoch)*total, max(0, epoch_limit()-epoch)),
                            message="Epoch completed")
@@ -2948,7 +2942,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     progress_write(message="Waiting for CPU ESR")
                 metrics = future.result()
                 waited = time.monotonic()-started
-                timing.validation_times.append(waited)
+                timing.record_validation(waited)
                 commit_epoch(*args[:6], metrics, *args[6:])
                 pending_epoch = None
 
@@ -3112,8 +3106,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     # Native blocks report aggregate wall time without inflating
                     # the iteration count or including checkpoint/pause downtime.
                     elapsed = time.perf_counter()-started if elapsed is None else elapsed
-                    for _ in range(count):
-                        timing.record(elapsed/count)
+                    timing.record(count, elapsed)
                     if elapsed > 0:
                         epoch_batch_seconds += elapsed
                         epoch_batch_count += count
@@ -3250,7 +3243,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if metrics is None:
                         return False
                     elapsed = time.monotonic()-validation_started
-                    timing.validation_times.append(elapsed)
+                    timing.record_validation(elapsed)
                     epoch = session.finish()
                     commit_epoch(epoch, evaluation_model, moments, step, schedule_step, inactive_steps,
                                  metrics, timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot, raw_params=model.params)
@@ -3297,7 +3290,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     if training.get(f"train_esr_{side}") is None:
                         training[f"train_esr_{side}"] = value
                 save(best_path, selected)
-            if not model.static and update_selected_train_esr(history, training):
+            if not model.static and timing.update_selected(training):
+                history, best_train = timing.history_snapshot()
                 # Persist the history as part of the resumable checkpoint, not
                 # only in progress.json. Candidate files must also preserve the
                 # matching width's metric when a later resume rebuilds best_path.
@@ -3317,8 +3311,6 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if checkpoint.exists():
                     replace_checkpoint_field(checkpoint, "history", json.dumps(history),
                                              library=checkpoint_lib)
-                best_train = min((row["train_full"] for row in history if row.get("train_full") is not None),
-                                 default=None)
                 resume_path = job / f"resume-{member}.json"
                 resume_info = read(resume_path, {})
                 resume_info.update(esr_history=list(history), best_train_esr=best_train)

@@ -156,3 +156,112 @@ def native_selection(library, entries, method, alpha, *, append=False):
     library.check(fn(candidates, len(entries), {"validation": 0, "tolerance": 1, "combined": 2}[method],
                      alpha, int(append), indices, ctypes.byref(count)), "native checkpoint selection")
     return [entries[indices[i]] for i in range(count.value)]
+
+
+class HistoryRow(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in ("epoch", "source_index")] + [
+        (name, ctypes.c_double) for name in ("full", "lite", "mean", "train_full", "train_lite")]
+
+
+class TrainingTiming(ctypes.Structure):
+    _fields_ = [("batches", ctypes.c_uint64)] + [(name, ctypes.c_double) for name in ("seconds", "rate", "eta")]
+
+
+def _metric(value):
+    return float("nan") if value is None else float(value)
+
+
+def _optional(value):
+    return None if np.isnan(value) else value
+
+
+class TrainingTelemetry:
+    """Native timing/history; retain original JSON rows only for unknown fields."""
+    def __init__(self, library, previous_batches, previous_seconds, previous_validation, history):
+        self.lib = library
+        names = ("create", "destroy", "record", "validation", "timing", "validation_count",
+                 "validations", "append", "late", "history_count", "history", "due")
+        functions = library.require(tuple("pnam_training_telemetry_" + n + "_v1" for n in names), "native training telemetry")
+        self._f = dict(zip(names, functions))
+        self._original = [dict(row) for row in history]
+        rows = (HistoryRow * len(history))(*(HistoryRow(uint64(row["epoch"], "history epoch"), i+1,
+            *(_metric(row.get(k)) for k in ("full", "lite", "mean", "train_full", "train_lite")))
+            for i, row in enumerate(history)))
+        validations = (ctypes.c_double * len(previous_validation))(*previous_validation)
+        self.handle = self._f["create"](uint64(max(0, previous_batches), "timing batches"), previous_seconds,
+                                       validations, len(validations), rows, len(rows))
+        if not self.handle:
+            library.fail("native training telemetry allocation")
+        try:
+            self._cleanup = weakref.finalize(self, self._f["destroy"], self.handle)
+        except BaseException:
+            self._f["destroy"](self.handle)
+            raise
+
+    def _call(self, name, *args):
+        self.lib.check(self._f[name](self.handle, *args), "native training telemetry " + name)
+
+    def record(self, count, elapsed):
+        self._call("record", count, elapsed)
+
+    def record_validation(self, elapsed):
+        self._call("validation", elapsed)
+
+    def _timing(self, batches=0, passes=0):
+        out = TrainingTiming()
+        self._call("timing", max(0, batches), max(0, passes), ctypes.byref(out))
+        return out
+
+    def snapshot(self):
+        value = self._timing()
+        return value.batches, value.seconds
+
+    @property
+    def iterations_per_second(self):
+        return _optional(self._timing().rate)
+
+    def remaining(self, batches, validation_passes=0):
+        return _optional(self._timing(batches, validation_passes).eta)
+
+    @property
+    def validation_times(self):
+        dest = (ctypes.c_double * self._f["validation_count"](self.handle))()
+        self._call("validations", dest, len(dest))
+        return list(dest)
+
+    def append(self, epoch, full, lite, tf, tl):
+        self._call("append", epoch, full, lite, _metric(tf), _metric(tl))
+
+    def update_selected(self, training):
+        changed = False
+        for i, side in enumerate(("full", "lite")):
+            value = training.get(f"train_esr_{side}")
+            epoch = training.get(f"epoch_{side}", training.get("epoch"))
+            if value is None or epoch is None:
+                continue
+            flag = ctypes.c_int()
+            self._call("late", i, uint64(epoch, "selected epoch"), value, ctypes.byref(flag))
+            changed |= bool(flag.value)
+        return changed
+
+    def history_snapshot(self):
+        rows = (HistoryRow * self._f["history_count"](self.handle))()
+        best = ctypes.c_double()
+        self._call("history", rows, len(rows), ctypes.byref(best))
+        result = []
+        for row in rows:
+            # Preserve explicit nulls, unknown fields, and historical values exactly.
+            item = (dict(self._original[row.source_index-1]) if row.source_index else
+                    dict(epoch=row.epoch, full=row.full, lite=row.lite, mean=row.mean))
+            for key in ("train_full", "train_lite"):
+                value = _optional(getattr(row, key))
+                if value is not None and item.get(key) is None:
+                    item[key] = value
+            result.append(item)
+        return result, _optional(best.value)
+
+    def due(self, every, epoch, last, method):
+        out = ctypes.c_int()
+        self.lib.check(self._f["due"](max(0, every), epoch, last,
+            {"validation": 0, "tolerance": 1, "combined": 2}[method], ctypes.byref(out)), "native evaluation cadence")
+        return bool(out.value)

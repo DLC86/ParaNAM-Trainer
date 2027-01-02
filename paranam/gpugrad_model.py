@@ -288,6 +288,18 @@ _SYMBOLS = (
     "pnam_training_session_create_v1", "pnam_training_session_destroy_v1",
     "pnam_training_session_begin_v1", "pnam_training_session_progress_v1",
     "pnam_training_session_finish_v1", "pnam_training_session_commit_v1", "pnam_training_selection_v1",
+    "pnam_training_telemetry_create_v1",
+    "pnam_training_telemetry_destroy_v1",
+    "pnam_training_telemetry_record_v1",
+    "pnam_training_telemetry_validation_v1",
+    "pnam_training_telemetry_timing_v1",
+    "pnam_training_telemetry_validation_count_v1",
+    "pnam_training_telemetry_validations_v1",
+    "pnam_training_telemetry_append_v1",
+    "pnam_training_telemetry_late_v1",
+    "pnam_training_telemetry_history_count_v1",
+    "pnam_training_telemetry_history_v1",
+    "pnam_training_telemetry_due_v1",
     "pnam_training_rates_v1", "pnam_training_validate_weights_v1", "pnam_training_validate_adam_v1", "pnam_training_average_v1",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
     "pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
@@ -498,7 +510,7 @@ class _Library:
         sig("pnam_training_checkpoint_restore_v1", [handle, blockp, ctypes.c_size_t], ctypes.c_int)
         sig("pnam_training_checkpoint_inactive_v1", [handle, ctypes.c_uint64, handle, ctypes.c_size_t], ctypes.c_int)
         sig("pnam_training_checkpoint_guard_v1", [handle, handle, handle, ctypes.c_size_t], ctypes.c_int)
-        from .native_training_state import SessionClocks, Candidate
+        from .native_training_state import SessionClocks, Candidate, HistoryRow, TrainingTiming
         u64 = ctypes.c_uint64
         sessionp = ctypes.POINTER(SessionClocks)
         sig("pnam_training_session_create_v1", [u64, u64, u64, ctypes.c_int], handle)
@@ -509,6 +521,19 @@ class _Library:
         sig("pnam_training_session_commit_v1", [handle, u64, u64, u64], ctypes.c_int)
         sig("pnam_training_selection_v1", [ctypes.POINTER(Candidate), ctypes.c_size_t, ctypes.c_int,
             ctypes.c_double, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int)
+        dp, hp, tp, ip = (ctypes.POINTER(x) for x in (ctypes.c_double, HistoryRow, TrainingTiming, ctypes.c_int))
+        sig("pnam_training_telemetry_create_v1", [u64, ctypes.c_double, dp, ctypes.c_size_t, hp, ctypes.c_size_t], handle)
+        sig("pnam_training_telemetry_destroy_v1", [handle], None)
+        sig("pnam_training_telemetry_record_v1", [handle, u64, ctypes.c_double], ctypes.c_int)
+        sig("pnam_training_telemetry_validation_v1", [handle, ctypes.c_double], ctypes.c_int)
+        sig("pnam_training_telemetry_timing_v1", [handle, u64, u64, tp], ctypes.c_int)
+        sig("pnam_training_telemetry_validation_count_v1", [handle], ctypes.c_size_t)
+        sig("pnam_training_telemetry_validations_v1", [handle, dp, ctypes.c_size_t], ctypes.c_int)
+        sig("pnam_training_telemetry_append_v1", [handle, u64] + [ctypes.c_double]*4, ctypes.c_int)
+        sig("pnam_training_telemetry_late_v1", [handle, ctypes.c_int, u64, ctypes.c_double, ip], ctypes.c_int)
+        sig("pnam_training_telemetry_history_count_v1", [handle], ctypes.c_size_t)
+        sig("pnam_training_telemetry_history_v1", [handle, hp, ctypes.c_size_t, dp], ctypes.c_int)
+        sig("pnam_training_telemetry_due_v1", [u64, u64, u64, ctypes.c_int, ip], ctypes.c_int)
         sig("pnam_training_rates_v1", [ctypes.c_int, ctypes.c_double, ctypes.c_double,
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_double, f64, ctypes.c_size_t], ctypes.c_int)
