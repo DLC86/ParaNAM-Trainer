@@ -11,14 +11,14 @@ from paranam.workspace import Workspace, read_json
 from paranam import training
 
 
-def small_ready(workspace, kind="parametric"):
+def small_ready(workspace, kind="parametric", *, samples=7000):
     workspace.preferences.update(
         capture_type=kind, epochs=2, batch_size=1, static_batch_size=1, device="cpu"
     )
     workspace.preferences["advanced_parametric"] = dict(ny=32, fit_mrstft=False)
     workspace.preferences["advanced_static"] = dict(ny=32, fit_mrstft=False)
     workspace.generate_plan()
-    x = (0.05 * np.sin(np.arange(7000) * 0.03)).astype(np.float32)
+    x = (0.05 * np.sin(np.arange(samples) * 0.03)).astype(np.float32)
     for path in (workspace.project.train_input,):
         np_to_wav(x, workspace.directory / path, rate=48000)
     for entry in workspace.project.entries:
@@ -1216,6 +1216,7 @@ def test_resume_legacy_retrained_job(workspace, tmp_path, state):
 
 
 def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
+    from paranam import fast_cpu_options
     from paranam.queue_controller import QueueController
     from paranam.workspace import read_json
 
@@ -1228,6 +1229,7 @@ def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(controller.store, "entries", lambda: entries)
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     started = []
 
     def launch(slot, entry):
@@ -1258,14 +1260,17 @@ def test_independent_cpu_gpu_queue_slots(tmp_path, monkeypatch):
 
 
 def test_automatic_without_gpu_uses_cpu_slot(tmp_path, monkeypatch):
+    from paranam import fast_cpu_options
     from paranam.queue_controller import QueueController
 
     controller = QueueController(tmp_path / "queue")
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: False)
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: None)
     monkeypatch.setattr(controller, "_auto_can_try_vulkan", lambda entry: False)
     assert controller._local_slot({"device": "auto"}) == "cpu"
     assert controller._local_slot({"device": "fast_cpu"}) == "cpu"
     monkeypatch.setattr(controller, "_auto_has_gpu", lambda: True)
+    monkeypatch.setattr(fast_cpu_options, "_automatic_gpu_name", lambda: "Test GPU")
     assert controller._local_slot({"device": "auto"}) == "gpu"
 
 
@@ -1372,3 +1377,206 @@ def test_individual_static_batch_holds(window, tmp_path, monkeypatch):
     assert not member_control.holds(job)
     controller.pause(batch["id"])
     assert all(member_control.action(job, i) == "pause" for i in range(3))
+
+
+def test_partial_capture_testing_freezes_only_completed_rows(workspace, tmp_path):
+    small_ready(workspace)
+    enable_snr(workspace)
+    pending = next(e for e in workspace.project.entries if e.split == "train")
+    pending.status = "pending"
+    # Even though the old WAV happens to exist, it has no captured provenance.
+    stale_path = workspace.directory / pending.y_path
+    assert stale_path.is_file()
+    workspace.save()
+    source_project = (workspace.directory / "capture_project.json").read_bytes()
+    source_preferences = (workspace.directory / "paranam.json").read_bytes()
+    original_count = len(workspace.project.entries)
+    queue = TrainingQueue(tmp_path / "queue")
+    assert not workspace.training_ready()
+    with pytest.raises(ValueError, match="Complete every planned capture"):
+        queue.add(workspace)
+
+    subset = workspace._partial_training_workspace()
+    assert subset.training_ready()
+    assert not subset.plan_changed()
+    assert len(subset.project.entries) == original_count - 1
+    assert all(e.status == "captured" for e in subset.project.entries)
+    assert all(e.y_path != pending.y_path for e in subset.project.entries)
+    assert subset.preferences["_partial_capture_test"]["skipped"] == 1
+    entry = queue.add(subset)
+    spec = read_json(Path(entry["job"]) / "spec.json")
+    frozen = Workspace(Path(spec["project"]))
+    assert frozen.training_ready()
+    assert frozen.fingerprint() == spec["fingerprint"]
+    assert len(spec["data"]["train"]) == sum(e.split == "train" for e in subset.project.entries)
+    assert len(spec["data"]["validation"]) == sum(e.split == "validation" for e in subset.project.entries)
+    assert len(spec["learning"]["snr_noise_powers"]) == len(spec["data"]["train"])
+    assert all(value is not None and value >= 0 for value in spec["learning"]["snr_noise_powers"].values())
+    assert len(workspace.project.entries) == original_count and pending.status == "pending"
+    assert (workspace.directory / "capture_project.json").read_bytes() == source_project
+    assert (workspace.directory / "paranam.json").read_bytes() == source_preferences
+    assert stale_path.is_file()
+
+
+def test_partial_capture_testing_preserves_safety_checks(workspace):
+    from nam.capture.project import QAModel
+
+    small_ready(workspace)
+    train = [e for e in workspace.project.entries if e.split == "train"]
+    validation = [e for e in workspace.project.entries if e.split == "validation"]
+    train[0].status = "pending"
+    train[1].qa = QAModel(clipping=True)
+    with pytest.raises(ValueError, match="clipped"):
+        workspace._partial_training_workspace()
+    train[1].qa = None
+    for e in validation:
+        e.status = "pending"
+    with pytest.raises(ValueError, match="one training and one validation"):
+        workspace._partial_training_workspace()
+
+
+def test_partial_capture_testing_rejects_static(workspace):
+    small_ready(workspace, "static")
+    workspace.project.entries[0].status = "pending"
+    with pytest.raises(ValueError, match="parametric"):
+        workspace._partial_training_workspace()
+
+
+def test_partial_capture_click_filter_is_local_and_follows_parent(qapp):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+    from paranam.ui_widgets import _DisabledButtonTestClick
+
+    class Probe(_DisabledButtonTestClick):
+        def eventFilter(self, receiver, event):
+            if event.type() == QEvent.Type.User:
+                seen.append(receiver)
+            return super().eventFilter(receiver, event)
+
+    seen = []
+    first, second, unrelated = QWidget(), QWidget(), QWidget()
+    button = QPushButton("Add to queue", first)
+    guard = Probe(button, lambda: None)
+    try:
+        for widget in (button, first, unrelated):
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.User))
+        assert seen == [button, first]
+        seen.clear()
+        button.setParent(second)
+        for widget in (button, first, second, unrelated):
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.User))
+        assert seen == [button, second]
+    finally:
+        button.removeEventFilter(guard)
+        second.removeEventFilter(guard)
+        first.removeEventFilter(guard)
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_hidden_partial_capture_click(window, workspace, monkeypatch, qapp, forwarded):
+    from PySide6.QtCore import QObject, Signal, Qt
+    from PySide6.QtTest import QTest
+    from types import SimpleNamespace
+
+    small_ready(workspace)
+    pending = next(e for e in workspace.project.entries if e.split == "train")
+    pending.status = "pending"
+    workspace.save()
+    window._attach(workspace)
+    window.navigate(3)
+    window.show()
+    qapp.processEvents()
+    assert window.train_button.isVisible() and not window.train_button.isEnabled()
+
+    class Preparation(QObject):
+        ready = Signal(dict)
+
+    preparation = Preparation()
+    queued = []
+    errors = []
+
+    def enqueue(current):
+        queued.append(current)
+        window.queue_controller.preparing = SimpleNamespace(ready=preparation.ready, workspace=current)
+
+    monkeypatch.setattr(window.queue_controller, "enqueue", enqueue)
+    monkeypatch.setattr(window, "notify_error", lambda error: errors.append(str(error)))
+    button = window.train_button
+    for modifiers in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ControlModifier,
+                      Qt.KeyboardModifier.ShiftModifier):
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton, modifiers)
+        assert not queued and not errors
+    assert not button.isEnabled()
+
+    try:
+        # Simulate Qt forwarding a disabled widget's click to its footer parent.
+        receiver = button.parentWidget() if forwarded else button
+        point = button.mapTo(receiver, button.rect().center()) if forwarded else button.rect().center()
+        QTest.mouseClick(receiver, Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+                         pos=point)
+        assert not errors
+        assert len(queued) == 1 and queued[0] is not workspace
+        assert queued[0].training_ready() and not workspace.training_ready()
+        assert queued[0].preferences["_partial_capture_test"]["skipped"] == 1
+        assert not button.isEnabled()
+    finally:
+        window.queue_controller.preparing = None
+
+
+def test_retrain_uses_effective_frozen_recipe_and_preserves_edited_options(window, workspace, tmp_path):
+    # The A2 update cadence counts complete batches after reserving the
+    # official 10-second prefix and final 9-second evaluation segment.
+    # A short UI-only capture cannot exercise this recipe.
+    small_ready(workspace, samples=21 * 48000)
+    workspace.preferences["batch_size"] = 4
+    workspace.preferences["advanced_parametric"].update(
+        waveform_loss="dual_file_esr", dual_pre_emphasis=.85,
+        synthetic_mute_loss_weight=.008, synthetic_mute_loss_normalized=True,
+        rate_preset="a2_updates", hypernetwork_rate_preset="follow",
+        learning_rate=.001, hypernetwork_learning_rate=.0003,
+        gradient_clipping=True, gradient_clip_val=.75,
+        deterministic_training=True, training_seed=938,
+        capture_combinations_per_batch=4, hypernetwork_activation="Softplus",
+    )
+    queue = TrainingQueue(tmp_path / "queue-settings")
+    entry = queue.add(workspace)
+    source_path = Path(entry["job"]) / "spec.json"
+    old = read_json(source_path)
+    # Simulate the inconsistent preference copy in an old spec. The worker
+    # actually consumes the loss, clipping and weight decay fields below.
+    old["preferences"]["advanced_training"].update(
+        waveform_loss="mse", gradient_clip_val=1., synthetic_mute_loss_weight=1.,
+        synthetic_mute_loss_normalized=False, weight_decay=.00004,
+    )
+    old["learning"].pop("synthetic_mute_loss_normalized", None)
+    old["model"]["optimizer"]["weight_decay"] = .0000123
+    atomic_write_json(source_path, old)
+    original_bytes = source_path.read_bytes()
+    queue.update(entry["id"], state="completed")
+    editable = queue.retrain(entry["id"])
+    window._attach(editable)
+    fields = window.advanced_fields
+    assert fields["waveform_loss"].currentData() == "dual_file_esr"
+    assert fields["synthetic_mute_loss_normalized"].currentData() is True
+    assert fields["synthetic_mute_loss_weight"].value() == pytest.approx(.008)
+    assert fields["gradient_clip_val"].value() == pytest.approx(.75)
+    assert fields["hypernetwork_activation"].currentData() == "Softplus"
+    assert fields["capture_combinations_per_batch"].currentData() == 4
+    assert fields["weight_decay"].value() == pytest.approx(.0000123)
+    # A user change after opening the historical job must win, not be
+    # overwritten by the historical preferences when the new job is queued.
+    fields["synthetic_mute_loss_weight"].setValue(.02)
+    fields["synthetic_mute_loss_normalized"].setCurrentIndex(0)
+    fields["gradient_clip_val"].setValue(.5)
+    new = queue.add(editable)
+    spec = read_json(Path(new["job"]) / "spec.json")
+    assert spec["learning"]["waveform_loss"] == "dual_file_esr"
+    assert spec["learning"]["synthetic_mute_loss_weight"] == .02
+    assert spec["learning"]["synthetic_mute_loss_normalized"] is False
+    assert spec["learning"]["trainer"]["gradient_clip_val"] == .5
+    assert spec["model"]["optimizer"]["weight_decay"] == pytest.approx(.0000123)
+    assert spec["model"]["lr_scheduler"] == old["model"]["lr_scheduler"]
+    assert spec["learning"]["seed"] == 938
+    assert spec["preferences"]["advanced_training"]["capture_combinations_per_batch"] == 4
+    assert source_path.read_bytes() == original_bytes

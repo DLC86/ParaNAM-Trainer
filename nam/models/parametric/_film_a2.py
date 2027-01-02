@@ -14,6 +14,8 @@ from ..wavenet._packed_conv import PackedConv1dBase
 from ..wavenet._wavenet import WaveNet as WaveNetCore
 from ._hyper_a2 import SlimmableA2, _CHANNELS, _KERNELS, _template_config
 from ._spec import ParamSpec
+from .._activations import get_activation
+from nam._hyper_activations import resolve_activation
 from nam._a2_options import a2_activation, acoustic_activation
 
 
@@ -23,7 +25,7 @@ class FiLMA2(SlimmableA2):
     pad_start_default = True
 
     def __init__(self, *, param_specs, conditioning="neural", head_scale=0.01,
-                 size="full", sample_rate=None, sizes=("lite", "full"), activation="LeakyReLU"):
+                 size="full", sample_rate=None, sizes=("lite", "full"), activation="LeakyReLU", conditioner_activation="ReLU"):
         self._available_sizes = tuple(sizes)
         if self.sizes not in (("lite", "full"), ("lite",), ("full",)):
             raise ValueError("Choose lite, full, or both A2 sizes")
@@ -31,6 +33,9 @@ class FiLMA2(SlimmableA2):
         if conditioning not in ("neural", "linear"):
             raise ValueError(f"Unknown FiLMA2 conditioning: {conditioning!r}")
         self._conditioning = conditioning
+        # Missing activation in legacy training configs/checkpoints means ReLU.
+        # The Trainer's new FiLM Neural preset passes LeakyReLU explicitly.
+        self._conditioner_activation = resolve_activation(conditioner_activation, "ReLU") if conditioning == "neural" else "ReLU"
         self.set_size(size if size in self.sizes else self.sizes[-1])
         self._activation = a2_activation(activation)
         self._template = self._make_core(8, head_scale, self._activation)
@@ -47,7 +52,7 @@ class FiLMA2(SlimmableA2):
         nn.init.zeros_(readout.weight)
         nn.init.zeros_(readout.bias)
         self._conditioner = (
-            nn.Sequential(nn.Linear(self.encoded_param_dim, 16), nn.ReLU(), readout)
+            nn.Sequential(nn.Linear(self.encoded_param_dim, 16), get_activation(self._conditioner_activation), readout)
             if conditioning == "neural" else nn.Sequential(readout)
         )
         self._uniform_batch_params = False
@@ -90,7 +95,7 @@ class FiLMA2(SlimmableA2):
                 raise ValueError("FiLMA2 requires 3 or 8 channels")
             size = "lite" if channels == 3 else "full"
             options = dict(param_specs=tuple(ParamSpec.from_dict(p) for p in config["params"]),
-                           conditioning=config["film"]["conditioning"], size=size, sizes=(size,),
+                           conditioning=config["film"]["conditioning"], conditioner_activation=config["film"].get("activation", "ReLU"), size=size, sizes=(size,),
                            head_scale=config["head_scale"], sample_rate=config.get("sample_rate"),
                            activation=acoustic_activation(config))
             expected = cls(**options)._branch_config(size)
@@ -231,7 +236,7 @@ class FiLMA2(SlimmableA2):
     def _branch_config(self, size):
         config = self._core(size).export_config(sample_rate=self.sample_rate)
         config.update(
-            film={"conditioning": self._conditioning},
+            film={"conditioning": self._conditioning, **({"activation": self._conditioner_activation} if self._conditioner_activation != "ReLU" else {})},
             params=[spec.to_dict() for spec in self.param_specs],
         )
         return config
@@ -274,6 +279,7 @@ class FiLMA2(SlimmableA2):
             "size": self.size,
             "head_scale": self._template._head_scale,
             "conditioning": self._conditioning,
+            **({"conditioner_activation": self._conditioner_activation} if self._conditioner_activation != "ReLU" else {}),
             "submodels": self._export_submodels(),
         }
 

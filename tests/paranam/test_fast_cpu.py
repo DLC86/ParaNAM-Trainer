@@ -35,7 +35,7 @@ def test_waveform_loss_scale_rejects_invalid_values(value):
         waveform_loss_scale({"waveform_loss_scale": value})
 
 
-def test_waveform_loss_scale_leaves_mutes_and_auxiliary_level_term_unchanged():
+def test_waveform_loss_scale_leaves_auxiliary_level_term_unchanged():
     from nam.models.losses import dual_file_esr, rms_level_loss
     target = np.full((2, 8), .1, dtype=np.float32)
     pred = target * 1.4
@@ -50,8 +50,77 @@ def test_waveform_loss_scale_leaves_mutes_and_auxiliary_level_term_unchanged():
     loss.backward()
     np.testing.assert_allclose(waveform_gradient(pred, target, settings, energies),
                                ref.grad.numpy(), rtol=.0005, atol=1e-7)
-    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), settings, synthetic=True),
-                               2*pred/pred.size, rtol=1e-6)
+    # The normalized Mute waveform term scales with the corresponding real-capture term.
+    ref = torch.tensor(pred, requires_grad=True)
+    (scale*dual_file_esr(ref, torch.zeros_like(ref), energies, 0., 1.)).backward()
+    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), dict(settings, synthetic_mute_loss_normalized=True), energies, synthetic=True),
+                               ref.grad.numpy(), rtol=1e-6)
+
+
+@pytest.mark.parametrize("weight", [0., .5, 1., 3.])
+@pytest.mark.parametrize("mode", ["mse", "segment_esr", "dual_file_esr", "dual_file_esr_level"])
+def test_synthetic_mute_normalized_gradient_and_gpu_coefficients(mode, weight):
+    from paranam.fast_cpu_loss import file_energies, waveform_coefficients, pre_emphasis
+    rng = np.random.default_rng(42)
+    captures = [rng.normal(0, rms, 101).astype(np.float32) for rms in (.01, .1, .2)]
+    captures.insert(1, np.zeros(101, np.float32))
+    pre = .85
+    energies = file_energies(captures, {1}, pre, 30.)
+    expected = tuple(np.median(v) for v in zip(*[(np.mean(y*y), np.mean(pre_emphasis(y, pre)**2)) for i, y in enumerate(captures) if i != 1]))
+    np.testing.assert_allclose(energies[1], expected, rtol=1e-6)
+    target = np.zeros((2, 23), np.float32)
+    pred = rng.normal(0, .1, target.shape).astype(np.float32)
+    settings = dict(waveform_loss=mode, synthetic_mute_loss_weight=weight, dual_pre_emphasis=pre,
+                    dual_raw_weight=.7, waveform_loss_scale=.5, rms_level_weight=.2)
+    ref = torch.tensor(pred, requires_grad=True)
+    if mode.startswith("dual_file"):
+        loss = .5*weight*(.7*ref.square().mean()/energies[1][0]
+                          + (ref[:, 1:]-pre*ref[:, :-1]).square().mean()/energies[1][1])
+    elif mode == "segment_esr":
+        loss = weight*ref.square().mean()/energies[1][0]
+    else:
+        loss = weight*2.*ref.square().mean()
+    loss.backward()
+    grad = waveform_gradient(pred, target, settings, energies[1], True, 2.)
+    co = waveform_coefficients(target, settings, energies[1], True, 2.)
+    gpu = pred*co[:, 0:1]
+    hp = (pred[:, 1:]-co[:, 2:3]*pred[:, :-1])*co[:, 1:2]
+    gpu[:, 1:] += hp
+    gpu[:, :-1] -= co[:, 2:3]*hp
+    np.testing.assert_allclose(grad, ref.grad.numpy(), rtol=2e-6, atol=1e-8)
+    np.testing.assert_allclose(gpu, grad, rtol=2e-6, atol=1e-8)
+    assert np.all(co[:, 3:6] == 0)
+
+
+@pytest.mark.parametrize("mode", ["mse", "segment_esr", "dual_file_esr", "dual_file_esr_level"])
+@pytest.mark.parametrize("weight", [0., .008, 1., 3.])
+def test_legacy_mute_objective_matches_v0102(mode, weight):
+    from paranam.fast_cpu_loss import waveform_gradient, waveform_coefficients, uses_mse_batch
+    from nam._training_defaults import synthetic_mute_loss_normalized
+    rng = np.random.default_rng(938)
+    pred = rng.normal(0, .1, (16, 8192)).astype(np.float32)
+    target = np.zeros_like(pred)
+    options = dict(waveform_loss=mode, synthetic_mute_loss_weight=weight,
+                   synthetic_mute_loss_normalized=False, dual_pre_emphasis=.85,
+                   dual_raw_weight=2., waveform_loss_scale=.5)
+    scale = 2. if mode == "mse" else 1.
+    expected = pred*(2*scale*weight/pred.size)
+    grad = waveform_gradient(pred, target, options, None, True, 2.)
+    co = waveform_coefficients(target, options, None, True, 2.)
+    np.testing.assert_array_equal(grad, expected)
+    np.testing.assert_allclose(pred*co[:, :1], expected, rtol=2e-7, atol=1e-12)
+    assert np.all(co[:, 1:6] == 0)
+    assert uses_mse_batch(options, True)
+    # Specs from the old release and early draft have distinct frozen semantics.
+    assert not synthetic_mute_loss_normalized({"waveform_loss": mode})
+    assert synthetic_mute_loss_normalized({"waveform_loss": mode, "synthetic_mute_loss_weight": 1.})
+
+
+@pytest.mark.parametrize("value", [-1, True, "1", None, float("nan"), float("inf"), 101])
+def test_synthetic_mute_weight_rejects_invalid_values(value):
+    from nam._training_defaults import synthetic_mute_loss_weight
+    with pytest.raises(ValueError, match="Synthetic Mute Loss Weight"):
+        synthetic_mute_loss_weight({"synthetic_mute_loss_weight": value})
 
 
 def _batch_spectral_gradient(pred, target):
@@ -280,6 +349,8 @@ def test_native_worker_trains_and_exports_parametric_recipe(tmp_path, kind, monk
         config["conditioning"] = kind
         preset = f"FiLMA2 {kind.title()}"
     options = training_preset(preset)
+    if kind == "neural":
+        config["conditioner_activation"] = options["hypernetwork_activation"]
     options["ny"] = 2048
     model_config = dict(net=dict(name=kind, config=config), optimizer={"class": "Adam"},
                         loss=dict(mrstft_weight=.0005, training_recipe="a2"))
@@ -379,6 +450,8 @@ def test_modern_static_uses_advanced_optimizer_and_decay(tmp_path, monkeypatch):
     export = read(__import__("pathlib").Path(read(job/"progress.json")["export"]))
     assert export["metadata"]["training"]["optimizer"] == "AdamW"
     assert export["metadata"]["training"]["deterministic_training"] is True
+    assert export["metadata"]["training"]["seed"] == 0
+    assert export["metadata"]["training"]["batch_seed"] == 0
     save(job/"epoch-target.json", dict(epochs=2))
     run(job)
     assert read(job/"progress.json")["completed_epoch"] == 2
@@ -504,28 +577,19 @@ def test_native_export_uses_exact_shared_float32_compaction_and_metadata(monkeyp
                                       np.asarray(original["config"]["submodels"][index]["model"]["weights"], np.float32))
 
 
-def test_mrstft_switch_and_old_library_fallback(monkeypatch, capsys):
+def test_mrstft_switch_and_required_library(monkeypatch):
     from types import SimpleNamespace
     import paranam.fast_cpu_training as training
     audio = SimpleNamespace(spectral=[], frames=8192)
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "numpy")
-    assert training.Audio.spectral_states(audio, 4) is None
+    assert training.Audio.spectral_states(audio, 4) is None  # numerical reference
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "fft")
     with pytest.raises(ValueError):
         training.Audio.spectral_states(audio, 4)
-    # A library built before mrstft_* existed falls back to NumPy, warning once.
     monkeypatch.delenv("PARANAM_FAST_CPU_MRSTFT")
-    monkeypatch.setattr(training, "has_native_mrstft", lambda: False)
-    assert training.Audio.spectral_states(audio, 4) is None
-    assert training.Audio.spectral_states(audio, 4) is None
-    assert capsys.readouterr().out.count("predates the native MRSTFT") == 1
-    if library_path().exists():
-        monkeypatch.setattr(training, "has_native_mrstft", lambda: True)
-        assert len(training.Audio.spectral_states(audio, 4)) == 4
-        for choice in ("native-pffft", "native-audiofft"):
-            monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", choice)
-            assert len(training.Audio.spectral_states(SimpleNamespace(spectral=[], frames=8192), 2)) == 2
-
+    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: False)
+    with pytest.raises(RuntimeError, match="native MRSTFT is required"):
+        training.Audio.spectral_states(audio, 4)
 
 
 def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
@@ -537,12 +601,12 @@ def test_frozen_fast_cpu_options_and_developer_overrides(monkeypatch):
     assert effective_native_options({}, 4, False) == ("auto", 4, False)
     saved = dict(fast_cpu_mrstft="native-pffft", fast_cpu_threads=12, fast_cpu_profile=True)
     assert effective_native_options(saved, 16, False) == ("native-pffft", 12, True)
-    assert effective_native_options(saved, 16, True) == ("native-pffft", 1, True)
+    assert effective_native_options(saved, 16, True) == ("native-pffft", 12, True)
     monkeypatch.setenv("PARANAM_FAST_CPU_THREADS", "20")
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "numpy")
     monkeypatch.setenv("PARANAM_FAST_CPU_PROFILE", "0")
     assert effective_native_options(saved, 16, False) == ("numpy", 20, False)
-    assert effective_native_options(saved, 16, True) == ("numpy", 1, False)
+    assert effective_native_options(saved, 16, True) == ("numpy", 20, False)
 
 
 def test_hidden_activation_is_read_or_refused():
@@ -550,7 +614,8 @@ def test_hidden_activation_is_read_or_refused():
     assert hidden_slope(None) == hidden_slope("ReLU") == 0
     assert hidden_slope("LeakyReLU") == .01
     assert hidden_slope(dict(name="LeakyReLU", negative_slope=.2)) == .2
-    for unsupported in ("Tanh", dict(name="PReLU"), dict(type="LeakyReLU", negative_slope=.2)):
+    assert hidden_slope("Tanh") == -4
+    for unsupported in ("UnknownActivation", dict(name="LeakyReLU", negative_slope=-1), dict(name="PReLU"), dict(type="LeakyReLU", negative_slope=.2)):
         with pytest.raises(ValueError):
             hidden_slope(unsupported)
 
@@ -582,20 +647,20 @@ def test_vulkan_engine_is_opt_in_per_job_with_developer_override(monkeypatch):
 
 def test_missing_vulkan_falls_back_to_the_cpu(monkeypatch, capsys):
     from types import SimpleNamespace
-    from paranam import fast_cpu_training as native, vulkan_model
-    audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
-    monkeypatch.setattr(vulkan_model, "available", lambda: False)
-    assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
+    from paranam import fast_cpu_training as native, gpugrad_model
+    audio = native.Audio(SimpleNamespace(scales=(.01, .01)), 8192)
+    monkeypatch.setattr(gpugrad_model, "available", lambda: False)
+    assert not native.attach_training_gpu(audio, 8192, 16, .0005, True)
     message = capsys.readouterr().out
     assert audio.gpu is None
     assert "training on the CPU" in message
     assert "not installed" in message
 
-    def no_device(*args):
+    def no_device(*args, **kwargs):
         raise RuntimeError("no Vulkan device")
-    monkeypatch.setattr(vulkan_model, "available", lambda: True)
-    monkeypatch.setattr(vulkan_model, "VulkanPair", no_device)
-    assert not native.attach_vulkan(audio, 8192, 16, .0005, True)
+    monkeypatch.setattr(gpugrad_model, "available", lambda: True)
+    monkeypatch.setattr(gpugrad_model, "GpugradPair", no_device)
+    assert not native.attach_training_gpu(audio, 8192, 16, .0005, True)
     assert audio.gpu is None and audio.gpu_spectral is None
     assert "no Vulkan device" in capsys.readouterr().out
 
@@ -609,7 +674,8 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
     # An explicit saved backend takes precedence over the ambient default.
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "native-audiofft")
     monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT_RESIDUAL", "1" if residual else "0")
-    monkeypatch.setattr(native, "has_native_mrstft", lambda: True)
+    # Mock the active PNAM-Engine spectral ABI, not the retired backend.
+    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: True)
     cache = object()
     budgets = []
     calls = []
@@ -623,8 +689,8 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
         return SimpleNamespace(residual=residual)
 
     monkeypatch.setattr(native, "spectral_cache_budget", lambda: 1024)
-    monkeypatch.setattr(native, "SpectralCache", make_cache)
-    monkeypatch.setattr(native, "Spectral", make_spectral)
+    monkeypatch.setattr("paranam.gpugrad_model.CpugradSpectralCache", make_cache)
+    monkeypatch.setattr("paranam.gpugrad_model.CpugradSpectralState", make_spectral)
     audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft",
                             mrstft_floor_dbfs=-80.0)
     states = native.Audio.spectral_states(audio, 2)
@@ -638,6 +704,13 @@ def test_audio_uses_selected_fft_not_ambient_default(monkeypatch, residual):
     assert native.Audio.spectral_states(audio, 2) is None
     assert budgets == [1024]
     assert len(calls) == 2
+
+
+    # An explicitly requested native backend must fail clearly if absent.
+    monkeypatch.setattr("paranam.gpugrad_model.cpu_mrstft_available", lambda: False)
+    audio = SimpleNamespace(spectral=[], frames=8192, mrstft_backend="native-pffft")
+    with pytest.raises(RuntimeError, match="PNAM-Engine native MRSTFT is required"):
+        native.Audio.spectral_states(audio, 2)
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
@@ -678,36 +751,38 @@ def test_train_esr_leaves_out_synthetic_mutes(tmp_path, monkeypatch):
     run(job)
     progress = read(job / "progress.json")
     assert progress["status"] == "completed"
+    from pathlib import Path
+    training = read(Path(progress["export"]))["metadata"]["training"]
+    for side in ("full", "lite"):
+        key = f"train_esr_{side}"
+        assert progress[key] is not None
+        assert progress[key] == training[key]
+    assert progress["best_train_esr"] <= progress["train_esr_full"]
     for row in progress["esr_history"]:  # train evaluation now scores only the real capture, the validation one
         assert row["train_full"] == row["full"] and row["train_lite"] == row["lite"]
 
 
 def test_vulkan_storage_fallback_really_retries_in_fp32(monkeypatch, capsys):
-    import os
     from types import SimpleNamespace
-    from paranam import fast_cpu_training as native, vulkan_model
-    audio = SimpleNamespace(gpu=None, gpu_spectral=None, model=SimpleNamespace(scales=(.01, .01)), active_sides=(0, 1))
-    monkeypatch.setattr(vulkan_model, "available", lambda: True)
-    monkeypatch.setenv("PARANAM_VULKAN_FP16", "1")
-    monkeypatch.setenv("PARANAM_VULKAN_PACKED", "1")
+    from paranam import fast_cpu_training as native, gpugrad_model
+    audio = native.Audio(SimpleNamespace(scales=(.01, .01)), 8192)
+    monkeypatch.setattr(gpugrad_model, "available", lambda: True)
     attempts = []
 
-    def pair(*args):
-        mode = tuple(os.environ[key] for key in ("PARANAM_VULKAN_FP16", "PARANAM_VULKAN_PACKED"))
-        attempts.append(mode)
-        if mode == ("1", "1"):
-            raise RuntimeError("16-bit memory needs 16-bit storage buffer access")
+    def pair(*args, half, **kwargs):
+        attempts.append(half)
+        if half:
+            raise RuntimeError("This GPU has no 16-bit storage buffer access")
         return SimpleNamespace(driver="MoltenVK", device="test GPU",
             precision_report=lambda: [dict(width="Full", device="test GPU", storage16=False,
                                            packed16=False, storage16_supported=False, float16_supported=True)])
 
-    monkeypatch.setattr(vulkan_model, "VulkanPair", pair)
-    assert native.attach_vulkan(audio, 8192, 16, 0., False, required=True, half=True)
-    assert attempts == [("1", "1"), ("0", "0")]
-    assert os.environ["PARANAM_VULKAN_FP16"] == os.environ["PARANAM_VULKAN_PACKED"] == "1"
+    monkeypatch.setattr(gpugrad_model, "GpugradPair", pair)
+    assert native.attach_training_gpu(audio, 8192, 16, 0., False, required=True, half=True)
+    assert attempts == [True, False]
     log = capsys.readouterr().out
     assert "checkbox ON" in log and "FP32 storage and arithmetic" in log
-    assert "not confirmed" in log
+    assert "does not support 16-bit storage" in log
 
 
 def test_vulkan_precision_report_and_timings_are_native_state(monkeypatch):
@@ -931,6 +1006,26 @@ def test_requested_residual_mrstft_environment_restored(monkeypatch, option, key
     assert os.environ.get(key) == override
 
 
+@pytest.mark.parametrize("spec,expected", [
+    # Static jobs always train with MSE, whatever the recipe says.
+    ({"static_captures": [{}], "learning": {"waveform_loss": "dual_file_esr_level"}}, "0"),
+    ({"learning": {"waveform_loss": "dual_file_esr_level"}}, "1"),
+    ({"learning": {"waveform_loss": "dual_file_esr"}}, "0"),
+    ({"learning": {"waveform_loss": "mse"}}, "0"),
+    ({}, "0"),
+])
+def test_level_loss_scope_matches_waveform_loss(monkeypatch, spec, expected):
+    import os
+    from paranam.fast_cpu_training import _level_loss_scope
+    key = "PARANAM_VULKAN_LEVEL_LOSS"
+    monkeypatch.setenv(key, "previous")
+    with pytest.raises(RuntimeError, match="training interrupted"):
+        with _level_loss_scope(spec):
+            assert os.environ[key] == expected
+            raise RuntimeError("training interrupted")
+    assert os.environ[key] == "previous"
+
+
 def test_fast_cpu_residual_defaults_preserve_legacy_fingerprint(tmp_path):
     from paranam.workspace import Workspace
 
@@ -972,11 +1067,8 @@ def test_removed_barrier_option_preserves_legacy_fingerprint(tmp_path):
     assert _matches_legacy_fingerprint(workspace, spec)
 
 
-@pytest.mark.parametrize("value, override, expected", [
-    (False, None, "1"), (True, None, "1"), (True, "0", "0"),
-    (False, "1", "1"), ("true", None, "1"), (None, None, "1"),
-])
-def test_double_buffer_environment_is_automatic(monkeypatch, value, override, expected):
+@pytest.mark.parametrize("value, override", [(False, None), (True, None), (True, "0"), (False, "1")])
+def test_double_buffer_environment_is_reserved_for_explicit_overrides(monkeypatch, value, override):
     import os
     from paranam.fast_cpu_training import _requested_residual_mrstft
     key = "PARANAM_VULKAN_DOUBLE_BUFFER"
@@ -984,7 +1076,7 @@ def test_double_buffer_environment_is_automatic(monkeypatch, value, override, ex
     if override is not None:
         monkeypatch.setenv(key, override)
     with _requested_residual_mrstft({"fast_cpu_vulkan_double_buffer": value}):
-        assert os.environ.get(key) == expected
+        assert os.environ.get(key) == override
     assert os.environ.get(key) == override
 
 
@@ -1173,7 +1265,9 @@ def test_vulkan_auto_workers_keep_previous_host_budget(monkeypatch):
     assert effective_native_options({}, 16, False, vulkan=True)[1] == 8
     assert effective_native_options({}, 16, False)[1] == 16
     assert effective_native_options({"fast_cpu_threads":12},16,False,vulkan=True)[1] == 12
-    assert effective_native_options({},16,True,vulkan=True)[1] == 1
+    assert effective_native_options({},16,True,vulkan=True)[1] == 8
+    assert effective_native_options({},16,True)[1] == 16
+    assert effective_native_options({"fast_cpu_threads":12},16,True,vulkan=True)[1] == 12
 
 
 @pytest.mark.skipif(not library_path().exists(), reason="native Fast CPU library not built")
@@ -1253,27 +1347,66 @@ def test_amx_outer_product_gate_and_numerics(monkeypatch):
     np.testing.assert_array_equal(out,saved)
 
 
-def test_auto_isa_selection_uses_measured_speed_and_gradient_gate(monkeypatch):
-    from paranam import fast_cpu_model as module
-    from pathlib import Path
-    monkeypatch.delenv("PARANAM_FAST_CPU_LIBRARY",raising=False)
-    monkeypatch.delenv("PARANAM_FAST_CPU_AMX",raising=False)
-    monkeypatch.setenv("PARANAM_FAST_CPU_ISA","auto")
-    from paranam import native_autotune as tune
-    baseline=Path(__file__)
-    avx=baseline.parent / "native_avx512_test"
-    monkeypatch.setattr(module,"_isa_path",lambda isa: {"baseline":baseline,"avx512":avx}.get(isa))
-    class Fake:
-        count=4
-        def __init__(self,*args,**kwargs):
-            fixture[0]=kwargs.get("library")==avx
-        def forward(self,w,x): return w.copy()
-        def backward(self,g): return np.ones(4,np.float32)
-    fixture=[False]
-    monkeypatch.setattr(module,"Kernel",Fake)
-    monkeypatch.setattr(tune,"measure",lambda call:(call(),.2 if fixture[0] else 1.))
-    choice,timings=module.calibrate_native_isa([8],257,[.01],"LeakyReLU")
-    assert choice=="avx512" and timings["avx512"]<timings["baseline"]
+def test_cpu_library_resolution_ignores_retired_fast_cpu(tmp_path, monkeypatch):
+    from paranam import fast_cpu_model
+    legacy = tmp_path / "libparanam_fast_cpu.so"
+    cpugrad = tmp_path / "libparanam_cpugrad.so"
+    cpugrad.write_bytes(b"cpugrad")
+    legacy.write_bytes(b"legacy")
+    monkeypatch.setenv("PARANAM_FAST_CPU_LIBRARY", str(legacy))
+    monkeypatch.setenv("PARANAM_CPUGRAD_LIBRARY", str(cpugrad))
+    assert fast_cpu_model.library_path() == cpugrad
+    cpugrad.unlink()
+    assert fast_cpu_model.library_path() == cpugrad
+
+
+def test_checkpoint_payload_exports_initial_pause_checkpoint(tmp_path):
+    from nam.train.core import _get_packed_model_config
+    from paranam.fast_cpu_training import checkpoint_payload
+    template = build_template(_get_packed_model_config(), {}, 48000)
+    model = Model(template)
+    job = tmp_path / "job"
+    job.mkdir()
+    save(job / "fast-cpu-template.json", template)
+    state = dict(epoch=0, step=0, best=float("inf"), lite_best=float("inf"))
+    for i, param in enumerate(model.params):
+        state[f"w{i}"] = param
+    # Stream, as every production writer does: np.savez(path) appends
+    # ".npz" to a path not ending in it, so resume-0.ckpt would never
+    # exist and checkpoint_payload would (correctly) return None.
+    with open(job / "resume-0.ckpt", "wb") as stream:
+        np.savez(stream, **state)
+    spec = dict(model=dict(metadata={}),
+                static_captures=[dict(id="a", name="Capture 1", metadata={})])
+    payload = checkpoint_payload(job, spec, 0)
+    assert payload["architecture"] == "SlimmableContainer"
+    assert payload["metadata"]["name"] == "Capture 1"
+    assert payload["metadata"]["training"]["epoch"] == 0
+    assert "validation_esr_full" not in payload["metadata"]["training"]
+    for child, original in zip(payload["config"]["submodels"],
+                               template["model"]["config"]["submodels"]):
+        assert child["model"]["weights"] == original["model"]["weights"]
+    # A legacy PyTorch checkpoint is not a native payload.
+    (job / "resume-0.ckpt").write_bytes(b"torch checkpoint")
+    assert checkpoint_payload(job, spec, 0) is None
+
+
+def test_old_native_library_cannot_start_training():
+    from paranam.gpugrad_model import require_native_training, CpugradUnavailable
+    from types import SimpleNamespace
+    with pytest.raises(CpugradUnavailable, match="PNAM-Engine"):
+        require_native_training(SimpleNamespace(capabilities=lambda: 0))
+
+
+def test_native_driver_rejects_partial_schedule_before_updates(monkeypatch):
+    from paranam import gpugrad_model as gm
+    from types import SimpleNamespace
+    monkeypatch.setattr(gm, "require_native_training", lambda *args, **kwargs: None)
+    native = SimpleNamespace(lib=object(), cpu=True)
+    driver = gm.NativeTrainingDriver(native.lib)
+    monkeypatch.setattr(driver, "batches", lambda *args, **kwargs: pytest.fail("dispatch was called"))
+    with pytest.raises(ValueError, match="Incomplete native training schedule"):
+        driver.native_batches(1, 16, 1, None, None, native=native, schedule=[None], rates=[(.01, .01)])
 
 
 @pytest.mark.parametrize("device",["fast_cpu","vulkan"])
@@ -1290,3 +1423,81 @@ def test_autotune_default_and_resume_compatibility(tmp_path, device):
     assert workspace.fingerprint()==fingerprint
     advanced["fast_cpu_autotune"]="false"
     assert workspace.training_options()["fast_cpu_autotune"] is True
+
+
+def test_static_complete_window_worker_matches_separate_phases(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from paranam.fast_cpu_training import Audio, parametric_gradients
+    rng = np.random.default_rng(413)
+    frames = 1153
+    audio = Audio(SimpleNamespace(scales=[.01, .01], static=True), frames)
+    audio.active_sides = (0,)
+    audio.mrstft_spectral_convergence = False
+    weights = [rng.normal(0, .015, Kernel(c, frames, .01).count).astype(np.float32)
+               for c in (3, 8)]
+    samples = rng.normal(0, .1, (4, 6346+frames)).astype(np.float32)
+    targets = rng.normal(0, .1, (4, frames)).astype(np.float32)
+    monkeypatch.setenv("PARANAM_FAST_CPU_MRSTFT", "native-audiofft")
+    monkeypatch.setenv("PARANAM_FAST_CPU_REUSE_ACTIVATIONS", "0")
+    if audio.spectral_states(len(samples)) is None:
+        pytest.skip("native MRSTFT unavailable")
+    args = (audio, weights, samples, targets, {"waveform_loss": "mse"},
+            None, False, .8, .0005, .75)
+    with ThreadPoolExecutor(2) as pool:
+        audio.deterministic = True
+        expected = parametric_gradients(pool, *args)
+        audio.deterministic = False
+        actual = parametric_gradients(pool, *args)
+    assert np.linalg.norm(actual[0]-expected[0]) <= 1e-5*max(np.linalg.norm(expected[0]), 1e-12)
+    np.testing.assert_array_equal(actual[1], expected[1])
+
+
+def test_batch_timing_restores_cumulative_speed_and_eta():
+    from paranam.batch_timing import BatchTiming
+    timing = BatchTiming()
+    timing.record(.1)
+    timing.record(.3)
+    timing.validation_times.extend([2., 4.])
+    resumed = BatchTiming(*timing.snapshot())
+    resumed.validation_times.extend(timing.validation_times)
+    assert resumed.iterations_per_second == pytest.approx(5.)
+    assert resumed.remaining(10, 2) == pytest.approx(8.)
+    resumed.record(.2)
+    assert resumed.iterations_per_second == pytest.approx(5.)
+
+
+@pytest.mark.parametrize("strict_native", [False, True])
+def test_deterministic_cpu_workers_preserve_weights_and_adam(strict_native):
+    from paranam import gpugrad_model as gm, packed_tuning as tuning
+    from paranam.fast_cpu_training import Audio
+    if not gm.cpu_available():
+        pytest.skip("native CPU graph unavailable")
+    _, options = tuning.defaults("hyper")
+    options["hypernetwork_activation"] = "AdaptiveTanh"
+    template = tuning.template("hyper", options)
+    frames, batch = 1153, 3
+    rng = np.random.default_rng(42)
+    x = rng.normal(0, .1, gm.RECEPTIVE_FIELD + batch*frames).astype(np.float32)
+    y = rng.normal(0, .1, len(x)).astype(np.float32)
+    controls = rng.uniform(-.5, .5, 4).astype(np.float32)
+    results = []
+    for workers in ((1, 3, 3) if strict_native else (3, 3, 3)):
+        model = Model(template, native_storage=True)
+        state = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+        audio = Audio(model, frames)
+        audio.mrstft_backend = "native-audiofft"
+        session = gm.NativeHostCpu(audio, model, state, [(x, y, controls)],
+            {"waveform_loss": "dual_file_esr", "dual_pre_emphasis": .85},
+            [(.01,.02)], [1.], [1.], 1., .0005, set(), batch, workers,
+            False, True, deterministic=strict_native)
+        try:
+            for i, positions in enumerate(((0,frames,2*frames),(frames,0),(2*frames,frames,0)), 1):
+                assert session.step([(0,p) for p in positions], i, .001, .0003, .0001, .1, True)
+            results.append([p.copy() for p in model.params] + [v.copy() for m in state for v in m])
+        finally:
+            session.close()
+    for repeat in results[1:]:
+        for a,b in zip(results[0],repeat):
+            assert np.isfinite(a).all()
+            np.testing.assert_array_equal(a,b)

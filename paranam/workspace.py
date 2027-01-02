@@ -43,7 +43,7 @@ DEFAULTS = {
     "epochs": 100,
     "batch_size": 16,
     "static_batch_size": 16,
-    "device": "auto",
+    "device": "gpu",
     "rounds": 2,
     "additions": 8,
     "ensemble_members": 2,
@@ -174,6 +174,11 @@ class Workspace:
         self.project._global_capture_audio_options = True
         stored = read_json(self.directory / "paranam.json", {})
         self.preferences = {**DEFAULTS, **stored}
+        # Four-device model: legacy saved devices point at the matching
+        # cpugrad backend (GPU/CPU/Kaggle/Colab); notes surface in the UI.
+        from .fast_cpu_options import migrate_preferences
+        self.device_migration_notes = migrate_preferences(
+            self.preferences, resolve_auto=False)
         # Only the selected training input is used for new anchor/chunk plans.
         # Existing dry WAVs and queued snapshots are never modified in place.
         self.preferences.pop("chunk_anchor", None)
@@ -357,9 +362,8 @@ class Workspace:
         )
         batch_size, advanced_parametric = new_project_training_defaults("parametric")
         static_batch_size, advanced_static = new_project_training_defaults("static")
-        from .cloud_vulkan import available as cloud_vulkan_available
         workspace.preferences.update(
-            cloud_training_engine="vulkan" if cloud_vulkan_available() else "pytorch",
+            cloud_training_engine="vulkan",
             n_train=suggested_train,
             n_validation=suggested_val,
             lhs_method="sobol",
@@ -1274,6 +1278,51 @@ class Workspace:
             for e in required
         )
 
+    def _partial_training_workspace(self):
+        """Transient testing-only view; never save it over the source project.
+
+        The ordinary queue snapshot, fingerprint and dataset builders can then
+        operate on a complete subset without weakening their readiness checks.
+        """
+        if self.project.capture_type != "parametric" or self.preferences["mode"] != "normal":
+            raise ValueError("Partial capture testing requires a normal parametric project.")
+        if self.plan_changed():
+            raise ValueError("Apply the modified controls/plan before adding training.")
+        required = self.training_capture_entries()
+        if not any(e.status == "pending" for e in required):
+            raise ValueError(self.capture_setup_problem() or "No pending captures to skip.")
+        subset = copy.copy(self)
+        subset.project = self.project.model_copy(deep=True)
+        subset.preferences = copy.deepcopy(self.preferences)
+        subset.draft_controls = copy.deepcopy(self.draft_controls)
+        # Exclude pending entries even when a stale WAV happens to exist. Keep
+        # recorded calibration/reference entries for the normal integrity checks.
+        subset.project.entries = [e for e in subset.project.entries if e.status == "captured"]
+        used = subset.training_capture_entries()
+        if not all(any(e.split == split for e in used) for split in ("train", "validation")):
+            raise ValueError("Record at least one training and one validation capture first.")
+        if not subset.training_ready():
+            raise ValueError(subset.capture_setup_problem() or
+                             "Complete capture calibration and resolve invalid or missing recordings first.")
+        # Describe the frozen subset consistently, not the original pending plan.
+        # Only the queue copy gets these counts / marker; nothing on disk is
+        # changed until the normal queue creates its independent snapshot.
+        subset.project.n_train_lhs = max(1, sum(e.split == "train" and not e.is_corner for e in used))
+        subset.preferences["n_train"] = subset.project.n_train_lhs
+        subset.preferences["n_validation"] = sum(
+            subset.project.classification_for_entry(e) != "avoid"
+            for e in subset.project.entries_for_split("validation")
+        )
+        subset.preferences["repeat_capture_reference"] = any(
+            e.user_metadata.get("drift_reference") for e in subset.project.entries
+        )
+        subset.preferences["_partial_capture_test"] = {
+            "training": sum(e.split == "train" for e in used),
+            "validation": sum(e.split == "validation" for e in used),
+            "skipped": sum(e.status == "pending" for e in required),
+        }
+        return subset
+
     def training_batch_size(self):
         key = (
             "static_batch_size"
@@ -1291,10 +1340,17 @@ class Workspace:
             rate_preset="manual",
             cudnn_benchmark=True,
             deterministic_training=False,
+            training_seed=0 if kind == "static" else 938,
             optimizer="Adam",
             checkpoint_method="validation",
             checkpoint_alpha=0.75,
             train_esr_every=1,
+            capture_combinations_per_batch=1,
+            learning_rate_scheduler="exponential",
+            final_learning_rate_percent=2.0,
+            weight_averaging="off",
+            learning_rate_warmup_percent=3.0,
+            adaptive_gradient_clipping=False,
             learning_rate=0.004,
             lr_decay=0.994,
             ny=self.project.train_window.ny or 8192,
@@ -1314,6 +1370,7 @@ class Workspace:
             segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
             snr_weighted_loss_normalization=False,
             mrstft_weight=0.0005,
+            mrstft_spectral_convergence=True,
             mrstft_floor_dbfs=-300.0,
             gradient_clipping=(kind == "parametric"),
             gradient_clip_val=1.0,
@@ -1321,9 +1378,18 @@ class Workspace:
             hypernetwork_recipe="HyperA2",
             a2_flavor="packed",
             a2_activation="LeakyReLU",
+            hypernetwork_activation="default",
             trainable_ir_taps=0,
             synthetic_mute_reference_rms=False,
+            synthetic_mute_loss_normalized=False,
+            synthetic_mute_loss_weight=1.0,
         )
+        # Static validation is a single ESR split on an epoch snapshot;
+        # overlapping it with the next GPU epoch is the default there.
+        # Parametric Train ESR stays opt-in. Explicit settings override.
+        # Assigned after dict() because FAST_CPU_DEFAULTS already carries
+        # this key and dict(**defaults, key=...) would duplicate it.
+        defaults["fast_cpu_vulkan_async_validation"] = kind == "static"
         options = {**defaults, **self.preferences.get("advanced_" + kind, {})}
         if kind != "static":
             options["trainable_ir_taps"] = 0
@@ -1335,6 +1401,10 @@ class Workspace:
         ))
         if options["fast_cpu_mrstft"] not in FAST_CPU_MRSTFT_CHOICES:
             options["fast_cpu_mrstft"] = FAST_CPU_DEFAULTS["fast_cpu_mrstft"]
+        if type(options.get("mrstft_spectral_convergence")) is not bool:
+            # Missing/invalid (older projects) keeps the historical loss:
+            # spectral convergence on. Explicit False is authoritative.
+            options["mrstft_spectral_convergence"] = True
         if type(options["fast_cpu_mrstft_residual"]) is not bool:
             options["fast_cpu_mrstft_residual"] = False
         if type(options["fast_cpu_threads"]) is not int or not 0 <= options["fast_cpu_threads"] <= 256:
@@ -1351,8 +1421,11 @@ class Workspace:
             options["fast_cpu_vulkan_16bit"] = True
         if type(options["fast_cpu_vulkan_mrstft_residual"]) is not bool:
             options["fast_cpu_vulkan_mrstft_residual"] = False
+        # Residual MRSTFT stays opt-in: measured significantly slower on
+        # RTX 4060 even with resident target spectra. Never force it on;
+        # the advanced-settings checkbox is authoritative.
         if type(options["fast_cpu_vulkan_async_validation"]) is not bool:
-            options["fast_cpu_vulkan_async_validation"] = False
+            options["fast_cpu_vulkan_async_validation"] = kind == "static"
         # Automatic transfer optimization, including legacy jobs with the box unchecked.
         options["fast_cpu_vulkan_double_buffer"] = True
         # Deferred backward scheduling is unconditional; ignore old checkbox values.
@@ -1381,6 +1454,8 @@ class Workspace:
         options.setdefault("hypernetwork_hidden_layers", 1)
         options.setdefault("condition_dilated_convolutions", hyper_a2)
         options.setdefault("branch_loss_reduction", "sum" if hyper_a2 else "mean")
+        if type(options["training_seed"]) is not int or not 0 <= options["training_seed"] <= 0xffffffff:
+            options["training_seed"] = defaults["training_seed"]
         if options["deterministic_training"] is True:
             options["cudnn_benchmark"] = False
         return options
@@ -1488,12 +1563,22 @@ class Workspace:
             options = self.training_options()
             if not options["fit_mrstft"] or options.get("mrstft_floor_dbfs") == -300.0:
                 options.pop("mrstft_floor_dbfs", None)
+            # Default (on) is the historical loss: keep old fingerprints.
+            # Explicit off changes the loss, so it stays in the fingerprint
+            # and a resume across the change is refused like other losses.
+            if not options["fit_mrstft"] or options.get("mrstft_spectral_convergence", True):
+                options.pop("mrstft_spectral_convergence", None)
             if not options.get("trainable_ir_taps"):
                 options.pop("trainable_ir_taps", None)
             if options.get("a2_activation") == "LeakyReLU":
                 options.pop("a2_activation", None)
             if options.get("a2_flavor") == "packed":
                 options.pop("a2_flavor")
+            # Preserve historical fingerprints at the original seed. When deterministic
+            # training is off, the actual random seed belongs to the frozen job spec.
+            default_seed = 0 if self.project.capture_type == "static" else 938
+            if not options["deterministic_training"] or options.get("training_seed", default_seed) == default_seed:
+                options.pop("training_seed", None)
             # Only how often a figure is computed: it never changes the weights, so it can change on resume.
             options.pop("train_esr_every", None)
             from .fast_cpu_options import FAST_CPU_DEFAULTS, uses_native_training
@@ -1519,10 +1604,20 @@ class Workspace:
             if not options["synthetic_mute_reference_rms"]:
                 options.pop("synthetic_mute_reference_rms", None)
             static = self.project.capture_type == "static"
+            if static or options.get("synthetic_mute_loss_weight", 1.0) == 1.0 or not any(e.synthetic_mute for e in self.project.entries):
+                options.pop("synthetic_mute_loss_weight", None)
+            if (static or not options.get("synthetic_mute_loss_normalized")
+                    or options.get("waveform_loss") == "mse"
+                    or not any(e.synthetic_mute for e in self.project.entries)):
+                options.pop("synthetic_mute_loss_normalized", None)
             # Default depth/width preserve fingerprints of existing jobs.
             # FiLM uses its fixed conditioner; static models have no hypernetwork.
             from .recipes import FILM_PRESETS
             unused_trunk = static or options["hypernetwork_recipe"] in FILM_PRESETS
+            if (static or options["hypernetwork_recipe"] == "FiLMA2 Linear"
+                    or options["hypernetwork_activation"] == "default"
+                    or (not unused_trunk and options["hypernetwork_hidden_layers"] == 0)):
+                options.pop("hypernetwork_activation", None)
             if unused_trunk or options["hypernetwork_hidden_size"] == 16 or options["hypernetwork_hidden_layers"] == 0:
                 options.pop("hypernetwork_hidden_size", None)
             if unused_trunk or options["hypernetwork_hidden_layers"] == 1:
@@ -1558,6 +1653,16 @@ class Workspace:
                 options.pop("snr_weighted_loss_normalization")
             if static or segment_esr or dual or rms_enabled:
                 options.pop("rms_loss_normalization")
+            from .training_strategies import DEFAULTS
+            advanced = data["settings"]["advanced_training"]
+            for key, default in DEFAULTS.items():
+                if advanced.get(key) == default:
+                    advanced.pop(key, None)
+            if static:
+                advanced.pop("capture_combinations_per_batch", None)
+            if advanced.get("learning_rate_scheduler") not in ("adaptive_exponential", "cosine"):
+                advanced.pop("final_learning_rate_percent", None)
+                advanced.pop("learning_rate_warmup_percent", None)
             method = data["settings"]["advanced_training"].get("checkpoint_method")
             # Preserve legacy fingerprints when only the new default options
             # have been added to the settings dialog.

@@ -29,124 +29,10 @@ def _isa_supported(isa):
     return False
 
 
-def _baseline_path():
-    filename = {"win32": "paranam_fast_cpu.dll", "darwin": "libparanam_fast_cpu.dylib"}.get(
-        sys.platform, "libparanam_fast_cpu.so")
-    return Path(__file__).with_name(filename)
-
-
-def _isa_path(isa):
-    baseline = _baseline_path()
-    if isa == "baseline":
-        return baseline
-    if isa in ("avx512", "sve", "sve2") and _isa_supported(isa):
-        variant = baseline.with_name(baseline.stem+"_"+isa+baseline.suffix)
-        if variant.is_file():
-            return variant
-    return None
-
-
 def library_path():
-    override = os.environ.get("PARANAM_FAST_CPU_LIBRARY")
-    if override:
-        return Path(override)
-    return _isa_path(os.environ.get("PARANAM_FAST_CPU_ISA", "baseline").lower()) or _baseline_path()
-
-
-def calibrate_native_isa(channels, frames, scales, activation, deterministic=False):
-    """Select an installed ISA by measured full forward/backward, not CPUID alone.
-
-    Only called by a CPU training worker before allocating its training kernels.
-    The representative batch is synthetic and cannot modify model/Adam state.
-    """
-    choice = os.environ.get("PARANAM_FAST_CPU_ISA", "auto").lower()
-    if os.environ.get("PARANAM_FAST_CPU_LIBRARY") or deterministic:
-        if deterministic and not os.environ.get("PARANAM_FAST_CPU_LIBRARY"):
-            os.environ["PARANAM_FAST_CPU_ISA"] = "baseline"
-            os.environ["PARANAM_FAST_CPU_AMX"] = "0"
-        return native_isa(), {}
-    baseline = _isa_path("baseline")
-    candidates = [(isa, _isa_path(isa)) for isa in ("avx512", "sve2", "sve")
-                  if choice == "auto" or choice == isa]
-    candidates = [(isa, path) for isa, path in candidates if path is not None]
-    amx = os.environ.get("PARANAM_FAST_CPU_AMX") == "1"
-    if not baseline.is_file() or (not candidates and not amx):
-        return native_isa(), {}
-    from . import native_autotune as tune
-    if not tune.enabled():
-        # Prefer an installed, CPUID-compatible native implementation.
-        # Do not enable reduced-precision AMX solely from feature detection.
-        selected = candidates[0][0] if candidates else "baseline"
-        os.environ["PARANAM_FAST_CPU_ISA"] = selected
-        os.environ["PARANAM_FAST_CPU_AMX"] = "0"
-        return native_isa(), {}
-    key=[channels,frames,scales,activation,choice,amx,tune.binary_identity(baseline),
-         [(isa,tune.binary_identity(path)) for isa,path in candidates]]
-    rng = np.random.default_rng(952701)
-    frames = min(frames, 8192)
-    fixtures = []
-    previous_amx = os.environ.get("PARANAM_FAST_CPU_AMX")
-    os.environ["PARANAM_FAST_CPU_AMX"] = "0"
-    try:
-        for c, scale in zip(channels, scales):
-            k = Kernel(c, frames, scale, activation, library=baseline)
-            w = rng.normal(0, .025, k.count).astype(np.float32)
-            x = rng.normal(0, .15, frames+6346).astype(np.float32)
-            e = rng.normal(0, .01, frames).astype(np.float32)
-            y = k.forward(w,x)
-            g = k.backward(e)
-            fixtures.append((c, scale, w, x, e, y, g))
-        def trial(path, use_amx=False):
-            os.environ["PARANAM_FAST_CPU_AMX"] = "1" if use_amx else "0"
-            kernels = [Kernel(c, frames, scale, activation, library=path)
-                       for c, scale, *_ in fixtures]
-            for k, (_, _, w, x, e, y, g) in zip(kernels, fixtures):
-                output, gradient = k.forward(w,x), k.backward(e)
-                if any(not np.isfinite(a).all() or
-                       np.linalg.norm(a-b) > 2e-4*max(np.linalg.norm(b), 1e-12)
-                       for a,b in ((output,y),(gradient,g))):
-                    raise RuntimeError("native forward/backward differs from FP32 reference")
-            def call():
-                for k, (_, _, w, x, e, _, _) in zip(kernels, fixtures):
-                    k.forward(w,x)
-                    k.backward(e)
-                # Forward and backward were already checked against FP32 above.
-                return np.array([1.],np.float32)
-            return tune.measure(call)
-        paths=dict(candidates)
-        paths["baseline"]=baseline
-        selected,times=tune.choose("cpu-isa-base",key,"baseline",[isa for isa,_ in candidates],
-            lambda isa:trial(paths[isa]),cache=tune.enabled())
-        stable_amx=False
-        if amx:
-            try:
-                os.environ["PARANAM_FAST_CPU_AMX"] = "1"
-                lib = ctypes.CDLL(str(_isa_path(selected).resolve()))
-                if not hasattr(lib, "paranam_amx_outer"):
-                    raise RuntimeError("AMX kernel unavailable in this build")
-                outer = lib.paranam_amx_outer
-                outer.argtypes = [ctypes.c_void_p]*3+[ctypes.c_size_t,ctypes.c_int,ctypes.c_int]
-                outer.restype = ctypes.c_int
-                rows = rng.normal(.5,.2,(257,8)).astype(np.float32)
-                cols = rng.normal(.5,.2,(257,8)).astype(np.float32)
-                result = np.zeros((8,8),np.float32)
-                if not outer(rows.ctypes.data,cols.ctypes.data,result.ctypes.data,257,8,8):
-                    raise RuntimeError("CPU or OS does not enable AMX")
-                np.testing.assert_allclose(result, cols.T@rows, rtol=2e-5, atol=2e-5)
-                selected_amx,amx_times=tune.choose("cpu-amx",key+[selected],False,[True],
-                    lambda use:trial(paths[selected],use),cache=tune.enabled())
-                times.update({"amx" if k else selected:v for k,v in amx_times.items()})
-                stable_amx=selected_amx
-            except (OSError, RuntimeError, MemoryError, AssertionError) as error:
-                print(f"Fast CPU AMX rejected: {error}", flush=True)
-        amx=stable_amx
-        os.environ["PARANAM_FAST_CPU_ISA"] = selected
-        return selected, {k: round(v*1000,3) for k,v in times.items()}
-    finally:
-        if previous_amx is None:
-            os.environ.pop("PARANAM_FAST_CPU_AMX", None)
-        else:
-            os.environ["PARANAM_FAST_CPU_AMX"] = "1" if amx else "0"
+    """The only supported CPU engine is PNAM-Engine / cpugrad."""
+    from .gpugrad_model import cpu_library_path
+    return cpu_library_path()
 
 
 def native_isa():
@@ -238,8 +124,14 @@ class Kernel:
 
 
 def has_native_mrstft():
-    """False for a library built before the native MRSTFT was added."""
-    return hasattr(ctypes.CDLL(str(library_path().resolve())), "mrstft_create")
+    """False for a missing library or one built before the native MRSTFT."""
+    path = library_path()
+    if not path.is_file():
+        return False
+    try:
+        return hasattr(ctypes.CDLL(str(path.resolve())), "mrstft_create")
+    except OSError:
+        return False
 
 
 class SpectralCache:
@@ -348,10 +240,9 @@ class Spectral:
 
 
 def hidden_slope(activation):
-    """Negative slope of a hypernetwork's hidden activation, as nam.models._activations builds it.
+    """Legacy slope or negative fixed-activation ID for the native ABI.
 
-    ReLU is 0. Imported capture projects declare LeakyReLU (PyTorch default slope 0.01). Anything else
-    is refused: training it with a different activation would export a model that plays differently.
+    Unknown activations are refused rather than substituted.
     """
     if activation is None:
         return 0.
@@ -364,12 +255,89 @@ def hidden_slope(activation):
     if name == "ReLU" and slope is None:
         return 0.
     if name == "LeakyReLU":
-        return .01 if slope is None else float(slope)
+        value = .01 if slope is None else float(slope)
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid LeakyReLU slope: {value}")
+        return value
+    if slope is None and name in ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine"):
+        return -1. - ("SiLU", "Softplus", "GELU", "Tanh", "Fasttanh", "Mish", "ELU", "Sine").index(name)
+    # Keep the native worker independent of the torch-backed nam package.
+    LEARNABLE_ACTIVATIONS = ("LearnablePReLU", "ParametricSwish", "ParametricSoftplus", "AdaptiveTanh", "Rational", "Spline")
+    if slope is None and name in LEARNABLE_ACTIVATIONS:
+        return -9. - LEARNABLE_ACTIVATIONS.index(name)
     raise ValueError(f"Fast CPU does not support the hypernetwork activation {activation!r}")
 
 
+def learned_count(code):
+    return (1, 1, 1, 2, 3, 5)[int(-code)-9] if code <= -9 else 0
+
+
+def learned_activation(x, code, p):
+    """Value, input derivative, and coefficient derivatives (one row per coefficient)."""
+    sig = lambda t: np.exp(-np.logaddexp(0, -t))
+    if code == -9:
+        return np.where(x>0,x,p[0]*x), np.where(x>0,1,p[0]), np.array([np.where(x>0,0,x)])
+    if code in (-10,-11,-12):
+        raw = p[1] if code == -12 else p[0]
+        b, db = .1+np.logaddexp(0,raw), sig(raw)
+        if code == -10:
+            q = sig(b*x)
+            return x*q, q+b*x*q*(1-q), np.array([x*x*q*(1-q)*db])
+        if code == -11:
+            y = np.logaddexp(0,b*x)/b
+            q = sig(b*x)
+            return y,q,np.array([(x*q-y)*db/b])
+        t = np.tanh(b*x)
+        return p[0]*t,p[0]*b*(1-t*t),np.array([t,p[0]*x*(1-t*t)*db])
+    if code == -13:
+        d=1+abs(p[2])*x*x
+        y=(p[0]*x+p[1])/d
+        return y,(p[0]-y*2*abs(p[2])*x)/d,np.array([x/d,1/d,-y*np.sign(p[2])*x*x/d])
+    if code == -14:
+        v=x[None,:]-np.arange(-2,3,dtype=x.dtype)[:,None]
+        h=np.maximum(v,0)
+        return x+p@h,1+p@(v>0),h
+    raise ValueError(f"Unknown learned activation code {code}")
+
+
+def conditioner_activation(x, code):
+    """Value and derivative from preactivation, matching the native conditioner ABI."""
+    if code >= 0:
+        return np.where(x > 0, x, code*x), np.where(x > 0, 1, code).astype(x.dtype)
+    sig = lambda t: np.exp(-np.logaddexp(0, -t))
+    if code == -1:
+        s = sig(x)
+        return x*s, s + x*s*(1-s)
+    if code == -2:
+        return np.logaddexp(0, x), sig(x)
+    if code == -3:
+        t = np.tanh(.7978845608028654*(x+.044715*x*x*x))
+        return .5*x*(1+t), .5*(1+t+x*(1-t*t)*.7978845608028654*(1+3*.044715*x*x))
+    if code == -4:
+        t = np.tanh(x)
+        return t, 1-t*t
+    if code == -5:
+        ax, x2 = np.abs(x), x*x
+        a,b,c,e,f = 2.45550750702956,.893229853513558,.821226666969744,2.44506634652299,.814642734961073
+        p = a+a*ax+(b+c*ax)*x2
+        g = ax+f*x2
+        d = e+(e+x2)*g
+        dn = a+2*a*ax+3*b*x2+4*c*x2*ax
+        xdd = 2*x2*g+(e+x2)*(ax+2*f*x2)
+        return x*p/d, (dn*d-p*xdd)/(d*d)
+    if code == -6:
+        t = np.tanh(np.logaddexp(0,x))
+        return x*t, t+x*(1-t*t)*sig(x)
+    if code == -7:
+        n = np.minimum(x,0)
+        return np.where(x>0,x,np.expm1(n)), np.exp(n)
+    if code == -8:
+        return np.sin(x), np.cos(x)
+    raise ValueError(f"Unknown conditioner activation code {code}")
+
+
 class Conditioner:
-    """Linear MLP with ReLU or LeakyReLU hidden layers, in PNAM's serialized tensor order."""
+    """Linear readout MLP with selectable hidden activation in PNAM tensor order."""
     def __init__(self, state, shapes, slope=0.):
         self.slope = np.float32(slope)
         self.params = []
@@ -379,24 +347,56 @@ class Conditioner:
             self.params.append(state[start:end].reshape(shape))
             start = end
         self.anchor = state[start:]
+        self.layers = []
+        widths = []
+        cursor = 0
+        while cursor < len(self.params):
+            w, b = self.params[cursor:cursor+2]
+            if w.ndim != 2 or b.shape != (w.shape[0],) or (widths and w.shape[1] != widths[-1]):
+                raise ValueError("Invalid conditioner weight/bias shapes")
+            if not widths:
+                widths.append(w.shape[1])
+            widths.append(w.shape[0])
+            index = cursor
+            cursor += 2
+            coeff = None
+            if cursor < len(self.params) and learned_count(self.slope):
+                coeff = cursor
+                if self.params[cursor].shape != (learned_count(self.slope),):
+                    raise ValueError("Invalid learned activation coefficient shape")
+                cursor += 1
+            self.layers.append((index, coeff))
+        self.widths = np.asarray(widths, np.int32)
 
     def forward(self, controls):
         x = controls
         self.inputs = []
-        for i in range(0, len(self.params), 2):
+        self.derivatives = []
+        self.coefficient_derivatives = []
+        for l, (i, coeff) in enumerate(self.layers):
             self.inputs.append(x)
             x = self.params[i] @ x + self.params[i + 1]
-            if i + 2 < len(self.params):
-                x = np.maximum(x, 0) if self.slope == 0 else np.where(x > 0, x, self.slope*x)
+            if l + 1 < len(self.layers):
+                if coeff is None:
+                    x, derivative = conditioner_activation(x, self.slope)
+                    cd = None
+                else:
+                    x, derivative, cd = learned_activation(x, self.slope, self.params[coeff])
+                self.derivatives.append(derivative)
+                self.coefficient_derivatives.append(cd)
         return x
 
     def backward(self, gradient):
         gradients = [None] * len(self.params)
-        for i in reversed(range(0, len(self.params), 2)):
-            x = self.inputs[i // 2]
-            gradients[i:i + 2] = [np.outer(gradient, x), gradient]
-            # x is the previous layer's output: with a positive slope its sign is that of the pre-activation.
-            gradient = (self.params[i].T @ gradient) * (x > 0 if self.slope == 0 else np.where(x > 0, 1, self.slope))
+        for l in reversed(range(len(self.layers))):
+            i, coeff = self.layers[l]
+            if l + 1 < len(self.layers):
+                if coeff is not None:
+                    gradients[coeff] = self.coefficient_derivatives[l] @ gradient
+                gradient = gradient * self.derivatives[l]
+            gradients[i:i + 2] = [np.outer(gradient, self.inputs[l]), gradient]
+            if l:
+                gradient = self.params[i].T @ gradient
         return gradients
 
 

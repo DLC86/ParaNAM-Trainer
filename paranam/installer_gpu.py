@@ -22,57 +22,12 @@ def _output():
 
 
 def configure(selected, cancel_path=None):
+    """Remove the former managed NVIDIA runtime when it is safe to do so."""
+    from .legacy_gpu_cleanup import remove_legacy_gpu_runtime
+
     stream = _output()
-
-    def progress(completed, total, message):
-        position = min(1000, max(0, int(completed / total * 1000))) if total else -1
-        message = str(message).replace("\r", " ").replace("\n", " ")
-        message = message.encode("ascii", "replace").decode("ascii")
-        if stream:
-            print(f"PNGPU|{position}|{message}", file=stream, flush=True)
-
-    progress(
-        0, 0, "Preparing NVIDIA support" if selected else "Finishing application setup"
-    )
-    from . import gpu_runtime
-
-    if not selected:
-        gpu_runtime.remember_choice()
-        progress(1, 1, "CPU support is ready")
-        return 0
-    try:
-        # A compatible component was verified on installation. Updates can reuse
-        # it immediately; do not boot PyTorch/CUDA just to repeat the same check.
-        if gpu_runtime.ready():
-            gpu_runtime.cleanup_obsolete(progress)
-            gpu_runtime.remember_choice()
-            progress(1, 1, "Installed NVIDIA support is compatible and has been reused")
-            return 0
-        cancelled = lambda: bool(cancel_path and Path(cancel_path).exists())
-        result = gpu_runtime.install(progress, cancelled)
-        progress(
-            1,
-            1,
-            (
-                "NVIDIA support is ready"
-                if result.get("available")
-                else "NVIDIA libraries are installed; a compatible GPU and driver are needed for GPU training"
-            ),
-        )
-        return 0
-    except gpu_runtime.InstallCancelled:
-        gpu_runtime.remember_choice()
-        progress(
-            0,
-            1,
-            "GPU setup cancelled. CPU training is ready; add GPU support later in Training settings.",
-        )
-        return 2
-    except Exception as error:
-        gpu_runtime.remember_choice()
-        progress(
-            0,
-            1,
-            f"GPU setup failed: {error}. CPU training remains available; retry from Training settings.",
-        )
-        return 1
+    remove_legacy_gpu_runtime()
+    if stream:
+        print("PNGPU|1000|cpugrad GPU/CPU training support is ready",
+              file=stream, flush=True)
+    return 0

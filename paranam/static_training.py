@@ -194,10 +194,9 @@ def run_batch(job, spec, workspace, shared, elapsed_base, clock_start):
             learning.setdefault("trainer_fit_kwargs", {})["ckpt_path"] = str(checkpoint)
         else:
             shared.update(best_esr=None, epoch=0)
-        if (
-            spec["preferences"]["device"] == "auto"
-            and os.environ.get("PARANAM_FORCE_CPU") == "1"
-        ):
+        if os.environ.get("PARANAM_FORCE_CPU") == "1":
+            # See training.run_job: force CPU even when Automatic was
+            # already resolved to "gpu" by an earlier device switch.
             learning["trainer"]["accelerator"] = "cpu"
         pinned = (
             learning["trainer"]["accelerator"] != "cpu" and torch.cuda.is_available()

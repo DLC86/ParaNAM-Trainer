@@ -29,24 +29,6 @@ def clean_environment():
     return environment
 
 
-def validate_installer_configuration(executable, build_directory):
-    """The windowless Windows executable must stream progress to the installer."""
-    environment = clean_environment()
-    environment["PARANAM_RUNTIME_ROOT"] = str(
-        Path(build_directory).resolve() / ("installer-config-" + uuid.uuid4().hex[:8])
-    )
-    result = subprocess.run(
-        [str(executable), "--configure-installation"],
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    assert "PNGPU|1000|" in result.stdout, (result.stdout, result.stderr)
-    print("Frozen installer helper streamed completion without opening a setup dialog")
-
 
 def validate_playback(executable, model):
     report = model.parent / "playback-check.json"
@@ -147,7 +129,7 @@ def validate_queue(executable, workspace, original_spec, build_directory):
     )
 
 
-def validate_training(executable, build_directory, gpu_runtime=False, device="cpu"):
+def validate_training(executable, build_directory, device="cpu"):
     import numpy as np
     import torch
     from nam.capture.params import KnobSpec
@@ -184,7 +166,6 @@ def validate_training(executable, build_directory, gpu_runtime=False, device="cp
             "gradient_clipping": True,
             "check_nonfinite_gradients": True,
             "deterministic_training": True,
-            "cudnn_benchmark": False,
         },
         device=device,
     )
@@ -221,7 +202,6 @@ def validate_training(executable, build_directory, gpu_runtime=False, device="cp
             str(executable),
             "--train-worker",
             str(job),
-            *(["--gpu-runtime"] if gpu_runtime else []),
         ],
         env=clean_environment(),
         timeout=180,
@@ -247,7 +227,6 @@ def validate_training(executable, build_directory, gpu_runtime=False, device="cp
             str(executable),
             "--train-worker",
             str(job),
-            *(["--gpu-runtime"] if gpu_runtime else []),
         ],
         env=clean_environment(),
         timeout=180,
@@ -284,30 +263,10 @@ def validate_training(executable, build_directory, gpu_runtime=False, device="cp
     assert snapshot["config"]["params"]
     assert [s["name"] for s in snapshot["config"]["submodels"]] == ["lite", "full"]
     assert not intermediate.with_suffix(".nam").exists()
-    if gpu_runtime and device == "auto":
-        assert str(progress["device"]).startswith("cuda"), progress
     print("Frozen worker completed real HyperA2 Full/Lite training and metadata export")
     validate_playback(executable, Path(progress["export"]))
-    if not gpu_runtime:
-        validate_queue(executable, workspace, spec, build_directory)
+    validate_queue(executable, workspace, spec, build_directory)
 
-
-def validate_gpu(executable, build_directory):
-    """Install the optional official engine using the frozen application's own code."""
-    environment = clean_environment()
-    report = Path(build_directory).resolve() / "gpu-install.json"
-    result = subprocess.run(
-        [str(executable), "--install-gpu", str(report)], env=environment, timeout=1800
-    )
-    data = json.loads(report.read_text(encoding="utf-8"))
-    assert result.returncode == 0 and data["ok"], data
-    assert "site-packages" in data["source"]
-    assert data["cuda"] == "12.8"
-    validate_training(executable, build_directory, gpu_runtime=True)
-    print(
-        "Frozen CPU bundle loaded and trained with the external NVIDIA engine",
-        flush=True,
-    )
 
 
 def validate_static(executable, build_directory):
@@ -391,4 +350,4 @@ def validate_static(executable, build_directory):
 
 
 if __name__ == "__main__":
-    validate_gpu(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    validate_training(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

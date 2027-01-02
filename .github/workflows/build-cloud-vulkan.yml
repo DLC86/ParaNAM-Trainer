@@ -21,11 +21,8 @@ jobs:
         run: python packaging/install_vulkan_sdk.py "$RUNNER_TEMP/vulkan-sdk"
       - name: Build Linux worker libraries
         run: |
-          python packaging/build_fast_cpu.py
-          python packaging/build_vulkan_a2.py
-          mkdir -p build/cloud-vulkan
-          cp paranam/libparanam_fast_cpu.so paranam/libparanam_vulkan_a2.so build/cloud-vulkan/
-          cp build/fast-cpu/LICENSE-*.txt build/cloud-vulkan/
+          python packaging/build_cpugrad.py --gpu ON --required
+          test -f build/cloud-vulkan/libparanam_cpugrad.so
       - uses: actions/upload-artifact@v6
         with:
           name: cloud-vulkan-linux

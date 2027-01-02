@@ -429,6 +429,139 @@ def test_worker_recovers_damaged_progress_while_holding_its_own_lock(workspace):
         assert not recovery.is_blocked(job / "progress.json")
 
 
+def saved_native_checkpoint(path, completed=4):
+    """A cpugrad/native resume checkpoint, as the current worker writes it."""
+    import numpy as np
+
+    history = [
+        dict(
+            epoch=i,
+            full=0.1 / i,
+            lite=0.2 / i,
+            mean=0.15 / i,
+            train_full=0.05 / i,
+            train_lite=0.1 / i,
+        )
+        for i in range(1, completed + 1)
+    ]
+    state = dict(
+        epoch=completed,
+        step=completed * 10,
+        schedule_step=completed * 10,
+        best=min((row["full"] for row in history), default=float("inf")),
+        lite_best=min((row["lite"] for row in history), default=float("inf")),
+        history=json.dumps(history),
+        frontier=json.dumps({"full": [], "lite": []}),
+        w0=np.ones(3, dtype=np.float32),
+        m0=np.zeros(3, dtype=np.float32),
+        v0=np.zeros(3, dtype=np.float32),
+    )
+    with Path(path).open("wb") as stream:
+        np.savez(stream, **state)
+    return history
+
+
+def test_worker_recovers_damaged_progress_from_native_checkpoint(workspace):
+    from filelock import FileLock
+
+    workspace.preferences["epochs"] = 8
+    ready(workspace)
+    job = training.make_job(workspace)
+    target = job / "resume-0.ckpt"
+    saved_native_checkpoint(target)
+    atomic_write_json(
+        job / "resume-0.json",
+        dict(completed_epoch=4, restart_epoch=5, global_step=40,
+             adam_step=40, best_esr=0.025),
+    )
+    raw = b"\0" * 15098
+    (job / "progress.json").write_bytes(raw)
+    (job / "progress.json.bak").unlink(missing_ok=True)
+    checkpoint_before = target.read_bytes()
+    with FileLock(str(workspace.directory / "training" / "worker.lock")):
+        assert training.job_progress(job)["recovery_required"]
+        progress = training.job_progress(job, worker_lock_held=True)
+        assert not progress["recovery_required"]
+        assert progress["completed_epoch"] == 4
+        assert progress["restart_epoch"] == 5
+        assert progress["global_step"] == 40
+        assert progress["best_esr"] == 0.025
+        assert progress["best_train_esr"] == 0.0125
+        assert len(progress["esr_history"]) == 4
+        assert next(job.glob("progress.json.corrupt-*")).read_bytes() == raw
+        assert target.read_bytes() == checkpoint_before
+        assert not recovery.is_blocked(job / "progress.json")
+    # The boundary keeps the native adam_step recovery does not own.
+    assert read_json(job / "resume-0.json")["adam_step"] == 40
+
+
+def test_native_worker_recovers_blackout_progress_before_training(
+    workspace, monkeypatch, capsys
+):
+    """Installer bundle check: pause pre-epoch, NUL progress, resume.
+
+    The frozen validator corrupts progress.json after a paused native
+    worker wrote its epoch-0 checkpoint and expects the next worker to
+    recover and complete, preserving the damaged bytes.
+    """
+    from paranam import fast_cpu_training
+
+    ready(workspace)
+    job = training.make_job(workspace)
+    saved_native_checkpoint(job / "resume-0.ckpt", completed=0)
+    atomic_write_json(
+        job / "resume-0.json",
+        dict(completed_epoch=0, restart_epoch=1, global_step=0,
+             adam_step=0, best_esr=None),
+    )
+    raw = b"\0" * 15098
+    (job / "progress.json").write_bytes(raw)
+    (job / "progress.json.bak").unlink(missing_ok=True)
+    seen = {}
+
+    def fake_run(job_arg, spec, project, reporter, *, require_vulkan=False):
+        seen.update(reporter.data)
+        reporter.write(status="completed", completed_epoch=0)
+
+    monkeypatch.setattr(fast_cpu_training, "_run", fake_run)
+    fast_cpu_training.run(job)
+    assert seen["completed_epoch"] == 0
+    assert not seen.get("recovery_required")
+    assert next(job.glob("progress.json.corrupt-*")).read_bytes() == raw
+    assert "State recovery:" in capsys.readouterr().out
+    assert training.job_progress(job)["status"] == "completed"
+
+
+def test_native_worker_refuses_unrecoverable_progress(workspace, monkeypatch):
+    from paranam import fast_cpu_training
+
+    ready(workspace)
+    job = training.make_job(workspace)
+    raw = b"unrecoverable progress"
+    (job / "progress.json").write_bytes(raw)
+    (job / "progress.json.bak").unlink(missing_ok=True)
+    monkeypatch.setattr(
+        fast_cpu_training, "_run",
+        lambda *args, **kwargs: pytest.fail("training started"),
+    )
+    with pytest.raises(recovery.RecoveryRequired):
+        fast_cpu_training.run(job)
+    assert (job / "progress.json").read_bytes() == raw
+
+
+def test_corrupt_boundary_recovers_from_native_checkpoint(tmp_path):
+    saved_native_checkpoint(tmp_path / "resume-0.ckpt", completed=4)
+    boundary = tmp_path / "resume-0.json"
+    boundary.write_bytes(b"\0" * 20)
+    with pytest.raises(recovery.RecoveryRequired):
+        read_json(boundary)
+    recovery.retry(boundary)
+    assert read_json(boundary)["completed_epoch"] == 4
+    assert read_json(boundary)["restart_epoch"] == 5
+    assert read_json(boundary)["adam_step"] == 40
+    assert next(tmp_path.glob("resume-0.json.corrupt-*")).read_bytes() == b"\0" * 20
+
+
 def test_worker_entrypoint_does_not_overwrite_unrecoverable_progress(workspace, monkeypatch):
     from paranam import __main__
 

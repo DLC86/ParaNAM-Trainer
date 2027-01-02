@@ -7,7 +7,6 @@ from PySide6.QtCore import QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QColor
 from PySide6.QtWidgets import QFileDialog, QTableWidgetItem, QInputDialog, QMenu, QMessageBox
 
-from .fast_cpu_options import NATIVE_TRAINING_DEVICES, MAC_VULKAN_DEVICES
 from . import training
 from .remote_training import COLAB_URL, REMOTE_DEVICES, device_label, preferred_device
 from .training_queue import ACTIVE, FINISHED
@@ -117,17 +116,32 @@ class QueueActions:
             completed = max(completed, int(progress.get("epoch") or 0))
         return completed
 
-    def start_training(self):
+    def start_training(self, *, allow_partial=False):
         if not self.workspace or self.busy():
             return
+        if allow_partial:
+            from .recovery import is_blocked
+
+            # Never bypass a blocked queue, busy preparation or static training.
+            if (self.pages.currentIndex() != 3 or self.train_button.isEnabled()
+                    or self.queue_controller.preparing
+                    or self.workspace.project.capture_type != "parametric"
+                    or is_blocked(self.queue_controller.store.path)):
+                return
         try:
             self.save_preferences()
             if self.workspace.plan_changed():
                 raise ValueError(
                     "Apply the modified controls/plan before adding training."
                 )
-            if not self.workspace.training_ready():
-                raise ValueError("Complete every planned capture first.")
+            partial = not self.workspace.training_ready()
+            if partial:
+                if not allow_partial:
+                    raise ValueError("Complete every planned capture first.")
+                # Validate before showing cloud account/compute consent dialogs.
+                self.workspace._partial_training_workspace()
+            elif allow_partial:
+                return
             if self.workspace.preferences["device"] == "kaggle":
                 username = self.kaggle_account()
                 if not username:
@@ -151,7 +165,11 @@ class QueueActions:
                     return
                 self.workspace.preferences["colab_accelerator"] = accelerator
             self.metadata_editor.emit_metadata()
-            self.queue_controller.enqueue(self.workspace)
+            # Freeze only the completed subset, after current metadata and
+            # cloud preferences have been saved. The live project stays intact.
+            queued_workspace = (self.workspace._partial_training_workspace()
+                                if partial else self.workspace)
+            self.queue_controller.enqueue(queued_workspace)
             author = self.workspace.project.user_metadata.get("modeled_by")
             if author:
                 self.settings.setValue("last_model_author", author)
@@ -485,9 +503,8 @@ class QueueActions:
         options = switch_options(entry)
         if not options:
             return
-        labels = {"auto": "Automatic", "cpu": "CPU", "gpu": "GPU",
-                  "colab_auto": "Colab (Automatic)", "fast_cpu": "Fast CPU",
-                  "kaggle": "Kaggle", "vulkan": "Vulkan GPU", **MAC_VULKAN_DEVICES}
+        from .fast_cpu_options import DEVICE_LABELS
+        labels = dict(DEVICE_LABELS)
         choices = [labels[device] for device in options]
         chosen, ok = QInputDialog.getItem(self, "Switch training device",
                                         "Select the device for this training instance:", choices, 0, False)
@@ -866,7 +883,9 @@ class QueueActions:
                 max(
                     0,
                     self.resume_device.findData(
-                        spec.get("preferences", {}).get("device", "auto")
+                        __import__("paranam.fast_cpu_options", fromlist=["canonical_device"])
+                        .canonical_device(spec.get("preferences", {}).get("device", "gpu"))[0]
+                        if spec.get("preferences", {}).get("device", "gpu") != "auto" else "auto"
                     ),
                 )
             )
@@ -1147,9 +1166,12 @@ class QueueActions:
             self.stop_button.setEnabled(any(v in ("queued", "starting", "running", "paused") for v in states))
             self.resume_button.setEnabled(any(v in ("paused", "stopped", "failed", "interrupted") for v in states) and not exporting)
             self.retrain_button.setEnabled(len(child_rows) == 1 and not preparing and not self.busy())
-        fast = self.resume_device.currentData() in NATIVE_TRAINING_DEVICES
-        self.resume_batch_size.setEnabled(not multiple and resumable and not fast)
-        self.resume_device.setEnabled(not multiple and resumable and not fast)
+        # GPU/CPU are the cpugrad devices now, not a reason to disable the
+        # resume batch/device choices (NATIVE_TRAINING_DEVICES used to mean
+        # only fast_cpu/vulkan).  Cloud jobs resume on their provider.
+        local = self.resume_device.currentData() in ("auto", "gpu", "cpu")
+        self.resume_batch_size.setEnabled(not multiple and resumable and local)
+        self.resume_device.setEnabled(not multiple and resumable and local)
         self.resume_options_widget.hide()
         self.remove_job_button.setEnabled(
             not preparing and any(e["state"] not in ACTIVE for e in selected)

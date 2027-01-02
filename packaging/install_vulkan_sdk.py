@@ -1,7 +1,8 @@
 """Install the pinned LunarG Vulkan SDK on a build machine (CI): headers, loader import library and glslc.
 
-Only needed to build the optional Vulkan engine (packaging/build_vulkan_a2.py); the application itself uses the
-Vulkan loader that comes with the GPU driver. The download is checked against LunarG's published SHA-256.
+Needed to build the cpugrad GPU backend (packaging/build_cpugrad.py, chained by
+packaging/build_vulkan_a2.py in CI) and, on macOS, to bundle the loader/ICD drivers;
+the application itself uses the Vulkan loader that comes with the GPU driver. The download is checked against LunarG's published SHA-256.
 Usage: python packaging/install_vulkan_sdk.py DIRECTORY
 Prints the SDK root; on GitHub Actions also sets VULKAN_SDK and adds its tools to PATH for later steps.
 """

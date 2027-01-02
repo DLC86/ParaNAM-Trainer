@@ -45,7 +45,12 @@ def test_backend_options_reach_jobs_and_guard_resume(
     ready(workspace)
     job = training.make_job(workspace)
     spec = read_json(job / "spec.json")
-    assert spec["learning"]["trainer"]["benchmark"] is (benchmark and not deterministic)
+    # cuDNN benchmark is retired with PyTorch training: cpugrad jobs freeze
+    # it off whatever the saved option says (the option itself is retained
+    # in advanced_training for fingerprint compatibility).
+    assert spec["learning"]["trainer"]["benchmark"] is False
+    assert spec["preferences"]["advanced_training"]["cudnn_benchmark"] is (
+        benchmark and not deterministic)
     assert spec["learning"]["trainer"]["deterministic"] is deterministic
     (job / "resume-0.ckpt").touch()
     assert training.job_can_resume(workspace, job)
@@ -53,6 +58,52 @@ def test_backend_options_reach_jobs_and_guard_resume(
         "deterministic_training"
     ] = not deterministic
     assert not training.job_can_resume(workspace, job)
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_new_native_runs_freeze_independent_seeds(workspace, monkeypatch, deterministic):
+    values = iter((402, 871))
+    monkeypatch.setattr("secrets.randbits", lambda _: next(values))
+    workspace.preferences["advanced_parametric"]["deterministic_training"] = deterministic
+    workspace.generate_plan()
+    ready(workspace)
+    first, second = training.make_job(workspace), training.make_job(workspace)
+    learning = [read_json(job / "spec.json")["learning"] for job in (first, second)]
+    if deterministic:
+        assert learning[0].get("seed") == learning[1].get("seed")
+    else:
+        assert [settings["seed"] for settings in learning] == [402, 871]
+
+
+
+def test_new_native_fixed_seed_uses_same_backend_policy_as_random_seed(workspace, monkeypatch):
+    from paranam.fast_cpu_training import _strict_native_determinism, _deterministic_vulkan
+
+    workspace.preferences["advanced_parametric"].update(
+        deterministic_training=True, training_seed=938)
+    workspace.generate_plan()
+    ready(workspace)
+    fixed_job = training.make_job(workspace)
+    workspace.preferences["advanced_parametric"]["deterministic_training"] = False
+    monkeypatch.setattr("secrets.randbits", lambda _: 938)
+    random_job = training.make_job(workspace)
+    fixed, random = [read_json(job / "spec.json") for job in (fixed_job, random_job)]
+    assert fixed["learning"]["trainer"]["deterministic"] is True
+    assert random["learning"]["trainer"]["deterministic"] is False
+    assert fixed["learning"]["seed"] == random["learning"]["seed"] == 938
+    assert fixed["native_seed_policy"] == random["native_seed_policy"] == "seed_only"
+    assert not _strict_native_determinism(fixed)
+    assert not _strict_native_determinism(random)
+    assert read_json(fixed_job / "fast-cpu-template.json") == read_json(random_job / "fast-cpu-template.json")
+    monkeypatch.delenv("PARANAM_VULKAN_DETERMINISTIC", raising=False)
+    with _deterministic_vulkan(fixed):
+        assert "PARANAM_VULKAN_DETERMINISTIC" not in os.environ
+    # Resuming an older fixed-seed job must keep the original math.
+    fixed.pop("native_seed_policy")
+    assert _strict_native_determinism(fixed)
+    with _deterministic_vulkan(fixed):
+        assert os.environ["PARANAM_VULKAN_DETERMINISTIC"] == "1"
+    assert "PARANAM_VULKAN_DETERMINISTIC" not in os.environ
 
 
 def test_ui_saves_determinism_and_forces_benchmark_off(window, workspace):
@@ -102,34 +153,51 @@ def test_backend_environment_and_strict_algorithms(tmp_path, monkeypatch):
     assert not torch.backends.cudnn.benchmark
 
 
-def test_worker_configures_cublas_before_gpu_probe(tmp_path, monkeypatch):
+@pytest.mark.parametrize("device", ["gpu", "cpu"])
+def test_worker_routes_deterministic_job_to_cpugrad_without_gpu_runtime(
+    tmp_path, monkeypatch, device
+):
+    # CUDA/cuBLAS training is removed: a deterministic job is a cpugrad job
+    # (fast_cpu_training reads trainer.deterministic from the spec and pins
+    # its own summation order/workers). The worker must therefore neither
+    # activate nor probe the legacy downloadable GPU runtime, nor set
+    # CUBLAS_WORKSPACE_CONFIG, and a stale --gpu-runtime flag left in an old
+    # launch command must not divert it to the removed PyTorch path.
     import sys
     from paranam import __main__, gpu_runtime
 
     monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
     atomic_write_json(
         tmp_path / "spec.json",
-        {"learning": {"trainer": {"deterministic": True}}},
+        {
+            "preferences": {"device": device},
+            "learning": {"trainer": {"deterministic": True}},
+        },
     )
+    (tmp_path / "fast-cpu-template.json").write_text("{}", encoding="utf-8")
     calls = []
 
-    def activate():
-        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
-        calls.append("activate")
+    def forbidden(name):
+        def fail(*args, **kwargs):
+            pytest.fail(f"cpugrad worker must not use legacy {name}")
 
-    def probe():
-        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
-        calls.append("probe")
-        return True, ""
+        return fail
 
-    monkeypatch.setattr(gpu_runtime, "activate", activate)
-    monkeypatch.setattr(gpu_runtime, "can_compute", probe)
-    monkeypatch.setattr(training, "run_job", lambda job: calls.append("train"))
+    monkeypatch.setattr(gpu_runtime, "activate", forbidden("gpu_runtime.activate"))
+    monkeypatch.setattr(
+        gpu_runtime, "can_compute", forbidden("gpu_runtime.can_compute")
+    )
+    monkeypatch.setattr(training, "run_job", forbidden("training.run_job"))
+    monkeypatch.setattr(
+        "paranam.fast_cpu_training.run",
+        lambda job, require_vulkan=False: calls.append((job, require_vulkan)),
+    )
     monkeypatch.setattr(
         sys, "argv", ["paranam", "--train-worker", str(tmp_path), "--gpu-runtime"]
     )
     assert __main__.main() == 0
-    assert calls == ["activate", "probe", "train"]
+    assert calls == [(tmp_path.resolve(), device == "gpu")]
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
 
 
 @pytest.mark.parametrize("grouped", [False, True])

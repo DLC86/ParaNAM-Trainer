@@ -17,6 +17,7 @@ on:
         default: ''
   push:
     tags: ['paranam-v*']
+    branches: [dev/0.10.3-cpugrad, dev/0.11.0]
 permissions:
   contents: read
 jobs:
@@ -28,7 +29,8 @@ jobs:
       - uses: actions/checkout@v4
       - id: select
         env:
-          TARGET: ${{ inputs.target || 'all' }}
+          # Development pushes validate the Windows installer without publishing a release.
+          TARGET: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/dev/0.10.3-cpugrad' || github.ref == 'refs/heads/dev/0.11.0') && 'windows' || inputs.target || 'all' }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -168,6 +170,7 @@ jobs:
           name: Diagnostics-${{ matrix.id }}
           path: |
             build/bundle-smoke.json
+            build/bundle-size.json
             build/native-gui-smoke.json
             build/gpu-install.json
             build/bundle-training-*/training/*/worker.log

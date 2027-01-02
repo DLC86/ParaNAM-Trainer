@@ -245,19 +245,11 @@ RNG, and writes atomically to the selected destination.
 
 ## Reproducible comparisons
 
-Advanced training settings include **cuDNN benchmark (CUDA)** (default on) and
-**Deterministic training** (default off) for both static and parametric models.
-Disabling benchmark prevents timing-based convolution algorithm selection; it
-alone does not guarantee deterministic arithmetic. Deterministic training forces
-benchmark off, configures cuBLAS before the worker probes CUDA, and requests strict
-PyTorch deterministic algorithms. Unsupported operations fail with an error instead
-of silently falling back to nondeterministic training. It can reduce performance.
+**Deterministic training** (default off) lets you set the seed explicitly for a new native job. Static jobs default to seed 0 and parametric jobs to 938; the seed is offset per ensemble member/round. With Deterministic off, a new seed is generated and frozen for each training instance.
 
-The existing seed is 938, offset for ensemble members/active-learning rounds.
-Deterministic mode also isolates the batch shuffle from model initialization and
-seeds it by epoch, including checkpoint resume. Existing default jobs retain their
-original shuffling and backend settings. Changing either backend option requires
-a new training instance; existing checkpoints resume with their saved choices.
+Both policies use the same configured native execution path: CPU workers, Vulkan storage precision, shared Full+Lite context, hardware optimization profiles and compatible optimizer choices. Batch order is derived from the frozen seed. Two runs can reproduce their numerical state when the hardware, software, driver and effective optimization settings are identical; seed equality by itself does not guarantee bitwise identity across environments.
+
+Existing native jobs saved before this policy change retain their original strict execution arithmetic when resumed. Recreate a job to use the new fixed-seed path.
 
 Use this mode to compare settings with the same recordings, split, seed, batch size
 and training budget. Different architectures have different initial weights even

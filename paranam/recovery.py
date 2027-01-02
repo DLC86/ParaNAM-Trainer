@@ -182,6 +182,115 @@ def load_recovery_checkpoint(path):
         raise RecoveryRequired(str(error)) from error
 
 
+def _checkpoint_info(candidate):
+    """Progress metadata from a complete resume checkpoint, either format.
+
+    cpugrad/native checkpoints are NumPy ``savez`` archives whose ``epoch``
+    is the completed epoch and whose ``history`` is the ESR history; the
+    legacy PyTorch format carries the same facts in its callback state.
+    Recovery must understand both: every local device now writes native
+    checkpoints, so a torch-only reader can never rebuild progress for a
+    current job (the frozen bundle validator corrupts progress.json after
+    a native pause and expects exactly this recovery).
+    """
+    from .checkpoint_format import native_file
+
+    if native_file(candidate):
+        import math
+
+        import numpy as np
+
+        with np.load(candidate, allow_pickle=False) as state:
+            names = set(state.files)
+            if not {"epoch", "step", "best", "w0", "m0", "v0"} <= names:
+                raise RecoveryRequired("No complete weights/optimizer state")
+
+            def counter(name):
+                value = state[name]
+                if value.shape != () or not np.issubdtype(value.dtype, np.integer):
+                    raise RecoveryRequired(f"Invalid checkpoint {name}")
+                value = int(value)
+                if value < 0:
+                    raise RecoveryRequired(f"Invalid checkpoint {name}")
+                return value
+
+            completed = counter("epoch")
+            adam_step = counter("step")
+            step = counter("schedule_step") if "schedule_step" in names else adam_step
+            weights = sorted(
+                int(name[1:]) for name in names
+                if name.startswith("w") and name[1:].isdigit()
+            )
+            if weights != list(range(len(weights))) or any(
+                not {f"m{i}", f"v{i}"} <= names
+                or state[f"m{i}"].shape != state[f"w{i}"].shape
+                or state[f"v{i}"].shape != state[f"w{i}"].shape
+                for i in weights
+            ):
+                raise RecoveryRequired("No complete weights/optimizer state")
+            if "history" in names:
+                history = json.loads(str(state["history"]))
+            elif completed:
+                raise RecoveryRequired("No recoverable progress metadata")
+            else:
+                history = []
+            if "frontier" in names:
+                json.loads(str(state["frontier"]))
+            best = float(state["best"])
+        if not isinstance(history, list) or any(
+            not isinstance(row, dict) or type(row.get("epoch")) is not int
+            or not 1 <= row["epoch"] <= completed
+            for row in history
+        ) or max((row["epoch"] for row in history), default=0) != completed:
+            raise RecoveryRequired("Invalid checkpoint ESR history")
+        train = [row["train_full"] for row in history
+                 if isinstance(row.get("train_full"), (int, float))]
+        return dict(
+            completed=completed,
+            step=step,
+            adam_step=adam_step,
+            history=history,
+            best_esr=best if math.isfinite(best) else None,
+            best_train_esr=min(train, default=None),
+            epoch_times=[],
+            last=history[-1] if history else {},
+        )
+    checkpoint = load_recovery_checkpoint(candidate)
+    if not checkpoint.get("state_dict") or not checkpoint.get("optimizer_states"):
+        raise RecoveryRequired("No complete weights/optimizer state")
+    callback = next(
+        (
+            state
+            for state in checkpoint.get("callbacks", {}).values()
+            if isinstance(state, dict) and "esr_history" in state
+        ),
+        None,
+    )
+    if callback is None:
+        raise RecoveryRequired("No recoverable progress metadata")
+    history = callback["esr_history"]
+    if not isinstance(history, list) or any(
+        not isinstance(row, dict) or type(row.get("epoch")) is not int
+        for row in history
+    ):
+        raise RecoveryRequired("Invalid checkpoint ESR history")
+    if type(checkpoint.get("global_step")) is not int or checkpoint["global_step"] < 0:
+        raise RecoveryRequired("Invalid checkpoint optimizer step")
+    completed = max((row["epoch"] for row in history), default=0)
+    if checkpoint["global_step"] and not completed:
+        raise RecoveryRequired("Cannot identify a complete epoch for this training spec")
+    return dict(
+        completed=completed,
+        step=checkpoint["global_step"],
+        adam_step=None,
+        history=history,
+        best_esr=callback.get("best_esr"),
+        best_train_esr=callback.get("best_train_esr"),
+        epoch_times=callback.get("epoch_times", []),
+        last=callback.get("last_validation") or {},
+    )
+
+
 def checkpoint_progress(job, base=None, *, lock_held=False):
     """Rebuild metadata without racing a live worker or running a training step."""
     from filelock import FileLock, Timeout
@@ -228,36 +337,8 @@ def _checkpoint_progress_locked(job, spec, base):
                 damaged = archive.testzip()
                 if damaged:
                     raise RecoveryRequired(f"Checkpoint checksum failed: {damaged}")
-            checkpoint = load_recovery_checkpoint(candidate)
-            if not checkpoint.get("state_dict") or not checkpoint.get(
-                "optimizer_states"
-            ):
-                raise RecoveryRequired("No complete weights/optimizer state")
-            callback = next(
-                (
-                    state
-                    for state in checkpoint.get("callbacks", {}).values()
-                    if isinstance(state, dict) and "esr_history" in state
-                ),
-                None,
-            )
-            if callback is None:
-                raise RecoveryRequired("No recoverable progress metadata")
-            history = callback["esr_history"]
-            if not isinstance(history, list) or any(
-                not isinstance(row, dict) or type(row.get("epoch")) is not int
-                for row in history
-            ):
-                raise RecoveryRequired("Invalid checkpoint ESR history")
-            if (
-                type(checkpoint.get("global_step")) is not int
-                or checkpoint["global_step"] < 0
-            ):
-                raise RecoveryRequired("Invalid checkpoint optimizer step")
-            completed = max((row["epoch"] for row in history), default=0)
-            if completed > spec["preferences"]["epochs"] or (
-                checkpoint["global_step"] and not completed
-            ):
+            info = _checkpoint_info(candidate)
+            if info["completed"] > spec["preferences"]["epochs"]:
                 raise RecoveryRequired(
                     "Cannot identify a complete epoch for this training spec"
                 )
@@ -268,19 +349,17 @@ def _checkpoint_progress_locked(job, spec, base):
                 if candidate == checkpoint_path
                 else (1 if candidate.name.endswith(".bak") else 0)
             )
-            key = (checkpoint["global_step"], completed, priority)
+            key = (info["step"], info["completed"], priority)
             if best is None or key > best[0]:
-                best = (key, candidate, checkpoint, callback)
+                best = (key, candidate, info)
         except Exception as error:
             failures.append(f"{candidate.name}: {error}")
     if best is None:
         raise RecoveryRequired("; ".join(failures))
-    _, candidate, checkpoint, callback = best
-    history = callback["esr_history"]
-    step = checkpoint["global_step"]
-    completed = max((row["epoch"] for row in history), default=0)
-    if step and not completed:
-        raise RecoveryRequired("Cannot identify the last complete epoch safely")
+    _, candidate, info = best
+    history = info["history"]
+    step = info["step"]
+    completed = info["completed"]
     if candidate != checkpoint_path:
         from nam.capture.project import replace_file
 
@@ -305,16 +384,26 @@ def _checkpoint_progress_locked(job, spec, base):
     from nam.capture.project import atomic_write_json
 
     boundary_path = job / f"resume-{member}.json"
-    boundary = dict(
-        completed_epoch=completed,
-        restart_epoch=completed + 1,
-        global_step=step,
-        best_esr=callback.get("best_esr"),
-    )
     try:
         saved_boundary = _load(boundary_path)
     except (OSError, ValueError, UnicodeError):
         saved_boundary = None
+    # Keep boundary fields recovery does not own (adam_step, static ESR
+    # history) instead of dropping them on every rebuild; refresh the ones
+    # the checkpoint supersedes.
+    boundary = dict(
+        saved_boundary or {},
+        completed_epoch=completed,
+        restart_epoch=completed + 1,
+        global_step=step,
+        best_esr=info["best_esr"],
+    )
+    if info["adam_step"] is not None:
+        boundary["adam_step"] = info["adam_step"]
+    if "esr_history" in boundary:
+        boundary["esr_history"] = history
+    if "best_train_esr" in boundary:
+        boundary["best_train_esr"] = info["best_train_esr"]
     if saved_boundary != boundary:
         if boundary_path.exists() and saved_boundary is None:
             _preserve(boundary_path)
@@ -331,13 +420,14 @@ def _checkpoint_progress_locked(job, spec, base):
         restart_epoch=completed + 1,
         global_step=step,
         completed_members=list((base or {}).get("completed_members", [])),
-        elapsed=sum(callback.get("epoch_times", [])),
+        # Native checkpoints store no epoch times; keep the backup's clock.
+        elapsed=sum(info["epoch_times"]) or float((base or {}).get("elapsed") or 0),
         eta=None,
         batch_fraction=0,
-        best_esr=callback.get("best_esr"),
-        best_train_esr=callback.get("best_train_esr"),
+        best_esr=info["best_esr"],
+        best_train_esr=info["best_train_esr"],
         validation_reference="full",
-        epoch_times=callback.get("epoch_times", []),
+        epoch_times=info["epoch_times"],
         esr_history=history,
         esr_history_member=member,
         checkpoint=str(checkpoint_path),
@@ -347,7 +437,7 @@ def _checkpoint_progress_locked(job, spec, base):
         recovery_required=False,
         message=f"Recovered after unexpected shutdown. Resume restarts epoch {completed + 1} from the last complete checkpoint.",
     )
-    last = callback.get("last_validation") or {}
+    last = info["last"]
     for target, source in (
         ("esr", "mean"),
         ("esr_full", "full"),
@@ -436,21 +526,16 @@ def recover_json(path, error, default=None, *, tolerate_corrupt=False, worker_lo
                 with zipfile.ZipFile(checkpoint_path) as archive:
                     if archive.testzip() is not None:
                         raise RecoveryRequired("Checkpoint checksum failed")
-                checkpoint = load_recovery_checkpoint(checkpoint_path)
-                state = next(
-                    state
-                    for state in checkpoint.get("callbacks", {}).values()
-                    if isinstance(state, dict) and "esr_history" in state
-                )
-                completed = max(
-                    (row["epoch"] for row in state["esr_history"]), default=0
-                )
+                info = _checkpoint_info(checkpoint_path)
+                completed = info["completed"]
                 value = dict(
                     completed_epoch=completed,
                     restart_epoch=completed + 1,
-                    global_step=checkpoint["global_step"],
-                    best_esr=state.get("best_esr"),
+                    global_step=info["step"],
+                    best_esr=info["best_esr"],
                 )
+                if info["adam_step"] is not None:
+                    value["adam_step"] = info["adam_step"]
                 return commit(
                     value,
                     "Recovered checkpoint boundary",

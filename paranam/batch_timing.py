@@ -5,7 +5,11 @@ import math
 
 
 class BatchTiming:
-    def __init__(self):
+    def __init__(self, previous_batches=0, previous_seconds=0.):
+        # Only the last committed epoch contributes after pause/resume.
+        valid = previous_batches > 0 and math.isfinite(previous_seconds) and previous_seconds > 0
+        self.previous_batches = int(previous_batches) if valid else 0
+        self.previous_seconds = float(previous_seconds) if valid else 0.
         self.durations = deque()
         self.validation_times = deque()
 
@@ -15,7 +19,11 @@ class BatchTiming:
 
     @property
     def seconds_per_batch(self):
-        return sum(self.durations) / len(self.durations) if self.durations else None
+        count, seconds = self.snapshot()
+        return seconds / count if count else None
+
+    def snapshot(self):
+        return self.previous_batches + len(self.durations), self.previous_seconds + sum(self.durations)
 
     @property
     def iterations_per_second(self):

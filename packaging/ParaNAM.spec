@@ -1,4 +1,4 @@
-# Build on the target OS; all Python/Qt/Torch dependencies live inside this bundle.
+# Build on the target OS; all Python/Qt/native dependencies live inside this bundle.
 import os
 import sys
 import platform
@@ -7,8 +7,11 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs, copy_metadata
 
 root = Path(SPECPATH).parent
+policy = runpy.run_path(str(root / "packaging" / "bundle_policy.py"))
+omit_payload = policy["omit_payload"]
 VERSION = runpy.run_path(str(root / "paranam" / "__init__.py"))["__version__"]
 data = [(str(root / "LICENSE"), "licenses"),
+        (str(root / "LICENSE-MIT"), "licenses"),
         (str(root / "CREDITS.md"), "licenses"),
         (str(root / "nam/_dependencies/auraloss/LICENSE"), "licenses/auraloss"),
         (str(root / "THIRD_PARTY_NOTICES.md"), "licenses")]
@@ -24,15 +27,19 @@ if sys.platform == "win32":
     # build.py generates the multi-resolution icon before PyInstaller runs.
     # Make it available to Qt as well as the native launcher resource.
     data.append((str(root / "packaging" / "icon.ico"), "paranam/assets"))
-for package in ("nam", "paranam", "pytorch_lightning", "lightning_fabric", "librosa", "scipy", "torchmetrics"):
-    data += collect_data_files(package)
+for package in ("nam", "paranam", "pytorch_lightning", "lightning_fabric", "librosa", "scipy"):
+    data += collect_data_files(package, excludes=["assets/inputTrunc.wav"] if package == "paranam" else [])
 # Lightning checks these paths on disk before importing checkpoint version info.
 for package in ("pytorch_lightning", "lightning_fabric"):
     data += collect_data_files(package, includes=["__about__.py", "__version__.py"], include_py_files=True)
 binaries = []
-binaries += collect_dynamic_libs("paranam")
-for path in (root / "build/fast-cpu").glob("LICENSE-*.txt"):
-    data.append((str(path), "licenses/fast-cpu"))
+binaries += [(source, target) for source, target in collect_dynamic_libs("paranam")
+             if not omit_payload(source)]
+# cpugrad (ParaNAM pnam fork) licenses harvested by packaging/build_cpugrad.py;
+# the build folder is build/cpugrad or build/cpugrad-clang (Windows clang-cl).
+for folder in ("build/cpugrad", "build/cpugrad-clang"):
+    for path in (root / folder).glob("LICENSE-*.txt"):
+        data.append((str(path), "licenses/cpugrad"))
 runtime = root / "external" / "playback-runtime"
 for path, target in (
     (runtime / "LICENSE", "licenses/playback-plugin"),
@@ -57,12 +64,9 @@ if sys.platform.startswith("linux"):
     if not paths:
         raise RuntimeError("Build host is missing libportaudio2")
     binaries.append((paths[0], "."))
-    try:
-        binaries += collect_dynamic_libs("nvidia")
-        data += collect_data_files("nvidia", includes=["**/LICENSE*", "**/license*"])
-    except Exception:
-        pass
-if sys.platform == "darwin" and (root / "paranam" / "libparanam_vulkan_a2.dylib").is_file():
+    # No NVIDIA/CUDA libraries are bundled: GPU training is the native
+    # cpugrad Vulkan backend, not PyTorch CUDA/ROCm.
+if sys.platform == "darwin" and (root / "paranam" / "libparanam_cpugrad.dylib").is_file():
     # Keep the loader and portable ICD manifests together with the application.
     # Intel never uses KosmicKrisp; including its ARM-only library would break
     # the Intel/Monterey Mach-O checks.
@@ -71,6 +75,13 @@ if sys.platform == "darwin" and (root / "paranam" / "libparanam_vulkan_a2.dylib"
         raise RuntimeError("VULKAN_SDK is required to package the macOS Vulkan engine and drivers")
     sdk = Path(os.environ["VULKAN_SDK"])
     binaries.append((str(sdk / "lib" / "libvulkan.1.dylib"), "."))
+    # Retain original vendor license/notice files from the installed SDK
+    # rather than substituting a generic license for all bundled drivers.
+    for notice in sdk.rglob("*"):
+        if (notice.is_file() and notice.name.lower().startswith(("license","copying","copyright","notice"))
+                and any(part in str(notice.relative_to(sdk)).lower()
+                        for part in ("vulkan","molten","kosmic","mesa","spirv","llvm"))):
+            data.append((str(notice), str(Path("licenses/vulkan-sdk") / notice.relative_to(sdk).parent)))
     expected = {"moltenvk", "kosmickrisp"} if platform.machine() == "arm64" else {"moltenvk"}
     drivers = set()
     for manifest in (sdk / "share/vulkan/icd.d").glob("*.json"):
@@ -93,11 +104,29 @@ for distribution in ("google-colab-cli", "jupyter-kernel-client", "keyring", "ka
     data += copy_metadata(distribution, recursive=True)
 hidden += ["nam.train.parametric", "sounddevice", "wavio", "filelock", "six", "threadpoolctl",
            "scipy.special._ufuncs_cxx", "pydantic.deprecated.decorator"]
+# Bundled components must not drag their own test suites (or a foreign
+# nam_trainer package, which is not part of this application) into the
+# installer: collect_submodules/collect_data_files above would otherwise
+# import them during analysis and ship them for unittest discovery to find.
+hidden = [name for name in hidden
+          if not name.startswith("nam_trainer")
+          and ".tests" not in name
+          and not name.rsplit(".", 1)[-1].startswith("test_")]
+data = [(source, target) for source, target in data
+        if "nam_trainer" not in Path(source).parts
+        and "tests" not in Path(source).parts]
 analysis = Analysis([str(root / "packaging" / "launcher.py")], pathex=[str(root)],
                     binaries=binaries, datas=data, hiddenimports=hidden,
                     excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "IPython", "notebook",
-                              "pytest", "tensorboard", "transformers", "triton"],
+                              "pytest", "tensorboard", "transformers", "triton",
+                              "nam_trainer",
+                              *policy["OPTIONAL_QT_MODULES"]],
                     runtime_hooks=[str(root / "packaging" / "runtime.py")], noarchive=False)
+# PyInstaller's third-party hooks can add optional Qt plugins and their
+# libraries after the initial collection above. Do not ship the unused
+# QML/Quick/PDF/virtual-keyboard stack or stale legacy native binaries.
+analysis.binaries = [entry for entry in analysis.binaries if not omit_payload(entry[0])]
+analysis.datas = [entry for entry in analysis.datas if not omit_payload(entry[0])]
 pyz = PYZ(analysis.pure)
 # The Windows Start-menu entry is a tiny Win32 executable so the shell never
 # needs to wait for PyInstaller/Python/Torch startup. Worker invocations still

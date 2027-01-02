@@ -215,11 +215,11 @@ def recheck_all_captures(project, project_dir, progress=None, cancel=None):
             limited.append("raw recording unavailable; live timing checks cannot be repeated")
         if x is not None and y is not None and not silent:
             notes.extend(_signal_checks(x, y, rate,
-                0 if entry.validation_from_tail else int(entry.delay or 0), cancel))
+                int(qa.imported_delay or 0) if entry.validation_from_tail else int(entry.delay or 0), cancel))
         # Always recompute the final WAV's Replicate ESR, including old entries
         # that have no QA or stored score. It is a metric, not a timing pass.
         if x is not None and y is not None and entry.split != "gain":
-            delay = 0 if entry.validation_from_tail else entry.delay
+            delay = (qa.imported_delay or 0) if entry.validation_from_tail else entry.delay
             if delay is not None:
                 qa.replicate_esr = replicate_esr(x, y, rate, delay)
             if qa.replicate_esr is not None and qa.replicate_esr > REPLICATE_ESR_THRESHOLD:

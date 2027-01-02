@@ -172,6 +172,11 @@ def test_both_training_methods_only_build_nested_hyper_a2(workspace, mode, membe
     assert spec["model"]["net"]["config"]["size"] == "full"
     assert spec["learning"]["torch_compile"]["enabled"] is False
     assert spec["learning"]["trainer"]["enable_progress_bar"] is False
+    if mode == "active_learning":
+        # Each ensemble member gets its own frozen initial weights.
+        first = read_json(job / "fast-cpu-template.json")
+        second = read_json(job / "member-1" / "native-template.json")
+        assert second["model"]["weights"] != first["model"]["weights"]
 
 
 @pytest.mark.parametrize("epochs", [1, 2])
@@ -589,9 +594,9 @@ def test_active_learning_excludes_validation_and_all_existing_settings(
 
 
 @pytest.mark.parametrize("device,actual,expected", [
-    ("auto", "cuda:0", "PyTorch (CUDA)"), ("auto", "cpu", "PyTorch (CPU)"),
-    ("gpu", "mps", "PyTorch (MPS)"), ("colab_auto", "cuda:0", "PyTorch (Colab)"),
-    ("kaggle", "cuda:0", "PyTorch (Kaggle)")])
+    ("auto", "cuda:0", "cpugrad (GPU)"), ("auto", "cpu", "cpugrad (CPU)"),
+    ("gpu", "mps", "cpugrad (GPU)"), ("colab_auto", "cuda:0", "cpugrad (Colab)"),
+    ("kaggle", "cuda:0", "cpugrad (Kaggle)")])
 def test_export_provenance_uses_frozen_effective_recipe(device, actual, expected):
     from paranam.export_metadata import training_provenance
     spec = dict(preferences=dict(device=device),
@@ -602,3 +607,53 @@ def test_export_provenance_uses_frozen_effective_recipe(device, actual, expected
     spec["static_captures"] = [{}]
     spec["model"]["loss"]["mrstft_weight"] = None
     assert training_provenance(spec, actual) == dict(backend=expected, waveform_loss="mse", mrstft_weight=0)
+
+
+@pytest.mark.parametrize("kind,default_seed", [("static", 0), ("parametric", 938)])
+def test_training_seed_frozen_for_deterministic_jobs(workspace, kind, default_seed):
+    workspace.preferences["capture_type"] = kind
+    workspace.generate_plan()
+    ready(workspace)
+    key = "advanced_" + kind
+    options = workspace.training_options(kind)
+    assert options["training_seed"] == default_seed
+    options["deterministic_training"] = True
+    workspace.preferences[key] = options
+    default_fingerprint = workspace.fingerprint()
+    # The historical seed is the default, so old project/job hashes stay valid.
+    options.pop("training_seed")
+    assert workspace.fingerprint() == default_fingerprint
+    options["training_seed"] = 0xffffffff
+    assert workspace.fingerprint() != default_fingerprint
+    first = training.make_job(workspace)
+    second = training.make_job(workspace)
+    first_spec = read_json(first / "spec.json")
+    assert first_spec["learning"]["seed"] == 0xffffffff
+    assert read_json(second / "spec.json")["learning"]["seed"] == 0xffffffff
+    first_model = read_json(first / "fast-cpu-template.json")["model"]
+    assert first_model == read_json(second / "fast-cpu-template.json")["model"]
+    # Compatibility checks require a saved member checkpoint, not a queued-only job.
+    (second / "resume-0.ckpt").touch()
+    assert training.job_can_resume(workspace, second)
+    options["training_seed"] = 19
+    assert not training.job_can_resume(workspace, second)
+    third = training.make_job(workspace)
+    third_model = read_json(third / "fast-cpu-template.json")["model"]
+    assert first_model != third_model
+    assert read_json(first / "spec.json")["learning"]["seed"] == 0xffffffff
+
+
+def test_automatic_training_seed_ignores_hidden_manual_value(workspace, monkeypatch):
+    ready(workspace)
+    options = workspace.training_options()
+    options.update(deterministic_training=False, training_seed=123)
+    workspace.preferences["advanced_parametric"] = options
+    fingerprint = workspace.fingerprint()
+    options["training_seed"] = 456
+    assert workspace.fingerprint() == fingerprint
+    seeds = iter([0xffffffff, 42])
+    monkeypatch.setattr("secrets.randbits", lambda bits: next(seeds))
+    first = training.make_job(workspace)
+    second = training.make_job(workspace)
+    assert read_json(first / "spec.json")["learning"]["seed"] == 0xffffffff
+    assert read_json(second / "spec.json")["learning"]["seed"] == 42

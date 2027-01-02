@@ -12,7 +12,7 @@ from .fast_cpu_options import (NATIVE_TRAINING_DEVICES, VULKAN_TRAINING_DEVICES,
 from .workspace import Workspace, read_json
 from . import training
 
-DEVICES = ("auto", "cpu", "gpu", "fast_cpu", *VULKAN_TRAINING_DEVICES, "colab_auto", "kaggle")
+DEVICES = ("auto", "gpu", "cpu", "kaggle", "colab_auto")
 ACTIVE_STATES = {"starting", "running", "scoring", "pausing", "stopping"}
 INACTIVE_STATES = {"queued", "paused", "stopped", "failed", "interrupted", "completed", "needs_captures", "awaiting_colab"}
 CLOUD = {"colab_auto", "kaggle", "colab"}
@@ -28,10 +28,22 @@ def _has_training_state(job, spec):
     )
 
 
+def _has_legacy_checkpoint(job):
+    """A resume checkpoint that still needs PyTorch->native conversion."""
+    from .checkpoint_format import native_file as _native_file
+
+    for path in sorted(Path(job).glob("resume-*.ckpt")):
+        try:
+            if not _native_file(path):
+                return True
+        except Exception:
+            return True
+    return False
+
+
 def _destination_preferences(preferences, device):
-    engine = "vulkan" if device in CLOUD and (
-        preferences.get("device") in VULKAN_TRAINING_DEVICES or uses_cloud_vulkan(preferences)) else "pytorch"
-    return {**preferences, "device": device, "cloud_training_engine": engine}
+    # Cloud always runs the cpugrad GPU backend.
+    return {**preferences, "device": device, "cloud_training_engine": "vulkan"}
 
 
 def switch_options(entry):
@@ -44,11 +56,13 @@ def switch_options(entry):
         return []
     active = entry["state"] in ACTIVE_STATES
     trained = _has_training_state(job, spec)
+    # GPU/CPU/Kaggle/Colab are always offered, exactly as in the device
+    # menu.  Gating the switch on the local cpugrad library being present
+    # in this checkout made GPU unswitchable in source/dev builds while
+    # queueing a GPU job stayed allowed; the worker (and the queue UI's
+    # availability check) hard-fails with a clear message if the engine
+    # is truly missing, and checkpoint conversion itself needs no engine.
     options = list(DEVICES)
-    from .vulkan_model import training_device_available, mac_driver_available
-    if not training_device_available():
-        options.remove("vulkan")
-    options = [d for d in options if d not in MAC_VULKAN_DEVICES or mac_driver_available(d)]
     if old == "colab_auto":
         state = read_json(job / "colab.json", {})
         if active and state.get("endpoint") and not state.get("released") and not state.get("supports_device_switch"):
@@ -81,27 +95,57 @@ def switch_options(entry):
         # is safe to change; an awaiting result may still be running.
         if active or entry["state"] == "awaiting_colab" or trained:
             return []
-    # Native migration supports the packed training architecture. Keep
-    # single-width jobs on their original backend after training has begun.
+    # Native migration supports the packed training architecture.  Every
+    # destination is cpugrad now, so a trained single-width job whose
+    # checkpoint is not already native cannot switch at all (convert_job
+    # would refuse after the switch was offered); an already-native
+    # single-width checkpoint switches freely.
     prefs = spec["preferences"]
     if (trained or active) and prefs.get("advanced_training", {}).get("a2_flavor", "packed") != "packed":
-        native = uses_native_training(prefs)
-        options = [d for d in options
-                   if uses_native_training(_destination_preferences(prefs, d)) == native]
-    if any(uses_cloud_vulkan(_destination_preferences(prefs, d)) for d in options):
-        from .cloud_vulkan import available
-        if not available():
-            options = [d for d in options if not uses_cloud_vulkan(_destination_preferences(prefs, d))]
+        if _has_legacy_checkpoint(job):
+            options = []
+    # Kaggle/Colab are always offered, exactly as in the device menu:
+    # cloud jobs always run cpugrad now, so gating the switch on the
+    # bundled Linux library being present in this checkout made them
+    # unswitchable in source/dev builds while directly queueing a cloud
+    # job stayed allowed.  Preparing the cloud bundle hard-fails with a
+    # clear message if the library is truly missing.
     if spec["preferences"].get("mode") == "active_learning":
-        options = [d for d in options if d not in (*NATIVE_TRAINING_DEVICES, "colab_auto", "kaggle")]
-    return [d for d in options if d != old]
+        options = []
+    from .fast_cpu_options import canonical_device
+    try:
+        old_canonical, _ = canonical_device(old) if old != "auto" else ("auto", None)
+    except ValueError:
+        old_canonical = old
+    return [d for d in options if d != old_canonical]
+
+
+def _canonical_target(device):
+    from .fast_cpu_options import canonical_device
+    return canonical_device(device)[0]
 
 
 def validate_switch(entry, device):
-    if device not in switch_options(entry):
+    device = _canonical_target(device)
+    # A legacy alias of the current device (fast_cpu -> cpu, vulkan -> gpu)
+    # is a migration to the cpugrad backend, not a switch: change_device
+    # converts a legacy checkpoint to the native format and re-freezes.
+    old = entry.get("device", "auto") if entry else None
+    try:
+        same = old not in (None, "auto") and _canonical_target(old) == device
+    except ValueError:
+        same = False
+    if not same and device not in switch_options(entry):
         raise ValueError("This device switch cannot safely preserve the current training. "
                          "The previous backend must provide a compatible durable checkpoint.")
-    spec = read_json(Path(entry["job"]) / "spec.json", {})
+    spec = read_json(Path(entry["job"]) / "spec.json", {}) if entry else {}
+    if (spec.get("preferences", {}).get("advanced_training", {})
+            .get("a2_flavor", "packed") != "packed"
+            and _has_legacy_checkpoint(entry["job"])):
+        raise ValueError(
+            "Native migration currently requires the Full + Lite training "
+            "architecture; this single-width checkpoint cannot be converted "
+            "to the cpugrad backend.")
     from .evaluation import PROTOCOL
     if not spec.get("queue_snapshot") or spec.get("evaluation_protocol") != PROTOCOL:
         raise ValueError("Only current frozen training instances can change device.")
@@ -109,6 +153,7 @@ def validate_switch(entry, device):
 
 def change_device(store, identifier, device, *, resume=False, colab_accelerator=None,
                   kaggle_username=None):
+    device = _canonical_target(device)
     entry = store.get(identifier)
     validate_switch({**entry, "switch_device": None} if entry else None, device)
     if entry["state"] in ACTIVE_STATES:
@@ -195,13 +240,13 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
                 spec["kaggle_transfer_generation"] = uuid.uuid4().hex[:8]
                 (remote / "paranam-checkpoint.zip").unlink(missing_ok=True)
         destination = _destination_preferences(spec["preferences"], device)
-        was_native = uses_native_training(spec["preferences"])
-        native = uses_native_training(destination)
-        if spec.get("restore_colab_checkpoint") and (native != was_native or (native and device not in CLOUD)):
-            restore_colab_checkpoint(job, spec)
-            progress = training.job_progress(job, worker_lock_held=True)
-            if device in CLOUD:
-                spec["transfer_local_state"] = True
+        # A pending cloud checkpoint archive is imported by the worker that
+        # next runs the job (locally or in the destination notebook), which
+        # rebases its paths and converts a legacy PyTorch checkpoint then.
+        # The local resume-*.ckpt is stale until that import, so converting
+        # it here would either fail on a placeholder or, worse, bless the
+        # wrong optimizer state.  Keep the restore flag for the worker.
+        restore_pending = bool(spec.get("restore_colab_checkpoint"))
         workspace.preferences["device"] = device
         workspace.preferences["cloud_training_engine"] = destination["cloud_training_engine"]
         if colab_accelerator is not None:
@@ -216,29 +261,28 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
             atomic_write_json(job / "instance.json", instance)
             workspace.preferences["kaggle_username"] = kaggle_username
             spec["preferences"]["kaggle_username"] = kaggle_username
-        if native and not was_native:
+        # Every destination (GPU/CPU/Kaggle/Colab) runs cpugrad, so the
+        # checkpoint must be in native format. convert_job is a no-op when
+        # it already is; a legacy PyTorch checkpoint converts here, also
+        # on a same-device legacy-alias migration (fast_cpu -> cpu).
+        from .native_transfer import convert_job
+        if not (job / "fast-cpu-template.json").is_file():
             from .fast_cpu_prepare import prepare_switch_template
-            from .native_transfer import convert_job
-            if device in CLOUD:
-                prepare_switch_template(job, spec, workspace, require_local_engine=False)
-            else:
-                prepare_switch_template(job, spec, workspace)
+            # Template freezing and checkpoint conversion are
+            # platform-independent; the worker probes the engine itself.
+            prepare_switch_template(job, spec, workspace,
+                                    require_local_engine=False)
+        if not restore_pending:
             convert_job(job, spec, native=True)
-        elif was_native and not native:
-            from .native_transfer import convert_job
-            convert_job(job, spec, native=False)
-        if device == "fast_cpu":
+        if device == "cpu":
             spec["preferences"].get("advanced_training", {}).pop("fast_cpu_vulkan", None)
         workspace.save()
         spec["preferences"]["device"] = device
         spec["preferences"]["cloud_training_engine"] = destination["cloud_training_engine"]
         spec["fingerprint"] = training.job_fingerprint(workspace, spec)
         spec["learning"]["trainer"]["accelerator"] = "gpu" if device in ("colab_auto", "kaggle") else device
-        # Fast CPU ignores cuDNN; preserve the saved user option when leaving it.
-        options = spec["preferences"].get("advanced_training", {})
-        spec["learning"]["trainer"]["benchmark"] = (
-            not native and options.get("cudnn_benchmark", True)
-            and not options.get("deterministic_training", False))
+        # cuDNN benchmark is retired: every destination runs cpugrad.
+        spec["learning"]["trainer"]["benchmark"] = False
         atomic_write_json(job / "spec.json", spec)
         atomic_write_json(job / "command.json", {})
         state = "queued" if resume and entry["state"] == "paused" else entry["state"]
@@ -256,48 +300,49 @@ def change_device(store, identifier, device, *, resume=False, colab_accelerator=
 
 
 def automatic_vulkan_fallback(store, entry):
-    """Try the native Vulkan backend without losing a frozen optimizer state."""
+    """Try the GPU (cpugrad) backend without losing a frozen optimizer state."""
     if entry.get("device") != "auto" or entry.get("state") != "queued":
         return entry
     job = Path(entry["job"])
-    from .vulkan_model import training_device_available
-    if not training_device_available() or "vulkan" not in switch_options(entry):
+    from . import gpugrad_model
+    if not gpugrad_model.gpu_available() or "gpu" not in switch_options(entry):
         return store.update(entry["id"], automatic_vulkan_unavailable=True)
     try:
-        updated = store.switch_device(entry["id"], "vulkan")
+        updated = store.switch_device(entry["id"], "gpu")
     except (ValueError, NotImplementedError) as error:
         with (job / "worker.log").open("a", encoding="utf-8") as log:
             log.write("Automatic: Vulkan unavailable for this recipe: " + str(error) + "\n")
         return store.update(entry["id"], automatic_vulkan_unavailable=True)
     with (job / "worker.log").open("a", encoding="utf-8") as log:
-        log.write("Automatic: trying Vulkan GPU first.\n")
+        log.write("Automatic: resolved to GPU (cpugrad) first.\n")
     return store.update(updated["id"], automatic_vulkan_selected=True)
 
 
 def automatic_cpu_fallback(store, entry):
-    """Select Fast CPU for compatible fresh or resumable Automatic jobs.
+    """Select CPU (cpugrad) for compatible fresh or resumable Automatic jobs.
 
-    Unsupported/corrupt checkpoints remain on PyTorch; never discard an
+    Unsupported/corrupt checkpoints are left untouched; never discard an
     existing optimizer state merely to use the native engine.
     """
     if entry.get("device") != "auto" or entry.get("state") != "queued":
         return entry
     job = Path(entry["job"])
     spec = read_json(job / "spec.json", {})
-    if not spec or "fast_cpu" not in switch_options(entry):
+    if not spec or "cpu" not in switch_options(entry):
         return entry
+    from . import gpugrad_model
     from .fast_cpu_model import available
-    if not available():
+    if not (gpugrad_model.cpu_available() or available()):
         return entry
     try:
-        updated = store.switch_device(entry["id"], "fast_cpu")
+        updated = store.switch_device(entry["id"], "cpu")
     except (ValueError, NotImplementedError) as error:
-        # Unsupported native recipes are still valid PyTorch CPU jobs.
+        # Unsupported recipes fail explicitly rather than changing backend silently.
         with (job / "worker.log").open("a", encoding="utf-8") as log:
             log.write("Automatic: Fast CPU unavailable for this recipe: " + str(error) + "\n")
         return store.get(entry["id"])
     with (job / "worker.log").open("a", encoding="utf-8") as log:
-        log.write("Automatic: no usable GPU; selected Fast CPU.\n")
+        log.write("Automatic: no usable GPU; resolved to CPU (cpugrad).\n")
     return updated
 
 
@@ -345,14 +390,31 @@ def _rebase_files(root, old, new, *, native=False):
         if not path.is_file():
             continue
         if path.suffix == ".ckpt":
-            if native and path.parent == root and path.name.startswith("resume-"):
+            # Format is a property of the file, not of the selected device:
+            # every device runs cpugrad now, but an archive restored from a
+            # pre-cpugrad cloud run still holds a PyTorch checkpoint whose
+            # embedded best-checkpoint paths must be rebased, while a
+            # cpugrad checkpoint must be left byte-for-byte unchanged.
+            from .checkpoint_format import native_file
+            try:
+                is_native = native_file(path)
+            except Exception as error:
+                raise ValueError(f"Checkpoint cannot be migrated safely: {path.name}. Resume on the original device.") from error
+            if is_native:
+                if path.parent != root or not path.name.startswith("resume-"):
+                    raise ValueError(f"Unexpected native checkpoint format: {path.name}")
                 # Native checkpoints are NumPy archives with no embedded file paths.
                 # Leave the optimizer arrays byte-for-byte unchanged on transfer.
                 with zipfile.ZipFile(path) as archive:
                     names = archive.namelist()
                     required = {"epoch.npy", "step.npy", "w0.npy", "m0.npy", "v0.npy"}
                     import re
+                    indices = {prefix: sorted(int(m.group(1)) for name in names
+                                               if (m := re.fullmatch(prefix + r"(\d+)\.npy", name)))
+                               for prefix in "wmv"}
                     if (not required.issubset(names) or len(set(names)) != len(names)
+                            or not (indices["w"] == indices["m"] == indices["v"]
+                                    == list(range(len(indices["w"]))))
                             or any(not re.fullmatch(
                                 r"(?:[wmv]\d+|epoch|step|best|lite_best|history|normalization|"
                                 r"frontier|schedule_step|inactive_adam_steps)\.npy", name) for name in names)):
@@ -457,6 +519,11 @@ def restore_colab_checkpoint(job, spec):
             finally:
                 temporary.unlink(missing_ok=True)
         progress = read_json(root / "progress.json")
+        local_progress = training.job_progress(job)
+        # The local clock includes setup and previous sessions. Never replace
+        # it with the older timestamp in a portable cloud checkpoint.
+        progress["elapsed"] = max(float(progress.get("elapsed") or 0),
+                                  float(local_progress.get("elapsed") or 0))
         atomic_write_json(job / "progress.json", {**progress, "status": "queued"})
         spec.pop("restore_colab_checkpoint", None)
         atomic_write_json(job / "spec.json", spec)

@@ -228,6 +228,7 @@ def test_paired_floor_excludes_mutes_and_preserves_ratio():
 def test_colab_recipe(name):
     options = training_preset(name)
     assert options["waveform_loss"] == "dual_file_esr"
+    assert options["hypernetwork_activation"] == ("LeakyReLU" if name == "FiLMA2 Neural" else "default")
     assert options["learning_rate"] == options["hypernetwork_learning_rate"] == 0.002
     assert options["lr_decay"] == options["hypernetwork_lr_decay"] == 0.95
     assert options["rate_preset"] == options["hypernetwork_rate_preset"] == "fixed_1000"

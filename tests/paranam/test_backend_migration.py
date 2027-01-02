@@ -82,7 +82,14 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
         assert json.loads(str(native["history"])) == _history(before)
         assert json.loads(str(native["frontier"]))["full"]
     assert (job / "member-0" / ("model.nam" if static else "model_parametric.pnam")).is_file()
+    # CPU is the cpugrad backend now, not PyTorch: switching to it keeps the
+    # native checkpoint. Exercise the reverse conversion directly to verify
+    # round-trip fidelity of the legacy checkpoint format.
     controller.store.switch_device(entry["id"], "cpu")
+    with np.load(checkpoint, allow_pickle=False) as native:
+        assert int(native["epoch"]) == 1
+    from paranam.native_transfer import convert_job
+    convert_job(job, read_json(job / "spec.json"), native=False)
     after = load_checkpoint(checkpoint, weights_only=True, map_location="cpu")
     assert after["global_step"] == before["global_step"]
     assert _history(after) == _history(before)
@@ -105,6 +112,7 @@ def test_real_checkpoint_roundtrip(workspace, tmp_path, monkeypatch, recipe, met
         assert training.job_progress(job)["status"] == "paused"
         assert read_json(job / "resume-0.json")["completed_epoch"] == 2
         controller.store.switch_device(entry["id"], "cpu")
+        convert_job(job, read_json(job / "spec.json"), native=False)
     training.run_job(job)
     assert training.job_progress(job)["status"] == "completed"
     assert read_json(job / "resume-0.json")["completed_epoch"] == 3

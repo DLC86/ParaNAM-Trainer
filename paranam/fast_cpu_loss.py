@@ -5,7 +5,8 @@ import math
 import numpy as np
 from scipy.fft import irfft, rfft
 
-from nam._training_defaults import waveform_loss_scale
+from nam._training_defaults import (synthetic_mute_loss_normalized,
+                                   synthetic_mute_loss_weight, waveform_loss_scale)
 
 
 def mean_power(x):
@@ -25,31 +26,53 @@ def file_energies(targets, synthetic, coefficient, floor_db):
                       for e in result if e is not None):
         raise ValueError("Dual File ESR requires positive energy in real captures")
     floor = raw[(len(raw)-1)//2] * 10**(-floor_db/10)
-    return [None if e is None else tuple(v*max(1., floor/e[0]) for v in e)
+    # A silent target cannot normalize ESR. Use the real training corpus,
+    # independently for raw and pre-emphasized energy (before flooring).
+    reference = (tuple(float(np.median([e[j] for e in result if e is not None])) for j in (0, 1))
+                 if synthetic else None)
+    return [reference if e is None else tuple(v*max(1., floor/e[0]) for v in e)
             for e in result]
+
+
+def mse_batch_scale(settings, energies, synthetic, scale):
+    """Multiplier for a pure MSE batch, including Segment ESR's mute fallback."""
+    if not synthetic:
+        return scale
+    weight = synthetic_mute_loss_weight(settings)
+    mode = settings.get("waveform_loss", "mse")
+    if mode == "mse":
+        return weight * scale
+    if mode == "segment_esr" and synthetic_mute_loss_normalized(settings):
+        return weight / energies[0]
+    return weight
+
+
+def uses_mse_batch(settings, synthetic):
+    """An ESR mute uses MSE in the legacy-compatible objective."""
+    mode = settings.get("waveform_loss", "mse")
+    return mode == "mse" or (synthetic and (
+        mode == "segment_esr" or not synthetic_mute_loss_normalized(settings)))
+
 
 
 def waveform_gradient(pred, target, settings, energies=None, synthetic=False, scale=1.):
     error = pred - target
     mode = settings.get("waveform_loss", "mse")
-    if synthetic or mode == "mse":
-        # ESR objectives use ordinary unweighted MSE for synthetic mute.
-        if synthetic and mode != "mse":
-            scale = 1.
-        return error * (2*scale/error.size)
+    if uses_mse_batch(settings, synthetic):
+        return error * (2*mse_batch_scale(settings, energies, synthetic, scale)/error.size)
     if mode == "segment_esr":
         power = np.sum(target**2, axis=-1, keepdims=True)
         eligible = power >= target.shape[-1]*10**(settings["segment_esr_min_rms_dbfs"]/10)
         return np.where(eligible, 2*error/(power+1e-12), 0) / max(1, eligible.sum())
     raw, emphasized = energies
-    scale *= waveform_loss_scale(settings)
+    scale = waveform_loss_scale(settings) * (synthetic_mute_loss_weight(settings) if synthetic else scale)
     pre = settings.get("dual_pre_emphasis", .85)
     grad = error * (2*settings.get("dual_raw_weight", 1.)*scale/(raw*error.size))
     hp = pre_emphasis(error, pre)
     hp *= 2*scale/(emphasized*hp.size)
     grad[:, 1:] += hp
     grad[:, :-1] -= pre*hp
-    if mode == "dual_file_esr_level":
+    if mode == "dual_file_esr_level" and not synthetic:
         pred_power = np.mean(pred**2, axis=-1, keepdims=True) + 1e-14
         target_power = np.mean(target**2, axis=-1, keepdims=True)
         eligible = target_power >= 10**(settings["rms_level_min_rms_dbfs"]/10)
@@ -68,10 +91,8 @@ def waveform_coefficients(target, settings, energies=None, synthetic=False, scal
     out = np.zeros((batch, 8), np.float32)
     out[:, 6] = 1.
     mode = settings.get("waveform_loss", "mse")
-    if synthetic or mode == "mse":
-        if synthetic and mode != "mse":
-            scale = 1.
-        out[:, 0] = 2*scale/target.size
+    if uses_mse_batch(settings, synthetic):
+        out[:, 0] = 2*mse_batch_scale(settings, energies, synthetic, scale)/target.size
         return out
     if mode == "segment_esr":
         power = np.sum(target**2, axis=-1)
@@ -79,11 +100,11 @@ def waveform_coefficients(target, settings, energies=None, synthetic=False, scal
         out[:, 0] = np.where(eligible, 2/(power+1e-12), 0) / max(1, eligible.sum())
         return out
     raw, emphasized = energies
-    scale *= waveform_loss_scale(settings)
+    scale = waveform_loss_scale(settings) * (synthetic_mute_loss_weight(settings) if synthetic else scale)
     out[:, 0] = 2*settings.get("dual_raw_weight", 1.)*scale/(raw*target.size)
     out[:, 1] = 2*scale/(emphasized*batch*(samples-1))
     out[:, 2] = settings.get("dual_pre_emphasis", .85)
-    if mode == "dual_file_esr_level":
+    if mode == "dual_file_esr_level" and not synthetic:
         power = np.mean(target**2, axis=-1) + 1e-14
         eligible = power >= 10**(settings["rms_level_min_rms_dbfs"]/10)
         factor = settings["rms_level_weight"]*20/(3*np.log(10)*samples*max(1, eligible.sum()))
@@ -190,7 +211,8 @@ class _Resolution:
 _workspaces = {}
 
 
-def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
+def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0,
+                      spectral_convergence=True):
     """Gradient of the mean MRSTFT loss over a batch of windows.
 
     Spectral convergence uses norms over the whole batch, so each window
@@ -203,7 +225,8 @@ def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
     if samples <= RESOLUTIONS[1][0]//2:
         raise ValueError("MRSTFT requires NY greater than 1024 samples")
     if native is not None:
-        return _native_spectral_gradient(pred, target, map, native[:batch])
+        return _native_spectral_gradient(pred, target, map, native[:batch],
+                                         spectral_convergence)
     if samples not in _workspaces:
         _workspaces.clear()  # Keep only the current window length.
         _workspaces[samples] = []
@@ -214,7 +237,10 @@ def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
     target = np.ascontiguousarray(target, np.float32)
     rows = range(batch)
     sums = list(map(lambda i: [r.forward(pred[i], target[i]) for r in spaces[i]], rows))
-    norms = [(math.sqrt(sum(s[r][0] for s in sums)), math.sqrt(sum(s[r][1] for s in sums)))
+    # Spectral convergence off: zero error norms remove exactly that
+    # term in _Resolution.backward, leaving log-magnitude only.
+    norms = [((math.sqrt(sum(s[r][0] for s in sums)) if spectral_convergence else 0.0),
+              math.sqrt(sum(s[r][1] for s in sums)))
              for r in range(len(RESOLUTIONS))]
     result = np.zeros((batch, samples), np.float32)
 
@@ -227,7 +253,7 @@ def spectral_gradient(pred, target, map=map, native=None, *, floor_dbfs=-300.0):
     return result
 
 
-def _native_spectral_gradient(pred, target, map, states):
+def _native_spectral_gradient(pred, target, map, states, spectral_convergence=True):
     """The same two passes in the Fast CPU library (one Spectral per window)."""
     batch, samples = pred.shape
     if any(s.samples != samples for s in states):
@@ -240,6 +266,9 @@ def _native_spectral_gradient(pred, target, map, states):
     for part in sums:  # Window order, so the result does not depend on the pool.
         totals += part
     norms = np.sqrt(totals)
+    if not spectral_convergence:
+        # Native backward adds the convergence term only for norm != 0.
+        norms[0::2] = 0.0
     sizes = batch*states[0].counts
     result = np.zeros((batch, samples), np.float32)
     list(map(lambda i: states[i].backward(norms, sizes, result[i]), rows))
@@ -247,10 +276,18 @@ def _native_spectral_gradient(pred, target, map, states):
     return result
 
 
-def rates_for_update(config, base_rates, epoch, completed_updates):
+def rates_for_update(config, base_rates, epoch, completed_updates, steps_per_epoch=None, planned_epochs=None):
     if not config:
         return base_rates
     kind, kwargs = config["class"], config["kwargs"]
+    if kind == "DurationLR":
+        from .training_strategies import schedule_factor, step_schedule_factor
+        fraction = epoch / max(1, kwargs["epochs"]-1)
+        factor = (step_schedule_factor(kwargs["kind"], kwargs["final"], completed_updates,
+                     (planned_epochs or kwargs["epochs"])*steps_per_epoch, kwargs["warmup"])
+                  if "warmup" in kwargs and steps_per_epoch else
+                  schedule_factor(kwargs["kind"], kwargs["final"], fraction))
+        return [base * factor for base in base_rates]
     if kind == "IndependentGroupLR":
         schedules = (kwargs["audio"], kwargs["hypernetwork"])
     else:

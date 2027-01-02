@@ -7,6 +7,7 @@ from pathlib import Path
 from nam.capture.params import KnobSpec, SwitchSpec
 from paranam import training
 from paranam.recipes import training_preset
+from paranam.training_strategies import DEFAULTS
 from paranam.workspace import Workspace, read_json
 from tests.paranam.test_training import ready
 
@@ -18,8 +19,11 @@ def requested_settings():
         )
     )
     return {
+        **DEFAULTS,
         **saved,
         "cudnn_benchmark": True,
+        # The configurable seed defaults to the historical parametric seed.
+        "training_seed": 938,
         "fast_cpu_mrstft": "auto",
         "fast_cpu_mrstft_residual": False,
         "fast_cpu_threads": 0,
@@ -32,6 +36,7 @@ def requested_settings():
         "fast_cpu_vulkan_async_validation": False,
         "fast_cpu_vulkan_double_buffer": True,
         "hypernetwork_recipe": "HyperA2",
+        "hypernetwork_activation": "default",
         "a2_flavor": "packed",
         "a2_activation": "LeakyReLU",
         "trainable_ir_taps": 0,
@@ -48,6 +53,11 @@ def requested_settings():
         "hypernetwork_hidden_layers": 1,
         "branch_loss_reduction": "sum",
         "snr_weighted_loss_normalization": False,
+        # Explicit advanced-settings option, ON by default: it is
+        # the historical MR-STFT loss (log-magnitude + spectral
+        # convergence). Old projects without the key keep ON;
+        # only an explicit saved False turns it off.
+        "mrstft_spectral_convergence": True,
         "gradient_clipping": True,
         "rms_loss_normalization": True,
         "rms_loss_normalization_exponent": 2.0,
@@ -61,6 +71,9 @@ def requested_settings():
         "rms_level_min_rms_dbfs": -58.0,
         "segment_esr_min_rms_dbfs": -58.0,
         "synthetic_mute_reference_rms": False,
+        # The compatible MSE objective is the default.
+        "synthetic_mute_loss_normalized": False,
+        "synthetic_mute_loss_weight": 1.0,
     }
 
 
@@ -105,10 +118,17 @@ def test_new_projects_use_requested_preset_and_old_projects_keep_settings(tmp_pa
     workspace.preferences["advanced_parametric"]["train_esr_every"] = 1
     workspace.save()
     assert Workspace(workspace.directory).training_options() == normalize_training_architecture(dict(
-        legacy, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
+        legacy, **DEFAULTS, hypernetwork_hidden_size=16, hypernetwork_hidden_layers=1,
         a2_flavor="packed", waveform_loss_scale=1.0,
-        a2_activation="LeakyReLU", trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,
-        train_esr_every=1,
+        a2_activation="LeakyReLU", hypernetwork_activation="default",
+        trainable_ir_taps=0, mrstft_floor_dbfs=-300.0,
+        # No spectral-convergence key in the legacy save: the
+        # historical loss had it on, so it resolves to True
+        # (and stays out of the fingerprint at that default).
+        mrstft_spectral_convergence=True,
+        synthetic_mute_loss_weight=1.0,
+        synthetic_mute_loss_normalized=False,
+        train_esr_every=1, training_seed=938,
         fast_cpu_mrstft="auto", fast_cpu_mrstft_residual=False, fast_cpu_threads=0, fast_cpu_profile=False, fast_cpu_autotune=True, fast_cpu_vulkan=False,
         fast_cpu_vulkan_16bit=True, fast_cpu_vulkan_mrstft_residual=False, fast_cpu_vulkan_on_device=False,
         fast_cpu_vulkan_async_validation=False, fast_cpu_vulkan_double_buffer=True,
@@ -157,6 +177,16 @@ def test_0252_architecture_optimizer_safety_flags_and_both_decay_clocks(workspac
         assert clock["step_size"] == pytest.approx(math.sqrt(62 * schedule["steps_per_epoch"]))
         assert clock["gamma"] == 0.994
     assert spec["learning"]["trainer"]["gradient_clip_val"] == 1.0
-    assert spec["learning"]["trainer"]["benchmark"] is True
+    # cuDNN benchmark is a retired PyTorch/CUDA flag: the preset still
+    # saves cudnn_benchmark=True in advanced_training (fingerprint /
+    # editor compatibility), but a cpugrad job freezes the trainer
+    # benchmark flag off and the resume guard ignores it for native
+    # jobs, so it neither enables anything nor blocks resume.
+    assert spec["preferences"]["advanced_training"]["cudnn_benchmark"] is True
+    assert spec["learning"]["trainer"]["benchmark"] is False
+    assert (
+        spec["preferences"]["advanced_training"]["mrstft_spectral_convergence"]
+        is True
+    )
     assert spec["learning"]["trainer"]["deterministic"] is False
     assert spec["model"]["check_nonfinite_gradients"] is False

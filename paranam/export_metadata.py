@@ -9,18 +9,24 @@ from copy import deepcopy
 
 
 def training_provenance(spec, device=None):
-    """Describe the frozen effective PyTorch recipe, not current UI settings."""
+    """Describe the frozen effective cpugrad recipe, not current UI settings.
+
+    Every training device (GPU/CPU/Kaggle/Colab, and every legacy alias)
+    runs the cpugrad backend; PyTorch remains only for export/ESR.
+    """
     prefs = spec.get("preferences", {})
     requested = prefs.get("device", "auto")
     actual = str(device or "").split(":")[0]
     if requested == "kaggle":
-        backend = "PyTorch (Kaggle)"
+        backend = "cpugrad (Kaggle)"
     elif requested in ("colab", "colab_auto"):
-        backend = "PyTorch (Colab)"
+        backend = "cpugrad (Colab)"
     else:
-        label = {"cpu": "CPU", "cuda": "CUDA", "mps": "MPS", "xpu": "XPU",
-                 "gpu": "GPU"}.get(actual or requested)
-        backend = f"PyTorch ({label})" if label else "PyTorch"
+        label = {"cpu": "CPU", "fast_cpu": "CPU", "cuda": "GPU", "mps": "GPU",
+                 "xpu": "GPU", "gpu": "GPU", "vulkan": "GPU",
+                 "kosmickrisp": "GPU", "moltenvk": "GPU"}.get(
+                     actual or requested)
+        backend = f"cpugrad ({label})" if label else "cpugrad"
     return dict(backend=backend,
                 waveform_loss="mse" if spec.get("static_captures") else
                     spec.get("learning", {}).get("waveform_loss", "mse"),
@@ -44,7 +50,20 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
     from .a2_flavors import flavor_for, select_export
 
     payload = deepcopy(payload)
+    # The trained payload is authoritative for network topology: its
+    # weights were produced by the frozen native template, which can
+    # legitimately differ from the spec's declared config (legacy jobs,
+    # device switches). The spec still supplies the parameter layout,
+    # whose display indices can differ from the payload's.
+    topology = {}
     if not spec.get("static_captures"):
+        payload_config = payload.get("config", {})
+        for key in ("hypernet", "conditioning", "conditioner_activation", "head_scale", "activation",
+                    "submodels", "sizes"):
+            if key in payload_config:
+                topology[key] = deepcopy(payload_config[key])
+        if isinstance(topology.get("hypernet"), dict):
+            topology["hypernet"].pop("delta_map", None)
         payload = select_export(payload, flavor_for(spec), finalize=False)
     metadata = payload.setdefault("metadata", {})
     training = metadata.get("training", {})
@@ -81,6 +100,13 @@ def finalize_native_export(payload, spec, member=0, *, intermediate=False):
             clear_unset_output_calibration(payload)
         else:
             config = deepcopy(spec["model"]["net"]["config"])
+            if topology:
+                # Reconstruct the net that actually produced these
+                # weights; a spec/template topology divergence must not
+                # fail the export after training has completed.
+                for key in ("hypernet", "conditioning", "conditioner_activation", "activation"):
+                    config.pop(key, None)
+                config.update(topology)
             config["sample_rate"] = payload["sample_rate"]
             flavor = flavor_for(spec)
             if flavor != "packed":

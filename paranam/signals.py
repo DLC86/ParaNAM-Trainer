@@ -10,8 +10,10 @@ def asset_path(name):
     return Path(__file__).resolve().parent / "assets" / name
 
 
-def verify_assets():
+def verify_assets(*, include_source=False):
+    """Verify runtime signals; source-only provenance assets are optional in installers."""
     records = json.loads(asset_path("manifest.json").read_text(encoding="utf-8"))
+    records = [record for record in records if include_source or not record.get("source_only", False)]
     for record in records:
         path = asset_path(record["file"])
         if (

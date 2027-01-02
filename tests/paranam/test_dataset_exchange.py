@@ -261,3 +261,19 @@ def test_optional_step_adapts_to_control_units_without_snapping_capture_values(r
     manifest = read_manifest(source)
     assert manifest.controls[0].to_spec().step == pytest.approx(0.001)
     assert manifest.captures[0].params["Gain"] == 0.0125
+
+
+def test_manifest_auto_alignment_resolves_signed_offset_and_preserves_wav(rendered_dataset, tmp_path):
+    source, data = rendered_dataset
+    x, rate = sf.read(source.parent / data["captures"][0]["path"],dtype="float32")
+    path=source.parent/"delayed.wav"
+    y=np.zeros_like(x)
+    y[137:]=x[:-137]*.8
+    sf.write(path,y,rate,subtype="PCM_24")
+    data["captures"][0].update(path=path.name,delay="auto")
+    source.write_text(json.dumps(data))
+    ws=import_dataset(source,tmp_path/"Delayed import")
+    entry=ws.project.entries[0]
+    assert entry.delay==137
+    assert (ws.directory/entry.y_path).read_bytes()==path.read_bytes()
+    assert read_manifest(ws.directory/"dataset_manifest.json").captures[0].delay==137

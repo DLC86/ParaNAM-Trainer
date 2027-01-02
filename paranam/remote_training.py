@@ -28,27 +28,21 @@ def preferred_device(entry, spec):
 
 
 def device_label(device, progress):
-    from .fast_cpu_options import MAC_VULKAN_DEVICES, VULKAN_TRAINING_DEVICES
+    from .fast_cpu_options import DEVICE_LABELS, canonical_device
     name = str(progress.get("device_name") or "")
-    if device in REMOTE_DEVICES:
+    if device == "auto":
+        # Automatic resolved into GPU/CPU; label by what actually ran.
+        return "GPU" if name.startswith("Vulkan GPU") else "CPU"
+    try:
+        canonical, _ = canonical_device(device)
+    except ValueError:
+        canonical = device
+    if canonical in REMOTE_DEVICES:
         vulkan = name.startswith("Vulkan GPU")
-        return REMOTE_DEVICES[device] + (" · Vulkan GPU" if vulkan else "")
-    if device in VULKAN_TRAINING_DEVICES or name.startswith("Vulkan GPU"):
-        if progress.get("device") == "cpu":
-            return "Fast CPU"
-        if name.startswith("Vulkan GPU"):
-            for driver, label in MAC_VULKAN_DEVICES.items():
-                if driver in name.lower():
-                    return label
-        return MAC_VULKAN_DEVICES.get(device, "Vulkan GPU")
-    if device == "fast_cpu" or str(progress.get("device_name") or "").lower().startswith("fast cpu"):
-        return "Fast CPU"
-    actual = (progress.get("device") or "").split(":")[0]
-    if actual == "cpu" or device == "cpu":
-        return "CPU"
-    if actual in ("cuda", "mps", "xpu") or device in ("gpu", "cuda", "mps", "xpu"):
-        return "GPU"
-    return "Automatic"
+        return REMOTE_DEVICES[canonical] + (" · GPU" if vulkan else "")
+    if canonical == "gpu" or name.startswith("Vulkan GPU"):
+        return "CPU" if progress.get("device") == "cpu" else "GPU"
+    return DEVICE_LABELS.get(canonical, "GPU")
 
 
 def source_bundle(root, destination):
@@ -70,6 +64,9 @@ def source_bundle(root, destination):
             archive.write(license, f"licenses/{license.name}")
         for name in ("pyproject.toml", "README.md", "LICENSE"):
             archive.write(root / name, name)
+        for name in ("LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "CREDITS.md"):
+            if (root / name).is_file():
+                archive.write(root / name, name)
 
 
 def _read(path):
@@ -125,6 +122,9 @@ def _progress(job, **changes):
     else:
         progress = _read(path) if path.exists() else {}
         old_message = progress.get("message")
+        if "elapsed" in changes:
+            changes["remote_elapsed"] = changes["elapsed"]
+            changes["elapsed"] = max(float(progress.get("elapsed") or 0), float(changes["elapsed"] or 0))
         progress.update(changes)
         _write(path, progress)
     if "message" in changes and changes["message"] != old_message:
@@ -137,8 +137,17 @@ def report_remote_metrics(job, data, provider):
     _progress(job, **metrics, status="running", message=f"{provider} training")
     if metrics.get("epoch") and metrics.get("epochs") and not (Path(job) / "remote-output.log").exists():
         fraction = metrics.get("batch_fraction", 0)
-        _append_log(job, "\r" + epoch_line(metrics["epoch"], metrics["epochs"], provider, fraction,
-                                            "Training", metrics.get("iterations_per_second")))
+        label = metrics.get("training_label") or provider
+        phase = metrics.get("training_phase") or "Training"
+        speed = metrics.get("epoch_iterations_per_second", metrics.get("iterations_per_second"))
+        line = epoch_line(metrics["epoch"], metrics["epochs"], label, fraction, phase, speed)
+        if (phase == "Validation ESR" and metrics.get("completed_epoch") == metrics["epoch"]
+                and metrics.get("validation_esr_full") is not None and metrics.get("validation_esr_lite") is not None):
+            line += f" | Full={metrics['validation_esr_full']:.6g} | Lite={metrics['validation_esr_lite']:.6g}"
+            if metrics.get("train_esr_full") is not None and metrics.get("train_esr_lite") is not None:
+                line += f" | Train ESR Full={metrics['train_esr_full']:.6g} | Lite={metrics['train_esr_lite']:.6g}"
+            line += "\n"
+        _append_log(job, "\r" + line)
 
 
 def sync_remote_log(job, content):
@@ -170,8 +179,6 @@ def _relative_capture(project, value):
 def prepare(job, *, flat_source=False):
     job = Path(job)
     spec = _read(job / "spec.json")
-    if spec["preferences"].get("mode") == "active_learning":
-        raise ValueError("Remote training supports Normal capture planning")
     # The source package always refers to its own portable workspace.
     # A validated checkpoint is overlaid separately, never used to overwrite
     # the frozen spec or captured audio.
@@ -191,9 +198,9 @@ def prepare(job, *, flat_source=False):
         from .fast_cpu_options import uses_cloud_vulkan
         native = uses_cloud_vulkan(spec["preferences"])
         if native:
-            from .cloud_vulkan import bundle_has_libraries
-            if not bundle_has_libraries(source):
-                raise ValueError("This installation does not include the Linux Vulkan training libraries.")
+            from .cloud_vulkan import bundle_has_cpugrad
+            if not bundle_has_cpugrad(source):
+                raise ValueError("This installation does not include the Linux cpugrad GPU training library.")
         entries = [spec["data"].get("common", {})]
         for split in ("train", "validation", "train_evaluation"):
             entries.extend(spec["data"].get(split, []))
@@ -220,6 +227,12 @@ def prepare(job, *, flat_source=False):
             archive.writestr("instance-id.txt", instance["id"])
             if native:
                 archive.write(job / "fast-cpu-template.json", "fast-cpu-template.json")
+                # Active-learning ensemble inits frozen per member.
+                for member in range(1, spec.get("members", 1)):
+                    member_template = job / f"member-{member}" / "native-template.json"
+                    if member_template.is_file():
+                        archive.write(member_template,
+                                      f"member-{member}/native-template.json")
             archive.writestr("project/paranam.json", json.dumps(preferences))
             archive.write(project / "capture_project.json", "project/capture_project.json")
             for path in sorted(paths):
@@ -297,50 +310,6 @@ def stage_paranam(bundle, work):
     print("ParaNAM training package verified; starting Python " + sys.version.split()[0], flush=True)
     return source
 
-def check_cuda_runtime(environment, source):
-    # Probe in the same interpreter and environment as the training worker.
-    # This also diagnoses retries that reuse an older uploaded source tree.
-    probe = """
-import os
-import shutil
-import subprocess
-import torch
-
-print("Cloud GPU diagnostic: PyTorch=" + str(torch.__version__)
-      + ", compiled CUDA=" + str(torch.version.cuda)
-      + ", CUDA_VISIBLE_DEVICES=" + repr(os.environ.get("CUDA_VISIBLE_DEVICES")), flush=True)
-smi = shutil.which("nvidia-smi")
-if smi:
-    try:
-        result = subprocess.run([smi, "-L"], capture_output=True, text=True, timeout=15)
-        print("nvidia-smi (exit " + str(result.returncode) + "): "
-              + (result.stdout + result.stderr).strip(), flush=True)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print("nvidia-smi failed: " + str(error), flush=True)
-else:
-    print("nvidia-smi not found", flush=True)
-
-available = torch.cuda.is_available()
-print("CUDA available=" + str(available) + ", device count="
-      + str(torch.cuda.device_count()), flush=True)
-if torch.version.cuda is None:
-    raise RuntimeError("The cloud image contains a CPU-only PyTorch build. Select a GPU runtime with a CUDA-enabled image.")
-if not available:
-    try:
-        torch.cuda.init()
-    except Exception as error:
-        raise RuntimeError("CUDA initialization failed: " + str(error)) from error
-    raise RuntimeError("No CUDA GPU is available after requesting a GPU runtime.")
-for index in range(torch.cuda.device_count()):
-    print("CUDA device " + str(index) + ": " + torch.cuda.get_device_name(index), flush=True)
-# Verify a real CUDA operation, not just device enumeration.
-x = torch.ones(8, device="cuda:0", requires_grad=True)
-x.square().sum().backward()
-torch.cuda.synchronize(0)
-print("CUDA forward/backward probe passed", flush=True)
-"""
-    subprocess.run([sys.executable, "-c", probe], cwd=str(source), env=environment, check=True)
-
 
 def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=None):
     source = stage_paranam(bundle, work)
@@ -365,33 +334,48 @@ def run_paranam(bundle, work, checkpoint=None, expected_id=None, epoch_target=No
         (work / "epoch-target.json").write_text(json.dumps({"epochs": int(epoch_target)}))
     # Training consumes existing WAVs, not audio devices. The capture backend
     # imports sounddevice lazily; never install desktop audio drivers in the cloud.
+    import json as _json
+    _prefs = _json.loads((work / "spec.json").read_text(encoding="utf-8"))["preferences"]
+    # Kaggle/Colab always run the cpugrad GPU backend; a saved legacy
+    # cloud_training_engine="pytorch" migrates to it (logged by the worker).
+    if _prefs.get("device") not in ("kaggle", "colab", "colab_auto"):
+        raise RuntimeError("Remote training only runs on Kaggle/Colab with the cpugrad GPU backend; requeue this job on Kaggle or Colab.")
+    # Native training does not use a Torch GPU runtime, but NAM's package
+    # initializers still import data/model/legacy-checkpoint modules. Probe
+    # their actual import dependencies, not just the native arithmetic layer.
+    # In particular nam.data imports wavio unconditionally.
     dependencies = {
-        "pytorch_lightning": "pytorch-lightning<=2.6.1", "wavio": "wavio>=0.0.5",
-        "tensorboard": "tensorboard", "tqdm": "tqdm",
-        "filelock": "filelock", "psutil": "psutil", "librosa": "librosa", "requests": "requests",
-        "pydantic": "pydantic>=2.0.0", "matplotlib": "matplotlib",
+        "filelock": "filelock", "psutil": "psutil",
+        "pydantic": "pydantic>=2.0.0",
         "soundfile": "soundfile", "scipy": "scipy", "numpy": "numpy",
-        "safetensors": "safetensors>=0.5",
+        "wavio": "wavio>=0.0.5", "librosa": "librosa", "tqdm": "tqdm",
+        "matplotlib": "matplotlib", "pytorch_lightning": "pytorch_lightning<=2.6.1",
+        "threadpoolctl": "threadpoolctl", "safetensors": "safetensors>=0.5",
     }
-    missing = [requirement for module, requirement in dependencies.items()
-               if importlib.util.find_spec(module) is None]
-    if missing:
-        print("Missing training dependencies: " + ", ".join(missing), flush=True)
+
+    def install_missing(requirements, extra=()):
+        if not requirements:
+            return
+        print("Missing training dependencies: " + ", ".join(requirements), flush=True)
         try:
-            subprocess.run([sys.executable, "-m", "pip", "install", "--retries", "1", "--timeout", "15", *missing], check=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "--retries", "1", "--timeout", "15",
+                            *extra, *requirements], check=True)
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
-                "Could not install required training dependencies: " + ", ".join(missing)
+                "Could not install required training dependencies: " + ", ".join(requirements)
                 + ". Check the notebook Internet setting and PyPI connectivity, then retry."
             ) from error
+
+    # Keep an interpreter's working Torch installation. If absent, only the
+    # CPU build is needed for imports, legacy checkpoints and model helpers;
+    # all training GPU kernels come from the bundled Vulkan library.
+    if importlib.util.find_spec("torch") is None:
+        install_missing(["torch"], ("--index-url", "https://download.pytorch.org/whl/cpu"))
+    missing = [requirement for module, requirement in dependencies.items()
+               if importlib.util.find_spec(module) is None]
+    install_missing(missing)
     environment = dict(os.environ, PYTHONPATH=str(source), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
-    import json
-    preferences = json.loads((work / "spec.json").read_text(encoding="utf-8"))["preferences"]
-    vulkan = preferences.get("device") in ("kaggle", "colab", "colab_auto") and preferences.get("cloud_training_engine") == "vulkan"
-    if not vulkan:
-        check_cuda_runtime(environment, source)
-    worker = "paranam.cloud_vulkan" if vulkan else "paranam.remote_worker"
-    subprocess.run([sys.executable, "-m", worker, str(work.resolve())],
+    subprocess.run([sys.executable, "-m", "paranam.cloud_vulkan", str(work.resolve())],
                    cwd=str(source), env=environment, check=True)
 '''
 
@@ -495,7 +479,9 @@ def public_progress(progress):
     # Remote paths and worker control flags never become local queue state.
     keys = ("epoch", "epochs", "member", "members", "elapsed", "eta", "best_esr",
             "best_train_esr", "best_validation", "esr_history", "esr_history_member",
-            "batch_fraction", "batches_completed", "iterations_per_second", "batch_size",
+            "batch_fraction", "batches_completed", "iterations_per_second", "epoch_iterations_per_second",
+            "training_label", "training_phase", "validation_esr_full", "validation_esr_lite",
+            "train_esr_full", "train_esr_lite", "batch_size",
             "train_batches", "completed_epoch", "device_name", "completed_at",
             "completed_members", "member_results")
     return {key: progress[key] for key in keys if key in progress}
@@ -706,7 +692,7 @@ def _prepare_failed_kaggle_retry(job, state, reference):
     # Do not replay old logs or display the previous version's progress.
     (job / "remote-output.log").unlink(missing_ok=True)
     _progress(job, status="running", epoch=0, completed_epoch=0, batch_fraction=0,
-              iterations_per_second=None, best_esr=None, best_train_esr=None,
+              iterations_per_second=None, epoch_iterations_per_second=None, best_esr=None, best_train_esr=None,
               esr_history=[], eta=None, message="Restarting failed Kaggle notebook with updated training code")
 
 

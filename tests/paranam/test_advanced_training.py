@@ -124,6 +124,28 @@ def test_static_rms_default_off_and_preserves_existing_explicit_setting(
     assert window.advanced_fields["rms_loss_normalization"].isChecked()
 
 
+def test_async_validation_defaults_on_for_static_only(workspace):
+    assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is True
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_async_validation"] is False
+    # An explicit saved setting still wins over the type-specific default.
+    workspace.preferences["advanced_static"] = {"fast_cpu_vulkan_async_validation": False}
+    workspace.preferences["advanced_parametric"] = {"fast_cpu_vulkan_async_validation": True}
+    assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is False
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_async_validation"] is True
+    workspace.preferences["advanced_static"] = {"fast_cpu_vulkan_async_validation": "yes"}
+    assert workspace.training_options("static")["fast_cpu_vulkan_async_validation"] is True
+
+
+def test_mrstft_residual_is_opt_in_and_checkbox_is_authoritative(workspace):
+    # Measured significantly slower on RTX 4060: never default or force on.
+    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is False
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_mrstft_residual"] is False
+    workspace.preferences["advanced_static"] = {"fast_cpu_vulkan_mrstft_residual": False}
+    workspace.preferences["advanced_parametric"] = {"fast_cpu_vulkan_mrstft_residual": True}
+    assert workspace.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is False
+    assert workspace.training_options("parametric")["fast_cpu_vulkan_mrstft_residual"] is True
+
+
 def test_checkpoint_rows_are_hidden_for_static_training(window, workspace):
     window._attach(workspace)
     form = window.advanced_panel.layout()
@@ -599,3 +621,78 @@ def test_validation_checkpoint_defaults_to_train_esr_every_epoch(window, workspa
     assert interval.value() == 1 and interval.isEnabled()
     interval.setValue(3)
     assert window.workspace.training_options("parametric")["train_esr_every"] == 3
+
+
+def test_spectral_convergence_defaults_on_and_explicit_off_persists(window, workspace):
+    # Historical loss: on by default for both kinds, old projects included.
+    assert workspace.training_options("static")["mrstft_spectral_convergence"] is True
+    assert workspace.training_options("parametric")["mrstft_spectral_convergence"] is True
+    workspace.preferences["advanced_static"] = {"mrstft_spectral_convergence": "off"}
+    assert workspace.training_options("static")["mrstft_spectral_convergence"] is True
+    workspace.preferences["advanced_static"] = {"mrstft_spectral_convergence": False}
+    workspace.save()
+    reopened = Workspace(workspace.directory)
+    assert reopened.training_options("static")["mrstft_spectral_convergence"] is False
+    assert reopened.training_options("parametric")["mrstft_spectral_convergence"] is True
+    window._attach(reopened)
+    window.capture_kind.setCurrentIndex(window.capture_kind.findData("static"))
+    field = window.advanced_fields["mrstft_spectral_convergence"]
+    assert not field.isChecked() and field.isEnabled()
+    # Inert but persisted while Fit MRSTFT is off; residual stays separate.
+    window.advanced_fields["fit_mrstft"].setChecked(False)
+    assert not field.isEnabled() and not field.isChecked()
+    assert reopened.training_options("static")["fast_cpu_vulkan_mrstft_residual"] is False
+
+
+@pytest.mark.parametrize("kind", ["static", "parametric"])
+def test_spectral_convergence_off_reaches_spec_and_blocks_resume_change(workspace, kind):
+    workspace.preferences["capture_type"] = kind
+    workspace.preferences["advanced_" + kind] = {"mrstft_spectral_convergence": False}
+    workspace.generate_plan()
+    ready(workspace)
+    job = training.make_job(workspace)
+    spec = read_json(job / "spec.json")
+    assert spec["model"]["loss"]["mrstft_spectral_convergence"] is False
+    assert spec["preferences"]["advanced_training"]["mrstft_spectral_convergence"] is False
+    (job / "resume-0.ckpt").touch()
+    assert training.job_can_resume(workspace, job)
+    workspace.preferences["advanced_" + kind]["mrstft_spectral_convergence"] = True
+    assert not training.job_can_resume(workspace, job)
+
+
+def test_spectral_convergence_gradient_on_off():
+    import numpy as np
+    from paranam.fast_cpu_loss import spectral_gradient
+
+    rng = np.random.default_rng(7)
+    pred = rng.normal(0, 0.1, (2, 2048)).astype(np.float32)
+    target = rng.normal(0, 0.1, (2, 2048)).astype(np.float32)
+    on = spectral_gradient(pred, target)
+    off = spectral_gradient(pred, target, spectral_convergence=False)
+    assert np.all(np.isfinite(on)) and np.all(np.isfinite(off))
+    assert np.abs(on - off).max() > 0  # convergence term really removed
+    # Default argument is exactly the historical (on) gradient.
+    assert np.array_equal(on, spectral_gradient(pred, target,
+                                                spectral_convergence=True))
+
+
+@pytest.mark.parametrize("scheduler", ["adaptive_exponential", "cosine", "constant"])
+def test_opt_in_strategies_freeze_job_and_keep_resume(workspace, scheduler):
+    from paranam.fast_cpu_loss import rates_for_update
+    workspace.preferences["epochs"] = 20
+    workspace.preferences["advanced_parametric"].update(
+        capture_combinations_per_batch=4, learning_rate_scheduler=scheduler,
+        final_learning_rate_percent=2., weight_averaging="ema")
+    workspace.generate_plan()
+    ready(workspace)
+    spec = read_json(training.make_job(workspace) / "spec.json")
+    options = spec["preferences"]["advanced_training"]
+    assert options["capture_combinations_per_batch"] == 4
+    assert options["weight_averaging"] == "ema"
+    config = spec["model"]["lr_scheduler"]
+    assert config["class"] == "DurationLR"
+    assert config["kwargs"]["epochs"] == 20
+    rates = [.004,.001]
+    assert rates_for_update(config,rates,0,0) == rates
+    factor = 1. if scheduler == "constant" else .02
+    assert rates_for_update(config,rates,19,100) == pytest.approx([v*factor for v in rates])

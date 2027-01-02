@@ -5,6 +5,7 @@ from pathlib import Path
 
 from nam._training_defaults import (
     DEFAULT_PARAMETRIC_WEIGHT_DECAY,
+    DEFAULT_SYNTHETIC_MUTE_LOSS_WEIGHT,
     DEFAULT_WAVEFORM_LOSS_SCALE,
     DEFAULT_WEIGHT_DECAY,
     MRSTFT_FLOOR_OFF_DBFS,
@@ -77,22 +78,33 @@ def default_parametric_weight_decay(waveform_loss):
     )
 
 
+def legacy_hypernetwork_activation(recipe):
+    """Resolve the persisted legacy 'default' alias, not new presets."""
+    return "ReLU" if recipe in FILM_PRESETS else "LeakyReLU"
+
+
 def training_preset(name):
     if name not in ("HyperA2", *FILM_PRESETS):
         raise ValueError(f"Unknown training preset: {name}")
     # Each recipe is explicit; frozen jobs keep their own effective options.
     film = name in FILM_PRESETS
+    from .training_strategies import DEFAULTS
     return dict(
+        **DEFAULTS,
         a2_flavor="packed",
         a2_activation="LeakyReLU",
         trainable_ir_taps=0,
         rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         cudnn_benchmark=True,
         deterministic_training=False,
+        training_seed=938,
         **FAST_CPU_DEFAULTS,
         hypernetwork_rate_preset="fixed_1000" if film else "a2_dataset_sqrt",
         hypernetwork_lr_decay=0.95 if film else 0.994,
         hypernetwork_recipe=name,
+        # FiLM's legacy (missing/"default") setting means ReLU in old jobs.
+        # Store the new training default explicitly so it never changes those jobs.
+        hypernetwork_activation="LeakyReLU" if name == "FiLMA2 Neural" else "default",
         hypernetwork_mode="low_rank",
         hypernetwork_rank=DEFAULT_HYPERNETWORK_RANK if film else 4,
         hypernetwork_hidden_size=16,
@@ -120,12 +132,15 @@ def training_preset(name):
         segment_esr_min_rms_dbfs=DEFAULT_SEGMENT_ESR_MIN_RMS_DBFS,
         snr_weighted_loss_normalization=False,
         mrstft_weight=0.0005,
+        mrstft_spectral_convergence=True,
         mrstft_floor_dbfs=MRSTFT_FLOOR_OFF_DBFS,
         weight_decay=default_parametric_weight_decay("dual_file_esr"),
         gradient_clipping=True,
         gradient_clip_val=1.0,
         check_nonfinite_gradients=False,
         synthetic_mute_reference_rms=False,
+        synthetic_mute_loss_normalized=False,
+        synthetic_mute_loss_weight=DEFAULT_SYNTHETIC_MUTE_LOSS_WEIGHT,
     )
 
 

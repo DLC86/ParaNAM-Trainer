@@ -35,9 +35,12 @@
           "type": "string"
         },
         "delay": {
+          "anyOf": [
+            {"type": "integer"},
+            {"const": "auto", "type": "string"}
+          ],
           "default": 0,
-          "title": "Delay",
-          "type": "integer"
+          "title": "Delay"
         },
         "metadata": {
           "additionalProperties": true,

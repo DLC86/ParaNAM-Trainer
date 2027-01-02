@@ -128,6 +128,10 @@ Each capture can specify:
 
 - `delay`: signed integer sample alignment offset, default `0`. It must be shorter
   than the recording. A sample-synchronous circuit render normally uses `0`.
+  Set `"delay": "auto"` to detect the offset from isolated input timing impulses or
+  consistent program correlation (up to ±0.2 s). Ambiguous alignment requires an
+  explicit integer; the saved portable manifest stores the resolved offset, not
+  a new detection request. Original WAV files remain unchanged.
 - `metadata`: an arbitrary JSON object, retained under the imported capture's
   `dataset_metadata` namespace and in the portable manifest.
 

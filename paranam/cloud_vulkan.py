@@ -1,4 +1,8 @@
-"""Linux Vulkan runtime for the native training worker in GPU notebooks."""
+"""Linux cpugrad runtime for the Kaggle/Colab training devices in GPU notebooks.
+
+(Module and build/cloud-vulkan staging names predate the cpugrad engine and
+are kept for the CI artifact contract; the shipped library is cpugrad's.)
+"""
 import ctypes.util
 import json
 import os
@@ -10,7 +14,13 @@ import sys
 import zipfile
 
 
-LIBRARIES = ("libparanam_fast_cpu.so", "libparanam_vulkan_a2.so")
+# The Linux native library shipped to Kaggle/Colab workers in the source
+# bundle: the cpugrad engine (IllusionFpv/cpugrad pnam, GPU build), staged
+# into build/cloud-vulkan by packaging/build_cpugrad.py so the cloud-vulkan
+# workflow artifact carries it without listing it explicitly. The old Fast
+# CPU and Vulkan A2 libraries are no longer shipped to cloud workers.
+LIBRARIES = ("libparanam_cpugrad.so",)
+CPUGRAD_LIBRARY = LIBRARIES[0]
 NVIDIA_LIBRARIES = (Path("/usr/local/nvidia/lib64"), Path("/usr/lib64-nvidia"))
 
 
@@ -32,6 +42,11 @@ def bundle_has_libraries(path):
             return all(archive.getinfo(f"paranam/{name}").file_size > 0 for name in LIBRARIES)
     except (OSError, KeyError, zipfile.BadZipFile):
         return False
+
+
+def bundle_has_cpugrad(path):
+    """The bundle carries the cpugrad GPU library (the only cloud library)."""
+    return bundle_has_libraries(path)
 
 
 def available():
@@ -65,7 +80,13 @@ def runtime_environment(job):
     environment["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
         str(driver.parent), environment.get("LD_LIBRARY_PATH"))))
     environment.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd),
-                       XDG_RUNTIME_DIR=str(runtime), PARANAM_FAST_CPU_ENGINE="vulkan")
+                       XDG_RUNTIME_DIR=str(runtime))
+    # Kaggle/Colab always run the cpugrad GPU backend; a stale engine
+    # override from the notebook environment must not reroute the job.
+    environment.pop("PARANAM_FAST_CPU_ENGINE", None)
+    cpugrad = Path(__file__).with_name(CPUGRAD_LIBRARY)
+    if cpugrad.is_file():
+        environment["PARANAM_CPUGRAD_LIBRARY"] = str(cpugrad)
     probe = subprocess.run(["vulkaninfo", "--summary"], env=environment, timeout=45,
                            text=True, capture_output=True)
     names = re.findall(r"^\s*deviceName\s*=\s*(.+)$", probe.stdout, re.MULTILINE)
@@ -85,20 +106,40 @@ def runtime_environment(job):
 
 
 def probe_compute():
+    """Verify the bundled cpugrad DSO is a GPU build and computes.
+
+    Checks pnam_cpugrad_has_gpu()/pnam_cpugrad_version() (a CPU-only DSO
+    must never satisfy a Kaggle/Colab GPU job), then runs a real
+    forward/backward through gpugrad_model.GpugradPair on each selected
+    device. There is no legacy Vulkan fallback: a failed probe fails
+    the job instead of silently training on another engine.
+    """
     import numpy as np
-    from .vulkan_model import RECEPTIVE_FIELD, VulkanA2
+    from . import gpugrad_model
 
+    if not gpugrad_model.available():
+        raise RuntimeError(
+            f"The cpugrad cloud library is missing: {gpugrad_model.library_path()}")
+    if not gpugrad_model.has_gpu():
+        raise RuntimeError(
+            f"The bundled cpugrad library is CPU-only: {gpugrad_model.version()}")
     indices = os.environ.get("PARANAM_VULKAN_DEVICES", "").strip()
-    for device in ([int(index) for index in indices.split(",")] if indices else [None]):
-        frames = 128
-        model = VulkanA2(3, frames, 1, 1., device=device)
-        output = model.forward(np.zeros((1, model.count), dtype=np.float32),
-                               np.zeros((1, frames + RECEPTIVE_FIELD), dtype=np.float32))
-        gradient = model.backward(np.ones_like(output))
-        if not (np.isfinite(output).all() and np.isfinite(gradient).all()):
-            raise RuntimeError(f"Vulkan A2 compute probe failed on {model.device}")
-        print(f"Vulkan A2 forward/backward probe passed on {model.device}", flush=True)
-
+    devices = [int(index) for index in indices.split(",")] if indices else [None]
+    frames = 128
+    for device in devices:
+        pair = gpugrad_model.GpugradPair(frames, 1, (1., 1.), (0,), [device])
+        try:
+            weights = [np.zeros(gpugrad_model.weight_count(3), np.float32), None]
+            samples = [np.zeros(frames + gpugrad_model.RECEPTIVE_FIELD, np.float32)]
+            output = pair.forward(weights, samples)[0]
+            gradient = pair.backward([np.ones_like(output), None], summed=True)[0]
+            if not (np.isfinite(output).all() and np.isfinite(gradient).all()):
+                raise RuntimeError(
+                    f"cpugrad GPU compute probe failed on {pair.device}")
+            print(f"cpugrad GPU forward/backward probe passed on {pair.device} "
+                  f"({gpugrad_model.version()})", flush=True)
+        finally:
+            pair.close()
 
 if __name__ == "__main__":
     job = Path(sys.argv[1]).resolve()

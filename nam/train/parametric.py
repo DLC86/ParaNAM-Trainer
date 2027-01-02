@@ -22,7 +22,9 @@ from pytorch_lightning.callbacks import ModelCheckpoint as _ModelCheckpoint
 from torch.utils.data import DataLoader as _DataLoader
 from torch.utils.data import Sampler as _Sampler
 
-from nam._training_defaults import waveform_loss_scale as _waveform_loss_scale
+from nam._training_defaults import (waveform_loss_scale as _waveform_loss_scale,
+    synthetic_mute_loss_weight as _synthetic_mute_loss_weight,
+    synthetic_mute_loss_normalized as _synthetic_mute_loss_normalized)
 from nam.capture.export import MUTE_ANCHOR_DEFAULTS as _MUTE_ANCHOR_DEFAULTS
 from nam.capture.export import mute_anchor_settings as _mute_anchor_settings
 from nam.data import ConcatDataset as _ConcatDataset
@@ -826,6 +828,9 @@ class _ParametricLightningModule(_LightningModule):
         self._synthetic_train_indices: frozenset[int] = frozenset()
         self._synthetic_val_indices: frozenset[int] = frozenset()
         self._synthetic_reference_rms = True
+        self._synthetic_loss_weight = 1.
+        self._synthetic_loss_normalized = False
+        self._synthetic_loss_energy = None
         self._train_mute_powers: dict[str, list[float]] = {}
         self._val_mute_powers: dict[str, list[float]] = {}
 
@@ -1001,6 +1006,12 @@ class _ParametricLightningModule(_LightningModule):
 
     def set_waveform_loss(self, learning_config):
         mode, min_rms_dbfs = _waveform_loss_settings(learning_config)
+        self._synthetic_loss_weight = (_synthetic_mute_loss_weight(learning_config)
+                                       if "synthetic_mute_loss_normalized" in learning_config else 1.)
+        # Old Torch jobs always used MSE; only explicit new jobs opt into
+        # normalized mute loss. Native frozen jobs retain their own policy.
+        self._synthetic_loss_normalized = ("synthetic_mute_loss_normalized" in learning_config
+                                           and _synthetic_mute_loss_normalized(learning_config))
         self._dual_settings = _dual_file_esr_settings(learning_config) if mode in _DUAL_FILE_ESR_MODES else None
         self._waveform_loss_scale = (
             _waveform_loss_scale(learning_config) if self._dual_settings is not None else 1.0
@@ -1429,6 +1440,15 @@ class _ParametricLightningModule(_LightningModule):
                     if name in ("MSE", "MSE_FFT"):
                         if (segment_esr or dual) and not synthetic_mute:
                             continue  # MSE remains available for logging.
+                        if synthetic_mute:
+                            weight *= self._synthetic_loss_weight
+                            if self._synthetic_loss_normalized and dual:
+                                pre, raw_weight, _ = self._dual_settings
+                                loss = loss + weight * self._waveform_loss_scale * _dual_file_esr(
+                                    preds, _torch.zeros_like(targets), self._synthetic_loss_energy, pre, raw_weight)
+                                continue
+                            if self._synthetic_loss_normalized and segment_esr:
+                                weight /= self._synthetic_loss_energy[0]
                         if not (segment_esr or dual):
                             weight *= mse_scale
                     elif name in ("MRSTFT", "Pre-emphasized MRSTFT"):
@@ -1841,6 +1861,22 @@ def main(
             (capture.y for capture in _iter_inner_datasets(dataset_train)),
             model._synthetic_train_indices, pre, floor,
         )
+    if model._synthetic_train_indices and model._synthetic_loss_normalized and (
+            model._dual_settings is not None or model._segment_esr_min_power is not None):
+        from statistics import median
+        pairs = []
+        pre = model._dual_settings[0] if model._dual_settings is not None else .85
+        for i, capture in enumerate(_iter_inner_datasets(dataset_train)):
+            if i in model._synthetic_train_indices:
+                continue
+            y = capture.y.detach().double()
+            raw = y.square().mean().item()
+            emphasized = (y[..., 1:] - pre * y[..., :-1]).square().mean().item() if model._dual_settings is not None else raw
+            if raw > 0 and emphasized > 0 and _isfinite(raw) and _isfinite(emphasized):
+                pairs.append((raw, emphasized))
+        if not pairs:
+            raise ValueError("Synthetic Mute ESR needs positive reference energy")
+        model._synthetic_loss_energy = tuple(median(p[j] for p in pairs) for j in (0, 1))
     rms_exponent = learning_config.get("rms_loss_normalization_exponent", 2.0)
     if isinstance(rms_exponent, bool) or not isinstance(rms_exponent, (float, int)) or not _isfinite(rms_exponent) or not 0.01 <= rms_exponent <= 2.0:
         raise ValueError("RMS loss normalization exponent must be between 0.01 and 2")

@@ -16,6 +16,7 @@ import zipfile
 import numpy as np
 import torch
 
+from .checkpoint_format import native_file as _native_file
 from .native_checkpoint_layout import encode_adam, decode_adam
 from .native_scheduler import capture_torch_clocks, restore_torch_clocks
 from .workspace import read_json
@@ -48,24 +49,26 @@ def _load(path):
         raise ValueError(f"Cannot safely read PyTorch checkpoint {path.name}") from error
 
 
-def _from_torch(spec, state):
+def _from_torch(spec, state, template=None):
+    # A checkpoint written before these fields were recorded carries no
+    # hypernet_lr_scale/sample_rate.  The frozen spec (and its template) is
+    # the authority for the job that produced the checkpoint, so supply the
+    # missing metadata from there instead of assuming the historical
+    # defaults (scale 1.0), which would reject or silently re-rate a
+    # stabilized-recipe job.  A recorded value is never overwritten: a
+    # genuine mismatch still fails in on_load_checkpoint.
+    state = dict(state)
+    state.setdefault("hypernet_lr_scale",
+                     spec.get("model", {}).get("hypernet_lr_scale", 1.0))
+    if state.get("sample_rate") is None:
+        state["sample_rate"] = (
+            (template or {}).get("model", {}).get("sample_rate")
+            or spec.get("model", {}).get("net", {}).get("config", {}).get("sample_rate")
+            or 48000)
     module = _module(spec)
     module.on_load_checkpoint(state)
     module.load_state_dict(state["state_dict"])
     return module
-
-
-def _native_file(path):
-    with zipfile.ZipFile(path) as archive:
-        names = archive.namelist()
-        if "w0.npy" in names and "epoch.npy" in names:
-            return True
-        from .safe_checkpoint import MAGIC, TENSORS
-        if sorted(names) == sorted([MAGIC, TENSORS]):
-            return False
-        if any(name.endswith("/data.pkl") for name in names):
-            return False
-    raise ValueError(f"Unrecognized checkpoint format: {path.name}")
 
 
 def _method(spec):
@@ -117,16 +120,50 @@ def _raw_payload(template, net):
             if ir is not None:
                 ir["weights"][1:] = net._ir_tail[i].detach().cpu().numpy().tolist()
     else:
+        # The template was frozen when the job was queued; the checkpoint's
+        # own architecture (e.g. hypernetwork hidden sizes) is authoritative
+        # for its weights.  Taking config/offsets from a stale template
+        # slices the flat weights at the wrong boundaries and the native
+        # conditioner reshape then fails on a mismatched parameter count.
+        if hasattr(net, "_export_config"):
+            payload["architecture"] = net._get_export_architecture()
+            config = deepcopy(net._export_config())
+            # Display indices are JSON metadata applied to the template at
+            # queue time; keep them when the parameter order is unchanged.
+            old_params = payload["config"].get("params", [])
+            if [p.get("name") for p in old_params] == [p.get("name") for p in config.get("params", [])]:
+                config["params"] = old_params
+                for old_sub, sub in zip(payload["config"].get("submodels", []),
+                                        config.get("submodels", [])):
+                    if [p.get("name") for p in old_sub["config"].get("params", [])] == \
+                            [p.get("name") for p in sub["config"].get("params", [])]:
+                        sub["config"]["params"] = old_sub["config"]["params"]
+            payload["config"] = config
         payload["weights"] = net._export_weights().tolist()
-        for sub in payload["config"]["submodels"]:
+        for sub in payload["config"].get("submodels", []):
             sub["config"]["head_scale"] = payload["weights"][sub["weight_offset"] + sub["base_weight_count"] - 1]
     return payload
+
+
+def _member_template(template, raw, net):
+    """Native template whose conditioner layout matches the checkpoint net."""
+    member = {**template, "model": raw}
+    if hasattr(net, "branch") and hasattr(net, "sizes"):
+        member["shapes"] = [[list(p.shape) for p in net.branch(size)._hypernet.parameters()]
+                            for size in net.sizes]
+        member["layout"] = []
+    elif hasattr(net, "_conditioner") and hasattr(net, "_template"):
+        member["shapes"] = [[list(p.shape) for p in net._conditioner.parameters()]]
+        member["layout"] = [(k, list(v.shape)) for k, v in net._template.named_parameters()]
+    return member
 
 
 def _import_payload(spec, payload, *, raw_template=None):
     module = _module(spec)
     net = module.net
-    net.sample_rate = payload["sample_rate"]
+    net.sample_rate = (payload.get("sample_rate")
+                       or spec.get("model", {}).get("net", {}).get("config", {}).get("sample_rate")
+                       or 48000)
     if spec.get("static_captures"):
         for i, sub in enumerate(payload["config"]["submodels"]):
             from .trainable_ir import split_nam
@@ -232,7 +269,7 @@ def _torch_candidates(job, spec, member, checkpoint, history, film):
 def _to_native(job, stage, spec, member, path, template):
     from .fast_cpu_training import Model, save, _selected_payload
     checkpoint = _load(path)
-    module = _from_torch(spec, checkpoint)
+    module = _from_torch(spec, checkpoint, template)
     optimizer, schedulers = _optimizers(module)
     optimizer.load_state_dict(checkpoint["optimizer_states"][0])
     if len(schedulers) != len(checkpoint.get("lr_schedulers", [])):
@@ -253,7 +290,7 @@ def _to_native(job, stage, spec, member, path, template):
     raw = _raw_payload(template, module.net)
     # A HyperA2 anchor is fixed for the entire run. Preserve its exact
     # serialized values instead of generating a new anchor from a seed.
-    member_template = {**template, "model": raw}
+    member_template = _member_template(template, raw, module.net)
     native = Model(member_template)
     for i, p in enumerate(native.params):
         if not np.array_equal(p, encoded[f"w{i}"]):
@@ -265,7 +302,7 @@ def _to_native(job, stage, spec, member, path, template):
     frontier, paths = _torch_candidates(job, spec, member, checkpoint, history, native.film)
     candidate_dir = stage / f"member-{member}" / "native-selection"
     for number, candidate in paths.items():
-        historical = _from_torch(spec, _load(candidate))
+        historical = _from_torch(spec, _load(candidate), template)
         save(candidate_dir / f"epoch-{number:06d}.json",
              _candidate_payload(spec, member, member_template, historical.net, _row(history, number), scale))
     if frontier["full"]:

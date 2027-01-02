@@ -16,7 +16,7 @@ import uuid
 from copy import copy
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY, waveform_loss_scale
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, synthetic_mute_loss_normalized, synthetic_mute_loss_weight, waveform_loss_scale
 from nam.capture.project import atomic_write_json, replace_file
 from nam.models.losses import (
     DUAL_FILE_ESR_MODES,
@@ -26,7 +26,7 @@ from nam.models.losses import (
     waveform_loss_settings,
 )
 from .recipes import effective_lr_decay
-from .fast_cpu_options import uses_cloud_vulkan, uses_native_training
+from .fast_cpu_options import uses_native_training
 from .workspace import Workspace, read_json
 
 TERMINAL = {"completed", "paused", "stopped", "failed", "needs_captures"}
@@ -130,7 +130,7 @@ def legacy_checkpoint(job, member):
     return result
 
 
-def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
+def _matches_legacy_fingerprint(workspace, spec, batch_size=None, job=None):
     from .cadences import legacy_cadence_fingerprint
 
     saved = spec.get("fingerprint")
@@ -147,12 +147,16 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
     # precisely that old hash without weakening any other resume checks.
     old_options = spec.get("preferences", {}).get("advanced_training") or {}
     from .fast_cpu_options import uses_native_training
+    try:
+        native = uses_native_training(workspace.preferences)
+    except ValueError:
+        native = False
     legacy_flags = {key: True for key in ("fast_cpu_vulkan_on_device", "fast_cpu_vulkan_defer_wgrad")
-                    if old_options.get(key) is True and uses_native_training(workspace.preferences)}
+                    if old_options.get(key) is True and native}
     # Recreate old hashes using the saved runtime values, not the current
     # toggles. Keep capture, architecture, loss and every other setting strict.
     runtime = ("fast_cpu_vulkan_double_buffer", "fast_cpu_vulkan_async_validation")
-    if uses_native_training(workspace.preferences):
+    if native:
         import copy
         legacy = copy.copy(workspace)
         saved_runtime = {key: old_options.get(key) is True for key in runtime}
@@ -166,6 +170,22 @@ def _matches_legacy_fingerprint(workspace, spec, batch_size=None):
                 return True
             if saved == legacy.fingerprint(batch_size=batch_size):
                 return True
+    # Pre-cpugrad PyTorch jobs (gpu/cpu/cuda/mps/auto, no native template)
+    # excluded every fast_cpu_* option from the fingerprint, because the
+    # native controls were unused there.  uses_native_training is true for
+    # every device now, so non-default values are hashed and such a job
+    # could never resume.  Recreate the old hash by resetting those options
+    # to their defaults (which the fingerprint then omits).  The missing
+    # template is the discriminator: a cpugrad job always has one, so a
+    # later residual/16-bit toggle still blocks its resume.
+    if job is not None and not (Path(job) / "fast-cpu-template.json").is_file():
+        from .fast_cpu_options import FAST_CPU_DEFAULTS
+        import copy
+        legacy = copy.copy(workspace)
+        legacy.training_options = lambda kind=None: dict(
+            workspace.training_options(kind), **FAST_CPU_DEFAULTS)
+        if saved == legacy.fingerprint(batch_size=batch_size):
+            return True
     if old_recipe and old_recipe != normalize_training_architecture({"hypernetwork_recipe": old_recipe})["hypernetwork_recipe"] and current["hypernetwork_recipe"] == "HyperA2":
         import copy
         legacy = copy.copy(workspace)
@@ -225,6 +245,14 @@ def job_can_resume(workspace, job):
     )
     legacy_safety = not any(key in (saved_options or {}) for key in safety_keys)
     options = workspace.training_options()
+    from .training_strategies import DEFAULTS
+    for key, default in DEFAULTS.items():
+        if key == "capture_combinations_per_batch" and workspace.project.capture_type == "static":
+            continue
+        if key in ("final_learning_rate_percent", "learning_rate_warmup_percent") and options.get("learning_rate_scheduler") not in ("adaptive_exponential", "cosine"):
+            continue
+        if options.get(key, default) != (saved_options or {}).get(key, default):
+            return False
     if workspace.project.capture_type == "parametric":
         saved_learning = spec.get("learning", {})
         waveform_loss = waveform_loss_settings(options)
@@ -263,14 +291,27 @@ def job_can_resume(workspace, job):
         has_synthetic_mutes = any(
             entry.synthetic_mute for entry in workspace.project.entries
         )
+        if has_synthetic_mutes and synthetic_mute_loss_weight(saved_learning) != synthetic_mute_loss_weight(options):
+            return False
+        if (has_synthetic_mutes and waveform_loss[0] != "mse"
+                and synthetic_mute_loss_normalized(saved_learning)
+                != synthetic_mute_loss_normalized(options)):
+            return False
         if (has_synthetic_mutes and not spec.get("model", {}).get("loss", {}).get(
                 "synthetic_mute"
         )):
             return False
     saved_trainer = spec.get("learning", {}).get("trainer", {})
-    if bool(saved_trainer.get("benchmark", True)) != (
+    # cuDNN benchmark is a retired PyTorch/CUDA setting: cpugrad jobs freeze
+    # it to False (make_job/device_transfer), so it must not block resume.
+    # The fingerprint still covers the saved advanced options themselves.
+    try:
+        native = uses_native_training(spec.get("preferences", {}))
+    except ValueError:
+        return False  # unknown saved device: not resumable, never crash
+    if bool(saved_trainer.get("benchmark", True)) and (
         options["cudnn_benchmark"] and not options["deterministic_training"]
-    ):
+    ) is False and not native:
         return False
     if (
         bool(saved_trainer.get("deterministic", False))
@@ -349,7 +390,7 @@ def job_can_resume(workspace, job):
             )
         )
     if spec.get("fingerprint") not in fingerprints and not _matches_legacy_fingerprint(
-        workspace, spec, spec.get("preferences", {}).get("batch_size")
+        workspace, spec, spec.get("preferences", {}).get("batch_size"), job=job
     ):
         # Older jobs did not fingerprint these controls. Resume only if their
         # actual recipe matches the options currently shown in the application.
@@ -378,6 +419,9 @@ def job_can_resume(workspace, job):
             == (options["mrstft_floor_dbfs"] if options["fit_mrstft"] else -300.0)
             and model.get("loss", {}).get("mrstft_weight")
             == (options["mrstft_weight"] if options["fit_mrstft"] else None)
+            and model.get("loss", {}).get("mrstft_spectral_convergence", True)
+            == (options.get("mrstft_spectral_convergence", True)
+                if options["fit_mrstft"] else True)
             and all(
                 item.get("ny", spec.get("data", {}).get("common", {}).get("ny"))
                 == options["ny"]
@@ -525,6 +569,8 @@ def make_job(workspace, resume=False, job_directory=None):
             "fixed_1000",
         ):
             raise ValueError("Choose a listed hypernetwork learning-rate preset")
+        from .training_strategies import validate_strategies
+        validate_strategies(options)
         audio_decay = effective_lr_decay(options)
         effective_lr_decay(options, hypernetwork=True)
         if not math.isfinite(options["learning_rate"]) or options["learning_rate"] <= 0:
@@ -539,6 +585,9 @@ def make_job(workspace, resume=False, job_directory=None):
             "batch_size": workspace.training_batch_size(),
             "advanced_training": options,
         }
+        # A new spec calculates its own scheduler. Never carry the previous
+        # job's derived schedule into a manual or duration-based new recipe.
+        prefs.pop("rate_schedule", None)
         synthetic = workspace.project.capture_type == "parametric"
         data = build_data_config(workspace.project, include_synthetic=synthetic)
         # NAM's pre-silence check protects the bundled signals' fixed capture
@@ -568,6 +617,7 @@ def make_job(workspace, resume=False, job_directory=None):
                 "At least one validation capture is required to report a meaningful ESR."
             )
         from .recipes import FILM_PRESETS
+        from nam._hyper_activations import resolve_activation
 
         recipe = options["hypernetwork_recipe"]
         conditioning = FILM_PRESETS.get(recipe)
@@ -607,6 +657,10 @@ def make_job(workspace, resume=False, job_directory=None):
                 config = model["net"]["config"]
                 config.pop("hypernet")
                 config["conditioning"] = conditioning
+                # Preserve the old implicit ReLU config for legacy jobs. New
+                # FiLM Neural presets explicitly freeze LeakyReLU here.
+                if conditioning == "neural" and options.get("hypernetwork_activation", "default") != "default":
+                    config["conditioner_activation"] = resolve_activation(options["hypernetwork_activation"], "ReLU")
             else:
                 if recipe != "HyperA2":
                     raise ValueError(
@@ -633,6 +687,7 @@ def make_job(workspace, resume=False, job_directory=None):
                     raise ValueError("Condition dilated convolutions must be a boolean")
                 model["net"]["config"]["hypernet"].update(
                     hidden_sizes=[hidden_size] * hidden_layers,
+                    activation=resolve_activation(options.get("hypernetwork_activation", "default"), "LeakyReLU"),
                     mode=options["hypernetwork_mode"],
                     rank=rank,
                     selector=(
@@ -682,6 +737,11 @@ def make_job(workspace, resume=False, job_directory=None):
         model["loss"]["mrstft_weight"] = (
             options["mrstft_weight"] if options["fit_mrstft"] else None
         )
+        # Recorded only when off: absent means the historical loss
+        # (spectral convergence on), so old specs/jobs are unchanged.
+        model["loss"].pop("mrstft_spectral_convergence", None)
+        if options["fit_mrstft"] and not options.get("mrstft_spectral_convergence", True):
+            model["loss"]["mrstft_spectral_convergence"] = False
         from nam._training_defaults import mrstft_floor_dbfs
         floor_dbfs = mrstft_floor_dbfs(options)
         if options["fit_mrstft"] and floor_dbfs > -300.0:
@@ -693,7 +753,7 @@ def make_job(workspace, resume=False, job_directory=None):
         from .evaluation import PROTOCOL, reserve_validation_audio
 
         reserve_validation_audio(data)
-        if not is_static and (
+        if options.get("learning_rate_scheduler", "exponential") == "exponential" and not is_static and (
             options.get("hypernetwork_rate_preset", "follow") != "follow"
             or options.get("rate_preset") == "fixed_1000"
         ):
@@ -721,7 +781,7 @@ def make_job(workspace, resume=False, job_directory=None):
                 },
             }
             prefs["rate_schedule"] = schedules
-        elif not is_static and options.get("rate_preset", "manual") in (
+        elif options.get("learning_rate_scheduler", "exponential") == "exponential" and not is_static and options.get("rate_preset", "manual") in (
             "a2_updates",
             "a2_controls",
             "a2_slow",
@@ -762,6 +822,15 @@ def make_job(workspace, resume=False, job_directory=None):
                 "frequency": 1,
             }
             prefs["rate_schedule"] = schedule
+        if options.get("weight_averaging") == "ema":
+            model["training_strategy_version"] = 2
+        scheduler = options.get("learning_rate_scheduler", "exponential")
+        if scheduler != "exponential":
+            model["lr_scheduler"] = {"class": "DurationLR", "kwargs": {
+                "kind": scheduler, "epochs": prefs["epochs"],
+                "final": options.get("final_learning_rate_percent", 2.) / 100.,
+                "warmup": options.get("learning_rate_warmup_percent", 3.)}}
+            prefs.pop("rate_schedule", None)
         data["allow_variable_validation_lengths"] = True
         learning = build_hyper_a2_learning_config(workspace.project)
         if is_static:
@@ -790,6 +859,8 @@ def make_job(workspace, resume=False, job_directory=None):
             raise ValueError("snr_weighted_loss_normalization must be a boolean")
         learning["snr_weighted_loss_normalization"] = snr_weighted
         if synthetic:
+            learning["synthetic_mute_loss_weight"] = synthetic_mute_loss_weight(options)
+            learning["synthetic_mute_loss_normalized"] = synthetic_mute_loss_normalized(options)
             paths = {
                 e.y_path: e for e in workspace.project.entries if e.synthetic_mute
             }
@@ -840,14 +911,11 @@ def make_job(workspace, resume=False, job_directory=None):
             num_sanity_val_steps=0,
         )
         if uses_native_training(prefs):
-            from .fast_cpu_model import available
             from .fast_cpu_prepare import build_template
-            if uses_cloud_vulkan(prefs):
-                from .cloud_vulkan import available as cloud_available
-                if not cloud_available():
-                    raise ValueError("This installation does not include the Linux Vulkan training libraries.")
-            elif not available():
-                raise ValueError("The Fast CPU native engine is unavailable on this computer")
+            # Spec creation must not require the native DSO on this
+            # machine: jobs can be queued/prepared here and run where
+            # the cpugrad engine is installed (worker/cloud probe
+            # hard-fails at start if it is truly absent).
             if is_static:
                 metadata = dict(workspace.project.user_metadata)
                 for key in ("input_level_dbu", "output_level_dbu"):
@@ -860,11 +928,24 @@ def make_job(workspace, resume=False, job_directory=None):
                 metadata = dict(model.get("metadata", {}))
             # New native recipes use the same frozen loss/optimizer/selection
             # settings as PyTorch. Old templates keep their original semantics.
+            active = not is_static and prefs["mode"] == "active_learning"
+            # Ensemble members are independently initialized (the PyTorch
+            # worker seeded 938 + round*101 + member); freeze each
+            # member's initial weights in its own native template so the
+            # cpugrad worker trains the same ensemble the spec declares.
+            if learning["trainer"]["deterministic"]:
+                learning["seed"] = options["training_seed"]
+            else:
+                from secrets import randbits
+                learning["seed"] = randbits(32)
+            seed = learning["seed"]
+            if active:
+                seed += round_index * 101
             template = build_template(model, metadata, workspace.project.sample_rate,
-                                      seed=learning.get("seed", 938))
+                                      seed=seed)
             template["native_recipe_version"] = 2
             if model["loss"]["mrstft_weight"] and options["ny"] <= 1024:
-                raise ValueError("Fast CPU with MRSTFT requires NY greater than 1024 samples")
+                raise ValueError("MRSTFT training requires NY greater than 1024 samples")
             learning["trainer"]["benchmark"] = False
             if is_static:
                 # The PyTorch static path uses joint -18 dBFS target scaling,
@@ -877,33 +958,50 @@ def make_job(workspace, resume=False, job_directory=None):
                 }
             else:
                 from nam.capture.export import apply_model_display_indices
-                if prefs["mode"] == "active_learning":
-                    raise ValueError("Fast CPU requires Normal capture planning")
                 template["parametric_recipe_version"] = 1
                 apply_model_display_indices(template["model"], [k.model_dump() for k in workspace.project.knobs],
                                             output_gain=model.get("output_gain"))
             atomic_write_json(job / "fast-cpu-template.json", template)
+            if active:
+                for member in range(1, prefs["ensemble_members"]):
+                    member_template = build_template(
+                        model, metadata, workspace.project.sample_rate,
+                        seed=seed + member)
+                    member_template["native_recipe_version"] = 2
+                    member_template["parametric_recipe_version"] = 1
+                    apply_model_display_indices(
+                        member_template["model"],
+                        [k.model_dump() for k in workspace.project.knobs],
+                        output_gain=model.get("output_gain"))
+                    atomic_write_json(
+                        job / f"member-{member}" / "native-template.json",
+                        member_template)
         members = prefs["ensemble_members"] if prefs["mode"] == "active_learning" else 1
         if is_static:
             members = len(workspace.static_groups())
-        atomic_write_json(
-            job / "spec.json",
-            {
-                "project": str(workspace.directory),
-                "fingerprint": workspace.fingerprint(),
-                "round": round_index,
-                "members": members,
-                "data": data,
-                "evaluation_protocol": PROTOCOL,
-                "model": model,
-                "learning": learning,
-                "preferences": prefs,
-                "capture_calibration": workspace.capture_calibration(),
-                "static_captures": (
-                    workspace.static_model_captures() if is_static else None
-                ),
-            },
-        )
+        frozen_spec = {
+            "project": str(workspace.directory),
+            "fingerprint": workspace.fingerprint(),
+            "round": round_index,
+            "members": members,
+            "data": data,
+            "evaluation_protocol": PROTOCOL,
+            "model": model,
+            "learning": learning,
+            "preferences": prefs,
+            # Freeze the native arithmetic policy, so a software update
+            # does not change the trajectory of an older resumed job.
+            **({"native_seed_policy": "seed_only"} if uses_native_training(prefs) else {}),
+            "capture_calibration": workspace.capture_calibration(),
+            "static_captures": (
+                workspace.static_model_captures() if is_static else None
+            ),
+        }
+        from .training_settings import frozen_settings_differences
+        differences = frozen_settings_differences(frozen_spec, workspace.project.capture_type)
+        if differences:
+            raise ValueError("Inconsistent frozen training settings: " + json.dumps(differences, sort_keys=True))
+        atomic_write_json(job / "spec.json", frozen_spec)
         atomic_write_json(
             job / "progress.json",
             {
@@ -1186,20 +1284,35 @@ def export_best_model(trainer, spec, member, target, selection=None, device=None
 
 def export_saved_best(job, target, *, measure_train_esr=True):
     """Export a paused/stopped job without fitting or altering its checkpoints."""
-    import torch
-
     job = Path(job)
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-    if uses_native_training(spec["preferences"]):
+    checkpoint = job / f"resume-{member}.ckpt"
+    native_checkpoint = _is_native_checkpoint(checkpoint)
+    # Device preferences can be stale after switching/reopening a job.
+    # The durable checkpoint format, rather than a UI/backend label,
+    # decides which loader can safely read it.
+    if native_checkpoint or uses_native_training(spec["preferences"]):
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
-        if not source.exists():
+        payload = read_json(source) if source.exists() else None
+        if payload is None:
+            # Paused before the first validation epoch committed a best
+            # model: export the durable checkpoint itself (the initial
+            # checkpoint written on pause, or a later epoch whose best
+            # file is missing) instead of refusing. A legacy PyTorch
+            # checkpoint falls through to the checkpoint export below,
+            # which is the format that actually trained this job.
+            from .fast_cpu_training import checkpoint_payload
+            payload = checkpoint_payload(job, spec, member)
+        if payload is not None:
+            from .export_metadata import finalize_native_export
+            atomic_write_json(Path(target), finalize_native_export(payload, spec, member, intermediate=True))
+            return str(target)
+        if native_checkpoint or not checkpoint.is_file():
             raise ValueError("No complete native validation epoch is available yet")
-        from .export_metadata import finalize_native_export
-        atomic_write_json(Path(target), finalize_native_export(read_json(source), spec, member, intermediate=True))
-        return str(target)
+    import torch
     if spec.get("static_captures"):
         entries = read_json(
             job / f"member-{member}" / "size-checkpoints" / "packed_best.json", {}
@@ -1833,6 +1946,44 @@ def epoch_checkpoint(progress, job):
     )
 
 
+def _is_native_checkpoint(path):
+    """A cpugrad resume checkpoint is an .npz (w0.npy, ...); a PyTorch
+    Lightning checkpoint is a zip of pickles or a raw pickle."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return "w0.npy" in archive.namelist()
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _native_member_net(job, spec, member):
+    """Rebuild a cpugrad member's net from its exported best model."""
+    from copy import deepcopy
+    from nam.models.parametric import FiLMA2, HyperA2
+    source = job / f"member-{member}" / "model_parametric.pnam"
+    if not source.exists():
+        from .fast_cpu_training import checkpoint_payload
+        payload = checkpoint_payload(job, spec, member)
+        if payload is None:
+            raise ValueError(f"No trained model for ensemble member {member}")
+    else:
+        payload = read_json(source)
+    config = deepcopy(spec["model"]["net"]["config"])
+    config["sample_rate"] = payload["sample_rate"]
+    from .a2_flavors import flavor_for, select_export
+    flavor = flavor_for(spec)
+    if flavor != "packed":
+        # Best-model payloads keep both widths; score the trained one.
+        payload = select_export(payload, flavor, finalize=False)
+        config.update(sizes=[flavor], size=flavor)
+        config.pop("submodels", None)
+    cls = FiLMA2 if "conditioning" in config else HyperA2
+    net = cls.init_from_config(config).cpu().eval()
+    net.import_weights(payload["weights"])
+    return net
+
+
 def _propose_captures(workspace, job, spec, shared):
     """Uncertainty sampling from independently trained HyperA2 members.
 
@@ -1872,8 +2023,14 @@ def _propose_captures(workspace, job, spec, shared):
     )
     models = []
     for member in range(spec["members"]):
-        model = load_model(_ParametricLightningModule, job / f"resume-{member}.ckpt", spec["model"])
-        models.append(_get_parametric_net(model).eval())
+        checkpoint = job / f"resume-{member}.ckpt"
+        if _is_native_checkpoint(checkpoint):
+            # cpugrad members: score the exported best model, the same
+            # weights a completed job publishes.
+            models.append(_native_member_net(job, spec, member))
+        else:
+            model = load_model(_ParametricLightningModule, checkpoint, spec["model"])
+            models.append(_get_parametric_net(model).eval())
     x, _ = wav_to_np(workspace.directory / workspace.project.train_input, info=True)
     x = np.asarray(x).squeeze()
     start = min(24000, max(0, len(x) - 4096))
@@ -1962,6 +2119,13 @@ def run_job(job):
             from .device_transfer import restore_colab_checkpoint
             restore_colab_checkpoint(job, spec)
             spec = read_json(job / "spec.json")
+        # This is the legacy PyTorch worker entry point: a cpugrad/native
+        # checkpoint (e.g. restored from a cloud archive after a device
+        # switch) is converted back before Lightning tries to load it.
+        from .checkpoint_format import native_file
+        if any(native_file(path) for path in sorted(job.glob("resume-*.ckpt"))):
+            from .native_transfer import convert_job
+            convert_job(job, spec, native=False)
         shared = job_progress(job, worker_lock_held=True)
         from .recovery import RecoveryRequired, require_resolved
         if shared.get("recovery_required"):
@@ -1973,7 +2137,7 @@ def run_job(job):
         resume_settings = _resume_workspace(workspace, spec)
         if (
             resume_settings.fingerprint() != spec["fingerprint"]
-            and not _matches_legacy_fingerprint(resume_settings, spec)
+            and not _matches_legacy_fingerprint(resume_settings, spec, job=job)
         ):
             raise ValueError("Project changed since this training job was prepared")
         os.chdir(workspace.directory)
@@ -2034,10 +2198,11 @@ def run_job(job):
                     learning["train_dataloader"]["sampler_seed"] = seed
                     learning["val_dataloader"]["sampler_seed"] = seed + 1
                 learning["trainer"]["enable_progress_bar"] = False
-                if (
-                    spec["preferences"]["device"] == "auto"
-                    and os.environ.get("PARANAM_FORCE_CPU") == "1"
-                ):
+                if os.environ.get("PARANAM_FORCE_CPU") == "1":
+                    # Force means force: Automatic may already have been
+                    # resolved to "gpu" by a device switch before the
+                    # queue/test set this, and the legacy Lightning
+                    # worker has no GPU backend to offer then.
                     learning["trainer"]["accelerator"] = "cpu"
                 pinned = (
                     learning["trainer"]["accelerator"] != "cpu"
