@@ -21,7 +21,7 @@ from .fast_cpu_options import (CLOUD_TRAINING_DEVICES, MAC_VULKAN_DEVICES,
                                VULKAN_TRAINING_DEVICES, canonical_device,
                                migrate_preferences, resolve_automatic_device)
 from .fast_cpu_profile import PhaseTimer
-from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, mse_batch_scale, uses_mse_batch, synthetic_mute_loss_weight, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
+from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, mse_batch_scale, uses_mse_batch, synthetic_mute_loss_weight, spectral_gradient, waveform_coefficients, waveform_gradient
 from .model_names import model_basename
 from .batch_timing import BatchTiming
 from .training_log import epoch_line
@@ -2422,7 +2422,12 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   for i, (x, _, _) in enumerate(train)]
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
-        from .gpugrad_model import native_training_storage
+        from .gpugrad_model import native_training_storage, _library
+        from .native_training_state import rate_plan, uint64, restore_adam, validate_adam, validate_weights
+        state_lib = _library()
+        state_lib.require(("pnam_training_rates_v1", "pnam_training_validate_weights_v1",
+                           "pnam_training_validate_adam_v1", "pnam_training_average_v1"),
+                          "native training state")
         moment_storage = native_training_storage(2*sum(p.size for p in model.params))
         moments = []
         moment_offset = 0
@@ -2446,7 +2451,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             end = start+len(model.groups[side])
             optimizer_views = ([(i,s) for i,s in active_views if start<=i<end]
                                if active_views is not None else [(i,slice(None)) for i in range(start,end)])
-        averaging = WeightAverage(averaging_mode, prefs["epochs"], step_ema)
+        averaging = WeightAverage(averaging_mode, prefs["epochs"], step_ema, library=state_lib)
         gradient_guard = GradientGuard(guard_enabled)
         epoch = step = schedule_step = 0
         previous_batches, previous_seconds, previous_validation = 0, 0., []
@@ -2456,11 +2461,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         history = list(progress.get("esr_history", [])) if progress.get("esr_history_member") == member else []
         if checkpoint.exists():
             with np.load(checkpoint, allow_pickle=False) as state:
-                epoch, step, best = int(state["epoch"]), int(state["step"]), float(state["best"])
+                epoch, step, best = uint64(state["epoch"], "epoch"), uint64(state["step"], "Adam clock"), float(state["best"])
                 previous_batches = int(state.get("timing_batches", 0))
                 previous_seconds = float(state.get("timing_seconds", 0.))
                 previous_validation = np.asarray(state.get("timing_validation", []), dtype=float).tolist()
-                schedule_step = int(state["schedule_step"]) if "schedule_step" in state else step
+                schedule_step = uint64(state["schedule_step"], "schedule clock") if "schedule_step" in state else step
+                if schedule_step < step:
+                    raise ValueError("Schedule clock precedes Adam clock")
                 lite_best = float(state["lite_best"]) if "lite_best" in state else float("inf")
                 if modern:
                     if "frontier" not in state:
@@ -2480,8 +2487,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     inactive_steps = saved_steps.copy()
                 elif "inactive_adam_steps" in state:
                     raise ValueError("Checkpoint is missing its inactive Adam layout")
-                for i, (p, (m, v)) in enumerate(zip(model.params, moments)):
-                    p[:], m[:], v[:] = state[f"w{i}"], state[f"m{i}"], state[f"v{i}"]
+                restore_adam(state_lib, state, model.params, moments)
                 averaging.restore(state, model.params, epoch)
                 gradient_guard.restore(state, epoch)
         gpu_resident = None
@@ -2779,13 +2785,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None, timing_snapshot=None, raw_params=None):
             nonlocal best, lite_best, frontier, history, completed_epoch
             require_finite_epoch_metrics(metrics)
-            for i, (p, (m, v)) in enumerate(zip(model.params if raw_params is None else raw_params, moments)):
-                if not all(np.all(np.isfinite(a)) for a in (p, m, v)):
-                    raise RuntimeError(f"Non-finite optimizer state in parameter {i}. "
-                                       "Training aborted; the last completed checkpoint is preserved.")
-            if not all(np.all(np.isfinite(p)) for p in model.params):
-                raise RuntimeError("Non-finite evaluation weights. Training aborted; "
-                                   "the last completed checkpoint is preserved.")
+            # Validate the raw Adam state and the actual evaluation/export weights
+            # before changing the last durable checkpoint or candidate frontier.
+            validate_adam(state_lib, model.params if raw_params is None else raw_params, moments)
+            validate_weights(state_lib, model.params)
             checkpoint_started = time.perf_counter()
             progress_write(message="Saving checkpoint")
             lite, full = metrics["validation"]
@@ -3118,8 +3121,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if unsupported is not None:
                     raise RuntimeError(f"PNAM-Engine cannot execute batch {unsupported+1} (capture {batches[unsupported][0][0]}); no Python training fallback")
                 planned_epochs = epoch_limit()
-                native_rates = [rates_for_update(model_config.get("lr_scheduler"), base_rates,
-                                                epoch, (schedule_step if modern else step)+i, total, planned_epochs) for i in range(total)]
+                native_rates = rate_plan(native_parametric.lib, model_config.get("lr_scheduler"), base_rates,
+                                         epoch, schedule_step if modern else step, total, planned_epochs)
 
                 def poll_batches(_done):
                     action = member_action() if pending_epoch is not None else None

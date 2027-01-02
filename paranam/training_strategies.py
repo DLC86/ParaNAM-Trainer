@@ -96,8 +96,9 @@ def schedule_factor(kind, final, fraction):
 
 class WeightAverage:
     """Epoch snapshots, independent of the live Adam weights and moments."""
-    def __init__(self, mode, epochs, step_ema=False):
+    def __init__(self, mode, epochs, step_ema=False, *, library=None):
         self.mode = mode
+        self.library = library
         self.start = 1 if mode == "ema" else max(1, epochs//2+1)
         self.step_ema = step_ema and mode == "ema"
         self.counter = np.zeros(1, np.uintp)
@@ -116,7 +117,11 @@ class WeightAverage:
         else:
             rate = .1 if self.mode == "ema" else 1./self.count
             for avg, param in zip(self.weights, params):
-                avg += rate*(param-avg)
+                if self.library is None:  # standalone reference/legacy test helper
+                    avg += rate*(param-avg)
+                else:
+                    from .native_training_state import update_average
+                    update_average(self.library, avg, param, rate)
 
     def state(self):
         if self.mode == "off":
@@ -129,13 +134,19 @@ class WeightAverage:
             return
         if epoch and "average_count" not in state:
             raise ValueError("Missing weight averaging checkpoint state")
-        self.count = int(state.get("average_count", 0))
+        from .native_training_state import uint64
+        self.count = uint64(state.get("average_count", 0), "averaging clock")
+        if not self.step_ema and self.count > epoch:
+            raise ValueError("Averaging clock exceeds completed epochs")
         self.counter[0] = self.count
         if self.count:
             self.weights = [np.array(state[f"average_w{i}"], dtype=np.float32, copy=True)
                             for i in range(len(params))]
             if any(w.shape != p.shape for w, p in zip(self.weights, params)):
                 raise ValueError("Invalid weight averaging checkpoint shape")
+            if self.library is not None:
+                from .native_training_state import validate_weights
+                validate_weights(self.library, self.weights)
 
     def initialize_step(self, params):
         if self.step_ema and not self.weights:
@@ -153,5 +164,11 @@ class GradientGuard:
 
     def restore(self, state, epoch):
         if self.enabled and epoch:
-            self.typical[:] = state["guard_typical"]
-            self.seen[:] = state["guard_seen"]
+            typical, seen = np.asarray(state["guard_typical"]), np.asarray(state["guard_seen"])
+            if (typical.shape != self.typical.shape or seen.shape != self.seen.shape
+                    or typical.dtype.kind not in "fi" or seen.dtype.kind not in "iu"
+                    or not np.all(np.isfinite(typical)) or np.any(typical < 0)
+                    or np.any(seen < 0) or np.any(seen > np.iinfo(np.uintp).max)):
+                raise ValueError("Invalid adaptive clipping checkpoint state")
+            self.typical[:] = typical
+            self.seen[:] = seen
