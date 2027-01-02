@@ -2127,6 +2127,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     from .gpugrad_model import require_native_training
     # Fail before any training if an obsolete engine cannot persist state.
     checkpoint_lib = require_checkpoint_library(require_native_training())
+    from .native_training_files import TrainingFiles
+    files = TrainingFiles(checkpoint_lib)
+    save = files.save  # native atomic writes for this worker; JSON is still marshalled here
     template = read(job / "fast-cpu-template.json")
     progress = reporter.data
     progress_write = reporter.write
@@ -2576,7 +2579,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         best_path = job / f"member-{member}" / ("model.nam" if capture else "model_parametric.pnam")
         checkpoint_candidates_dir = best_path.parent / "native-selection"
         if modern and frontier["full"]:
-            save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film, library=state_lib))
+            files.publish(checkpoint_candidates_dir, best_path, frontier, method, alpha, model.film)
+            files.prune(checkpoint_candidates_dir, frontier)
         # A fresh shuffle from canonical windows each epoch makes native resume
         # independent of how many epochs ran in this process.
         from contextlib import nullcontext
@@ -2870,7 +2874,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     training.update(checkpoint_method=method, checkpoint_alpha=alpha,
                                     deterministic_training=fixed_seed, seed=training_seed,
                                     batch_seed=training_seed + member)
-                    save(checkpoint_candidates_dir / f"epoch-{epoch:06d}.json", payload)
+                    files.candidate(checkpoint_candidates_dir, epoch, payload)
                 else:
                     save(best_path, payload)
             timing.append(epoch, full, lite, tf, tl)
@@ -2891,11 +2895,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 average_count=averaging.count if averaging_mode != "off" else None,
                 averages=averaging.weights, library=checkpoint_lib)
             if modern and changed:
-                save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film, library=state_lib))
-                retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
-                for path in checkpoint_candidates_dir.glob("epoch-*.json"):
-                    if path.name not in retained:
-                        path.unlink(missing_ok=True)
+                files.publish(checkpoint_candidates_dir, best_path, frontier, method, alpha, model.film)
+                files.prune(checkpoint_candidates_dir, frontier)
             resume_info = dict(completed_epoch=epoch, restart_epoch=epoch+1,
                 global_step=schedule_step, adam_step=step, best_esr=best,
                 iterations_per_second=cumulative_rate, epoch_iterations_per_second=epoch_rate,
@@ -3301,13 +3302,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                         value = training.get(f"train_esr_{side}")
                         if selected_epoch is None or value is None:
                             continue
-                        path = checkpoint_candidates_dir / f"epoch-{selected_epoch:06d}.json"
-                        if path.exists():
-                            candidate = read(path)
-                            meta = candidate["metadata"]["training"]
-                            if meta.get(f"train_esr_{side}") is None:
-                                meta[f"train_esr_{side}"] = value
-                                save(path, candidate)
+                        files.late(checkpoint_candidates_dir, selected_epoch, side, value)
                 if checkpoint.exists():
                     replace_checkpoint_field(checkpoint, "history", json.dumps(history),
                                              library=checkpoint_lib)
