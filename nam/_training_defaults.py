@@ -46,3 +46,16 @@ def synthetic_mute_loss_weight(settings):
     return float(value)
 
 
+
+
+def synthetic_mute_loss_normalized(settings):
+    """Frozen loss policy: pre-0.11 jobs used MSE; early 0.11 drafts normalized it.
+
+    New job specs always store an explicit boolean. Older drafts already
+    containing a mute weight retain their original objective on resume.
+    """
+    value = settings.get("synthetic_mute_loss_normalized",
+                         "synthetic_mute_loss_weight" in settings)
+    if type(value) is not bool:
+        raise ValueError("Synthetic Mute Loss normalization must be boolean")
+    return value

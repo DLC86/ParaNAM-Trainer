@@ -76,6 +76,7 @@ def test_synthetic_mute_job_contains_normal_dataset_and_no_anchor(workspace):
     assert spec["learning"]["synthetic_mute_train_indices"]
     assert spec["learning"]["synthetic_mute_reference_rms"] is False
     assert spec["learning"]["synthetic_mute_loss_weight"] == 1.0
+    assert spec["learning"]["synthetic_mute_loss_normalized"] is False
     assert spec["learning"]["rms_loss_normalization"] is True
     assert spec["learning"]["snr_weighted_loss_normalization"] is False
     assert len(spec["data"]["train"]) > len(spec["learning"]["synthetic_mute_train_indices"])
@@ -225,3 +226,13 @@ def test_validation_and_training_mutes_share_one_wav_per_length(workspace):
         assert split_paths["train"] == split_paths["validation"]
     else:
         assert split_paths["train"] != split_paths["validation"]
+
+
+def test_mute_loss_mode_selector_persists(window, workspace):
+    window._attach(workspace)
+    field = window.advanced_fields["synthetic_mute_loss_normalized"]
+    assert field.currentData() is False
+    field.setCurrentIndex(field.findData(True))
+    assert workspace.training_options()["synthetic_mute_loss_normalized"] is True
+    field.setCurrentIndex(field.findData(False))
+    assert workspace.training_options()["synthetic_mute_loss_normalized"] is False

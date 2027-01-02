@@ -53,7 +53,7 @@ def test_waveform_loss_scale_leaves_auxiliary_level_term_unchanged():
     # The normalized Mute waveform term scales with the corresponding real-capture term.
     ref = torch.tensor(pred, requires_grad=True)
     (scale*dual_file_esr(ref, torch.zeros_like(ref), energies, 0., 1.)).backward()
-    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), settings, energies, synthetic=True),
+    np.testing.assert_allclose(waveform_gradient(pred, np.zeros_like(target), dict(settings, synthetic_mute_loss_normalized=True), energies, synthetic=True),
                                ref.grad.numpy(), rtol=1e-6)
 
 
@@ -90,6 +90,30 @@ def test_synthetic_mute_normalized_gradient_and_gpu_coefficients(mode, weight):
     np.testing.assert_allclose(grad, ref.grad.numpy(), rtol=2e-6, atol=1e-8)
     np.testing.assert_allclose(gpu, grad, rtol=2e-6, atol=1e-8)
     assert np.all(co[:, 3:6] == 0)
+
+
+@pytest.mark.parametrize("mode", ["mse", "segment_esr", "dual_file_esr", "dual_file_esr_level"])
+@pytest.mark.parametrize("weight", [0., .008, 1., 3.])
+def test_legacy_mute_objective_matches_v0102(mode, weight):
+    from paranam.fast_cpu_loss import waveform_gradient, waveform_coefficients, uses_mse_batch
+    from nam._training_defaults import synthetic_mute_loss_normalized
+    rng = np.random.default_rng(938)
+    pred = rng.normal(0, .1, (16, 8192)).astype(np.float32)
+    target = np.zeros_like(pred)
+    options = dict(waveform_loss=mode, synthetic_mute_loss_weight=weight,
+                   synthetic_mute_loss_normalized=False, dual_pre_emphasis=.85,
+                   dual_raw_weight=2., waveform_loss_scale=.5)
+    scale = 2. if mode == "mse" else 1.
+    expected = pred*(2*scale*weight/pred.size)
+    grad = waveform_gradient(pred, target, options, None, True, 2.)
+    co = waveform_coefficients(target, options, None, True, 2.)
+    np.testing.assert_array_equal(grad, expected)
+    np.testing.assert_allclose(pred*co[:, :1], expected, rtol=2e-7, atol=1e-12)
+    assert np.all(co[:, 1:6] == 0)
+    assert uses_mse_batch(options, True)
+    # Specs from the old release and early draft have distinct frozen semantics.
+    assert not synthetic_mute_loss_normalized({"waveform_loss": mode})
+    assert synthetic_mute_loss_normalized({"waveform_loss": mode, "synthetic_mute_loss_weight": 1.})
 
 
 @pytest.mark.parametrize("value", [-1, True, "1", None, float("nan"), float("inf"), 101])

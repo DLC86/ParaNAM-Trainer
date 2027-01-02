@@ -1824,7 +1824,7 @@ class WizardWindow(
         waveform_scale.setValue(DEFAULT_WAVEFORM_LOSS_SCALE)
         waveform_scale.setFixedWidth(260)
         waveform_scale.setToolTip(
-            "Multiply the Dual File ESR waveform term, including reference-normalized synthetic mutes on native training. 1 = default. "
+            "Multiply the Dual File ESR waveform term, including synthetic mutes only when reference normalization is enabled. 1 = default. "
             "0.007924466 approximately matches the old -18 dBFS RMS-normalized MSE "
             "when pre-emphasis is 0, raw weight is 1 and neither energy floor is active. "
             "Does not scale MRSTFT, RMS level loss or reported ESR."
@@ -1837,9 +1837,18 @@ class WizardWindow(
         mute_weight.setSingleStep(.1)
         mute_weight.setValue(1.)
         mute_weight.setFixedWidth(260)
-        mute_weight.setToolTip("Relative weight of synthetic Mute captures only. ESR modes use the median real capture energy; Dual File ESR also uses the normalized pre-emphasis term. 0 disables their waveform penalty.")
+        mute_weight.setToolTip("Relative weight of synthetic Mute captures only. By default weight 1 reproduces the 0.10.2 MSE objective. Enable reference normalization to use the alternate ESR-based penalty. 0 disables their waveform penalty.")
         self.advanced_fields["synthetic_mute_loss_weight"] = mute_weight
         advanced_form.addRow("Synthetic Mute Loss Weight", mute_weight)
+        mute_normalized = QComboBox()
+        mute_normalized.addItem("MSE (0.10.2 compatible)", False)
+        mute_normalized.addItem("Reference-normalized ESR", True)
+        mute_normalized.setToolTip(
+            "Off (default): ESR objectives use ordinary weighted MSE for mute captures, as in 0.10.2. "
+            "On: use the median real capture energy and, for Dual File ESR, the pre-emphasis term.")
+        self.advanced_fields["synthetic_mute_loss_normalized"] = mute_normalized
+        advanced_form.addRow("Synthetic Mute Loss", mute_normalized)
+        mute_normalized.currentIndexChanged.connect(self.save_preferences)
         level_weight = QDoubleSpinBox()
         level_weight.setDecimals(4)
         level_weight.setRange(*RMS_LEVEL_WEIGHT_RANGE)
@@ -2620,6 +2629,9 @@ class WizardWindow(
         mute_weight = self.advanced_fields["synthetic_mute_loss_weight"]
         form.setRowVisible(mute_weight, parametric)
         mute_weight.setEnabled(parametric)
+        mute_normalized = self.advanced_fields["synthetic_mute_loss_normalized"]
+        form.setRowVisible(mute_normalized, esr or dual)
+        mute_normalized.setEnabled(esr or dual)
         threshold.setEnabled(esr)
         rms.setEnabled(capture_rms)
         mute_reference.setEnabled(capture_rms)

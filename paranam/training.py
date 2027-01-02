@@ -16,7 +16,7 @@ import uuid
 from copy import copy
 from pathlib import Path
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY, synthetic_mute_loss_weight, waveform_loss_scale
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, synthetic_mute_loss_normalized, synthetic_mute_loss_weight, waveform_loss_scale
 from nam.capture.project import atomic_write_json, replace_file
 from nam.models.losses import (
     DUAL_FILE_ESR_MODES,
@@ -292,6 +292,10 @@ def job_can_resume(workspace, job):
             entry.synthetic_mute for entry in workspace.project.entries
         )
         if has_synthetic_mutes and synthetic_mute_loss_weight(saved_learning) != synthetic_mute_loss_weight(options):
+            return False
+        if (has_synthetic_mutes and waveform_loss[0] != "mse"
+                and synthetic_mute_loss_normalized(saved_learning)
+                != synthetic_mute_loss_normalized(options)):
             return False
         if (has_synthetic_mutes and not spec.get("model", {}).get("loss", {}).get(
                 "synthetic_mute"
@@ -581,6 +585,9 @@ def make_job(workspace, resume=False, job_directory=None):
             "batch_size": workspace.training_batch_size(),
             "advanced_training": options,
         }
+        # A new spec calculates its own scheduler. Never carry the previous
+        # job's derived schedule into a manual or duration-based new recipe.
+        prefs.pop("rate_schedule", None)
         synthetic = workspace.project.capture_type == "parametric"
         data = build_data_config(workspace.project, include_synthetic=synthetic)
         # NAM's pre-silence check protects the bundled signals' fixed capture
@@ -853,6 +860,7 @@ def make_job(workspace, resume=False, job_directory=None):
         learning["snr_weighted_loss_normalization"] = snr_weighted
         if synthetic:
             learning["synthetic_mute_loss_weight"] = synthetic_mute_loss_weight(options)
+            learning["synthetic_mute_loss_normalized"] = synthetic_mute_loss_normalized(options)
             paths = {
                 e.y_path: e for e in workspace.project.entries if e.synthetic_mute
             }
@@ -971,27 +979,29 @@ def make_job(workspace, resume=False, job_directory=None):
         members = prefs["ensemble_members"] if prefs["mode"] == "active_learning" else 1
         if is_static:
             members = len(workspace.static_groups())
-        atomic_write_json(
-            job / "spec.json",
-            {
-                "project": str(workspace.directory),
-                "fingerprint": workspace.fingerprint(),
-                "round": round_index,
-                "members": members,
-                "data": data,
-                "evaluation_protocol": PROTOCOL,
-                "model": model,
-                "learning": learning,
-                "preferences": prefs,
-                # Freeze the native arithmetic policy, so a software update
-                # does not change the trajectory of an older resumed job.
-                **({"native_seed_policy": "seed_only"} if uses_native_training(prefs) else {}),
-                "capture_calibration": workspace.capture_calibration(),
-                "static_captures": (
-                    workspace.static_model_captures() if is_static else None
-                ),
-            },
-        )
+        frozen_spec = {
+            "project": str(workspace.directory),
+            "fingerprint": workspace.fingerprint(),
+            "round": round_index,
+            "members": members,
+            "data": data,
+            "evaluation_protocol": PROTOCOL,
+            "model": model,
+            "learning": learning,
+            "preferences": prefs,
+            # Freeze the native arithmetic policy, so a software update
+            # does not change the trajectory of an older resumed job.
+            **({"native_seed_policy": "seed_only"} if uses_native_training(prefs) else {}),
+            "capture_calibration": workspace.capture_calibration(),
+            "static_captures": (
+                workspace.static_model_captures() if is_static else None
+            ),
+        }
+        from .training_settings import frozen_settings_differences
+        differences = frozen_settings_differences(frozen_spec, workspace.project.capture_type)
+        if differences:
+            raise ValueError("Inconsistent frozen training settings: " + json.dumps(differences, sort_keys=True))
+        atomic_write_json(job / "spec.json", frozen_spec)
         atomic_write_json(
             job / "progress.json",
             {
@@ -1279,14 +1289,13 @@ def export_saved_best(job, target, *, measure_train_esr=True):
     spec = read_json(job / "spec.json")
     progress = job_progress(job)
     member = min(progress.get("member", 0), max(0, spec.get("members", 1) - 1))
-    # Selected device is not evidence of checkpoint format. A legacy worker
-    # may have exported a PNAM with a different layout from the queued native
-    # template. Use its actual selected checkpoint, not that stale template.
+    # The durable checkpoint format wins over stale device preferences in
+    # either direction. A legacy checkpoint must not use a frozen native
+    # template, while a native checkpoint must not enter the Torch loader.
     from .checkpoint_format import native_file
-    resume = job / f"resume-{member}.ckpt"
-    native_requested = uses_native_training(spec["preferences"])
-    legacy_resume = native_requested and resume.is_file() and not native_file(resume)
-    if native_requested and not legacy_resume:
+    checkpoint = job / f"resume-{member}.ckpt"
+    native_checkpoint = checkpoint.is_file() and native_file(checkpoint)
+    if native_checkpoint or (not checkpoint.is_file() and uses_native_training(spec["preferences"])):
         name = "model.nam" if spec.get("static_captures") else "model_parametric.pnam"
         source = job / f"member-{member}" / name
         payload = read_json(source) if source.exists() else None
@@ -1306,8 +1315,9 @@ def export_saved_best(job, target, *, measure_train_esr=True):
                 payload, spec, member, intermediate=True,
                 template=read_export_template(job, member), measure_train_esr=measure_train_esr))
             return str(target)
-        if not (job / f"resume-{member}.ckpt").is_file():
+        if native_checkpoint or not checkpoint.is_file():
             raise ValueError("No complete native validation epoch is available yet")
+    import torch
     if spec.get("static_captures"):
         entries = read_json(
             job / f"member-{member}" / "size-checkpoints" / "packed_best.json", {}

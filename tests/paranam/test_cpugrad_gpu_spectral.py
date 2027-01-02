@@ -567,7 +567,8 @@ def test_resident_nonfinite_batch_preserves_parameters_and_moments(workload):
 
 @requires_gpu
 @pytest.mark.parametrize("half", [False, True])
-def test_gpu_mute_waveform_matches_host(half):
+@pytest.mark.parametrize("normalized", [False, True])
+def test_gpu_mute_waveform_matches_host(half, normalized):
     from paranam.fast_cpu_loss import waveform_gradient, waveform_coefficients
     from paranam.hardware_optimization import _weights
     rng = np.random.default_rng(47)
@@ -579,7 +580,8 @@ def test_gpu_mute_waveform_matches_host(half):
         samples = rng.normal(0, .1, (batch, frames + gm.RECEPTIVE_FIELD)).astype(np.float32)
         targets = np.zeros((batch, frames), np.float32)
         settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85,
-                        synthetic_mute_loss_weight=.7, waveform_loss_scale=.5)
+                        synthetic_mute_loss_weight=.7, waveform_loss_scale=.5,
+                        synthetic_mute_loss_normalized=normalized)
         reference = (.02, .03)
         co = waveform_coefficients(targets, settings, reference, True)
         expected = pair.step(weights, samples, lambda side, pred:
@@ -1539,3 +1541,72 @@ def test_native_joined_partitioned_gpu_profile():
         pair.close()
         reference.close()
 
+
+@requires_gpu
+@pytest.mark.parametrize("half", [False, True])
+def test_mixed_capture_gpu_accumulates_capture_local_gradients(half):
+    from paranam.cpugrad_tuning import ParametricProbe
+    from paranam.fast_cpu_loss import file_energies
+
+    frames, batch = 1153, 4
+    rng = np.random.default_rng(42)
+    probe = ParametricProbe("hyper", 8)
+    model = probe.model
+    length = gm.RECEPTIVE_FIELD + 4 * frames
+    train = [(rng.normal(0, .1, length).astype(np.float32),
+              rng.normal(0, scale, length).astype(np.float32),
+              probe.controls.copy() * sign)
+             for scale, sign in ((.1, 1), (.02, -1))]
+    settings = dict(waveform_loss="dual_file_esr", dual_pre_emphasis=.85)
+    energies = file_energies([y[gm.RECEPTIVE_FIELD:] for _, y, _ in train], set(), .85, 40.)
+    moments = [(np.zeros_like(p), np.zeros_like(p)) for p in model.params]
+    pair = gm.GpugradPair(frames, batch, model.scales, active_sides=(1,),
+                          use_profile=False, half=half, spectral=True)
+    session = None
+    try:
+        pair.attach_spectral(-300., spectral_convergence=True)
+        for e in pair.engines:
+            if e is not None:
+                e.tuning(True, 0)
+                e.step_options(reuse=True)
+        session = gm.NativeHostParametric(pair, model, moments, train, None,
+            settings, energies, [1., 1.], [1., 1.], 1., .0005, set())
+        assert session.variable_batches
+        groups = [[(0, 0), (0, frames), (0, 2 * frames)], [(1, frames)]]
+        original = [p.copy() for p in model.params]
+        expected = [np.zeros_like(p) for p in model.params]
+        for group in groups:
+            assert session.step(group, 1, 0., 0., 0., None, False)
+            for dst, (m, v) in zip(expected, moments):
+                dst += m * (len(group) / batch)
+                m.fill(0.)
+                v.fill(0.)
+        for p, initial in zip(model.params, original):
+            np.testing.assert_array_equal(p, initial)
+        driver = gm.NativeTrainingDriver(pair.lib)
+        # Even old callers that request global normalization must now use
+        # the established capture-local loss.
+        driver.configure_mixed_levels(session, energies)
+        windows = groups[0] + groups[1]
+        reports = []
+        assert driver.mixed_batches([windows], 1, lambda _: True,
+            lambda done, count, skipped, _: reports.append((done, count, skipped)),
+            native=session, rates=[[0., 0.]], decay=0., clip=None, adamw=False)
+        assert reports == [(1, 1, 0)]
+        assert any(np.linalg.norm(m) > 0 for m in expected)
+        for (m, v), ref in zip(moments, expected):
+            np.testing.assert_allclose(m, ref, rtol=2e-4, atol=1e-8)
+            np.testing.assert_allclose(v, .1 * ref**2, rtol=5e-4, atol=1e-11)
+        # Repeated actual updates, alternating the order and short groups.
+        for step in range(2, 5):
+            ordered = windows if step % 2 else groups[1] + groups[0]
+            assert driver.mixed_batches([ordered], step, lambda _: True,
+                lambda done, count, skipped, _: reports.append((done, count, skipped)),
+                native=session, rates=[[.001, .0003]], decay=0., clip=1., adamw=False)
+        assert all(skipped == 0 for _, _, skipped in reports)
+        assert all(np.isfinite(p).all() for p in model.params)
+        assert all(np.isfinite(a).all() for pair in moments for a in pair)
+    finally:
+        if session is not None:
+            session.close()
+        pair.close()

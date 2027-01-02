@@ -139,6 +139,7 @@ def training_preset(name):
         gradient_clip_val=1.0,
         check_nonfinite_gradients=False,
         synthetic_mute_reference_rms=False,
+        synthetic_mute_loss_normalized=False,
         synthetic_mute_loss_weight=DEFAULT_SYNTHETIC_MUTE_LOSS_WEIGHT,
     )
 

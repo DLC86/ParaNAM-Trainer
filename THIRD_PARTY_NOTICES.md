@@ -69,7 +69,7 @@ desktop interface and audio streaming use Qt and PortAudio as before.
 
 ## Fast CPU and Vulkan native training
 
-The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/d34c6ce2b95f65887b747be83fd2ffdda39b2a58) at `d34c6ce2b95f65887b747be83fd2ffdda39b2a58` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
+The combined native training engine is distributed under **GPL-3.0-only**. ParaNAM Trainer 0.12.0 obtains [PNAM-Engine](https://github.com/DLC86/PNAM-Engine/tree/cb9d167b2864701155f0f501e314ffb18ad81a4a) at `cb9d167b2864701155f0f501e314ffb18ad81a4a` via the `native/cpugrad` gitlink; PNAM-Engine retains the GPL CPU conditioner MLP and derived trainer orchestration. The standalone CPU hidden activation math and learned coefficient gradients now reside in the MIT cpugrad-PNAM backend, alongside the Vulkan equivalents. The fused GPU level-loss shader is now part of the MIT compute backend. The MIT compute primitives and A2 topology are provided by the pinned cpugrad-PNAM dependency. IllusionFpv authorized the MIT release of the adapted GPU HyperA2 shader; the backend documents this permission. The build obtains
 the actual source revisions, not the latest upstream release:
 
 - [nam-cpu-trainer](https://github.com/mikeoliphant/nam-cpu-trainer/tree/562e61e1bd4997d5114464164975747a5a2e4d4d),
@@ -89,9 +89,9 @@ the actual source revisions, not the latest upstream release:
   (BSD-style notices, Julien Pommier and upstream contributors): the native
   double-precision and SIMD single-precision MRSTFT backends. Original notices
   are retained from the source files and dependency directories.
-- [cpugrad (ParaNAM `pnam` branch)](https://github.com/DLC86/cpugrad-PNAM/tree/37a5530e288c67c92190b7fd9fdf333f4757994c),
+- [cpugrad (ParaNAM `pnam` branch)](https://github.com/DLC86/cpugrad-PNAM/tree/ae502e6121d5dae6b184d8b00280482553b6537d),
   based on IllusionFpv's fork of Mike Oliphant's cpugrad (MIT, copyright (c) 2026
-  Mike Oliphant), pinned at `37a5530e288c67c92190b7fd9fdf333f4757994c` on
+  Mike Oliphant), pinned at `ae502e6121d5dae6b184d8b00280482553b6537d` on
   branch `pnam`. Its CPU kernels and gpugrad GPU backend -- including
   IllusionFpv's spectral-convergence MR-STFT loss and 16-bit support --
   are compiled into ParaNAM's `paranam_cpugrad` library
@@ -358,4 +358,4 @@ included by the desktop packaging recipe. ParaNAM calls their Python components
 and adapts the Colab browser-consent flow and file transfer orchestration; the
 upstream clients are not modified. The respective service terms and quotas apply.
 
-The native HyperA2 v2 anchor initializer includes an altered portable adaptation of Giovanni Garberoglio's Zlib-licensed AVX math functions (based on Julien Pommier's sse_mathfun.h), from PyTorch v2.10.0. The full source notice is preserved in [PNAM-Engine's torch_cpu_normal.h](https://github.com/DLC86/PNAM-Engine/blob/d34c6ce2b95f65887b747be83fd2ffdda39b2a58/torch_cpu_normal.h); the native implementation does not require the PyTorch runtime.
+The native HyperA2 v2 anchor initializer includes an altered portable adaptation of Giovanni Garberoglio's Zlib-licensed AVX math functions (based on Julien Pommier's sse_mathfun.h), from PyTorch v2.10.0. The full source notice is preserved in [PNAM-Engine's torch_cpu_normal.h](https://github.com/DLC86/PNAM-Engine/blob/cb9d167b2864701155f0f501e314ffb18ad81a4a/torch_cpu_normal.h); the native implementation does not require the PyTorch runtime.

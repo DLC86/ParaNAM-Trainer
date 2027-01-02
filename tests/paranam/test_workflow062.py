@@ -559,3 +559,18 @@ def test_elapsed_clock_survives_switching_jobs_with_sparse_reports():
     assert clock.update("native", 20, False, now=120) == 20
     assert clock.update("native", 20, True, now=130) == 20
     assert clock.update("cloud", 5, True, now=140, sample_time=138) == 7
+
+
+def test_legacy_follow_cadence_roundtrip_does_not_change_clock(workspace):
+    from paranam.cadences import preserve_unchanged_cadences
+    old = dict(workspace.training_options(), rate_preset="a2_slow",
+               hypernetwork_rate_preset="follow", lr_decay=.98)
+    view = editable_cadences(workspace, old)
+    assert view["rate_preset"] == "a2_updates"
+    entered = dict(view)
+    for key in ("lr_decay", "hypernetwork_lr_decay"):
+        entered[key] = round(entered[key], 9)
+    saved = preserve_unchanged_cadences(workspace, old, entered)
+    assert saved["rate_preset"] == "a2_slow"
+    assert saved["hypernetwork_rate_preset"] == "follow"
+    assert saved["lr_decay"] == .98

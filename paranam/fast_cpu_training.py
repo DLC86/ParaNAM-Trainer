@@ -15,18 +15,28 @@ from filelock import FileLock
 import numpy as np
 import soundfile as sf
 
-from nam._training_defaults import DEFAULT_WEIGHT_DECAY
+from nam._training_defaults import DEFAULT_WEIGHT_DECAY, synthetic_mute_loss_normalized
 from .fast_cpu_model import Conditioner, hidden_slope, FilmBranch, HyperBranch, Kernel, Spectral, SpectralCache, spectral_cache_budget, has_native_mrstft
 from .fast_cpu_options import (CLOUD_TRAINING_DEVICES, MAC_VULKAN_DEVICES,
                                VULKAN_TRAINING_DEVICES, canonical_device,
                                migrate_preferences, resolve_automatic_device)
 from .fast_cpu_profile import PhaseTimer
-from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, mse_batch_scale, synthetic_mute_loss_weight, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
+from .fast_cpu_loss import capture_loss_scales, file_energies, mean_power, mse_batch_scale, uses_mse_batch, synthetic_mute_loss_weight, rates_for_update, spectral_gradient, waveform_coefficients, waveform_gradient
 from .model_names import model_basename
 from .batch_timing import BatchTiming
 from .training_log import epoch_line
 from .progress_reporter import ProgressReporter
 from . import native_autotune as autotune
+
+
+def require_finite_epoch_metrics(metrics):
+    """Reject an invalid epoch before exporting or replacing a checkpoint."""
+    for split, scores in metrics.items():
+        if not np.all(np.isfinite(scores)):
+            raise RuntimeError(
+                f"Non-finite {split.replace('_', ' ')} ESR. "
+                "Training aborted; the last completed checkpoint is preserved."
+            )
 
 
 def gpu_capability(gpu, name, default=True):
@@ -896,7 +906,7 @@ def prepare_training_batch(windows, train, context, frames, batch, *, gpu, gpu_s
     x, y, p = train[index]
     synthetic = index in synthetic_indices
     count = len(windows)
-    mse = modern and (waveform == "mse" or synthetic) and (not spectral_weight or synthetic)
+    mse = modern and uses_mse_batch(learning, synthetic) and (not spectral_weight or synthetic)
     hyper = bool(device_hyper and use_recipe and count == batch and
                  ((spectral_weight and not synthetic) or (device_waveform and (mse or not spectral_weight))))
     fused = bool(gpu is not None and gpu_spectral and use_recipe and spectral_weight and count == batch
@@ -1410,7 +1420,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 def cpugrad_probe():
                     weights = model.forward(controls)
                     synthetic = idx in synthetic_indices
-                    if modern and (waveform == "mse" or (synthetic and waveform == "segment_esr")) and (not spectral_weight or synthetic):
+                    if modern and uses_mse_batch(learning, synthetic) and (not spectral_weight or synthetic):
                         scale = mse_batch_scale(learning, energies[idx], synthetic, scales[idx]) * reduction
                         return probe.gpu_mse_gradients(weights, x, y, scale, pool)
                     if use_recipe:
@@ -1443,7 +1453,7 @@ def rebalance_training(audio, model, moments, optimizer, clip, train, windows,
                 synthetic = idx in synthetic_indices
                 def call():
                     weights = film_net.forward(controls) if film_net is not None else model.forward(controls)
-                    if modern and (waveform == "mse" or (synthetic and waveform == "segment_esr")) and (not spectral_weight or synthetic):
+                    if modern and uses_mse_batch(learning, synthetic) and (not spectral_weight or synthetic):
                         scale = mse_batch_scale(learning, energies[idx], synthetic, scales[idx]) * reduction
                         acoustic = probe.gpu_mse_gradients(weights,x,y,scale,pool)
                     elif use_recipe:
@@ -2227,6 +2237,19 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     if engine == "vulkan" and spectral_weight and frames > 1024 and gpu_mrstft:
         print(f"Vulkan MRSTFT residual FFT: {'requested' if os.environ.get('PARANAM_VULKAN_MRSTFT_RESIDUAL') == '1' else 'off'}",
               flush=True)
+    if modern:
+        from .training_settings import effective_frozen_options, frozen_settings_differences
+        kind = "static" if spec.get("static_captures") else "parametric"
+        actual = effective_frozen_options(spec, kind)
+        discrepancies = frozen_settings_differences(spec, kind)
+        if discrepancies:
+            print("WARNING: frozen training settings differ from effective model/learning fields: "
+                  + json.dumps(discrepancies, sort_keys=True), flush=True)
+        print("Effective training recipe: " + json.dumps({
+            "advanced": actual, "optimizer": optimizer, "scheduler": model_config.get("lr_scheduler"),
+            "batch_size": batch, "ny": frames, "seed": training_seed,
+            "synthetic_mute_indices": sorted(synthetic_indices),
+        }, sort_keys=True), flush=True)
     completed = list(progress.get("completed_members", []))
     progress_write(epochs=prefs["epochs"], members=len(members), batch_size=batch,
                    train_batches=None, batch_fraction=0)
@@ -2378,8 +2401,10 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 energies[i] = (reference, reference)
         if synthetic_indices:
             weight = synthetic_mute_loss_weight(learning)
-            if waveform != "mse":
+            if waveform != "mse" and synthetic_mute_loss_normalized(learning):
                 print(f"Synthetic Mute loss: reference={energies[min(synthetic_indices)]}, weight={weight:g}", flush=True)
+            else:
+                print(f"Synthetic Mute loss: MSE (legacy-compatible), weight={weight:g}", flush=True)
         scales = [1.]*len(train)
         spectral_scales = [1.]*len(train)
         if modern and not capture:
@@ -2742,7 +2767,9 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                             report(message=message)
                             show(message)
                             last_report = now
-                    scores.append(error/power)
+                    score = error / power
+                    require_finite_epoch_metrics({f"{split} capture {i+1}": score})
+                    scores.append(score)
                 if not scores:
                     raise ValueError("Validation requires non-silent audio")
                 metrics[split] = np.mean(scores, axis=0).tolist()
@@ -2751,6 +2778,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
 
         def commit_epoch(epoch, model, moments, step, schedule_step, inactive_steps, metrics, timer, total, skipped, epoch_rate=None, cumulative_rate=None, timing_snapshot=None, raw_params=None):
             nonlocal best, lite_best, frontier, history, completed_epoch
+            require_finite_epoch_metrics(metrics)
+            for i, (p, (m, v)) in enumerate(zip(model.params if raw_params is None else raw_params, moments)):
+                if not all(np.all(np.isfinite(a)) for a in (p, m, v)):
+                    raise RuntimeError(f"Non-finite optimizer state in parameter {i}. "
+                                       "Training aborted; the last completed checkpoint is preserved.")
+            if not all(np.all(np.isfinite(p)) for p in model.params):
+                raise RuntimeError("Non-finite evaluation weights. Training aborted; "
+                                   "the last completed checkpoint is preserved.")
             checkpoint_started = time.perf_counter()
             progress_write(message="Saving checkpoint")
             lite, full = metrics["validation"]
@@ -3020,7 +3055,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         from .gpugrad_model import NativeTrainingDriver
         training_driver = NativeTrainingDriver(native_parametric.lib, required=True)
         if combinations > 1:
-            training_driver.configure_mixed_levels(native_parametric, energies)
+            print("Capture combinations per batch: native capture-local gradient accumulation (one Adam update)", flush=True)
         if async_validation:
             label_esr = "Validation ESR" if model.static else "Validation ESR / Train ESR"
             print(f"{'Fast CPU' if cpu_async else 'Vulkan'}: asynchronous CPU {label_esr} ({validation_workers} threads)", flush=True)
