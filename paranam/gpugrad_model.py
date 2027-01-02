@@ -302,6 +302,8 @@ _SYMBOLS = (
     "pnam_training_telemetry_due_v1",
     "pnam_training_file_write_v1", "pnam_training_file_candidate_v1", "pnam_training_file_publish_v1",
     "pnam_training_file_prune_v1", "pnam_training_file_late_v1",
+    "pnam_training_control_create_v1", "pnam_training_control_destroy_v1", "pnam_training_control_decide_v1",
+    "pnam_training_control_epoch_target_v1", "pnam_training_control_export_request_v1", "pnam_training_control_export_result_v1",
     "pnam_training_rates_v1", "pnam_training_validate_weights_v1", "pnam_training_validate_adam_v1", "pnam_training_average_v1",
     "pnam_cpu_pool_create", "pnam_cpu_pool_destroy", "pnam_cpu_pool_run",
     "pnam_training_batch_plan", "pnam_training_epoch_loop", "pnam_training_batch_loop",
@@ -541,6 +543,14 @@ class _Library:
         sig("pnam_training_file_publish_v1", [ctypes.c_char_p, ctypes.c_char_p, u64, u64], ctypes.c_int)
         sig("pnam_training_file_prune_v1", [ctypes.c_char_p, ctypes.POINTER(u64), ctypes.c_size_t], ctypes.c_int)
         sig("pnam_training_file_late_v1", [ctypes.c_char_p, u64, ctypes.c_int, ctypes.c_double], ctypes.c_int)
+        from .native_training_control import ControlDecision
+        sig("pnam_training_control_create_v1", [ctypes.c_char_p, ctypes.c_int], handle)
+        sig("pnam_training_control_destroy_v1", [handle], None)
+        sig("pnam_training_control_decide_v1", [handle, handle, u64, ctypes.c_int, u64, ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.POINTER(ControlDecision)], ctypes.c_int)
+        sig("pnam_training_control_epoch_target_v1", [handle, u64, ctypes.POINTER(u64)], ctypes.c_int)
+        sig("pnam_training_control_export_request_v1", [handle, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int)
+        sig("pnam_training_control_export_result_v1", [handle, ctypes.c_int, ctypes.c_char_p], ctypes.c_int)
         sig("pnam_training_rates_v1", [ctypes.c_int, ctypes.c_double, ctypes.c_double,
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_double, f64, ctypes.c_size_t], ctypes.c_int)

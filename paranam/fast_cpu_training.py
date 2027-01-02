@@ -2135,14 +2135,13 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     progress_write = reporter.write
     from . import member_control
 
-    def member_action():
-        if spec.get("static_captures"):
-            return member_control.action(job, member)
-        return read(job / "command.json", {}).get("action")
+    from .native_training_control import TrainingControl
+    from .workspace import read_json
+    control = TrainingControl(checkpoint_lib, job, bool(spec.get("static_captures")), recovery_reader=read_json)
 
-    def interrupted():
-        request = read(job / "export-request.json", {})
-        if request and request["id"] != read(job / "export-result.json", {}).get("id"):
+    def service_export():
+        destination = control.export_request()
+        if destination is not None:
             export_member = progress.get("member", 0)
             path = job / f"member-{export_member}" / ("model.nam" if spec.get("static_captures") else "model_parametric.pnam")
             try:
@@ -2154,47 +2153,44 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 try:
                     from .export_metadata import finalize_native_export
                     from .native_export_metrics import read_export_template
-                    save(Path(request["path"]), finalize_native_export(
+                    save(Path(destination), finalize_native_export(
                         payload, read(job / "spec.json", spec), export_member, intermediate=True,
                         template=read_export_template(job, export_member)))
-                    result = dict(id=request["id"], ok=True, path=request["path"])
                 except (OSError, ValueError, RuntimeError) as error:
-                    result = dict(id=request["id"], ok=False, error=str(error))
-                save(job / "export-result.json", result)
-        action = member_action()
-        if action in ("stop", "pause"):
-            # Pausing before the first epoch completes (e.g. during capture
-            # loading) must still leave a resumable checkpoint, as the
-            # PyTorch worker did; otherwise resume/validation see a paused
-            # job with no resume-*.ckpt. Initial weights, zero moments.
-            try:
-                checkpoint = job / f"resume-{member}.ckpt"
-                if not checkpoint.exists():
-                    # No normalization key: static resume recomputes it from
-                    # the capture when the saved checkpoint predates it.
-                    metadata = dict(history=json.dumps([]),
-                                    frontier=json.dumps({"full": [], "lite": []}))
-                    if member_template.get("inactive_adam_count"):
-                        metadata["inactive_adam_steps"] = np.full(
-                            member_template["inactive_adam_count"], -1, dtype=np.int64)
-                    write_training_checkpoint(checkpoint, metadata, model.params, (),
-                        epoch=0, step=0, schedule_step=0, best=float("inf"),
-                        lite_best=float("inf"), initial=True, library=checkpoint_lib)
-                    save(job / f"resume-{member}.json",
-                         dict(completed_epoch=0, restart_epoch=1, global_step=0,
-                              adam_step=0, best_esr=None))
-            except NameError:
-                pass  # paused before the member/model exist: nothing to save
-            try:
-                done_epoch = int(progress.get("completed_epoch") or
-                                 read(job / f"resume-{member}.json", {}).get("completed_epoch") or 0)
-            except NameError:
-                done_epoch = int(progress.get("completed_epoch") or 0)
-            saved = read(job / f"resume-{progress.get('member', 0)}.json", {})
-            progress_write(status="paused" if action == "pause" else "stopped",
-                           eta=saved.get("eta", progress.get("eta")) if action == "pause" else None,
-                           iterations_per_second=saved.get("iterations_per_second", progress.get("iterations_per_second")),
-                           batch_fraction=0, completed_epoch=done_epoch)
+                    control.export_result(False, error)
+                else:
+                    control.export_result(True)
+                return True
+        return False
+
+    def publish_interruption(action):
+        # Initial checkpoints keep the old frozen/raw weights and zero moments.
+        # The native decision is latched across a pending-validation drain.
+        checkpoint = job / f"resume-{member}.ckpt"
+        resume_path = job / f"resume-{member}.json"
+        if not checkpoint.exists():
+            metadata = dict(history=json.dumps([]), frontier=json.dumps({"full": [], "lite": []}))
+            if member_template.get("inactive_adam_count"):
+                metadata["inactive_adam_steps"] = np.full(member_template["inactive_adam_count"], -1, dtype=np.int64)
+            write_training_checkpoint(checkpoint, metadata, model.params, (),
+                epoch=0, step=0, schedule_step=0, best=float("inf"),
+                lite_best=float("inf"), initial=True, library=checkpoint_lib)
+            save(resume_path, dict(completed_epoch=0, restart_epoch=1, global_step=0, adam_step=0, best_esr=None))
+        # The durable NPZ is authoritative even when progress is stale or
+        # resume JSON was not written before a prior interruption.
+        with NativeCheckpoint(checkpoint, library=checkpoint_lib) as archived:
+            done_epoch = read_training_clocks(archived).epoch
+        saved = read(resume_path, {})
+        progress_write(status="paused" if action == 1 else "stopped",
+                       eta=saved.get("eta", progress.get("eta")) if action == 1 else None,
+                       iterations_per_second=saved.get("iterations_per_second", progress.get("iterations_per_second")),
+                       batch_fraction=0, completed_epoch=done_epoch)
+
+    def interrupted():
+        service_export()
+        decision = control.decide(member, "foreground")
+        if decision.interrupt:
+            publish_interruption(decision.action)
             return True
         return False
     prefs = spec["preferences"]
@@ -2278,7 +2274,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if capture and str(member) in member_control.holds(job):
             continue
         saved = read(job / f"resume-{member}.json", {})
-        target_epochs = read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
+        target_epochs = control.epoch_target(prefs["epochs"])
         if member in completed and int(saved.get("completed_epoch") or 0) >= target_epochs:
             continue
         if member in completed:
@@ -2506,7 +2502,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 restore_training_tensors(state, model.params, moments, averaging.weights)
                 if gradient_guard.enabled and epoch:
                     restore_gradient_guard(state, gradient_guard)
-        session = TrainingSession(state_lib, epoch, step, schedule_step, modern)
+        session = TrainingSession(checkpoint_lib, epoch, step, schedule_step, modern)
         gpu_resident = None
         resident_requested = gpu_profile_option(audio.gpu, "parametric_resident",
             gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto"))
@@ -2575,7 +2571,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                            best_train_esr=min(train_scores, default=None), best_validation=None)
         base_rates = (options["learning_rate"], options.get("hypernetwork_learning_rate", options["learning_rate"]))
         def epoch_limit():
-            return read(job / "epoch-target.json", {}).get("epochs", prefs["epochs"])
+            return control.epoch_target(prefs["epochs"])
         best_path = job / f"member-{member}" / ("model.nam" if capture else "model_parametric.pnam")
         checkpoint_candidates_dir = best_path.parent / "native-selection"
         if modern and frontier["full"]:
@@ -2947,6 +2943,29 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 commit_epoch(*args[:6], metrics, *args[6:])
                 pending_epoch = None
 
+        def control_point(stage):
+            # Native Session.waiting, not a second Python flag, determines
+            # whether the previous epoch must be committed before interruption.
+            decision = control.decide(member, stage, session=session, limit=epoch_limit() if stage == "boundary" else 0)
+            if decision.drain:
+                finish_pending()
+            if not (decision.switch_device and stage == "batch"):
+                exported = service_export()
+                if (exported or decision.drain) and not decision.interrupt and not decision.switch_device:
+                    # An export may take time. Observe a new request before
+                    # continuing, but never lose a previously latched stop.
+                    decision = control.decide(member, stage, session=session, limit=epoch_limit() if stage == "boundary" else 0)
+                    if decision.drain:
+                        finish_pending()
+            if decision.interrupt:
+                publish_interruption(decision.action)
+                return False
+            if decision.switch_device:
+                progress_write(status="paused", batch_fraction=0 if stage == "batch" else 1,
+                               message="Device switch: complete native epoch checkpoint saved")
+                return False
+            return True
+
         prefetch_override = gpu_option_enabled("PARANAM_CPUGRAD_PREFETCH", "PARANAM_VULKAN_PREFETCH", "auto")
         double_buffer_enabled = gpu_profile_option(audio.gpu, "double_buffer", gpu_option_enabled(
             "PARANAM_CPUGRAD_DOUBLE_BUFFER", "PARANAM_VULKAN_DOUBLE_BUFFER", "auto"))
@@ -3136,18 +3155,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                          epoch, schedule_step if modern else step, total, planned_epochs)
 
                 def poll_batches(_done):
-                    action = member_action() if pending_epoch is not None else None
-                    if action in ("stop", "pause", "switch_device"):
-                        finish_pending()
-                        if action == "switch_device":
-                            progress_write(status="paused", batch_fraction=0,
-                                           message="Device switch: complete native epoch checkpoint saved")
-                            return False
-                    if interrupted():
-                        finish_pending()
-                        interrupted()
-                        return False
-                    return True
+                    return control_point("batch")
 
                 def native_progress(done, count, rejected, elapsed):
                     nonlocal step, schedule_step, skipped
@@ -3248,18 +3256,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                     epoch = session.finish()
                     commit_epoch(epoch, evaluation_model, moments, step, schedule_step, inactive_steps,
                                  metrics, timer, total, skipped, epoch_rate, cumulative_rate, timing_snapshot, raw_params=model.params)
-                action = member_action()
-                if action in ("stop", "pause", "switch_device") or epoch >= epoch_limit():
-                    finish_pending()
-                if interrupted():
-                    finish_pending()
-                    interrupted()
-                    return False
-                if action == "switch_device" and epoch < epoch_limit():
-                    progress_write(status="paused", batch_fraction=1,
-                                   message="Device switch: complete native epoch checkpoint saved")
-                    return False
-                return True
+                return control_point("boundary")
 
             if not training_driver.epochs(epoch, lambda current: current < epoch_limit(), execute_epoch):
                 return
@@ -3345,7 +3342,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         member_exports[str(member)] = str(target)
         progress_write(completed_members=completed, member_results=results, export=str(target),
                        member_exports=member_exports, exports=[member_exports[k] for k in sorted(member_exports, key=int)])
-        if member + 1 < len(members) and read(job / "command.json", {}).get("action") == "switch_device":
+        if member + 1 < len(members) and control.decide(member, "between").switch_device:
             progress_write(status="paused", member=member + 1, eta=None,
                            message="Device switch: native batch member completed")
             return
