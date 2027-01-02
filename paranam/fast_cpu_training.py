@@ -2199,7 +2199,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
     options = dict(prefs["advanced_training"], fast_cpu_mrstft="native-audiofft")
     frames = options["ny"]
     batch = prefs["batch_size"]
-    from .training_strategies import WeightAverage, GradientGuard, combination_count, mix_batches, validate_strategies
+    from .training_strategies import GradientGuard, combination_count, mix_batches, validate_strategies
     validate_strategies(options)
     combinations = 1 if spec.get("static_captures") else combination_count(options, batch)
     averaging_mode = options.get("weight_averaging", "off")
@@ -2435,20 +2435,15 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                   for i, (x, _, _) in enumerate(train)]
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
-        from .gpugrad_model import native_training_storage, _library
+        from .gpugrad_model import _library
+        from .native_training_buffers import NativeTrainingBuffers
         from .native_training_state import TrainingSession, TrainingTelemetry, rate_plan, validate_adam, validate_weights
         state_lib = _library()
         state_lib.require(("pnam_training_rates_v1", "pnam_training_validate_weights_v1",
                            "pnam_training_validate_adam_v1", "pnam_training_average_v1"),
                           "native training state")
-        moment_storage = native_training_storage(2*sum(p.size for p in model.params))
-        moments = []
-        moment_offset = 0
-        for parameter in model.params:
-            n = parameter.size
-            moments.append((moment_storage[moment_offset:moment_offset+n].reshape(parameter.shape),
-                            moment_storage[moment_offset+n:moment_offset+2*n].reshape(parameter.shape)))
-            moment_offset += 2*n
+        averaging = NativeTrainingBuffers(state_lib, model.params, averaging_mode, prefs["epochs"], step_ema)
+        moments = averaging.moments
         inactive_count = member_template.get("inactive_adam_count", 0)
         active_views = None
         inactive_steps = None
@@ -2464,7 +2459,6 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
             end = start+len(model.groups[side])
             optimizer_views = ([(i,s) for i,s in active_views if start<=i<end]
                                if active_views is not None else [(i,slice(None)) for i in range(start,end)])
-        averaging = WeightAverage(averaging_mode, prefs["epochs"], step_ema, library=state_lib)
         gradient_guard = GradientGuard(guard_enabled)
         epoch = step = schedule_step = 0
         previous_batches, previous_seconds, previous_validation = 0, 0., []
@@ -2492,13 +2486,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if averaging.mode != "off":
                     if epoch and not clocks.flags & AVERAGE:
                         raise ValueError("Missing weight averaging checkpoint state")
-                    averaging.count = clocks.average_count
-                    if averaging.count > (step if averaging.step_ema else epoch):
-                        raise ValueError("Invalid weight averaging checkpoint clock")
-                    averaging.counter[0] = averaging.count
-                    if averaging.count:
-                        averaging.weights = [native_training_storage(p.size).reshape(p.shape)
-                                             for p in model.params]
+                    averaging.restore_count(clocks.average_count, step if averaging.step_ema else epoch)
                 restore_training_tensors(state, model.params, moments, averaging.weights)
                 if gradient_guard.enabled and epoch:
                     restore_gradient_guard(state, gradient_guard)
