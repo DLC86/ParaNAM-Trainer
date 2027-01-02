@@ -27,7 +27,9 @@ from .batch_timing import BatchTiming
 from .training_log import epoch_line
 from .progress_reporter import ProgressReporter
 from . import native_autotune as autotune
-from .native_checkpoint_io import NativeCheckpoint, write_checkpoint, require_checkpoint_library
+from .native_checkpoint_io import (NativeCheckpoint, require_checkpoint_library, write_training_checkpoint,
+    replace_checkpoint_field, read_training_clocks, restore_training_tensors, restore_inactive_clocks,
+    restore_gradient_guard, AVERAGE)
 
 
 def require_finite_epoch_metrics(metrics):
@@ -2159,17 +2161,14 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 if not checkpoint.exists():
                     # No normalization key: static resume recomputes it from
                     # the capture when the saved checkpoint predates it.
-                    state = dict(epoch=0, step=0, schedule_step=0,
-                                 best=float("inf"), lite_best=float("inf"),
-                                 history=json.dumps([]),
-                                 frontier=json.dumps({"full": [], "lite": []}))
+                    metadata = dict(history=json.dumps([]),
+                                    frontier=json.dumps({"full": [], "lite": []}))
                     if member_template.get("inactive_adam_count"):
-                        state["inactive_adam_steps"] = np.full(
+                        metadata["inactive_adam_steps"] = np.full(
                             member_template["inactive_adam_count"], -1, dtype=np.int64)
-                    for i, p in enumerate(model.params):
-                        state.update({f"w{i}": p, f"m{i}": np.zeros_like(p),
-                                      f"v{i}": np.zeros_like(p)})
-                    write_checkpoint(checkpoint, state, library=checkpoint_lib)
+                    write_training_checkpoint(checkpoint, metadata, model.params, (),
+                        epoch=0, step=0, schedule_step=0, best=float("inf"),
+                        lite_best=float("inf"), initial=True, library=checkpoint_lib)
                     save(job / f"resume-{member}.json",
                          dict(completed_epoch=0, restart_epoch=1, global_step=0,
                               adam_step=0, best_esr=None))
@@ -2430,7 +2429,7 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         if not any(len(windows) >= (batch if use_recipe else 1) for windows in chunks):
             raise ValueError("No complete Fast CPU window. Reduce NY or provide longer audio.")
         from .gpugrad_model import native_training_storage, _library
-        from .native_training_state import rate_plan, uint64, restore_adam, validate_adam, validate_weights
+        from .native_training_state import rate_plan, validate_adam, validate_weights
         state_lib = _library()
         state_lib.require(("pnam_training_rates_v1", "pnam_training_validate_weights_v1",
                            "pnam_training_validate_adam_v1", "pnam_training_average_v1"),
@@ -2468,35 +2467,34 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
         history = list(progress.get("esr_history", [])) if progress.get("esr_history_member") == member else []
         if checkpoint.exists():
             with NativeCheckpoint(checkpoint, library=checkpoint_lib) as state:
-                epoch, step, best = uint64(state["epoch"], "epoch"), uint64(state["step"], "Adam clock"), float(state["best"])
+                clocks = read_training_clocks(state)
+                epoch, step, best = clocks.epoch, clocks.step, clocks.best
                 previous_batches = int(state.get("timing_batches", 0))
                 previous_seconds = float(state.get("timing_seconds", 0.))
                 previous_validation = np.asarray(state.get("timing_validation", []), dtype=float).tolist()
-                schedule_step = uint64(state["schedule_step"], "schedule clock") if "schedule_step" in state else step
-                if schedule_step < step:
-                    raise ValueError("Schedule clock precedes Adam clock")
-                lite_best = float(state["lite_best"]) if "lite_best" in state else float("inf")
+                schedule_step, lite_best = clocks.schedule_step, clocks.lite_best
                 if modern:
                     if "frontier" not in state:
                         raise ValueError("Missing native checkpoint selection state")
                     frontier = json.loads(str(state["frontier"]))
                 if "history" in state:
                     history = json.loads(str(state["history"]))
+                saved_inactive = restore_inactive_clocks(state, step, inactive_count)
                 if inactive_steps is not None:
-                    # Legacy native jobs already updated the residual projection.
-                    # Keep those moments and their historical clocks as-is.
-                    saved_steps = np.asarray(state.get(
-                        "inactive_adam_steps", np.full(inactive_count, step if step else -1, dtype=np.int64)))
-                    if (saved_steps.shape != (inactive_count,)
-                            or not np.issubdtype(saved_steps.dtype, np.integer)
-                            or np.any(saved_steps < -1) or np.any(saved_steps > step)):
-                        raise ValueError("Invalid inactive Adam clocks")
-                    inactive_steps = saved_steps.copy()
-                elif "inactive_adam_steps" in state:
-                    raise ValueError("Checkpoint is missing its inactive Adam layout")
-                restore_adam(state_lib, state, model.params, moments)
-                averaging.restore(state, model.params, epoch)
-                gradient_guard.restore(state, epoch)
+                    inactive_steps = saved_inactive
+                if averaging.mode != "off":
+                    if epoch and not clocks.flags & AVERAGE:
+                        raise ValueError("Missing weight averaging checkpoint state")
+                    averaging.count = clocks.average_count
+                    if averaging.count > (step if averaging.step_ema else epoch):
+                        raise ValueError("Invalid weight averaging checkpoint clock")
+                    averaging.counter[0] = averaging.count
+                    if averaging.count:
+                        averaging.weights = [native_training_storage(p.size).reshape(p.shape)
+                                             for p in model.params]
+                restore_training_tensors(state, model.params, moments, averaging.weights)
+                if gradient_guard.enabled and epoch:
+                    restore_gradient_guard(state, gradient_guard)
         gpu_resident = None
         resident_requested = gpu_profile_option(audio.gpu, "parametric_resident",
             gpu_option_enabled("PARANAM_CPUGRAD_PARAMETRIC_RESIDENT", None, "auto"))
@@ -2871,21 +2869,21 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                 else:
                     save(best_path, payload)
             history = [r for r in history if r["epoch"] < epoch] + [record]
-            state = dict(epoch=epoch, step=step, best=best, lite_best=lite_best,
-                         history=json.dumps(history), normalization=normalization)
+            metadata = dict(history=json.dumps(history), normalization=normalization)
             if timing_snapshot is not None:
-                state["timing_batches"], state["timing_seconds"] = timing_snapshot
-                state["timing_validation"] = np.asarray(timing.validation_times, dtype=np.float64)
+                metadata["timing_batches"], metadata["timing_seconds"] = timing_snapshot
+                metadata["timing_validation"] = np.asarray(timing.validation_times, dtype=np.float64)
             if modern:
-                state["frontier"] = json.dumps(frontier)
-                state["schedule_step"] = schedule_step
+                metadata["frontier"] = json.dumps(frontier)
             if inactive_steps is not None:
-                state["inactive_adam_steps"] = inactive_steps
-            state.update(averaging.state())
-            state.update(gradient_guard.state())
-            for i, (p, (m, v)) in enumerate(zip(model.params if raw_params is None else raw_params, moments)):
-                state.update({f"w{i}":p, f"m{i}":m, f"v{i}":v})
-            write_checkpoint(checkpoint, state, library=checkpoint_lib)
+                metadata["inactive_adam_steps"] = inactive_steps
+            metadata.update(gradient_guard.state())
+            write_training_checkpoint(checkpoint, metadata,
+                model.params if raw_params is None else raw_params, moments,
+                epoch=epoch, step=step, best=best, lite_best=lite_best,
+                schedule_step=schedule_step if modern else None,
+                average_count=averaging.count if averaging_mode != "off" else None,
+                averages=averaging.weights, library=checkpoint_lib)
             if modern and changed:
                 save(best_path, _selected_payload(checkpoint_candidates_dir, frontier, method, alpha, model.film))
                 retained = {f"epoch-{item['epoch']:06d}.json" for entries in frontier.values() for item in entries}
@@ -3306,10 +3304,8 @@ def _run(job, spec, project, reporter, *, require_vulkan=False):
                                 meta[f"train_esr_{side}"] = value
                                 save(path, candidate)
                 if checkpoint.exists():
-                    with NativeCheckpoint(checkpoint, library=checkpoint_lib) as saved_state:
-                        state = {key: saved_state[key] for key in saved_state.files}
-                    state["history"] = json.dumps(history)
-                    write_checkpoint(checkpoint, state, library=checkpoint_lib)
+                    replace_checkpoint_field(checkpoint, "history", json.dumps(history),
+                                             library=checkpoint_lib)
                 best_train = min((row["train_full"] for row in history if row.get("train_full") is not None),
                                  default=None)
                 resume_path = job / f"resume-{member}.json"
